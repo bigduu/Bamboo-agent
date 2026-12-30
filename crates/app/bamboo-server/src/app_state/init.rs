@@ -725,21 +725,10 @@ mod connect_project_mapping_tests {
         project_id: bamboo_domain::ProjectId,
     ) -> bamboo_config::ConnectPlatformConfig {
         bamboo_config::ConnectPlatformConfig {
-            id: None,
             project_id: Some(project_id),
-            platform_type: "telegram".to_string(),
             token: Some(token.to_string()),
-            token_encrypted: None,
-            token_credential_ref: None,
-            token_configured: false,
-            app_id: None,
-            app_secret: None,
-            app_secret_encrypted: None,
-            app_secret_credential_ref: None,
-            app_secret_configured: false,
-            domain: None,
             allow_from: vec!["allowed".to_string()],
-            admin_from: Vec::new(),
+            ..bamboo_config::ConnectPlatformConfig::for_test("telegram".to_string())
         }
     }
 
@@ -802,8 +791,7 @@ mod eviction_tests {
     #[tokio::test]
     async fn sweep_releases_cold_reads_without_runners_or_channels_only() {
         let dir = tempfile::tempdir().unwrap();
-        let storage: Arc<dyn Storage> =
-            Arc::new(SessionStoreV2::new(dir.path().into()).await.unwrap());
+        let storage: Arc<dyn Storage> = SessionStoreV2::shared_for_test(dir.path()).await;
         let cache = bamboo_engine::SessionCache::default();
         let repo = bamboo_engine::SessionRepository::new(
             cache.clone(),

@@ -1,7 +1,7 @@
 //! Capture provider events while exercising real request builders and parsers.
 use std::sync::{Arc, Mutex};
 
-use bamboo_domain::{FunctionSchema, Message, ReasoningEffort, ToolSchema};
+use bamboo_domain::{Message, ReasoningEffort, ToolSchema};
 use futures::StreamExt;
 use serde_json::json;
 use wiremock::matchers::{method, path};
@@ -97,14 +97,11 @@ async fn provider_operational_logs_gemini_keep_wire_and_stream_private() {
         Message::system(format!("Workspace: {WORKSPACE}")),
         Message::user(format!("{PROMPT} {CREDENTIAL}")),
     ];
-    let tools = vec![ToolSchema {
-        schema_type: "function".into(),
-        function: FunctionSchema {
-            name: TOOL.into(),
-            description: BODY.into(),
-            parameters: json!({"type":"object","properties":{"path":{"type":"string","description":WORKSPACE}}}),
-        },
-    }];
+    let tools = vec![ToolSchema::function(
+        TOOL,
+        BODY,
+        json!({"type":"object","properties":{"path":{"type":"string","description":WORKSPACE}}}),
+    )];
     let capture = EventCapture::default();
     let _guard = tracing::subscriber::set_default(capture.clone());
     tracing::callsite::rebuild_interest_cache();
@@ -340,14 +337,11 @@ fn provider_operational_logs_anthropic_converter_keep_invalid_arguments_private(
     let arguments = format!("not-json {CREDENTIAL} {WORKSPACE} {BODY}");
     let message = Message::assistant(
         "",
-        Some(vec![bamboo_domain::ToolCall {
-            id: CREDENTIAL.into(),
-            tool_type: "function".into(),
-            function: bamboo_domain::FunctionCall {
-                name: TOOL.into(),
-                arguments: arguments.clone(),
-            },
-        }]),
+        Some(vec![bamboo_domain::ToolCall::function(
+            CREDENTIAL,
+            TOOL,
+            arguments.clone(),
+        )]),
     );
     let capture = EventCapture::default();
     let _guard = tracing::subscriber::set_default(capture.clone());

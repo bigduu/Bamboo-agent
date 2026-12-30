@@ -37,7 +37,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-use crate::tools::{FunctionCall, ToolCall, ToolError};
+use crate::tools::{ToolCall, ToolError};
 
 /// Represents the objective and parameters for an agentic tool execution.
 ///
@@ -677,30 +677,18 @@ pub trait AgenticTool: Send + Sync {
 /// - `NeedMoreActions` → `success: true, display_preference: "continuation"`
 pub fn convert_to_standard_result(agentic_result: ToolResult) -> crate::tools::types::ToolResult {
     match agentic_result {
-        ToolResult::Success { result } => crate::tools::types::ToolResult {
-            success: true,
-            result,
-            display_preference: None,
-            images: Vec::new(),
-        },
-        ToolResult::Error { error } => crate::tools::types::ToolResult {
-            success: false,
-            result: error,
-            display_preference: Some("error".to_string()),
-            images: Vec::new(),
-        },
-        ToolResult::NeedClarification { question, .. } => crate::tools::types::ToolResult {
-            success: true,
-            result: question,
-            display_preference: Some("clarification".to_string()),
-            images: Vec::new(),
-        },
-        ToolResult::NeedMoreActions { reason, .. } => crate::tools::types::ToolResult {
-            success: true,
-            result: reason,
-            display_preference: Some("actions_needed".to_string()),
-            images: Vec::new(),
-        },
+        ToolResult::Success { result } => crate::tools::types::ToolResult::text(true, result),
+        ToolResult::Error { error } => {
+            crate::tools::types::ToolResult::text(false, error).with_display_preference("error")
+        }
+        ToolResult::NeedClarification { question, .. } => {
+            crate::tools::types::ToolResult::text(true, question)
+                .with_display_preference("clarification")
+        }
+        ToolResult::NeedMoreActions { reason, .. } => {
+            crate::tools::types::ToolResult::text(true, reason)
+                .with_display_preference("actions_needed")
+        }
     }
 }
 
@@ -872,28 +860,22 @@ impl SmartCodeReviewTool {
         let path_hint = file_path.unwrap_or("<unknown-file>");
 
         vec![
-            ToolCall {
-                id: "agentic-action-1".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "execute_command".to_string(),
-                    arguments: serde_json::json!({
-                        "command": format!("cargo clippy --all-targets --all-features -- {}", path_hint)
-                    })
-                    .to_string(),
-                },
-            },
-            ToolCall {
-                id: "agentic-action-2".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "execute_command".to_string(),
-                    arguments: serde_json::json!({
-                        "command": "cargo test"
-                    })
-                    .to_string(),
-                },
-            },
+            ToolCall::function(
+                "agentic-action-1",
+                "execute_command",
+                serde_json::json!({
+                    "command": format!("cargo clippy --all-targets --all-features -- {}", path_hint)
+                })
+                .to_string(),
+            ),
+            ToolCall::function(
+                "agentic-action-2",
+                "execute_command",
+                serde_json::json!({
+                    "command": "cargo test"
+                })
+                .to_string(),
+            ),
         ]
     }
 }
@@ -1055,14 +1037,7 @@ mod tests {
         assert!(clarification.needs_clarification());
 
         let actions = ToolResult::need_more_actions(
-            vec![ToolCall {
-                id: "1".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "execute_command".to_string(),
-                    arguments: "{}".to_string(),
-                },
-            }],
+            vec![ToolCall::function("1", "execute_command", "{}")],
             "Need more evidence",
         );
         assert!(actions.needs_more_actions());

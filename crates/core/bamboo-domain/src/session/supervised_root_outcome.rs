@@ -4,6 +4,7 @@
 //! the retained Actor fence and owned Inbox claim before applying a transition.
 //! No transition silently removes a reserved, terminal, or decision fact.
 
+use crate::is_lowercase_hex_64;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -262,8 +263,8 @@ impl SupervisedRootOutcomeInputOrigin {
                 && target.kind == SessionKind::Root
                 && target.parent_session_id.is_none()
                 && (target.root_session_id.is_empty() || target.root_session_id == root_id)
-                && valid_digest(&target.authority_sha256)
-                && valid_digest(&target.ancestry_sha256)
+                && is_lowercase_hex_64(&target.authority_sha256)
+                && is_lowercase_hex_64(&target.ancestry_sha256)
         };
         match self {
             Self::CurrentUser { target, .. } => {
@@ -463,7 +464,7 @@ impl RootFinalMessageReference {
     }
 
     fn is_valid(&self) -> bool {
-        valid_final_message_id(&self.message_id) && valid_digest(&self.content_sha256)
+        valid_final_message_id(&self.message_id) && is_lowercase_hex_64(&self.content_sha256)
     }
 }
 
@@ -690,7 +691,7 @@ impl SupervisedRootOutcomeFact {
         main.metadata
             .get(&managed_workspace_binding_key(&self.run_id))
             .map(String::as_str)
-            .filter(|digest| valid_digest(digest))
+            .filter(|digest| is_lowercase_hex_64(digest))
     }
 
     /// Project the confirmed Stop of a monitored wait as a cancellation for
@@ -814,13 +815,6 @@ fn valid_final_message_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-fn valid_digest(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 fn lease_owner_digest(owner: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(b"bamboo.supervised-root-outcome-owner.v1\0");
@@ -889,11 +883,7 @@ fn validate_projected_input(
     fact: &SupervisedRootOutcomeFact,
     session: &Session,
 ) -> Result<(), &'static str> {
-    let Some(checkpoint) = message
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get(OWNED_INPUT_CHECKPOINT_KEY))
-    else {
+    let Some(checkpoint) = message.metadata_value(OWNED_INPUT_CHECKPOINT_KEY) else {
         if input.supervisor_origin.is_some() {
             return Err("Supervisor input origin has no owned checkpoint");
         }
@@ -1152,10 +1142,10 @@ impl SupervisedRootOutcomes {
                 || fact
                     .conversation_reset_sha256
                     .as_deref()
-                    .is_some_and(|digest| !valid_digest(digest))
+                    .is_some_and(|digest| !is_lowercase_hex_64(digest))
                 || fact.lease_epoch < fact.attempt
                 || fact.lease_epoch <= previous_lease_epoch
-                || !valid_digest(&fact.lease_owner_sha256)
+                || !is_lowercase_hex_64(&fact.lease_owner_sha256)
                 || !activation_ids.insert(&fact.activation_id)
                 || !run_ids.insert(&fact.run_id)
                 || fact.inputs.len() > MAX_SUPERVISED_ROOT_OUTCOME_INPUTS
@@ -1195,7 +1185,7 @@ impl SupervisedRootOutcomes {
             let mut questions = std::collections::BTreeSet::new();
             let mut previous_input_count = 0;
             for question in &fact.questions {
-                if !valid_digest(&question.question_id_sha256)
+                if !is_lowercase_hex_64(&question.question_id_sha256)
                     || !questions.insert(&question.question_id_sha256)
                     || question.admitted_input_count < previous_input_count
                     || question.admitted_input_count > fact.inputs.len()
@@ -1402,9 +1392,7 @@ impl SupervisedRootOutcomes {
                     .get(input.receipt_id.as_str())
                     .ok_or("Root outcome Main input receipt is missing")?;
                 let marker = message
-                    .metadata
-                    .as_ref()
-                    .and_then(|value| value.get("session_message"))
+                    .metadata_value("session_message")
                     .ok_or("Root outcome Main input marker is missing")?;
                 let envelope: SessionMessageEnvelope = serde_json::from_value(marker.clone())
                     .map_err(|_| "Root outcome Main input marker is invalid")?;
@@ -1601,7 +1589,7 @@ impl SupervisedRootOutcomes {
             || fence.lease_epoch < fence.attempt
             || fence.lease_owner.trim().is_empty()
             || fence.schema_version != crate::ACTOR_DIRECTORY_SCHEMA_VERSION
-            || conversation_reset_sha256.is_some_and(|digest| !valid_digest(digest))
+            || conversation_reset_sha256.is_some_and(|digest| !is_lowercase_hex_64(digest))
         {
             return Err("Root outcome reservation identity differs");
         }
@@ -1784,9 +1772,7 @@ impl SupervisedRootOutcomes {
                 return Err("Root Main input is repeated");
             }
             let marker = message
-                .metadata
-                .as_ref()
-                .and_then(|m| m.get("session_message"))
+                .metadata_value("session_message")
                 .ok_or("Root Main typed input is missing")?;
             let envelope: SessionMessageEnvelope = serde_json::from_value(marker.clone())
                 .map_err(|_| "Root Main typed input is invalid")?;
@@ -1796,10 +1782,7 @@ impl SupervisedRootOutcomes {
             if envelope.target_session_id != self.root_session_id {
                 return Err("Root Main input envelope.target_session_id differs");
             }
-            let checkpoint = message
-                .metadata
-                .as_ref()
-                .and_then(|m| m.get(OWNED_INPUT_CHECKPOINT_KEY));
+            let checkpoint = message.metadata_value(OWNED_INPUT_CHECKPOINT_KEY);
             if checkpoint.is_some() {
                 validate_projected_input(message, &envelope, input, fact, main)?;
             } else {
@@ -1944,7 +1927,7 @@ impl SupervisedRootOutcomes {
     ) -> Result<SupervisedRootOutcomeReservation, &'static str> {
         self.validate()?;
         if !self.matches_fence_shape(successor)
-            || conversation_reset_sha256.is_some_and(|digest| !valid_digest(digest))
+            || conversation_reset_sha256.is_some_and(|digest| !is_lowercase_hex_64(digest))
         {
             return Err("Root outcome successor identity differs");
         }
@@ -2004,7 +1987,7 @@ impl SupervisedRootOutcomes {
     ) -> Result<bool, &'static str> {
         self.validate()?;
         if !self.matches_fence_shape(successor)
-            || conversation_reset_sha256.is_some_and(|digest| !valid_digest(digest))
+            || conversation_reset_sha256.is_some_and(|digest| !is_lowercase_hex_64(digest))
         {
             return Err("Root outcome successor identity differs");
         }
@@ -2134,25 +2117,19 @@ mod tests {
         let data = serde_json::json!({
             "session_id":root.id, "exec_session_id":"exec-1", "status":"completed", "exit_code":0,
         });
-        let completion = SessionMessageEnvelope {
-            id: SessionMessageId::stable("background_exec_completion", &data),
-            source: SessionMessageSource::Runtime {
-                subsystem: "background_exec".into(),
-            },
-            target_session_id: root.id.clone(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(crate::SessionRuntimeInstruction {
+        let completion = SessionMessageEnvelope::runtime_instruction(
+            SessionMessageId::stable("background_exec_completion", &data),
+            "background_exec".into(),
+            root.id.clone(),
+            crate::SessionRuntimeInstruction {
                 instruction: "background_exec_completed".into(),
                 content: None,
                 data: Some(data),
                 provider_message: None,
-            }),
-            created_at: Utc::now(),
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: Some("exec-1".into()),
-        };
+            },
+            Utc::now(),
+            Some("exec-1".into()),
+        );
         let mut wait = Message::assistant("Waiting on command.", None);
         for (handle, run) in [("other-exec", "run-1"), ("exec-1", "other-run")] {
             wait.metadata = Some(serde_json::json!({

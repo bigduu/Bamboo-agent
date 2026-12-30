@@ -93,18 +93,8 @@ impl ToolExecutor for NoopTools {
 
 fn ctx_for_session<'a>(session_id: &'a str) -> ToolExecutionContext<'a> {
     ToolExecutionContext {
-        executing_supervisor: None,
         session_id: Some(session_id),
-        root_session_id: None,
-        tool_call_id: "tool_call",
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
+        ..ToolExecutionContext::none("tool_call")
     }
 }
 
@@ -320,7 +310,7 @@ impl Storage for SessionSaveBarrier {
 async fn schedule_tasks_requires_session_id() {
     common::init_test_env();
     let dir = common::create_temp_dir();
-    let store = Arc::new(SessionStoreV2::new(dir.path().to_path_buf()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(dir.path()).await;
     let schedule_store = Arc::new(ScheduleStore::new(dir.path().to_path_buf()).await.unwrap());
 
     let (_agent, manager) = build_manager(
@@ -354,7 +344,7 @@ async fn schedule_tasks_requires_session_id() {
 async fn schedule_tasks_rejects_child_sessions() {
     common::init_test_env();
     let dir = common::create_temp_dir();
-    let store = Arc::new(SessionStoreV2::new(dir.path().to_path_buf()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(dir.path()).await;
     let schedule_store = Arc::new(ScheduleStore::new(dir.path().to_path_buf()).await.unwrap());
 
     let (_agent, manager) = build_manager(
@@ -396,7 +386,7 @@ async fn schedule_tasks_rejects_child_sessions() {
 async fn schedule_tasks_rejects_invalid_create_arguments() {
     common::init_test_env();
     let dir = common::create_temp_dir();
-    let store = Arc::new(SessionStoreV2::new(dir.path().to_path_buf()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(dir.path()).await;
     let schedule_store = Arc::new(ScheduleStore::new(dir.path().to_path_buf()).await.unwrap());
 
     let (_agent, manager) = build_manager(
@@ -485,7 +475,7 @@ async fn schedule_tasks_rejects_invalid_create_arguments() {
 async fn schedule_tasks_rejects_invalid_patch_arguments() {
     common::init_test_env();
     let dir = common::create_temp_dir();
-    let store = Arc::new(SessionStoreV2::new(dir.path().to_path_buf()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(dir.path()).await;
     let schedule_store = Arc::new(ScheduleStore::new(dir.path().to_path_buf()).await.unwrap());
 
     let (_agent, manager) = build_manager(
@@ -558,7 +548,7 @@ async fn schedule_tasks_rejects_invalid_patch_arguments() {
 async fn schedule_tasks_crud_and_list_sessions() {
     common::init_test_env();
     let dir = common::create_temp_dir();
-    let store = Arc::new(SessionStoreV2::new(dir.path().to_path_buf()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(dir.path()).await;
     let schedule_store = Arc::new(ScheduleStore::new(dir.path().to_path_buf()).await.unwrap());
 
     let (_agent, manager) = build_manager(
@@ -769,7 +759,7 @@ async fn schedule_tasks_crud_and_list_sessions() {
 async fn schedule_run_non_auto_execute_completes_with_success_accounting() {
     common::init_test_env();
     let dir = common::create_temp_dir();
-    let store = Arc::new(SessionStoreV2::new(dir.path().to_path_buf()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(dir.path()).await;
     let schedule_store = Arc::new(ScheduleStore::new(dir.path().to_path_buf()).await.unwrap());
 
     let created = schedule_store
@@ -839,7 +829,7 @@ async fn schedule_run_non_auto_execute_completes_with_success_accounting() {
 async fn terminal_schedule_waiter_waits_past_session_persistence_and_the_old_poll_budget() {
     common::init_test_env();
     let dir = common::create_temp_dir();
-    let store = Arc::new(SessionStoreV2::new(dir.path().to_path_buf()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(dir.path()).await;
     let schedule_store = Arc::new(ScheduleStore::new(dir.path().to_path_buf()).await.unwrap());
     let created = schedule_store
         .create_schedule(
@@ -940,7 +930,7 @@ async fn terminal_schedule_waiter_waits_past_session_persistence_and_the_old_pol
 async fn schedule_run_uses_config_get_fast_then_default_fallback() {
     common::init_test_env();
     let dir = common::create_temp_dir();
-    let store = Arc::new(SessionStoreV2::new(dir.path().to_path_buf()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(dir.path()).await;
     let schedule_store = Arc::new(ScheduleStore::new(dir.path().to_path_buf()).await.unwrap());
 
     let created = schedule_store
@@ -1041,7 +1031,7 @@ async fn schedule_auto_execute_stops_on_exact_completion_marker() {
 async fn exercise_background_completion(marker: Option<&'static str>) {
     common::init_test_env();
     let dir = common::create_temp_dir();
-    let store = Arc::new(SessionStoreV2::new(dir.path().to_path_buf()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(dir.path()).await;
     let schedule_store = Arc::new(ScheduleStore::new(dir.path().to_path_buf()).await.unwrap());
 
     let created = schedule_store

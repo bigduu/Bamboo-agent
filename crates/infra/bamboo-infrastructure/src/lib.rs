@@ -46,6 +46,31 @@ pub mod test_support {
     use crate::process::process_utils;
     use crate::CommandEnvironmentDiagnostics;
 
+    /// Require completion within a fixed number of seconds.
+    #[track_caller]
+    pub fn within_secs<F: std::future::IntoFuture>(
+        seconds: u64,
+        operation: F,
+    ) -> impl std::future::Future<Output = F::Output> {
+        await_within(std::time::Duration::from_secs(seconds), operation)
+    }
+
+    /// Start the Tokio timeout now. A timeout fails the test at the recorded
+    /// call site. The operation's return value, including any error, is unchanged.
+    #[track_caller]
+    pub fn await_within<F: std::future::IntoFuture>(
+        limit: std::time::Duration,
+        operation: F,
+    ) -> impl std::future::Future<Output = F::Output> {
+        let location = std::panic::Location::caller();
+        let timed = tokio::time::timeout(limit, operation);
+        async move {
+            timed.await.unwrap_or_else(|error| {
+                panic!("test operation exceeded {limit:?} at {location}: {error:?}")
+            })
+        }
+    }
+
     /// Same-thread scope for a deterministic command environment in tests.
     ///
     /// This wrapper is deliberately non-`Send`: keep it alive while polling the

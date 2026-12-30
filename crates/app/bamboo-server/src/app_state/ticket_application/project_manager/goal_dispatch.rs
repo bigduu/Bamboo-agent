@@ -91,7 +91,7 @@ impl Origin {
             app.config.read().await.features.work_execution.max_parallel,
         )?;
         let section = project_scan::scan_section(&board, &project, work)
-            .ok_or_else(|| Error::ResourceBlocked("Project Section choice required".into()))?;
+            .ok_or_else(|| Error::blocked("Project Section choice required"))?;
         let projects = app.project_work_host()?.creator.projects.clone();
         let inventory = project_scan::scan_workspaces(projects, project.clone()).await?;
         let workspace = project_scan::scan_workspace(
@@ -102,7 +102,7 @@ impl Origin {
             &inventory,
         )
         .await?
-        .map_err(|_| Error::ResourceBlocked("No unambiguous eligible worktree".into()))?;
+        .map_err(|_| Error::blocked("No unambiguous eligible worktree"))?;
         let selection = Selection {
             origin: self,
             work_id,
@@ -198,9 +198,7 @@ pub(in crate::app_state::ticket_application) async fn workers(
         // turn "unknown" into "no pending Workers" at acceptance.
         followups::admitted_worker_reference(host, &caller, project, &worker)
             .await
-            .map_err(|_| {
-                Error::AuthorityUnavailable("Project Worker admission unavailable".into())
-            })?;
+            .map_err(|_| Error::unavailable("Project Worker admission unavailable"))?;
         let live = app.project_worker_run(&worker).await;
         result.record(&caller, &project.id, &worker, live.as_deref())?;
     }

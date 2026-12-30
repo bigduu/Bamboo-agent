@@ -58,21 +58,14 @@ pub struct DurableExtractionCandidate {
 /// candidates — no extra LLM call. Missing fields are defaulted; a malformed
 /// typed item degrades the Ledger array without invalidating Memory candidates.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct LedgerExtractionCandidate {
-    #[serde(default)]
     pub title: String,
-    #[serde(default)]
     pub kind: String,
-    #[serde(default)]
     pub due_at: Option<String>,
-    #[serde(default)]
     pub starts_at: Option<String>,
-    #[serde(default)]
     pub excerpt: Option<String>,
-    #[serde(default)]
     pub session_id: Option<String>,
-    #[serde(default)]
     pub confidence: Option<String>,
 }
 
@@ -418,8 +411,7 @@ pub fn build_extraction_prompt(candidates: &[DreamCandidateInfo]) -> String {
         if let Some(summary) = session
             .summary
             .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
         {
             prompt.push_str("- summary:\n```md\n");
             prompt.push_str(summary);
@@ -492,7 +484,7 @@ fn append_markdown_reference_section(
 ) {
     prompt.push_str(heading);
     prompt.push_str("\n\n");
-    if let Some(content) = content.map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(content) = content.and_then(bamboo_domain::trim_nonempty) {
         prompt.push_str("```md\n");
         prompt.push_str(content);
         prompt.push_str("\n```\n\n");
@@ -536,8 +528,7 @@ fn append_consolidation_recent_sessions_section(
         if let Some(summary) = session
             .summary
             .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
         {
             prompt.push_str("- summary:\n```md\n");
             prompt.push_str(&truncate_chars(

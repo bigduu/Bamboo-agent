@@ -34,9 +34,7 @@ pub struct SupervisedRootCreateRequest {
 impl SupervisedRootCreateRequest {
     pub fn validate(&self) -> Result<(), ToolError> {
         if self.project_id.is_some() != self.workspace_path.is_some() {
-            return Err(ToolError::InvalidArguments(
-                "provide both project_id and workspace_path for Project work, or omit both for a standalone Session".into(),
-            ));
+            return Err(ToolError::invalid_arguments("provide both project_id and workspace_path for Project work, or omit both for a standalone Session"));
         }
         if self.operation_id.is_nil()
             || self
@@ -49,9 +47,7 @@ impl SupervisedRootCreateRequest {
                 title.trim().is_empty() || title.chars().count() > 256 || title.len() > 1024
             })
         {
-            return Err(ToolError::InvalidArguments(
-                "create requires a non-nil operation UUID, instruction (1..=16384 UTF-8 bytes), optional workspace (1..=4096 UTF-8 bytes), and optional non-empty title (at most 256 characters/1024 bytes)".into(),
-            ));
+            return Err(ToolError::invalid_arguments("create requires a non-nil operation UUID, instruction (1..=16384 UTF-8 bytes), optional workspace (1..=4096 UTF-8 bytes), and optional non-empty title (at most 256 characters/1024 bytes)"));
         }
         Ok(())
     }
@@ -75,8 +71,8 @@ pub trait SupervisedRootCreatePort: Send + Sync {
         &self,
         _caller: &SessionCallerReference,
     ) -> Result<ToolResult, ToolError> {
-        Err(ToolError::Execution(
-            "original-caller Root scope is unsupported".into(),
+        Err(ToolError::execution(
+            "original-caller Root scope is unsupported",
         ))
     }
 
@@ -85,8 +81,8 @@ pub trait SupervisedRootCreatePort: Send + Sync {
         _caller: &SessionCallerReference,
         _request: SupervisedRootCreateRequest,
     ) -> Result<ToolResult, ToolError> {
-        Err(ToolError::Execution(
-            "original-caller Root creation is unsupported".into(),
+        Err(ToolError::execution(
+            "original-caller Root creation is unsupported",
         ))
     }
 }
@@ -133,17 +129,17 @@ impl SupervisorRootCreateAdapter {
             .map_err(|error| {
                 ToolError::Execution(format!("Session Root authority read failed: {error}"))
             })?
-            .ok_or_else(|| ToolError::Execution("Session Root caller is unavailable".into()))?;
+            .ok_or_else(|| ToolError::execution("Session Root caller is unavailable"))?;
         canonical
             .check_execution_compatibility()
-            .map_err(|error| ToolError::Execution(error.to_string()))?;
+            .map_err(ToolError::execution)?;
         if !caller.matches_session(&canonical) {
-            return Err(ToolError::Execution(
-                "Session Root caller lifetime or authority changed".into(),
+            return Err(ToolError::execution(
+                "Session Root caller lifetime or authority changed",
             ));
         }
         let incarnation_id = canonical.supervisor_incarnation_id().ok_or_else(|| {
-            ToolError::Execution("session_root_scope_unavailable: this Host has no Root creation grant adapter for the caller".into())
+            ToolError::execution("session_root_scope_unavailable: this Host has no Root creation grant adapter for the caller")
         })?;
         Ok(SupervisorReference {
             session_id: canonical.id,

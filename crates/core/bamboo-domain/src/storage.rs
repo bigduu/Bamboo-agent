@@ -15,6 +15,12 @@ use crate::{
     SupervisorManagementRequest, SupervisorReference, SupervisorScopeObservation,
 };
 
+// Unsupported operations must fail closed for both Storage and runtime-only
+// persisters. Keep the original diagnostic for each missing capability.
+pub(crate) fn unsupported_storage<T>(reason: &'static str) -> std::io::Result<T> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, reason))
+}
+
 /// A concrete ordinary Root execution's write capability. This is never read
 /// from Session metadata or an HTTP request.
 #[derive(Debug, Clone)]
@@ -482,10 +488,7 @@ pub trait Storage: Send + Sync {
         inbox: std::sync::Arc<dyn crate::SessionInboxPort>,
     ) -> std::io::Result<std::sync::Arc<dyn crate::SessionInboxPort>> {
         let _ = (owner, inbox);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage does not support owned Child Inbox admission",
-        ))
+        unsupported_storage("storage does not support owned Child Inbox admission")
     }
 
     async fn save_child_actor_runtime(
@@ -493,10 +496,7 @@ pub trait Storage: Send + Sync {
         request: ChildActorRuntimeSave<'_>,
     ) -> std::io::Result<()> {
         let _ = request;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage does not support fenced Child runtime writes",
-        ))
+        unsupported_storage("storage does not support fenced Child runtime writes")
     }
 
     async fn publish_child_actor_runtime_event(
@@ -505,10 +505,7 @@ pub trait Storage: Send + Sync {
         publish: RootActorRuntimeEventPublisher,
     ) -> std::io::Result<()> {
         let _ = (owner, publish);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage does not support fenced Child runtime events",
-        ))
+        unsupported_storage("storage does not support fenced Child runtime events")
     }
 
     fn supports_child_model_call_usage(&self) -> bool {
@@ -522,10 +519,7 @@ pub trait Storage: Send + Sync {
         _owner: &ChildActorRuntimeWrite,
         _call: crate::ProviderModelCallUsage,
     ) -> std::io::Result<()> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage backend does not support Child model call usage",
-        ))
+        unsupported_storage("storage backend does not support Child model call usage")
     }
 
     /// Bind an Inbox to this exact Root execution before opting into owned
@@ -536,10 +530,7 @@ pub trait Storage: Send + Sync {
         inbox: std::sync::Arc<dyn crate::SessionInboxPort>,
     ) -> std::io::Result<std::sync::Arc<dyn crate::SessionInboxPort>> {
         let _ = (owner, inbox);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage backend does not support owned Root Inbox admission",
-        ))
+        unsupported_storage("storage backend does not support owned Root Inbox admission")
     }
 
     /// Commit the typed message and cursor through the existing full writer,
@@ -553,10 +544,7 @@ pub trait Storage: Send + Sync {
         publish: RootActorRuntimePublisher,
     ) -> std::io::Result<()> {
         let _ = (owner, session, inbox, claim, publish);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage backend does not support fenced Root input checkpoints",
-        ))
+        unsupported_storage("storage backend does not support fenced Root input checkpoints")
     }
 
     /// Strict, uncached full observation under retained canonical Supervisor
@@ -567,10 +555,7 @@ pub trait Storage: Send + Sync {
         activation: std::sync::Arc<dyn crate::SessionActivationPort>,
     ) -> std::io::Result<Option<Session>> {
         let _ = (binding, activation);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage backend does not support scoped Loop observations",
-        ))
+        unsupported_storage("storage backend does not support scoped Loop observations")
     }
 
     /// Publish Loop state and typed consumption before ACK, retaining the same
@@ -581,10 +566,7 @@ pub trait Storage: Send + Sync {
         request: crate::ScopedLoopControlCheckpoint<'_>,
     ) -> std::io::Result<()> {
         let _ = request;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage backend does not support scoped Loop checkpoints",
-        ))
+        unsupported_storage("storage backend does not support scoped Loop checkpoints")
     }
 
     /// Dispose exact closed-run Loop transports under the target's own real
@@ -594,10 +576,9 @@ pub trait Storage: Send + Sync {
         request: ScopedLoopTransportRetirement<'_>,
     ) -> std::io::Result<()> {
         let _ = request;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
+        unsupported_storage(
             "storage backend does not support target-owned Loop transport retirement",
-        ))
+        )
     }
 
     fn supports_scoped_loop_transport_retirement(&self) -> bool {
@@ -621,10 +602,7 @@ pub trait Storage: Send + Sync {
         _owner: &RootActorRuntimeWrite,
         _call: crate::ProviderModelCallUsage,
     ) -> std::io::Result<()> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage backend does not support Root model call usage",
-        ))
+        unsupported_storage("storage backend does not support Root model call usage")
     }
 
     /// Successful native observation counters may lose their directory entry
@@ -646,10 +624,7 @@ pub trait Storage: Send + Sync {
         publish: RootActorRuntimeEventPublisher,
     ) -> std::io::Result<()> {
         let _ = (owner, publish);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage backend does not support fenced Root runtime events",
-        ))
+        unsupported_storage("storage backend does not support fenced Root runtime events")
     }
 
     /// Checkpoint and confirm are separately fenced operations. The default
@@ -662,10 +637,7 @@ pub trait Storage: Send + Sync {
         _gate: crate::AdmissionGate,
         _publish: RootActorRuntimePublisher,
     ) -> std::io::Result<LiveBootstrapProof> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "live bootstrap checkpoint unsupported",
-        ))
+        unsupported_storage("live bootstrap checkpoint unsupported")
     }
 
     async fn confirm_root_live_bootstrap(
@@ -675,10 +647,7 @@ pub trait Storage: Send + Sync {
         _inbox: std::sync::Arc<dyn crate::SessionInboxPort>,
         _publish: RootActorRuntimeEventPublisher,
     ) -> std::io::Result<()> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "live bootstrap confirmation unsupported",
-        ))
+        unsupported_storage("live bootstrap confirmation unsupported")
     }
 
     /// Reuse the existing full/runtime publication protocol under a current
@@ -693,10 +662,7 @@ pub trait Storage: Send + Sync {
         publish: RootActorRuntimePublisher,
     ) -> std::io::Result<()> {
         let _ = (owner, session, runtime_only, publish);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage backend does not support fenced Root runtime writes",
-        ))
+        unsupported_storage("storage backend does not support fenced Root runtime writes")
     }
 
     /// Persist the final snapshot of this exact owned Root execution. The
@@ -742,9 +708,8 @@ pub trait Storage: Send + Sync {
         publish: RootActorRuntimePublisher,
     ) -> std::io::Result<()> {
         let _ = (owner, session, expected, inherited, publish);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            crate::SessionAuthorityConflict("conditional Root bound startup is unsupported".into()),
+        Err(crate::SessionAuthorityConflict::unsupported(
+            "conditional Root bound startup is unsupported",
         ))
     }
 
@@ -760,10 +725,7 @@ pub trait Storage: Send + Sync {
         publish: RootActorRuntimePublisher,
     ) -> std::io::Result<()> {
         let _ = (owner, session, expected, inherited, approval, publish);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "guarded Supervisor approval response is unsupported",
-        ))
+        unsupported_storage("guarded Supervisor approval response is unsupported")
     }
 
     /// Reload a committed response under the successor's Root fence and confirm
@@ -774,10 +736,7 @@ pub trait Storage: Send + Sync {
         approval: Option<&SupervisorApprovalCommit>,
     ) -> std::io::Result<Session> {
         let _ = (owner, approval);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Root response checkpoint recovery is unsupported",
-        ))
+        unsupported_storage("Root response checkpoint recovery is unsupported")
     }
 
     /// The exact pending Once handoff is consumed at Main before the first
@@ -789,10 +748,7 @@ pub trait Storage: Send + Sync {
         approval: Option<&SupervisorApprovalCommit>,
     ) -> std::io::Result<()> {
         let _ = (session, owner, approval);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Once response handoff claim is unsupported",
-        ))
+        unsupported_storage("Once response handoff claim is unsupported")
     }
 
     /// Re-read and reconcile an execution's inherited child wait under the
@@ -804,11 +760,8 @@ pub trait Storage: Send + Sync {
         root_writer: Option<(RootActorRuntimeWrite, RootActorRuntimePublisher)>,
     ) -> std::io::Result<()> {
         let _ = (session, inherited, root_writer);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            crate::SessionAuthorityConflict(
-                "atomic inherited child wait finalization is unsupported".into(),
-            ),
+        Err(crate::SessionAuthorityConflict::unsupported(
+            "atomic inherited child wait finalization is unsupported",
         ))
     }
 
@@ -827,11 +780,8 @@ pub trait Storage: Send + Sync {
         )>,
     ) -> std::io::Result<()> {
         let _ = (session, inherited, runtime_only, root_writer, input);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            crate::SessionAuthorityConflict(
-                "atomic inherited child wait runtime persistence is unsupported".into(),
-            ),
+        Err(crate::SessionAuthorityConflict::unsupported(
+            "atomic inherited child wait runtime persistence is unsupported",
         ))
     }
 
@@ -877,10 +827,7 @@ pub trait Storage: Send + Sync {
         publish: RootActorRuntimePublisher,
     ) -> std::io::Result<(Session, usize)> {
         let _ = (expected, batch, policy, check_terminal, publish);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "atomic child wait registration is unsupported",
-        ))
+        unsupported_storage("atomic child wait registration is unsupported")
     }
 
     fn supports_atomic_child_delivery_wait(&self) -> bool {
@@ -895,10 +842,7 @@ pub trait Storage: Send + Sync {
         _attempt: &crate::ChildDeliveryWaitAttempt,
         _publish: RootActorRuntimePublisher,
     ) -> std::io::Result<(Session, usize)> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "atomic Child Inbox wait registration is unsupported",
-        ))
+        unsupported_storage("atomic Child Inbox wait registration is unsupported")
     }
 
     /// Commit a child completion only if the full observed wait and Session
@@ -911,10 +855,7 @@ pub trait Storage: Send + Sync {
         publish: RootActorRuntimePublisher,
     ) -> std::io::Result<bool> {
         let _ = (expected, updated, runtime_only, publish);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "atomic child wait completion is unsupported",
-        ))
+        unsupported_storage("atomic child wait completion is unsupported")
     }
 
     async fn root_child_wait_requires_owned_expiry(
@@ -944,10 +885,7 @@ pub trait Storage: Send + Sync {
         publish: RootActorRuntimePublisher,
     ) -> std::io::Result<bool> {
         let _ = (expected, committed, inbox, now, publish);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "durable Root child wait expiry is unsupported",
-        ))
+        unsupported_storage("durable Root child wait expiry is unsupported")
     }
 
     /// Durable Root-mode CAS and terminal recovery at the storage writer lock.
@@ -957,10 +895,7 @@ pub trait Storage: Send + Sync {
         request: &RootModeOperationRequest,
     ) -> std::io::Result<RootModeOperationDecision> {
         let _ = request;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage backend does not support recoverable Root mode operations",
-        ))
+        unsupported_storage("storage backend does not support recoverable Root mode operations")
     }
 
     /// Trusted explicit recreation of a previously deleted Ordinary Root ID.
@@ -974,10 +909,7 @@ pub trait Storage: Send + Sync {
         initial_model: &str,
     ) -> std::io::Result<Session> {
         let _ = (session_id, initial_model);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage backend does not support trusted Root recreation",
-        ))
+        unsupported_storage("storage backend does not support trusted Root recreation")
     }
 
     /// Trusted host bootstrap for one stable default Supervisor Root. Only the
@@ -990,10 +922,7 @@ pub trait Storage: Send + Sync {
         initial_model: &str,
     ) -> std::io::Result<SupervisorBootstrapReceipt> {
         let _ = initial_model;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage backend does not support trusted Supervisor bootstrap",
-        ))
+        unsupported_storage("storage backend does not support trusted Supervisor bootstrap")
     }
 
     /// Metadata for direct contact in the Host's current-user namespace.
@@ -1018,10 +947,7 @@ pub trait Storage: Send + Sync {
         caller: &crate::SessionCallerReference,
     ) -> std::io::Result<Option<crate::HostSessionScopeToken>> {
         let _ = caller;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "host_session_scope_unsupported",
-        ))
+        unsupported_storage("host_session_scope_unsupported")
     }
 
     /// Finite metadata-only observations under caller/target/lineage locks.
@@ -1032,10 +958,7 @@ pub trait Storage: Send + Sync {
         caller: &crate::SessionCallerReference,
     ) -> std::io::Result<Vec<crate::HostSessionTargetScope>> {
         let _ = (token, caller);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "host_session_scope_unsupported",
-        ))
+        unsupported_storage("host_session_scope_unsupported")
     }
 
     /// Strict one-target snapshot for the installed bounded-inspection adapter.
@@ -1047,10 +970,7 @@ pub trait Storage: Send + Sync {
         target_id: &str,
     ) -> std::io::Result<Session> {
         let _ = (token, caller, target_id);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "host_session_scope_unsupported",
-        ))
+        unsupported_storage("host_session_scope_unsupported")
     }
 
     /// Durable history of one ordinary Session in this application user's data
@@ -1061,10 +981,7 @@ pub trait Storage: Send + Sync {
         _caller: &crate::SessionCallerReference,
         _target_id: &str,
     ) -> std::io::Result<Session> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "current_user_peer_history_unsupported",
-        ))
+        unsupported_storage("current_user_peer_history_unsupported")
     }
 
     /// Read the control view of one independent ordinary Root in the original
@@ -1074,10 +991,7 @@ pub trait Storage: Send + Sync {
         _caller: &crate::SessionCallerReference,
         _target_id: &str,
     ) -> std::io::Result<Session> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "native Project peer reads are unsupported",
-        ))
+        unsupported_storage("native Project peer reads are unsupported")
     }
 
     /// Read one Project peer's transcript while retaining the same pairwise
@@ -1087,10 +1001,7 @@ pub trait Storage: Send + Sync {
         _caller: &crate::SessionCallerReference,
         _target_id: &str,
     ) -> std::io::Result<Session> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "native Project peer history is unsupported",
-        ))
+        unsupported_storage("native Project peer history is unsupported")
     }
 
     /// Strict metadata/runtime-only Root source for a bounded immutable view.
@@ -1104,10 +1015,7 @@ pub trait Storage: Send + Sync {
         target_id: &str,
     ) -> std::io::Result<Session> {
         let _ = (token, caller, target_id);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "host_context_view_unsupported",
-        ))
+        unsupported_storage("host_context_view_unsupported")
     }
 
     /// Trusted Supervisor's effective current-application-user domain. A
@@ -1118,10 +1026,7 @@ pub trait Storage: Send + Sync {
         supervisor: &SupervisorReference,
     ) -> std::io::Result<crate::SupervisorCurrentUserScope> {
         let _ = supervisor;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "supervisor_current_user_scope_unsupported",
-        ))
+        unsupported_storage("supervisor_current_user_scope_unsupported")
     }
 
     /// Canonical metadata-only page in this store's current user domain.
@@ -1134,10 +1039,7 @@ pub trait Storage: Send + Sync {
         limit: usize,
     ) -> std::io::Result<crate::SupervisorCurrentUserPage> {
         let _ = (supervisor, query, after, limit);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "supervisor_current_user_directory_unsupported",
-        ))
+        unsupported_storage("supervisor_current_user_directory_unsupported")
     }
 
     /// Canonical exact target selection for a new immutable management intent.
@@ -1148,10 +1050,7 @@ pub trait Storage: Send + Sync {
         target: &str,
     ) -> std::io::Result<crate::SupervisorCurrentUserTarget> {
         let _ = (supervisor, target);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "supervisor_current_user_target_unsupported",
-        ))
+        unsupported_storage("supervisor_current_user_target_unsupported")
     }
 
     /// Whether this backend supports the guarded, target-bound durable history read.
@@ -1168,10 +1067,7 @@ pub trait Storage: Send + Sync {
         _supervisor: &crate::SupervisorReference,
         _expected: &crate::SupervisorCurrentUserTarget,
     ) -> std::io::Result<(Session, crate::SupervisorCurrentUserTarget)> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "guarded current-user Session history is unsupported",
-        ))
+        unsupported_storage("guarded current-user Session history is unsupported")
     }
 
     /// Read the bound durable Session and sample a Host execution observation
@@ -1184,10 +1080,7 @@ pub trait Storage: Send + Sync {
         _expected: &crate::SupervisorCurrentUserTarget,
         _observe_execution: &(dyn Fn() -> std::io::Result<bool> + Send + Sync),
     ) -> std::io::Result<(Session, crate::SupervisorCurrentUserTarget, bool)> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "guarded current-user clear readback is unsupported",
-        ))
+        unsupported_storage("guarded current-user clear readback is unsupported")
     }
 
     /// Return history and its target selector from one retained canonical read.
@@ -1198,10 +1091,7 @@ pub trait Storage: Send + Sync {
         _supervisor: &crate::SupervisorReference,
         _target: &str,
     ) -> std::io::Result<(Session, crate::SupervisorCurrentUserTarget)> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "atomic current-user Session observation is unsupported",
-        ))
+        unsupported_storage("atomic current-user Session observation is unsupported")
     }
 
     /// Legacy host scope metadata, retained for compatibility and Observer CAS.
@@ -1210,10 +1100,7 @@ pub trait Storage: Send + Sync {
         supervisor: &SupervisorReference,
     ) -> std::io::Result<SupervisorScopeObservation> {
         let _ = supervisor;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage backend does not support Supervisor management",
-        ))
+        unsupported_storage("storage backend does not support Supervisor management")
     }
 
     /// Trusted management CAS at the final durable boundary. Implementations
@@ -1225,10 +1112,7 @@ pub trait Storage: Send + Sync {
         request: &SupervisorManagementRequest,
     ) -> std::io::Result<SupervisorManagementReceipt> {
         let _ = request;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage backend does not support Supervisor management",
-        ))
+        unsupported_storage("storage backend does not support Supervisor management")
     }
 
     /// Strict single-link observation under the same authority locks as CAS.
@@ -1240,10 +1124,7 @@ pub trait Storage: Send + Sync {
         target_session_id: &str,
     ) -> std::io::Result<SupervisorLinkObservation> {
         let _ = (supervisor, target_session_id);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage backend does not support Supervisor management",
-        ))
+        unsupported_storage("storage backend does not support Supervisor management")
     }
 
     /// Immutable history snapshot read while canonical Supervisor and target
@@ -1255,10 +1136,7 @@ pub trait Storage: Send + Sync {
         target_session_id: &str,
     ) -> std::io::Result<Option<Session>> {
         let _ = (supervisor, target_session_id);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage backend does not support scoped Supervisor history",
-        ))
+        unsupported_storage("storage backend does not support scoped Supervisor history")
     }
 
     /// Exact historical Observer classification from protected canonical state.
@@ -1288,10 +1166,7 @@ pub trait Storage: Send + Sync {
         target_id: &str,
     ) -> std::io::Result<(Session, crate::SupervisorObserverContext)> {
         let _ = (caller, target_id);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage backend does not support Supervisor Observer context",
-        ))
+        unsupported_storage("storage backend does not support Supervisor Observer context")
     }
 
     /// A strict control-plane source and its exact relationship epoch, read
@@ -1303,10 +1178,7 @@ pub trait Storage: Send + Sync {
         target_id: &str,
     ) -> std::io::Result<(Session, SupervisorLinkObservation)> {
         let _ = (supervisor, target_id);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "supervisor_context_view_unsupported",
-        ))
+        unsupported_storage("supervisor_context_view_unsupported")
     }
 
     /// Trusted Host file publication while the current canonical Supervisor's
@@ -1321,10 +1193,7 @@ pub trait Storage: Send + Sync {
         operation: Box<dyn FnOnce() -> std::io::Result<()> + Send>,
     ) -> std::io::Result<()> {
         let _ = (supervisor, expected_revision, operation);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage backend does not support locked Supervisor publication",
-        ))
+        unsupported_storage("storage backend does not support locked Supervisor publication")
     }
 
     /// Strict canonical Root control-plane read for authority decisions.
@@ -1333,10 +1202,7 @@ pub trait Storage: Send + Sync {
     /// this observation must not replace a full Session in a history cache.
     async fn load_root_authority(&self, session_id: &str) -> std::io::Result<Option<Session>> {
         let _ = session_id;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage backend does not support strict Root authority reads",
-        ))
+        unsupported_storage("storage backend does not support strict Root authority reads")
     }
 
     /// Saves a session's metadata. A backend may allow initial creation for a
@@ -1346,6 +1212,24 @@ pub trait Storage: Send + Sync {
 
     /// Loads a session by ID, returns None if not found.
     async fn load_session(&self, session_id: &str) -> std::io::Result<Option<Session>>;
+
+    /// Assert that a test fixture has a readable, complete Session.
+    #[cfg(any(test, feature = "test-utils"))]
+    async fn expect_session(&self, session_id: &str) -> Session {
+        self.load_session(session_id)
+            .await
+            .expect("failed to read test session")
+            .unwrap_or_else(|| panic!("missing test session {session_id}"))
+    }
+
+    /// Assert the strict Root authority read without loading or repairing history.
+    #[cfg(any(test, feature = "test-utils"))]
+    async fn expect_root_authority(&self, session_id: &str) -> Session {
+        self.load_root_authority(session_id)
+            .await
+            .expect("failed to read test root authority")
+            .unwrap_or_else(|| panic!("missing test root authority {session_id}"))
+    }
 
     /// Observe durable control fields without requiring an in-memory transcript.
     /// The result may omit messages and provider transcript groups. It must
@@ -1453,10 +1337,7 @@ pub trait Storage: Send + Sync {
         publish: Option<RootActorRuntimePublisher>,
     ) -> std::io::Result<Option<Session>> {
         let _ = (original, updated, writer, publish);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage backend does not support scoped Task commits",
-        ))
+        unsupported_storage("storage backend does not support scoped Task commits")
     }
 
     /// Prove a live Root with this birth token has no earlier lifetime.
@@ -1502,10 +1383,7 @@ pub trait Storage: Send + Sync {
         updated: &Session,
     ) -> std::io::Result<bool> {
         let _ = (original, updated);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "storage backend does not support atomic Task control-plane CAS",
-        ))
+        unsupported_storage("storage backend does not support atomic Task control-plane CAS")
     }
 
     /// Commit two already-existing runtime control planes as one recoverable
@@ -1534,10 +1412,9 @@ pub trait Storage: Send + Sync {
             second_original,
             second_updated,
         );
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
+        unsupported_storage(
             "storage backend does not support recoverable paired Task control-plane writes",
-        ))
+        )
     }
 
     /// List `(child_session_id, last_run_status)` for every direct child of the

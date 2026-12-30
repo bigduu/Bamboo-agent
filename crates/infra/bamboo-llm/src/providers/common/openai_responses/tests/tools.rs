@@ -4,7 +4,7 @@ use super::super::{
     tools_to_progressive_responses_footprint_json, tools_to_progressive_responses_json,
     tools_to_responses_json, ResponsesToolSearchExecution,
 };
-use bamboo_domain::{CapabilityLoadingMode, FunctionSchema, Message, ToolSchema};
+use bamboo_domain::{CapabilityLoadingMode, Message, ToolSchema};
 use serde_json::json;
 
 #[test]
@@ -19,14 +19,11 @@ fn replay_preserves_native_pairs_and_filters_search_results_by_exact_identity() 
         {"type":"additional_tools","tools":[{"type":"function","name":"browser"}]},
         {"type":"message","role":"assistant"}
     ]});
-    let eligible = vec![ToolSchema {
-        schema_type: "function".into(),
-        function: bamboo_domain::FunctionSchema {
-            name: "Glob".into(),
-            description: "Find paths".into(),
-            parameters: json!({"type":"object"}),
-        },
-    }];
+    let eligible = vec![ToolSchema::function(
+        "Glob",
+        "Find paths",
+        json!({"type":"object"}),
+    )];
     scope_agent_tool_search_history(&mut body, &eligible, CapabilityLoadingMode::Progressive);
     let retained = body["input"].as_array().unwrap();
     assert_eq!(retained.len(), 3);
@@ -47,18 +44,15 @@ fn replay_preserves_native_pairs_and_filters_search_results_by_exact_identity() 
 }
 #[test]
 fn tools_to_responses_json_flattens_function_schema() {
-    let tools = vec![ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: "search".to_string(),
-            description: "Search things".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": { "q": { "type": "string" } },
-                "required": ["q"]
-            }),
-        },
-    }];
+    let tools = vec![ToolSchema::function(
+        "search",
+        "Search things",
+        json!({
+            "type": "object",
+            "properties": { "q": { "type": "string" } },
+            "required": ["q"]
+        }),
+    )];
 
     let out = tools_to_responses_json(&tools);
     assert_eq!(out.len(), 1);
@@ -72,24 +66,21 @@ fn tools_to_responses_json_flattens_function_schema() {
 
 #[test]
 fn ordinary_responses_tools_preserve_optional_delegation_fields() {
-    let tools = vec![ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: "SubAgent".to_string(),
-            description: "Delegate a task; omit unused routing fields".to_string(),
-            parameters: json!({
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "intent": {"type": "string", "enum": ["chat", "inspect", "control", "ask_parent"]},
-                    "target": {"type": "string"},
-                    "role": {"type": "string"},
-                    "message": {"type": "string"},
-                    "reply_to": {"type": "string"}
-                }
-            }),
-        },
-    }];
+    let tools = vec![ToolSchema::function(
+        "SubAgent",
+        "Delegate a task; omit unused routing fields",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "intent": {"type": "string", "enum": ["chat", "inspect", "control", "ask_parent"]},
+                "target": {"type": "string"},
+                "role": {"type": "string"},
+                "message": {"type": "string"},
+                "reply_to": {"type": "string"}
+            }
+        }),
+    )];
     let out = tools_to_responses_json(&tools);
     assert_eq!(out[0]["strict"], false);
     assert!(out[0]["parameters"].get("required").is_none());
@@ -104,17 +95,14 @@ fn ordinary_responses_tools_preserve_optional_delegation_fields() {
 }
 
 fn loading_schema(name: &str) -> ToolSchema {
-    ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: name.to_string(),
-            description: format!("Use {name}"),
-            parameters: json!({
-                "type": "object",
-                "properties": {"value": {"type": "string"}}
-            }),
-        },
-    }
+    ToolSchema::function(
+        name.to_string(),
+        format!("Use {name}"),
+        json!({
+            "type": "object",
+            "properties": {"value": {"type": "string"}}
+        }),
+    )
 }
 
 #[test]
@@ -289,24 +277,21 @@ fn discovered_client_function_definition_is_complete_and_remains_deferred() {
 
 #[test]
 fn tools_to_responses_json_sanitizes_top_level_combinators() {
-    let tools = vec![ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: "edit".to_string(),
-            description: "Edit file".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "file_path": { "type": "string" },
-                    "patch": { "type": "string" }
-                },
-                "oneOf": [
-                    { "required": ["patch"] },
-                    { "required": ["old_string", "new_string"] }
-                ]
-            }),
-        },
-    }];
+    let tools = vec![ToolSchema::function(
+        "edit",
+        "Edit file",
+        json!({
+            "type": "object",
+            "properties": {
+                "file_path": { "type": "string" },
+                "patch": { "type": "string" }
+            },
+            "oneOf": [
+                { "required": ["patch"] },
+                { "required": ["old_string", "new_string"] }
+            ]
+        }),
+    )];
 
     let out = tools_to_responses_json(&tools);
     assert!(out[0]["parameters"]["oneOf"].is_null());

@@ -1,5 +1,6 @@
 use super::*;
 use crate::model_entrypoint_routing_tests::Capture;
+use bamboo_infrastructure::test_support::within_secs;
 use bamboo_llm::{Config, LLMProvider, ProviderRegistry};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -208,9 +209,7 @@ async fn interrupted_stream_records_failure_without_replaying_partial_output() {
     let mut request = args(dir.path(), None);
     request.artifacts_dir = Some(dir.path().join("artifacts"));
     request.timeout_secs = Some(15);
-    let result = tokio::time::timeout(Duration::from_secs(20), run_with_state(request, state))
-        .await
-        .unwrap();
+    let result = within_secs(20, run_with_state(request, state)).await;
     assert!(result.is_err(), "{result:?}");
     let report = read_report(dir.path());
     assert_eq!(report["status"], "error");
@@ -233,15 +232,14 @@ async fn entrypoint_routing_headless_provider_only_rejects_bad_target_before_par
             } else {
                 "broken-b"
             };
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
+            let result = within_secs(
+                5,
                 run_with_state(args(dir.path(), Some(provider.into())), state),
             )
-            .await
-            .unwrap();
+            .await;
             let calls = main.calls.lock().unwrap().clone();
             let secondary_calls = secondary.calls.lock().unwrap().clone();
-            let saved = storage.load_session(&original.id).await.unwrap().unwrap();
+            let saved = storage.expect_session(&original.id).await;
             outcomes.push(serde_json::json!({"flag":flag,"rejection":rejection,"resultError":result.err(),
                 "mainCalls":calls,"selectedCalls":secondary_calls,"newMessages":saved.messages.len().saturating_sub(original.messages.len())}));
         }
@@ -313,7 +311,7 @@ async fn entrypoint_routing_headless_resume_keeps_original_account_when_default_
         .expect("synthetic headless consumer must finish");
         let old_calls = original_provider.calls.lock().unwrap().clone();
         let new_calls = new_default.calls.lock().unwrap().clone();
-        let saved = storage.load_session(&original.id).await.unwrap().unwrap();
+        let saved = storage.expect_session(&original.id).await;
         let provider =
             bamboo_engine::session_app::provider_model::session_effective_model_ref(&saved)
                 .map(|target| target.provider);
@@ -364,7 +362,7 @@ async fn entrypoint_routing_headless_missing_model_uses_saved_account_default() 
         .expect("synthetic headless consumer must finish");
         let old_calls = original_provider.calls.lock().unwrap().clone();
         let new_calls = new_default.calls.lock().unwrap().clone();
-        let saved = storage.load_session(&original.id).await.unwrap().unwrap();
+        let saved = storage.expect_session(&original.id).await;
         let provider =
             bamboo_engine::session_app::provider_model::session_effective_model_ref(&saved)
                 .map(|target| target.provider);
@@ -427,7 +425,7 @@ async fn entrypoint_routing_headless_host_uses_configured_vision_role() {
         let b_models = crate::model_entrypoint_routing_tests::chat_completion_requests(&requests)
             .map(|request| request.body_json::<serde_json::Value>().unwrap()["model"].clone())
             .collect::<Vec<_>>();
-        let saved = storage.load_session(&original.id).await.unwrap().unwrap();
+        let saved = storage.expect_session(&original.id).await;
         let preserved = saved
             .messages
             .iter()
@@ -508,7 +506,7 @@ async fn entrypoint_routing_headless_invalid_saved_ref_refuses_before_prompt_or_
         .expect("synthetic invalid-ref consumer must finish");
         let old_calls = original_provider.calls.lock().unwrap().clone();
         let new_calls = new_default.calls.lock().unwrap().clone();
-        let saved = storage.load_session(&original.id).await.unwrap().unwrap();
+        let saved = storage.expect_session(&original.id).await;
         outcomes.push((
             flag,
             outcome,
@@ -541,12 +539,7 @@ async fn headless_skips_only_the_same_store_mirror() {
     let mut fresh = Session::new(uuid::Uuid::new_v4().to_string(), String::new());
     fresh.add_message(Message::user("one commit"));
     state.storage.save_session(&fresh).await.unwrap();
-    let saved = state
-        .session_store
-        .load_session(&fresh.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = state.session_store.expect_session(&fresh.id).await;
     assert_eq!(saved.messages.last().unwrap().content, "one commit");
     let (_other, second, _, _, _) = fixture(true, "missing-model").await;
     state.storage = second.storage.clone();
@@ -582,10 +575,8 @@ async fn headless_new_root_preserves_the_validated_skill_workspace() {
     result.unwrap();
     let saved = state
         .storage
-        .load_session(&terminal.session_id.unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&terminal.session_id.unwrap())
+        .await;
     assert_eq!(
         saved.workspace_path_meta(),
         Some(bamboo_config::paths::path_to_display_string(&workspace))

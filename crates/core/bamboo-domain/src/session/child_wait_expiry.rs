@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     AgentRuntimeState, AgentStatusState, ConversationGenerationError, Session, SessionInboxReceipt,
     SessionMessageBody, SessionMessageContent, SessionMessageEnvelope, SessionMessageId,
-    SessionMessageKind, SessionMessageSource, SessionProviderMessage, SessionRuntimeInstruction,
+    SessionMessageSource, SessionProviderMessage, SessionRuntimeInstruction,
     WaitingForChildrenState,
 };
 
@@ -61,14 +61,11 @@ impl ChildWaitExpiry {
         let content = SessionMessageContent::text(
             "The child wait expired. Children may still be running. Check their status before drawing conclusions or starting replacements.",
         );
-        Ok(SessionMessageEnvelope {
+        Ok(SessionMessageEnvelope::runtime_instruction(
             id,
-            source: SessionMessageSource::Runtime {
-                subsystem: SUBSYSTEM.into(),
-            },
-            target_session_id: target.into(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
+            SUBSYSTEM.into(),
+            target.into(),
+            SessionRuntimeInstruction {
                 instruction: INSTRUCTION.into(),
                 content: Some(content.clone()),
                 data: Some(observation),
@@ -80,13 +77,10 @@ impl ChildWaitExpiry {
                     ]),
                     never_compress: false,
                 }),
-            }),
-            created_at: self.wait.registered_at,
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
-        })
+            },
+            self.wait.registered_at,
+            None,
+        ))
     }
 }
 

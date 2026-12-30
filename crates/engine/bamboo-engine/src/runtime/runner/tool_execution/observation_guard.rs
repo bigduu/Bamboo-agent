@@ -199,17 +199,10 @@ mod tests {
     ) -> Value {
         let mut outcome = ToolExecutionOutcome {
             output_cap: Some(None),
-            permission_replay_origin: None,
-            portable_tool: None,
-            post_tool_hook_eligible: true,
-            needs_human: None,
-            managed_running_violation: false,
-            rejected_before_dispatch: false,
-            tool_duration: std::time::Duration::ZERO,
-            result: Ok(bamboo_agent_core::ToolResult::text(
+            ..ToolExecutionOutcome::with_post_hook(Ok(bamboo_agent_core::ToolResult::text(
                 true,
                 response.to_string(),
-            )),
+            )))
         };
         history.observe(session, cmd, Some("exec_command"), &mut outcome);
         serde_json::from_str(&outcome.result.unwrap().result).unwrap()

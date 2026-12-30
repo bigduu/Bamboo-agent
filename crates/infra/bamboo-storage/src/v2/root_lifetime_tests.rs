@@ -4,7 +4,7 @@ use super::*;
 use bamboo_domain::{Message, SessionAuthorityConflict};
 
 async fn store(home: &Path) -> SessionStoreV2 {
-    SessionStoreV2::new(home.to_path_buf()).await.unwrap()
+    SessionStoreV2::for_test(home.to_path_buf()).await
 }
 
 fn original() -> Session {
@@ -100,7 +100,7 @@ async fn deleted_root_rejects_old_full_and_warm_or_cold_runtime_snapshots_across
     let old = original();
     first.save_session(&old).await.unwrap();
     let warm = store(home.path()).await;
-    let snapshot = warm.load_session(&old.id).await.unwrap().unwrap();
+    let snapshot = warm.expect_session(&old.id).await;
     assert!(first.delete_session(&old.id).await.unwrap());
     first.flush_search_index().await;
     let cold = store(home.path()).await;
@@ -327,7 +327,7 @@ async fn recreation_index_failure_preserves_complete_pair_for_restart_retry() {
         .recreate_root_session(&old.id, "new-model")
         .await
         .is_err());
-    let published = first.load_root_authority(&old.id).await.unwrap().unwrap();
+    let published = first.expect_root_authority(&old.id).await;
     assert!(published.created_at > old.created_at);
     first.fail_index_publication(false).await.unwrap();
     let restarted = store(home.path()).await;
@@ -737,7 +737,7 @@ async fn startup_isolates_a_corrupt_recreated_root_until_canonical_pair_is_resto
             let restarted = store(home.path()).await;
             assert!(restarted.get_index_entry(&recreated.id).await.is_none());
             assert!(restarted.get_index_entry(&child.id).await.is_none());
-            let loaded = restarted.load_session(&healthy.id).await.unwrap().unwrap();
+            let loaded = restarted.expect_session(&healthy.id).await;
             assert_eq!(loaded.model, healthy.model);
             assert_eq!(loaded.messages.len(), 1);
             assert!(restarted.load_root_authority(&recreated.id).await.is_err());
@@ -762,20 +762,10 @@ async fn startup_isolates_a_corrupt_recreated_root_until_canonical_pair_is_resto
                 fs::write(&main_path, &before_main).await.unwrap();
             }
             restarted.save_session(&recreated).await.unwrap();
-            let repaired = restarted
-                .load_root_authority(&recreated.id)
-                .await
-                .unwrap()
-                .unwrap();
+            let repaired = restarted.expect_root_authority(&recreated.id).await;
             assert_eq!(repaired.created_at, recreated.created_at);
             assert_eq!(
-                restarted
-                    .load_session(&recreated.id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .messages
-                    .len(),
+                restarted.expect_session(&recreated.id).await.messages.len(),
                 1
             );
             assert!(restarted.load_session(&healthy.id).await.unwrap().is_some());

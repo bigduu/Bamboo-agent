@@ -76,7 +76,7 @@ fn desktop_legacy_defaults_allow_only_the_selected_signed_mirror() {
 }
 
 pub(super) async fn isolated_state(root: &std::path::Path) -> web::Data<AppState> {
-    let mut state = AppState::new(root.join("home")).await.unwrap();
+    let mut state = AppState::for_test(root.join("home")).await;
     state.wait_for_boot_reconcile_services().await;
     state.stop_config_watcher_for_test();
     web::Data::new(state)

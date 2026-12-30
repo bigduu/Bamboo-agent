@@ -256,7 +256,7 @@ async fn apply(store: &SessionStoreV2, request: ActorModelContextCheckpoint) -> 
     committed(store.checkpoint_actor_model_context(request).await.unwrap())
 }
 async fn load(store: &SessionStoreV2, id: &str) -> Session {
-    store.load_session(id).await.unwrap().unwrap()
+    store.expect_session(id).await
 }
 fn rewrite_leaf(path: &Path, leaf: &str) {
     let raw = std::fs::read_to_string(path).unwrap();

@@ -347,8 +347,6 @@ mod tests {
             choices: vec![StreamChoice {
                 index: 0,
                 delta: StreamDelta {
-                    role: None,
-                    content: None,
                     tool_calls: Some(vec![StreamToolCall {
                         index: 0,
                         id: Some("call_1".to_string()),
@@ -358,6 +356,7 @@ mod tests {
                             arguments: None,
                         }),
                     }]),
+                    ..Default::default()
                 },
                 finish_reason: None,
             }],
@@ -378,8 +377,6 @@ mod tests {
             choices: vec![StreamChoice {
                 index: 0,
                 delta: StreamDelta {
-                    role: None,
-                    content: None,
                     tool_calls: Some(vec![StreamToolCall {
                         index: 0,
                         id: None,
@@ -389,6 +386,7 @@ mod tests {
                             arguments: Some("{\"q\":\"test\"}".to_string()),
                         }),
                     }]),
+                    ..Default::default()
                 },
                 finish_reason: None,
             }],
@@ -415,9 +413,8 @@ mod tests {
             choices: vec![StreamChoice {
                 index: 0,
                 delta: StreamDelta {
-                    role: None,
                     content: Some("Hello".to_string()),
-                    tool_calls: None,
+                    ..Default::default()
                 },
                 finish_reason: None,
             }],
@@ -488,9 +485,8 @@ mod tests {
             choices: vec![StreamChoice {
                 index: 0,
                 delta: StreamDelta {
-                    role: None,
                     content: Some("Hello".to_string()),
-                    tool_calls: None,
+                    ..Default::default()
                 },
                 finish_reason: None,
             }],
@@ -513,9 +509,8 @@ mod tests {
             choices: vec![StreamChoice {
                 index: 0,
                 delta: StreamDelta {
-                    role: None,
                     content: Some(" world".to_string()),
-                    tool_calls: None,
+                    ..Default::default()
                 },
                 finish_reason: None,
             }],
@@ -555,9 +550,8 @@ mod tests {
             choices: vec![StreamChoice {
                 index: 0,
                 delta: StreamDelta {
-                    role: None,
                     content: Some("Hello".to_string()),
-                    tool_calls: None,
+                    ..Default::default()
                 },
                 finish_reason: None,
             }],
@@ -581,11 +575,7 @@ mod tests {
             model: Some("claude-3-opus".to_string()),
             choices: vec![StreamChoice {
                 index: 0,
-                delta: StreamDelta {
-                    role: None,
-                    content: None,
-                    tool_calls: None,
-                },
+                delta: StreamDelta::default(),
                 finish_reason: Some("stop".to_string()),
             }],
             usage: None,

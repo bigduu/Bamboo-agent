@@ -670,10 +670,7 @@ impl AgentRuntimeState {
     /// is missing. This observation only describes the parent's saved state.
     pub fn missing_child_wait_since(&self, session: &super::Session) -> Option<DateTime<Utc>> {
         const CHILD_WAIT: &str = "waiting_for_children";
-        let reason = session
-            .metadata
-            .get("runtime.suspend_reason")
-            .map(String::as_str);
+        let reason = session.suspend_reason();
         if session.last_run_status().as_deref() != Some("suspended")
             || self.status != AgentStatusState::Suspended
             || self.run_id.is_empty()

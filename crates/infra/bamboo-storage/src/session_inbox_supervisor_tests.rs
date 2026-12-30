@@ -15,11 +15,7 @@ async fn fixture() -> (
     SupervisorReference,
 ) {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let reference: SupervisorReference = (&store
         .get_or_create_default_supervisor("model")
         .await
@@ -92,11 +88,7 @@ fn bound_envelope(
 async fn supervisor_first_intent_survives_pending_ack_reopen_and_legacy_retry() {
     for legacy_first in [true, false] {
         let (_home, store, inbox, reference) = fixture().await;
-        let supervisor = store
-            .load_session(&reference.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let supervisor = store.expect_session(&reference.session_id).await;
         let caller = bamboo_domain::SessionCallerReference::from(&supervisor);
         let target = store
             .inspect_supervisor_current_user_target(&reference, "target")
@@ -150,7 +142,7 @@ async fn supervisor_first_intent_survives_pending_ack_reopen_and_legacy_retry() 
                 .unwrap(),
             first
         );
-        let mut persisted = store.load_session("target").await.unwrap().unwrap();
+        let mut persisted = store.expect_session("target").await;
         persisted.add_message(message.to_provider_message().unwrap());
         persisted
             .session_inbox_admission_mut()
@@ -200,11 +192,7 @@ async fn supervisor_followup_cannot_write_through_a_new_ticket_binding() {
 
     let (_home, store, inbox, reference) = fixture().await;
     let caller = bamboo_domain::SessionCallerReference::from(
-        &store
-            .load_session(&reference.session_id)
-            .await
-            .unwrap()
-            .unwrap(),
+        &store.expect_session(&reference.session_id).await,
     );
     // A selector observed just before binding must not turn into a new input.
     let target = store
@@ -212,7 +200,7 @@ async fn supervisor_followup_cannot_write_through_a_new_ticket_binding() {
         .await
         .unwrap();
     let envelope = bound_envelope(&reference, &target);
-    let mut worker = store.load_session("target").await.unwrap().unwrap();
+    let mut worker = store.expect_session("target").await;
     worker
         .metadata
         .insert(TICKET_DISPATCH_KEY.into(), "sealed".into());
@@ -298,11 +286,7 @@ async fn supervisor_current_user_followup_rejects_changed_target_but_not_legacy_
     ] {
         let (_home, store, inbox, reference) = fixture().await;
         let caller = bamboo_domain::SessionCallerReference::from(
-            &store
-                .load_session(&reference.session_id)
-                .await
-                .unwrap()
-                .unwrap(),
+            &store.expect_session(&reference.session_id).await,
         );
         let target = store
             .inspect_supervisor_current_user_target(&reference, "target")
@@ -342,7 +326,7 @@ async fn supervisor_current_user_followup_rejects_changed_target_but_not_legacy_
                 .unwrap();
             }
             "project" | "version" => {
-                let mut target = store.load_session("target").await.unwrap().unwrap();
+                let mut target = store.expect_session("target").await;
                 if change == "project" {
                     target.set_project_id_meta("project-b");
                 }
@@ -350,7 +334,7 @@ async fn supervisor_current_user_followup_rejects_changed_target_but_not_legacy_
                 store.save_session(&target).await.unwrap();
             }
             "birth" => {
-                let original = store.load_session("target").await.unwrap().unwrap();
+                let original = store.expect_session("target").await;
                 store.delete_session("target").await.unwrap();
                 let mut target = store
                     .recreate_root_session("target", "new-model")
@@ -401,18 +385,10 @@ async fn supervisor_current_user_followup_rejects_changed_target_but_not_legacy_
 async fn supervisor_followup_retains_relationship_and_project_locks_until_receipt() {
     for change in ["detach", "scope", "project", "version"] {
         let (home, store, mut inbox, reference) = fixture().await;
-        let independent = Arc::new(
-            SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
-        let target_for_mutation = independent.load_session("target").await.unwrap().unwrap();
+        let independent = SessionStoreV2::shared_for_test(home.path()).await;
+        let target_for_mutation = independent.expect_session("target").await;
         let caller = bamboo_domain::SessionCallerReference::from(
-            &store
-                .load_session(&reference.session_id)
-                .await
-                .unwrap()
-                .unwrap(),
+            &store.expect_session(&reference.session_id).await,
         );
         let target = store
             .inspect_supervisor_current_user_target(&reference, "target")
@@ -521,12 +497,7 @@ async fn supervisor_followup_held_lifecycle_does_not_reenter_behind_a_waiting_wr
     let release = Arc::new(Notify::new());
     inbox.followup_authority_pause = Some((entered.clone(), release.clone()));
     let message = envelope(&reference);
-    let target_birth = store
-        .load_session("target")
-        .await
-        .unwrap()
-        .unwrap()
-        .created_at;
+    let target_birth = store.expect_session("target").await.created_at;
     let delivery = tokio::spawn(async move {
         inbox
             .deliver_supervisor_followup(&reference, target_birth, &message)
@@ -559,18 +530,9 @@ async fn supervisor_followup_held_lifecycle_does_not_reenter_behind_a_waiting_wr
 async fn supervisor_observed_followup_rejects_old_birth_after_reopen() {
     let (home, store, inbox, reference) = fixture().await;
     let caller = bamboo_domain::SessionCallerReference::from(
-        &store
-            .load_session(&reference.session_id)
-            .await
-            .unwrap()
-            .unwrap(),
+        &store.expect_session(&reference.session_id).await,
     );
-    let birth = store
-        .load_session("target")
-        .await
-        .unwrap()
-        .unwrap()
-        .created_at;
+    let birth = store.expect_session("target").await.created_at;
     let message = envelope(&reference);
     let first = inbox
         .deliver_unscoped_supervisor_followup(&caller, &reference, birth, &message)
@@ -585,11 +547,7 @@ async fn supervisor_observed_followup_rejects_old_birth_after_reopen() {
 
     // A reopened adapter has neither the old Inbox receipt nor an in-memory
     // operation map. The original caller's birth still fences the new target.
-    let reopened = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let reopened = SessionStoreV2::shared_for_test(home.path()).await;
     let fresh_inbox = FileSessionInbox::new(reopened, SessionInboxLimits::default());
     let before = fresh_inbox.inspect("target").await.unwrap();
     assert_eq!(before.generation, 0);
@@ -609,12 +567,7 @@ async fn supervisor_observed_followup_rejects_old_birth_after_reopen() {
 #[tokio::test]
 async fn supervisor_followup_cannot_impersonate_user_runtime_or_another_session() {
     let (_home, store, inbox, reference) = fixture().await;
-    let target_birth = store
-        .load_session("target")
-        .await
-        .unwrap()
-        .unwrap()
-        .created_at;
+    let target_birth = store.expect_session("target").await.created_at;
     let mut user = SessionMessageEnvelope::user_input("target", "not a peer");
     assert!(inbox
         .deliver_supervisor_followup(&reference, target_birth, &user)

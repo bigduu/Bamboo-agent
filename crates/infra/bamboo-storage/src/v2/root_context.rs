@@ -156,13 +156,10 @@ impl From<&Session> for RootToolAuthorityMain {
 }
 
 fn conflict(message: impl Into<String>) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::WouldBlock,
-        SessionAuthorityConflict(format!(
-            "Root context changed or unavailable: {}",
-            message.into()
-        )),
-    )
+    SessionAuthorityConflict::would_block(format!(
+        "Root context changed or unavailable: {}",
+        message.into()
+    ))
 }
 
 /// A private control-plane capability for the exact domain-derived mode reset.

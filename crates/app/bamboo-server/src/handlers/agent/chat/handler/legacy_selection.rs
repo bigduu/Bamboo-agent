@@ -1,11 +1,11 @@
 //! Stateless adapter for the existing typed Instruction selection and commit.
 //! It owns no caller grant, writer, or alternate activation protocol.
 
-use crate::error::ResponseResult;
+use crate::error::{json_error, ResponseResult};
 
 use super::{project_context_error_response, publish_committed_chat};
 use crate::app_state::AppState;
-use actix_web::{web, HttpResponse};
+use actix_web::{http::StatusCode, web, HttpResponse};
 
 fn workflow_selection_error_response(
     diagnostic: bamboo_skills::WorkflowActivationDiagnostic,
@@ -13,39 +13,33 @@ fn workflow_selection_error_response(
     use bamboo_skills::WorkflowActivationErrorCode;
 
     let (status, code) = match diagnostic.code {
-        WorkflowActivationErrorCode::RevisionMissing => (
-            actix_web::http::StatusCode::CONFLICT,
-            "workflow_revision_missing",
-        ),
-        WorkflowActivationErrorCode::RevisionMismatch => (
-            actix_web::http::StatusCode::CONFLICT,
-            "workflow_revision_mismatch",
-        ),
-        WorkflowActivationErrorCode::SourceMismatch => (
-            actix_web::http::StatusCode::CONFLICT,
-            "workflow_source_mismatch",
-        ),
-        WorkflowActivationErrorCode::ManualOnly => (
-            actix_web::http::StatusCode::UNPROCESSABLE_ENTITY,
-            "workflow_manual_only",
-        ),
+        WorkflowActivationErrorCode::RevisionMissing => {
+            (StatusCode::CONFLICT, "workflow_revision_missing")
+        }
+        WorkflowActivationErrorCode::RevisionMismatch => {
+            (StatusCode::CONFLICT, "workflow_revision_mismatch")
+        }
+        WorkflowActivationErrorCode::SourceMismatch => {
+            (StatusCode::CONFLICT, "workflow_source_mismatch")
+        }
+        WorkflowActivationErrorCode::ManualOnly => {
+            (StatusCode::UNPROCESSABLE_ENTITY, "workflow_manual_only")
+        }
         WorkflowActivationErrorCode::InvalidSelection => (
-            actix_web::http::StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::UNPROCESSABLE_ENTITY,
             "workflow_selection_invalid",
         ),
         WorkflowActivationErrorCode::SnapshotUnavailable => (
-            actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::SERVICE_UNAVAILABLE,
             "workflow_snapshot_unavailable",
         ),
-        WorkflowActivationErrorCode::SnapshotTooLarge => (
-            actix_web::http::StatusCode::PAYLOAD_TOO_LARGE,
-            "workflow_snapshot_too_large",
-        ),
+        WorkflowActivationErrorCode::SnapshotTooLarge => {
+            (StatusCode::PAYLOAD_TOO_LARGE, "workflow_snapshot_too_large")
+        }
         WorkflowActivationErrorCode::ProviderFailed
-        | WorkflowActivationErrorCode::ProviderOutputInvalid => (
-            actix_web::http::StatusCode::UNPROCESSABLE_ENTITY,
-            "workflow_context_invalid",
-        ),
+        | WorkflowActivationErrorCode::ProviderOutputInvalid => {
+            (StatusCode::UNPROCESSABLE_ENTITY, "workflow_context_invalid")
+        }
     };
     HttpResponse::build(status).json(serde_json::json!({
         "error": {
@@ -59,11 +53,10 @@ fn workflow_selection_error_response(
 
 fn workflow_catalog_unavailable_response(error: &bamboo_skills::SkillError) -> HttpResponse {
     tracing::error!(%error, "failed to pin typed workflow catalog revision");
-    workflow_selection_error_response(bamboo_skills::WorkflowActivationDiagnostic {
-        code: bamboo_skills::WorkflowActivationErrorCode::SnapshotUnavailable,
-        message: "Workflow catalog is temporarily unavailable; retry the request".to_string(),
-        recoverable: true,
-    })
+    workflow_selection_error_response(
+        bamboo_skills::WorkflowActivationErrorCode::SnapshotUnavailable
+            .recoverable("Workflow catalog is temporarily unavailable; retry the request"),
+    )
 }
 
 pub(super) async fn pin_explicit_workflow_candidate(
@@ -210,11 +203,8 @@ pub(super) async fn pin_explicit_workflow_candidate(
                 .release_activation_for_workspace(&staging_activation_id, workspace.as_deref())
                 .await;
             return Err(workflow_selection_error_response(
-                bamboo_skills::WorkflowActivationDiagnostic {
-                    code: bamboo_skills::WorkflowActivationErrorCode::SnapshotUnavailable,
-                    message: "selected workflow snapshot could not be retained".to_string(),
-                    recoverable: true,
-                },
+                bamboo_skills::WorkflowActivationErrorCode::SnapshotUnavailable
+                    .recoverable("selected workflow snapshot could not be retained"),
             )
             .into());
         }
@@ -497,11 +487,7 @@ pub(super) async fn stage_selection(
             selected_skill_ids,
             message,
         ) {
-            return Err(HttpResponse::BadRequest()
-                .json(serde_json::json!({
-                    "error": crate::error::error_value(error.to_string())
-                }))
-                .into());
+            return Err(json_error(StatusCode::BAD_REQUEST, error.to_string()).into());
         }
         let disabled_skill_ids = config_snapshot.disabled_skill_ids();
         let staging_id = match pin_explicit_workflow_candidate(
@@ -640,13 +626,11 @@ pub(super) async fn commit_selected_input(
             return Err(super::ingress::root_chat_mode_conflict(&session_id).into());
         }
         Ok(Err(super::ingress::ChatInputCommitError::Other(error))) => {
-            return Err(HttpResponse::InternalServerError()
-                .json(serde_json::json!({
-                    "error": crate::error::error_value(format!(
-                        "Failed to persist chat session: {error}"
-                    ))
-                }))
-                .into());
+            return Err(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to persist chat session: {error}"),
+            )
+            .into());
         }
         Err(error) => {
             tracing::error!(%error, "Workflow authority chat commit task failed");

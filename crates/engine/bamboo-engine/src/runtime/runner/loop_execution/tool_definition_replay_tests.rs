@@ -317,7 +317,7 @@ mod definition_replay {
         storage.save_session(&session).await.unwrap();
         run(&mut session, mode, registry.clone(), storage.clone(), 0).await;
         assert_eq!(registry.executed.load(SeqCst), 1);
-        let checkpoint = storage.load_session(&session.id).await.unwrap().unwrap();
+        let checkpoint = storage.expect_session(&session.id).await;
         assert!(callable(&checkpoint, &registry.definitions[..1]));
         assert!(!callable(&checkpoint, &registry.definitions[1..]));
         assert!(!callable(&checkpoint, &[]));
@@ -329,11 +329,7 @@ mod definition_replay {
         );
         storage.save_session(&session).await.unwrap();
         drop(session);
-        let saved = storage
-            .load_session("definition-round")
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = storage.expect_session("definition-round").await;
         let mut restored: Session =
             serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
         assert!(callable(&restored, &registry.definitions[..1]));

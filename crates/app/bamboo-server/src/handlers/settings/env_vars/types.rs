@@ -147,13 +147,9 @@ mod tests {
 
     fn plain_entry() -> EnvVarEntry {
         EnvVarEntry {
-            name: "NODE_ENV".to_string(),
-            value: "production".to_string(),
-            secret: false,
-            value_encrypted: None,
-            credential_ref: None,
             configured: true,
             description: Some("Node environment".to_string()),
+            ..EnvVarEntry::inline("NODE_ENV", "production", false)
         }
     }
 

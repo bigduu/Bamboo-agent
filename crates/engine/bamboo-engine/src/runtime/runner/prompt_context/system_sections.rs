@@ -7,7 +7,7 @@ use crate::runtime::context::{
 const CORE_DIRECTIVES_START_MARKER: &str = "<!-- BAMBOO_CORE_DIRECTIVES_START -->";
 const CORE_DIRECTIVES_END_MARKER: &str = "<!-- BAMBOO_CORE_DIRECTIVES_END -->";
 
-pub(super) fn merge_system_prompt_with_contexts(
+pub(in crate::runtime::runner) fn merge_system_prompt_with_contexts(
     base_prompt: &str,
     skill_context: &str,
     tool_guide_context: &str,
@@ -46,11 +46,11 @@ pub(super) fn merge_system_prompt_with_contexts(
     merged
 }
 
-pub(super) fn strip_existing_skill_context(prompt: &str) -> String {
+pub(in crate::runtime::runner) fn strip_existing_skill_context(prompt: &str) -> String {
     strip_wrapped_sections(prompt, SKILL_CONTEXT_START_MARKER, SKILL_CONTEXT_END_MARKER)
 }
 
-pub(super) fn strip_existing_core_directives(prompt: &str) -> String {
+pub(in crate::runtime::runner) fn strip_existing_core_directives(prompt: &str) -> String {
     strip_wrapped_sections(
         prompt,
         CORE_DIRECTIVES_START_MARKER,
@@ -64,7 +64,10 @@ pub(super) fn strip_existing_core_directives(prompt: &str) -> String {
 /// stripped first, so this is idempotent across rounds and the directives survive
 /// even when the user fully replaces the base prompt. Returns the (stripped) base
 /// unchanged when `directives` is empty.
-pub(super) fn append_core_agent_directives(base_prompt: &str, directives: &str) -> String {
+pub(in crate::runtime::runner) fn append_core_agent_directives(
+    base_prompt: &str,
+    directives: &str,
+) -> String {
     let stripped = strip_existing_core_directives(base_prompt);
     let directives = directives.trim();
     if directives.is_empty() {
@@ -80,11 +83,11 @@ pub(super) fn append_core_agent_directives(base_prompt: &str, directives: &str) 
     }
 }
 
-pub(super) fn strip_existing_tool_guide_context(prompt: &str) -> String {
+pub(in crate::runtime::runner) fn strip_existing_tool_guide_context(prompt: &str) -> String {
     strip_wrapped_sections(prompt, TOOL_GUIDE_START_MARKER, TOOL_GUIDE_END_MARKER)
 }
 
-pub(super) fn strip_existing_env_context(prompt: &str) -> String {
+pub(in crate::runtime::runner) fn strip_existing_env_context(prompt: &str) -> String {
     strip_wrapped_sections(prompt, ENV_CONTEXT_START_MARKER, ENV_CONTEXT_END_MARKER)
 }
 

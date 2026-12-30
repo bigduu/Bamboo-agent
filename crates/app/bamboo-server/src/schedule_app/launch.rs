@@ -445,10 +445,7 @@ async fn save_continued_chat(
 ) -> Result<Session, String> {
     let cache = ctx.sessions_cache.clone();
     let publish: bamboo_domain::RootActorRuntimePublisher = Arc::new(move |saved| {
-        cache.insert(
-            saved.id.clone(),
-            Arc::new(bamboo_engine::SessionSnapshot::new(saved.clone())),
-        );
+        cache.publish(saved.clone());
     });
     let bound = owner
         .map(|owner| {

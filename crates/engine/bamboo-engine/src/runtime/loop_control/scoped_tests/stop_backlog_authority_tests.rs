@@ -6,11 +6,7 @@ async fn native_fixture() -> (Fixture, RootActorExecutionBinding) {
     let mut h = Fixture::new(true).await;
     // Reopen the same real directory, then let the existing repository claim
     // and start its actual physical Actor lease for the registered router owner.
-    let directory = Arc::new(
-        SessionStoreV2::new(h._dir.path().join("sessions"))
-            .await
-            .unwrap(),
-    );
+    let directory = SessionStoreV2::shared_for_test(h._dir.path().join("sessions")).await;
     let repository = SessionRepository::new(
         Arc::new(Default::default()),
         h.storage.clone(),

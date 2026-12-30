@@ -130,9 +130,7 @@ impl DeliveryReplies {
 
 fn admitted_human_input(message: &Message) -> bool {
     message
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("session_message"))
+        .metadata_value("session_message")
         .and_then(|marker| {
             serde_json::from_value::<bamboo_domain::SessionMessageEnvelope>(marker.clone()).ok()
         })
@@ -176,10 +174,9 @@ pub(in crate::runtime::runner) fn human_input(message: &Message) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use bamboo_agent_core::tools::ToolCall;
     use bamboo_domain::{
-        SessionAuthorityIdentity, SessionMessageBody, SessionMessageContent,
-        SessionMessageEnvelope, SessionMessageId, SessionMessageKind, SessionMessageSource,
+        SessionAuthorityIdentity, SessionMessageContent, SessionMessageEnvelope, SessionMessageId,
         SessionRuntimeInstruction, DEFAULT_SUPERVISOR_SESSION_ID,
     };
     use serde_json::json;
@@ -193,30 +190,21 @@ mod tests {
     }
 
     fn completion(parent: &Session, run: &str, result: &str) -> Message {
-        SessionMessageEnvelope {
-            id: SessionMessageId::stable("managed-completion", &json!(run)),
-            source: SessionMessageSource::Runtime {
-                subsystem: "supervised_root_outcome".into(),
-            },
-            target_session_id: parent.id.clone(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-                instruction: "supervised_root_outcome_v1".into(),
-                content: Some(SessionMessageContent::text(format!(
+        SessionMessageEnvelope::runtime_instruction(
+            SessionMessageId::stable("managed-completion", &json!(run)),
+            "supervised_root_outcome".into(),
+            parent.id.clone(),
+            SessionRuntimeInstruction::with_content(
+                "supervised_root_outcome_v1".into(),
+                SessionMessageContent::text(format!(
                     "# Managed Session handoff\n- Worker report text: {}",
                     json!(result),
-                ))),
-                data: Some(
-                    json!({"status":"completed", "target_session_id":"worker", "run_id":run}),
-                ),
-                provider_message: None,
-            }),
-            created_at: parent.created_at,
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
-        }
+                )),
+                Some(json!({"status":"completed", "target_session_id":"worker", "run_id":run})),
+            ),
+            parent.created_at,
+            None,
+        )
         .to_provider_message()
         .unwrap()
     }
@@ -306,19 +294,16 @@ mod tests {
         );
         let call = Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "verify".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "session_control".into(),
-                    arguments: json!({
-                        "action":"verify_delivery",
-                        "target_ref":{"session_id":"worker"},
-                        "expected_run_id":"run"
-                    })
-                    .to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "verify",
+                "session_control",
+                json!({
+                    "action":"verify_delivery",
+                    "target_ref":{"session_id":"worker"},
+                    "expected_run_id":"run"
+                })
+                .to_string(),
+            )]),
         );
         let result = |run, status| {
             Message::tool_result_with_status(

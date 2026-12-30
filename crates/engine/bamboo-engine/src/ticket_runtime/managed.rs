@@ -34,13 +34,13 @@ impl ManagedWorkRuntime {
         self.service
             .upgrade()
             .and_then(|slot| slot.get().cloned())
-            .ok_or_else(|| Error::AuthorityUnavailable("managed Work ledger unavailable".into()))
+            .ok_or_else(|| Error::unavailable("managed Work ledger unavailable"))
     }
 
     pub(crate) fn require_launch_permission(&self, session: &Session) -> Result<()> {
         let service = self.service()?;
         let dispatch = read_dispatch(session)?
-            .ok_or_else(|| Error::ScopeDenied("managed Work dispatch missing".into()))?;
+            .ok_or_else(|| Error::denied("managed Work dispatch missing"))?;
         require_dispatch_permission(&service, &dispatch)
     }
 
@@ -53,17 +53,17 @@ impl ManagedWorkRuntime {
     ) -> Result<ManagedWorkRun> {
         let service = self.service()?;
         let dispatch = read_dispatch(session)?
-            .ok_or_else(|| Error::ScopeDenied("managed Work dispatch missing".into()))?;
+            .ok_or_else(|| Error::denied("managed Work dispatch missing"))?;
         let (_, snapshot) = service.published()?;
         let intent = snapshot
             .intents
             .get(&dispatch.dispatch_key)
-            .ok_or_else(|| Error::ScopeDenied("managed Work intent missing".into()))?;
+            .ok_or_else(|| Error::denied("managed Work intent missing"))?;
         let spec = &intent.immutable_spec;
         let target = spec
             .managed_root
             .as_ref()
-            .ok_or_else(|| Error::ScopeDenied("Work has no managed Root reservation".into()))?;
+            .ok_or_else(|| Error::denied("Work has no managed Root reservation"))?;
         let matches = |session: &Session| {
             managed_work::matches_root(target, spec, session)
                 && read_dispatch(session).ok().flatten().as_ref() == Some(&dispatch)
@@ -76,26 +76,25 @@ impl ManagedWorkRuntime {
             || target.model.reasoning_effort.is_some()
                 && session.reasoning_effort != target.model.reasoning_effort
         {
-            return Err(Error::ScopeDenied(
-                "managed Work lifetime, admission, or model changed".into(),
+            return Err(Error::denied(
+                "managed Work lifetime, admission, or model changed",
             ));
         }
-        let writer = agent.persistence().root_actor_writer().ok_or_else(|| {
-            Error::ScopeDenied("managed Work requires its exact Root writer".into())
-        })?;
+        let writer = agent
+            .persistence()
+            .root_actor_writer()
+            .ok_or_else(|| Error::denied("managed Work requires its exact Root writer"))?;
         if writer.created_at != session.created_at
             || writer.fence.run_id != run_id
             || writer.fence.actor_id.as_str() != session.id
         {
-            return Err(Error::ScopeDenied(
-                "managed Work Actor ownership changed".into(),
-            ));
+            return Err(Error::denied("managed Work Actor ownership changed"));
         }
         require_dispatch_permission(&service, &dispatch)?;
         let workspace = spec
             .workspace
             .as_ref()
-            .ok_or_else(|| Error::ScopeDenied("managed Work workspace missing".into()))?;
+            .ok_or_else(|| Error::denied("managed Work workspace missing"))?;
         ticket_worker_plan::files::verify_workspace(workspace.clone()).await?;
         let current_project = self
             .projects
@@ -104,15 +103,15 @@ impl ManagedWorkRuntime {
                 std::path::Path::new(&workspace.worktree),
             )
             .await
-            .map_err(|error| Error::ScopeDenied(error.to_string()))?;
+            .map_err(Error::denied)?;
         let current_project = current_project.filter(|project| {
             project.status == bamboo_domain::ProjectStatus::Active
                 && project.owner.as_ref() == Some(&target.project_id)
                 && project.project_id == target.project_id
         });
         let Some(current_project) = current_project else {
-            return Err(Error::ScopeDenied(
-                "managed Work Project/worktree binding changed".into(),
+            return Err(Error::denied(
+                "managed Work Project/worktree binding changed",
             ));
         };
         if spec.project_context_hash.as_ref().is_some_and(|hash| {
@@ -121,13 +120,11 @@ impl ManagedWorkRuntime {
                     || context.resource_revision != current_project.resource_revision
             })
         }) {
-            return Err(Error::ScopeDenied(
-                "managed Work Project context changed".into(),
-            ));
+            return Err(Error::denied("managed Work Project context changed"));
         }
         let expected = target
             .input_id(&session.id)
-            .ok_or_else(|| Error::ScopeDenied("managed Work first input missing".into()))?;
+            .ok_or_else(|| Error::denied("managed Work first input missing"))?;
         let admitted = agent
             .persistence()
             .admit_managed_work_input(session, self.inbox.clone(), run_id, &expected)
@@ -138,27 +135,25 @@ impl ManagedWorkRuntime {
         if admitted.committed_messages.len() != 1
             || admitted.committed_messages[0].id != expected.as_str()
         {
-            return Err(Error::ScopeDenied(
-                "managed Work input was not newly admitted by this Run".into(),
+            return Err(Error::denied(
+                "managed Work input was not newly admitted by this Run",
             ));
         }
         let generation = session
             .session_inbox_admission()
-            .ok_or_else(|| Error::ScopeDenied("managed Work input cursor missing".into()))?
+            .ok_or_else(|| Error::denied("managed Work input cursor missing"))?
             .last_admitted_sequence;
         let canonical = agent
             .storage()
             .load_runtime_control_plane(&session.id)
             .await?
             .filter(|root| root.created_at == writer.created_at && matches(root))
-            .ok_or_else(|| {
-                Error::ScopeDenied("canonical Work Root changed during admission".into())
-            })?;
+            .ok_or_else(|| Error::denied("canonical Work Root changed during admission"))?;
         let root = SupervisorCurrentUserTarget::capture(&canonical)
             .map_err(|error| Error::ScopeDenied(error.into()))?;
         let supervisor = target
             .supervisor()
-            .ok_or_else(|| Error::ScopeDenied("managed Work source missing".into()))?;
+            .ok_or_else(|| Error::denied("managed Work source missing"))?;
         let proof = self
             .inbox
             .read_managed_root_admission(
@@ -171,16 +166,12 @@ impl ManagedWorkRuntime {
                 },
             )
             .await
-            .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?
+            .map_err(Error::unavailable)?
             .filter(|proof| proof.run_id == run_id)
-            .ok_or_else(|| {
-                Error::ScopeDenied("managed Work input ACK has no exact Run owner".into())
-            })?;
+            .ok_or_else(|| Error::denied("managed Work input ACK has no exact Run owner"))?;
         let config = self.config.read().await;
         if !config.features.ticket_dispatch || !config.features.ticket_mutation {
-            return Err(Error::ScopeDenied(
-                "managed Work dispatch is disabled".into(),
-            ));
+            return Err(Error::denied("managed Work dispatch is disabled"));
         }
         let receipt = managed_work::admit(&service, &dispatch.dispatch_key, spec, session, proof)?;
         Ok(ManagedWorkRun {
@@ -264,17 +255,15 @@ impl ManagedWorkRun {
     ) -> Result<()> {
         let identity = drained.identity();
         if identity != self.resources.identity() {
-            return Err(Error::ScopeDenied(
-                "managed Work stop identity changed".into(),
-            ));
+            return Err(Error::denied("managed Work stop identity changed"));
         }
         let canonical = storage
             .load_execution_admission_snapshot(&self.receipt.session_id)
             .await?
             .filter(|session| session.created_at == identity.child_birth)
-            .ok_or_else(|| Error::ScopeDenied("completed Work Root lifetime changed".into()))?;
+            .ok_or_else(|| Error::denied("completed Work Root lifetime changed"))?;
         if read_dispatch(&canonical)?.as_ref() != Some(&self.dispatch) {
-            return Err(Error::ScopeDenied("completed Work dispatch changed".into()));
+            return Err(Error::denied("completed Work dispatch changed"));
         }
         managed_work::publish_stopped(&self.service, &self.receipt, &canonical)
     }

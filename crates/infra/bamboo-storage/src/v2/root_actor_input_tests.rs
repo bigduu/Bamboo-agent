@@ -45,11 +45,11 @@ impl Fixture {
 
     async fn new_with_chat_mode(root_duration: LeaseDuration, condition_mode: bool) -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let a = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+        let a = SessionStoreV2::shared_for_test(temp.path()).await;
         let mut base = Session::new(ROOT, "controlled-model");
         base.add_message(Message::user("original Root transcript"));
         a.save_session(&base).await.unwrap();
-        let b = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+        let b = SessionStoreV2::shared_for_test(temp.path()).await;
         let raw = Arc::new(crate::FileSessionInbox::new(
             a.clone(),
             SessionInboxLimits::default(),
@@ -200,12 +200,12 @@ fn discussion_input(instruction: &str) -> SessionMessageEnvelope {
         subsystem: "discussion".into(),
     };
     envelope.kind = SessionMessageKind::RuntimeInstruction;
-    envelope.body = SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-        instruction: instruction.into(),
-        content: Some(SessionMessageContent::text("discussion_mention_v1")),
-        data: None,
-        provider_message: None,
-    });
+    envelope.body =
+        SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction::with_content(
+            instruction.into(),
+            SessionMessageContent::text("discussion_mention_v1"),
+            None,
+        ));
     envelope
 }
 
@@ -341,7 +341,7 @@ async fn owned_user_handoff_writes_only_runtime_for_the_exact_committed_input() 
 
     assert_eq!(fs::read(&main).await.unwrap(), before);
     assert_eq!(fs::read(&search).await.unwrap(), search_before);
-    let durable = f.b.load_session(ROOT).await.unwrap().unwrap();
+    let durable = f.b.expect_session(ROOT).await;
     assert_eq!(durable.last_run_status().as_deref(), Some("pending"));
     assert_eq!(durable.metadata[PENDING_TURN_ID_KEY], f.input.id.as_str());
     assert!(durable.metadata.contains_key(STARTUP_HANDOFF_AT_KEY));
@@ -438,7 +438,7 @@ fn held(f: &Fixture) {
 async fn supervised_root_input_and_final_outcome_share_owned_main_and_receipt() {
     for finite in [false, true] {
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(temp.path()).await;
         let mut root = Session::new(ROOT, "controlled-model");
         root.set_project_id_meta("synthetic-project");
         store.save_session(&root).await.unwrap();
@@ -447,11 +447,7 @@ async fn supervised_root_input_and_final_outcome_share_owned_main_and_receipt() 
             .await
             .unwrap())
             .into();
-        let source = store
-            .load_session(&supervisor.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let source = store.expect_session(&supervisor.session_id).await;
         let caller = bamboo_domain::SessionCallerReference::from(&source);
         if finite {
             let binding = bamboo_domain::HostSessionScopeBinding {
@@ -498,15 +494,13 @@ async fn supervised_root_input_and_final_outcome_share_owned_main_and_receipt() 
             .unwrap();
         let now = Utc::now();
         let activation = store
-            .claim_activation(&ActorActivationClaim {
-                actor_id: ROOT.into(),
-                run_id: "supervised-run-1".into(),
-                lease_owner: "synthetic-root-owner".into(),
-                lease_expires_at: now + LeaseDuration::seconds(90),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                ROOT.into(),
+                "supervised-run-1".into(),
+                "synthetic-root-owner".into(),
                 now,
-            })
+                LeaseDuration::seconds(90),
+            ))
             .await
             .unwrap();
         store
@@ -539,7 +533,7 @@ async fn supervised_root_input_and_final_outcome_share_owned_main_and_receipt() 
             .await
             .unwrap();
         assert!(raw.was_admitted(ROOT, &message.id).await.unwrap());
-        let mut committed = store.load_session(ROOT).await.unwrap().unwrap();
+        let mut committed = store.expect_session(ROOT).await;
         let facts = committed
             .runtime_metadata
             .as_ref()
@@ -559,8 +553,8 @@ async fn supervised_root_input_and_final_outcome_share_owned_main_and_receipt() 
             .save_finalized_root_actor_runtime(&owner, &mut committed, None, Arc::new(|_| {}))
             .await
             .unwrap();
-        let reopened = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
-        let after = reopened.load_session(ROOT).await.unwrap().unwrap();
+        let reopened = SessionStoreV2::shared_for_test(temp.path()).await;
+        let after = reopened.expect_session(ROOT).await;
         let facts = after
             .runtime_metadata
             .unwrap()
@@ -596,12 +590,8 @@ async fn supervised_root_input_and_final_outcome_share_owned_main_and_receipt() 
                     .generation,
                 0
             );
-            let current_root = reopened.load_session(ROOT).await.unwrap().unwrap();
-            let current_source = reopened
-                .load_session(&supervisor.session_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let current_root = reopened.expect_session(ROOT).await;
+            let current_source = reopened.expect_session(&supervisor.session_id).await;
             let binding = bamboo_domain::HostSessionScopeBinding {
                 schema_version: bamboo_domain::HOST_SESSION_SCOPE_VERSION,
                 grant_id: uuid::Uuid::new_v4(),
@@ -688,7 +678,7 @@ async fn root_owned_full_checkpoint_commits_typed_input_cursor_and_ack_before_re
         .join("inbox/cur")
         .join(&claim.claim.claim_id)
         .exists());
-    let durable = f.b.load_session(ROOT).await.unwrap().unwrap();
+    let durable = f.b.expect_session(ROOT).await;
     assert_eq!(
         durable
             .messages
@@ -928,7 +918,7 @@ async fn check_initial_claim_after_expiry(remove_selected_before_retry: bool) {
         assert_eq!(claim.lease.epoch, 2);
         assert!(claim.lease.expires_at > deadline);
         f.checkpoint(&claim).await.unwrap();
-        let saved = f.b.load_session(ROOT).await.unwrap().unwrap();
+        let saved = f.b.expect_session(ROOT).await;
         assert_eq!(
             saved
                 .messages
@@ -975,7 +965,7 @@ async fn ordinary_root_receipt_can_recover_expired_ack_without_appending_twice()
             .unwrap_err();
     assert!(SessionInboxError::is_owned_lease_expired(&error), "{error}");
     assert!(!f.raw.was_admitted(ROOT, &f.input.id).await.unwrap());
-    let durable = f.b.load_session(ROOT).await.unwrap().unwrap();
+    let durable = f.b.expect_session(ROOT).await;
     assert!(durable
         .messages
         .iter()
@@ -1001,7 +991,7 @@ async fn ordinary_root_receipt_can_recover_expired_ack_without_appending_twice()
         .await
         .unwrap()
         .is_none());
-    let after = f.b.load_session(ROOT).await.unwrap().unwrap();
+    let after = f.b.expect_session(ROOT).await;
     assert_eq!(
         after
             .messages
@@ -1060,7 +1050,7 @@ async fn root_owned_ack_cleans_up_committed_claim_after_only_inbox_lease_expires
             result.expect("the live Root can clean up its already-admitted claim");
             assert!(!cur.exists());
         }
-        let durable = f.b.load_session(ROOT).await.unwrap().unwrap();
+        let durable = f.b.expect_session(ROOT).await;
         assert_eq!(durable.created_at, f.base.created_at);
         assert_eq!(
             durable
@@ -1285,15 +1275,13 @@ async fn aborted_root_input_job_retains_real_joint_guards_and_rejects_after_recl
     let claimant = tokio::spawn(async move {
         let now = Utc::now();
         other
-            .claim_activation(&ActorActivationClaim {
-                actor_id: ROOT.into(),
-                run_id: "run-b".into(),
-                lease_owner: "fixture-root-b".into(),
-                lease_expires_at: now + LeaseDuration::seconds(30),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                ROOT.into(),
+                "run-b".into(),
+                "fixture-root-b".into(),
                 now,
-            })
+                LeaseDuration::seconds(30),
+            ))
             .await
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1332,15 +1320,13 @@ async fn canonical_mode_bound_input_without_ack_releases_after_terminal_ack_reco
     let claimant = tokio::spawn(async move {
         let now = Utc::now();
         other
-            .claim_activation(&ActorActivationClaim {
-                actor_id: ROOT.into(),
-                run_id: "run-b".into(),
-                lease_owner: "fixture-root-b".into(),
-                lease_expires_at: now + LeaseDuration::seconds(30),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                ROOT.into(),
+                "run-b".into(),
+                "fixture-root-b".into(),
                 now,
-            })
+                LeaseDuration::seconds(30),
+            ))
             .await
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1359,7 +1345,7 @@ async fn canonical_mode_bound_input_without_ack_releases_after_terminal_ack_reco
     // ACK never ran, so the exact typed input remains recoverable in cur.
     assert!(!f.raw.was_admitted(ROOT, &f.input.id).await.unwrap());
     assert!(f.publications.lock().unwrap().is_empty());
-    let canonical = f.b.load_session(ROOT).await.unwrap().unwrap();
+    let canonical = f.b.expect_session(ROOT).await;
     assert_eq!(
         canonical
             .messages
@@ -1460,13 +1446,13 @@ async fn canonical_mode_bound_input_without_ack_releases_after_terminal_ack_reco
         }
     );
     checkpoint_successor_once(&f, &claim, &activation).await;
-    let recovered = f.b.load_session(ROOT).await.unwrap().unwrap();
+    let recovered = f.b.expect_session(ROOT).await;
     assert_eq!(recovered.last_run_status().as_deref(), Some("completed"));
     assert!(matches!(
         f.a.root_mode_operation(&mode_change).await.unwrap(),
         RootModeOperationDecision::Terminal(_)
     ));
-    let released = f.b.load_session(ROOT).await.unwrap().unwrap();
+    let released = f.b.expect_session(ROOT).await;
     assert!(released
         .session_inbox_admission()
         .unwrap()
@@ -1496,13 +1482,13 @@ async fn historical_chat_checkpoint_without_ack_recovers_after_a_mode_change() {
         .await
         .unwrap();
     assert!(matches!(changed, RootModeOperationDecision::Terminal(_)));
-    let current = f.b.load_session(ROOT).await.unwrap().unwrap();
+    let current = f.b.expect_session(ROOT).await;
     assert!(current.root_orchestration_only_enabled());
 
     f.a.save_root_actor_input(&f.owner, &current, f.bound.clone(), &claim, f.publisher())
         .await
         .unwrap();
-    let saved = f.b.load_session(ROOT).await.unwrap().unwrap();
+    let saved = f.b.expect_session(ROOT).await;
     assert!(f.raw.was_admitted(ROOT, &f.input.id).await.unwrap());
     assert!(saved.root_orchestration_only_enabled());
     assert!(saved
@@ -1585,15 +1571,13 @@ async fn actual_ack_job_rechecks_expiry_after_wait_and_retains_joint_guards_on_a
     let claimant = tokio::spawn(async move {
         let now = Utc::now();
         other
-            .claim_activation(&ActorActivationClaim {
-                actor_id: ROOT.into(),
-                run_id: "run-b".into(),
-                lease_owner: "fixture-root-b".into(),
-                lease_expires_at: now + LeaseDuration::seconds(30),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                ROOT.into(),
+                "run-b".into(),
+                "fixture-root-b".into(),
                 now,
-            })
+                LeaseDuration::seconds(30),
+            ))
             .await
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1616,7 +1600,7 @@ async fn actual_ack_job_rechecks_expiry_after_wait_and_retains_joint_guards_on_a
         1,
         "cache publication was legal before ACK expiry"
     );
-    let canonical = f.b.load_session(ROOT).await.unwrap().unwrap();
+    let canonical = f.b.expect_session(ROOT).await;
     assert_eq!(
         canonical
             .messages
@@ -1674,7 +1658,7 @@ async fn checkpoint_successor_once(
     assert_eq!(std::fs::read(b_path).unwrap(), before);
     let published = Arc::new(AtomicUsize::new(0));
     let mark = published.clone();
-    let mut candidate = f.b.load_session(ROOT).await.unwrap().unwrap();
+    let mut candidate = f.b.expect_session(ROOT).await;
     if !candidate
         .messages
         .iter()
@@ -1698,7 +1682,7 @@ async fn checkpoint_successor_once(
     .unwrap();
     assert_eq!(published.load(Ordering::SeqCst), 1);
     assert!(raw_b.was_admitted(ROOT, &f.input.id).await.unwrap());
-    let durable = f.b.load_session(ROOT).await.unwrap().unwrap();
+    let durable = f.b.expect_session(ROOT).await;
     assert_eq!(
         durable
             .messages
@@ -2010,7 +1994,7 @@ async fn root_input_observation_refreshes_each_control_revision_even_when_empty(
     let f = Fixture::new(LeaseDuration::minutes(2)).await;
     let claim = f.claim(LeaseDuration::seconds(15)).await;
     f.checkpoint(&claim).await.unwrap();
-    let mut current = f.b.load_session(ROOT).await.unwrap().unwrap();
+    let mut current = f.b.expect_session(ROOT).await;
     for title in ["first live update", "second live update"] {
         current.title = title.into();
         current.metadata_version += 1;

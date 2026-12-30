@@ -161,9 +161,11 @@ impl crate::AppState {
 
 mod execution_input_http {
     use super::*;
+    use crate::test_http::TestApp as _;
     use actix_web::{http::StatusCode, test, web};
     use async_trait::async_trait;
     use bamboo_domain::{SessionInboxPort, SessionMessageEnvelope, SessionMessageId};
+    use bamboo_infrastructure::test_support::within_secs;
     use bamboo_llm::{
         LLMChunk, LLMError, LLMProvider, LLMStream, ProviderModelRouter, ProviderRegistry,
     };
@@ -237,13 +239,8 @@ mod execution_input_http {
             state.storage.save_session(&session).await.unwrap();
             queue_owned_root(&state, &id).await;
             let mut events = state.get_session_event_sender(&id).await.subscribe();
-            let app = test::init_service(
-                actix_web::App::new()
-                    .app_data(state.clone())
-                    .configure(crate::routes::configure_routes),
-            )
-            .await;
-            let response = test::call_service(&app, test::TestRequest::post().uri("/api/v1/chat").set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model","upstream_retry":{"mode":"until_cancelled"}}})).to_request()).await;
+            let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
+            let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model","upstream_retry":{"mode":"until_cancelled"}}})).await;
             assert!(response.status().is_success());
             let started: serde_json::Value = test::read_body_json(response).await;
             let run_id = started["run_id"]
@@ -271,13 +268,7 @@ mod execution_input_http {
             .await
             .expect("controlled actual execute consumer");
             if stop {
-                let duplicate = test::call_service(
-                    &app,
-                    test::TestRequest::post()
-                        .uri("/api/v1/chat")
-                        .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"upstream_retry":{"mode":"bounded"}}}))
-                        .to_request(),
-                )
+                let duplicate = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"upstream_retry":{"mode":"bounded"}}}))
                 .await;
                 assert_eq!(duplicate.status(), StatusCode::OK);
                 let duplicate: serde_json::Value = test::read_body_json(duplicate).await;
@@ -319,7 +310,7 @@ mod execution_input_http {
             wait_for_owned_terminal_with_cancellation(&state, &id, &run_id, &mut events, stop)
                 .await;
             assert_eq!(count.load(Ordering::SeqCst), if stop { 1 } else { 4 });
-            let cold = state.storage.load_session(&id).await.unwrap().unwrap();
+            let cold = state.storage.expect_session(&id).await;
             assert_eq!(
                 cold.last_run_status().as_deref(),
                 Some(if stop { "cancelled" } else { "completed" })
@@ -331,9 +322,7 @@ mod execution_input_http {
                     .count(),
                 1
             );
-            tokio::time::timeout(std::time::Duration::from_secs(15), state.shutdown())
-                .await
-                .unwrap();
+            within_secs(15, state.shutdown()).await;
         }
     }
 
@@ -377,18 +366,10 @@ mod execution_input_http {
             .unwrap();
         queue_owned_root(&state, id).await;
         let mut events = state.get_session_event_sender(id).await.subscribe();
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         let started: serde_json::Value = test::call_and_read_body_json(
             &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
-                .to_request(),
+            crate::test_http::post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}})),
         ).await;
         let run_id = started["run_id"].as_str().unwrap();
         tokio::time::timeout(Duration::from_secs(15), async {
@@ -415,7 +396,7 @@ mod execution_input_http {
             .await
             .expect("Stop must drop the provider without waiting for the next token");
         wait_for_owned_terminal_with_cancellation(&state, id, run_id, &mut events, true).await;
-        let saved = state.storage.load_session(id).await.unwrap().unwrap();
+        let saved = state.storage.expect_session(id).await;
         assert_eq!(saved.last_run_status().as_deref(), Some("cancelled"));
         let partial = saved.messages.last().unwrap();
         assert_eq!(partial.content, "partial answer");
@@ -423,9 +404,7 @@ mod execution_input_http {
             partial.metadata.as_ref().unwrap()["interruption_kind"],
             "cancelled"
         );
-        tokio::time::timeout(Duration::from_secs(15), state.shutdown())
-            .await
-            .unwrap();
+        within_secs(15, state.shutdown()).await;
     }
 
     #[actix_web::test]
@@ -436,12 +415,7 @@ mod execution_input_http {
         use tokio_util::sync::CancellationToken;
 
         let (_home, state, _fault) = state(None).await;
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         for (route, child) in ["stop/{id}", "sessions/{id}/stop", "sessions/{id}/runs/stop"]
             .into_iter()
             .flat_map(|route| [(route, false), (route, true)])
@@ -612,9 +586,7 @@ mod execution_input_http {
                 assert!(legacy.is_cancelled());
             }
         }
-        tokio::time::timeout(std::time::Duration::from_secs(15), state.shutdown())
-            .await
-            .unwrap();
+        within_secs(15, state.shutdown()).await;
     }
 
     #[actix_web::test]
@@ -627,12 +599,7 @@ mod execution_input_http {
             .await
             .unwrap();
         let id = supervisor.session_id;
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         for uri in [
             format!("/api/v1/sessions/{id}/stop"),
             format!("/api/v1/stop/{id}"),
@@ -682,9 +649,7 @@ mod execution_input_http {
                 }
             }
         }
-        tokio::time::timeout(std::time::Duration::from_secs(15), state.shutdown())
-            .await
-            .unwrap();
+        within_secs(15, state.shutdown()).await;
     }
 
     struct LocalProvider;
@@ -730,14 +695,11 @@ mod execution_input_http {
                 };
                 return Ok(Box::pin(futures::stream::iter([
                     Ok(LLMChunk::ToolCalls(vec![
-                        bamboo_agent_core::tools::ToolCall {
-                            id: id.into(),
-                            tool_type: "function".into(),
-                            function: bamboo_agent_core::tools::FunctionCall {
-                                name: name.into(),
-                                arguments: arguments.to_string(),
-                            },
-                        },
+                        bamboo_agent_core::tools::ToolCall::function(
+                            id,
+                            name,
+                            arguments.to_string(),
+                        ),
                     ])),
                     Ok(LLMChunk::Done),
                 ])));
@@ -751,14 +713,11 @@ mod execution_input_http {
                 if !messages.iter().any(|message| {
                     message.tool_call_id.as_deref() == Some("execution-input-existing-load")
                 }) {
-                    let call = bamboo_agent_core::tools::ToolCall {
-                        id: "execution-input-existing-load".into(),
-                        tool_type: "function".into(),
-                        function: bamboo_agent_core::tools::FunctionCall {
-                            name: schema.function.name.clone(),
-                            arguments: serde_json::json!({"skill_id":"review"}).to_string(),
-                        },
-                    };
+                    let call = bamboo_agent_core::tools::ToolCall::function(
+                        "execution-input-existing-load",
+                        schema.function.name.clone(),
+                        serde_json::json!({"skill_id":"review"}).to_string(),
+                    );
                     return Ok(Box::pin(futures::stream::iter(vec![
                         Ok(LLMChunk::ToolCalls(vec![call])),
                         Ok(LLMChunk::Done),
@@ -1045,19 +1004,16 @@ mod execution_input_http {
     }
 
     fn completed_synthetic_tool_exchange() -> Vec<bamboo_agent_core::Message> {
-        use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+        use bamboo_agent_core::tools::ToolCall;
         vec![
             bamboo_agent_core::Message::user("one original user message"),
             bamboo_agent_core::Message::assistant(
                 "",
-                Some(vec![ToolCall {
-                    id: "already-completed-call".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "synthetic_effect".into(),
-                        arguments: "{}".into(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(
+                    "already-completed-call",
+                    "synthetic_effect",
+                    "{}",
+                )]),
             ),
             bamboo_agent_core::Message::tool_result("already-completed-call", "already completed"),
         ]
@@ -1092,28 +1048,11 @@ mod execution_input_http {
             )
             .await
             .unwrap();
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
 
-        let detail: serde_json::Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/sessions/{id}"))
-                .to_request(),
-        )
-        .await;
+        let detail: serde_json::Value = app.get_json(&format!("/api/v1/sessions/{id}")).await;
         assert_eq!(detail["session"]["resume_interrupted"], true);
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"resume_interrupted":true}}))
-                .to_request(),
-        )
+        let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"resume_interrupted":true}}))
         .await;
         let status = response.status();
         let receipt: serde_json::Value = test::read_body_json(response).await;
@@ -1122,7 +1061,7 @@ mod execution_input_http {
         assert!(receipt["run_id"].is_string());
         let mut saved = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
-                let session = state.storage.load_session(id).await.unwrap().unwrap();
+                let session = state.storage.expect_session(id).await;
                 if session.last_run_status().as_deref() == Some("completed") {
                     break session;
                 }
@@ -1170,12 +1109,7 @@ mod execution_input_http {
 
         let provider = Arc::new(OwnedRootProvider::default());
         let (_home, state, _) = state_with_provider(None, provider.clone()).await;
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         for case in [
             "completed",
             "waiting",
@@ -1266,30 +1200,18 @@ mod execution_input_http {
                 session.messages.pop();
             }
             state.storage.save_session(&session).await.unwrap();
-            let detail: serde_json::Value = test::call_and_read_body_json(
-                &app,
-                test::TestRequest::get()
-                    .uri(&format!("/api/v1/sessions/{id}"))
-                    .to_request(),
-            )
-            .await;
+            let detail: serde_json::Value = app.get_json(&format!("/api/v1/sessions/{id}")).await;
             assert_eq!(
                 detail["session"]["resume_interrupted"], false,
                 "{id}: {detail}"
             );
-            let response = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri("/api/v1/chat")
-                    .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"resume_interrupted":true}}))
-                    .to_request(),
-            )
+            let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"resume_interrupted":true}}))
             .await;
             let status = response.status();
             let rejection: serde_json::Value = test::read_body_json(response).await;
             assert_eq!(status, StatusCode::CONFLICT, "{rejection}");
             assert_eq!(rejection["error"]["code"], "interrupted_resume_unavailable");
-            let saved = state.storage.load_session(&id).await.unwrap().unwrap();
+            let saved = state.storage.expect_session(&id).await;
             assert_eq!(saved.last_run_status(), session.last_run_status());
             assert_eq!(
                 serde_json::to_value(saved.messages).unwrap(),
@@ -1317,19 +1239,8 @@ mod execution_input_http {
             .metadata
             .insert("retry_resume_pending".into(), "true".into());
         state.storage.save_session(&session).await.unwrap();
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
-        let first = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
-                .to_request(),
-        )
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
+        let first = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
         .await;
         let first_status = first.status();
         let first: serde_json::Value = test::read_body_json(first).await;
@@ -1364,7 +1275,7 @@ mod execution_input_http {
         })
         .await
         .expect("actual synthetic bootstrap failure durably retired");
-        let before = state.storage.load_session(id).await.unwrap().unwrap();
+        let before = state.storage.expect_session(id).await;
         assert_eq!(before.last_run_status().as_deref(), Some("error"));
         assert_eq!(
             before
@@ -1435,10 +1346,7 @@ mod execution_input_http {
                 .count(),
             1
         );
-        let response = test::call_service(&app, test::TestRequest::post()
-            .uri("/api/v1/chat")
-            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
-            .to_request()).await;
+        let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}})).await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
         let after_request_calls = provider.calls.load(Ordering::SeqCst);
@@ -1457,7 +1365,7 @@ mod execution_input_http {
         assert_eq!(body["error"]["code"], "retry_resume_not_prepared");
         assert!(body.get("run_id").is_none());
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
-        let after = state.storage.load_session(id).await.unwrap().unwrap();
+        let after = state.storage.expect_session(id).await;
         assert_eq!(after.last_run_status().as_deref(), Some("error"));
         assert_eq!(
             serde_json::to_value(&before.messages).unwrap(),
@@ -1480,9 +1388,7 @@ mod execution_input_http {
                 .count(),
             1
         );
-        tokio::time::timeout(std::time::Duration::from_secs(15), state.shutdown())
-            .await
-            .unwrap();
+        within_secs(15, state.shutdown()).await;
     }
 
     #[cfg(unix)]
@@ -1514,19 +1420,8 @@ mod execution_input_http {
             .await
             .unwrap();
         queue_owned_root(&state, id).await;
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
-                .to_request(),
-        )
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
+        let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
         .await;
         let first_status = response.status();
         let first: serde_json::Value = test::read_body_json(response).await;
@@ -1571,7 +1466,7 @@ mod execution_input_http {
         })
         .await
         .expect("first synthetic bootstrap error durably retired");
-        let before = state.storage.load_session(id).await.unwrap().unwrap();
+        let before = state.storage.expect_session(id).await;
         let user = before.messages.last().unwrap();
         assert_eq!(user.role, bamboo_agent_core::Role::User);
         assert_eq!(user.content, "one owned Root input");
@@ -1580,10 +1475,7 @@ mod execution_input_http {
         let hook_before = std::fs::read_to_string(&hook_file).unwrap();
         assert_eq!(hook_before, "s", "first SessionStart really ran once");
 
-        let response = test::call_service(&app, test::TestRequest::post()
-            .uri("/api/v1/chat")
-            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
-            .to_request()).await;
+        let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}})).await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
         if let Some(run) = body.get("run_id").and_then(|v| v.as_str()) {
@@ -1608,14 +1500,12 @@ mod execution_input_http {
             .await
             .expect("second synthetic execution retired");
         }
-        let after = state.storage.load_session(id).await.unwrap().unwrap();
+        let after = state.storage.expect_session(id).await;
         let after_calls = provider.calls.load(Ordering::SeqCst);
         let hook_after = std::fs::read_to_string(&hook_file).unwrap();
         eprintln!("user-tail retry: HTTP {status}, body={body}, provider_calls_before=1, provider_calls_after={after_calls}, session_start_before={hook_before:?}, session_start_after={hook_after:?}, user_count={}",
             after.messages.iter().filter(|m| m.id == user_id).count());
-        tokio::time::timeout(std::time::Duration::from_secs(15), state.shutdown())
-            .await
-            .unwrap();
+        within_secs(15, state.shutdown()).await;
         assert_eq!(
             after_calls, 1,
             "unprepared recovery must not dispatch provider"
@@ -1649,19 +1539,8 @@ mod execution_input_http {
             .await
             .unwrap();
         queue_owned_root(&state, id).await;
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
-                .to_request(),
-        )
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
+        let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
         .await;
         let first_status = response.status();
         let first: serde_json::Value = test::read_body_json(response).await;
@@ -1698,7 +1577,7 @@ mod execution_input_http {
         })
         .await
         .expect("first failed run retires");
-        let before = state.storage.load_session(id).await.unwrap().unwrap();
+        let before = state.storage.expect_session(id).await;
         let first_user = before.messages.last().unwrap().id.clone();
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
         let request = serde_json::from_value::<crate::handlers::agent::chat::ChatRequest>(
@@ -1720,10 +1599,7 @@ mod execution_input_http {
             "{}",
             String::from_utf8_lossy(&chat_body)
         );
-        let response = test::call_service(&app, test::TestRequest::post()
-            .uri("/api/v1/chat")
-            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
-            .to_request()).await;
+        let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}})).await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
         assert_eq!(status, StatusCode::ACCEPTED, "new input must start: {body}");
@@ -1760,7 +1636,7 @@ mod execution_input_http {
         })
         .await
         .expect("new user run completes");
-        let after = state.storage.load_session(id).await.unwrap().unwrap();
+        let after = state.storage.expect_session(id).await;
         assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
         assert_eq!(
             after.messages.iter().filter(|m| m.id == first_user).count(),
@@ -1778,9 +1654,7 @@ mod execution_input_http {
             .messages
             .iter()
             .any(|m| m.content == "synthetic recovered reply"));
-        tokio::time::timeout(std::time::Duration::from_secs(15), state.shutdown())
-            .await
-            .unwrap();
+        within_secs(15, state.shutdown()).await;
     }
 
     // Consumer regressions for fresh input after a failed run. Each case
@@ -1889,7 +1763,7 @@ mod execution_input_http {
             .as_u64()
             .expect("Chat returns the matching Inbox generation");
         let receipt_id = bamboo_domain::SessionMessageId::parse(fresh_id.clone()).unwrap();
-        let prepared = state.storage.load_session(id).await.unwrap().unwrap();
+        let prepared = state.storage.expect_session(id).await;
         assert_eq!(
             prepared.messages.last().unwrap().content,
             "old failed input"
@@ -1915,16 +1789,8 @@ mod execution_input_http {
             .was_admitted(id, &receipt_id)
             .await
             .unwrap());
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
-        let response = test::call_service(&app, test::TestRequest::post()
-            .uri("/api/v1/chat")
-            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model","upstream_retry":{"mode":"until_cancelled"}}}))
-            .to_request()).await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
+        let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model","upstream_retry":{"mode":"until_cancelled"}}})).await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
         assert_eq!(
@@ -1948,7 +1814,7 @@ mod execution_input_http {
                     .is_some_and(|runner| {
                         runner.run_id == run_id && matches!(runner.status, AgentStatus::Completed)
                     });
-                let persisted = state.storage.load_session(id).await.unwrap().unwrap();
+                let persisted = state.storage.expect_session(id).await;
                 if completed
                     && persisted.last_run_status().as_deref() == Some("completed")
                     && state
@@ -2026,9 +1892,7 @@ mod execution_input_http {
             .was_admitted(id, &receipt_id)
             .await
             .unwrap());
-        tokio::time::timeout(std::time::Duration::from_secs(15), state.shutdown())
-            .await
-            .unwrap();
+        within_secs(15, state.shutdown()).await;
     }
 
     async fn supervisor_pending_run_action(
@@ -2038,9 +1902,7 @@ mod execution_input_http {
         action: &str,
         run: Option<&str>,
     ) -> Result<serde_json::Value, bamboo_agent_core::tools::ToolError> {
-        use bamboo_agent_core::tools::{
-            ExecutingSupervisorObservation, FunctionCall, ToolCall, ToolOutcome,
-        };
+        use bamboo_agent_core::tools::{ExecutingSupervisorObservation, ToolCall, ToolOutcome};
         use bamboo_agent_core::ToolExecutionContext;
 
         let mut args = serde_json::json!({
@@ -2051,14 +1913,11 @@ mod execution_input_http {
         if let Some(run) = run {
             args["expected_run_id"] = serde_json::json!(run);
         }
-        let call = ToolCall {
-            id: "pending-sync-exact-cancel".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "session_control".into(),
-                arguments: args.to_string(),
-            },
-        };
+        let call = ToolCall::function(
+            "pending-sync-exact-cancel",
+            "session_control",
+            args.to_string(),
+        );
         let mut ctx = ToolExecutionContext::none(&call.id);
         ctx.session_id = Some(&supervisor.id);
         ctx.root_session_id = Some(&supervisor.id);
@@ -2099,24 +1958,17 @@ mod execution_input_http {
             .await
             .unwrap();
         queue_owned_root(&state, id).await;
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
+        let response = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({"action":"resume","session_id":id,"execution":{
                     "model": "test-model",
                     "upstream_retry": {"mode": "until_cancelled"},
                     "client_sync": {"client_message_count": 0, "client_has_pending_question": false}
-                }}))
-                .to_request(),
-        )
-        .await;
+                }}),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::OK);
         let body: serde_json::Value = test::read_body_json(response).await;
         assert_eq!(body["sync"]["need_sync"], true, "{body}");
@@ -2128,7 +1980,7 @@ mod execution_input_http {
             (runner.run_id.clone(), runner.cancel_token.clone())
         };
         assert!(state.fresh_sync.is_current_owner(id, &run_id));
-        let admitted = state.storage.load_session(id).await.unwrap().unwrap();
+        let admitted = state.storage.expect_session(id).await;
         let input_id = admitted.messages.last().unwrap().id.clone();
 
         let reference: SupervisorReference =
@@ -2238,7 +2090,7 @@ mod execution_input_http {
         })
         .await
         .expect("cancelled retained owner must be released");
-        let after = state.storage.load_session(id).await.unwrap().unwrap();
+        let after = state.storage.expect_session(id).await;
         assert_eq!(
             after.messages.iter().filter(|m| m.id == input_id).count(),
             1
@@ -2254,18 +2106,16 @@ mod execution_input_http {
             .await
             .unwrap();
         queue_owned_root(&state, changed_id).await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({"action":"resume","session_id":changed_id,"execution":{
+        let response = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({"action":"resume","session_id":changed_id,"execution":{
                     "model": "test-model",
                     "upstream_retry": {"mode": "until_cancelled"},
                     "client_sync": {"client_message_count": 0, "client_has_pending_question": false}
-                }}))
-                .to_request(),
-        )
-        .await;
+                }}),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::OK);
         let body: serde_json::Value = test::read_body_json(response).await;
         assert_eq!(body["sync"]["need_sync"], true, "{body}");
@@ -2290,12 +2140,7 @@ mod execution_input_http {
         .await
         .unwrap();
         assert_eq!(originally_observed["status"], "pending");
-        let original = state
-            .storage
-            .load_session(changed_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let original = state.storage.expect_session(changed_id).await;
         let next_workspace = home.path().join("changed-workspace");
         std::fs::create_dir_all(&next_workspace).unwrap();
         let response = test::call_service(
@@ -2383,9 +2228,7 @@ mod execution_input_http {
         .await
         .unwrap();
         assert_eq!(after_stop["status"], "run_conflict", "{after_stop}");
-        tokio::time::timeout(std::time::Duration::from_secs(15), state.shutdown())
-            .await
-            .unwrap();
+        within_secs(15, state.shutdown()).await;
     }
 
     // A fresh owned input admitted before a client-sync mismatch is still pending
@@ -2405,19 +2248,8 @@ mod execution_input_http {
             .await
             .unwrap();
         queue_owned_root(&state, id).await;
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
-                .to_request(),
-        )
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
+        let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
         .await;
         let first_status = response.status();
         let first: serde_json::Value = test::read_body_json(response).await;
@@ -2444,14 +2276,8 @@ mod execution_input_http {
         .unwrap();
         assert_eq!(chat_status, StatusCode::CREATED, "{chat_body}");
         let fresh_id = chat_body["message_id"].as_str().unwrap().to_owned();
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model","upstream_retry":{"mode":"until_cancelled"},
+        let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model","upstream_retry":{"mode":"until_cancelled"},
                 "client_sync":{"client_message_count":0,"client_has_pending_question":false}}}))
-                .to_request(),
-        )
         .await;
         let mismatch_status = response.status();
         let mismatch: serde_json::Value = test::read_body_json(response).await;
@@ -2469,7 +2295,7 @@ mod execution_input_http {
             assert_ne!(runner.run_id, first_run);
             runner.run_id.clone()
         };
-        let admitted = state.storage.load_session(id).await.unwrap().unwrap();
+        let admitted = state.storage.expect_session(id).await;
         assert_eq!(
             admitted
                 .messages
@@ -2485,17 +2311,11 @@ mod execution_input_http {
             .unwrap());
         let snapshot =
             bamboo_engine::session_app::types::ServerExecuteSnapshot::from_session(&admitted);
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model","upstream_retry":{"mode":"until_cancelled"},
+        let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model","upstream_retry":{"mode":"until_cancelled"},
                 "client_sync":{"client_message_count":snapshot.message_count,
                     "client_last_message_id":snapshot.last_message_id,
                     "client_has_pending_question":snapshot.has_pending_question,
                     "client_pending_question_tool_call_id":snapshot.pending_question_tool_call_id}}}))
-                .to_request(),
-        )
         .await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
@@ -2509,14 +2329,12 @@ mod execution_input_http {
             .expect("corrected execute must reach provider");
         }
         let calls = provider.calls.load(Ordering::SeqCst);
-        let after = state.storage.load_session(id).await.unwrap().unwrap();
+        let after = state.storage.expect_session(id).await;
         eprintln!(
             "sync retry: HTTP {status}, body={body}, provider_calls={calls}, fresh_count={}",
             after.messages.iter().filter(|m| m.id == fresh_id).count()
         );
-        tokio::time::timeout(std::time::Duration::from_secs(15), state.shutdown())
-            .await
-            .unwrap();
+        within_secs(15, state.shutdown()).await;
         assert_eq!(
             status,
             StatusCode::ACCEPTED,
@@ -2588,26 +2406,15 @@ mod execution_input_http {
         ));
         state.storage.save_session(&child).await.unwrap();
         queue_owned_root(&state, id).await;
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
-                .to_request(),
-        )
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
+        let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
         .await;
         let first_status = response.status();
         let first: serde_json::Value = test::read_body_json(response).await;
         assert_eq!(first_status, StatusCode::ACCEPTED, "first: {first}");
         let run = first["run_id"].as_str().unwrap().to_owned();
         scratch_wait_failed_root(&state, id, &run).await;
-        let failed = state.storage.load_session(id).await.unwrap().unwrap();
+        let failed = state.storage.expect_session(id).await;
         assert_eq!(
             failed.messages.last().unwrap().role,
             bamboo_agent_core::Role::User
@@ -2628,10 +2435,7 @@ mod execution_input_http {
             2,
             "one failed parent + one real child"
         );
-        let response = test::call_service(&app, test::TestRequest::post()
-            .uri("/api/v1/chat")
-            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model","upstream_retry":{"mode":"until_cancelled"}}}))
-            .to_request()).await;
+        let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model","upstream_retry":{"mode":"until_cancelled"}}})).await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
         if status == StatusCode::ACCEPTED {
@@ -2659,12 +2463,10 @@ mod execution_input_http {
             .await
             .unwrap();
         let backlog = state.session_inbox.inspect(id).await.unwrap();
-        let saved = state.storage.load_session(id).await.unwrap().unwrap();
+        let saved = state.storage.expect_session(id).await;
         let calls = provider.calls.load(Ordering::SeqCst);
         eprintln!("child outcome: HTTP {status}, body={body}, admitted={admitted}, backlog={backlog:?}, provider_calls={calls}");
-        tokio::time::timeout(std::time::Duration::from_secs(15), state.shutdown())
-            .await
-            .unwrap();
+        within_secs(15, state.shutdown()).await;
         assert_eq!(
             saved
                 .messages
@@ -2718,26 +2520,15 @@ mod execution_input_http {
             .await
             .unwrap();
         queue_owned_root(&state, id).await;
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
-        let first_response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
-                .to_request(),
-        )
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
+        let first_response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
         .await;
         let first_status = first_response.status();
         let first: serde_json::Value = test::read_body_json(first_response).await;
         assert_eq!(first_status, StatusCode::ACCEPTED, "first run: {first}");
         let first_run = first["run_id"].as_str().unwrap().to_owned();
         scratch_wait_failed_root(&state, id, &first_run).await;
-        let failed = state.storage.load_session(id).await.unwrap().unwrap();
+        let failed = state.storage.expect_session(id).await;
         let old_id = failed.messages.last().unwrap().id.clone();
         assert_eq!(
             failed.messages.last().unwrap().role,
@@ -2772,13 +2563,7 @@ mod execution_input_http {
             .unwrap()
             .activation_pending());
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
-                .to_request(),
-        )
+        let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
         .await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
@@ -2818,7 +2603,7 @@ mod execution_input_http {
             .expect("the new prompt-bearing Root run must complete and retire");
         }
 
-        let saved = state.storage.load_session(id).await.unwrap().unwrap();
+        let saved = state.storage.expect_session(id).await;
         let matching: Vec<_> = saved.messages.iter().filter(|m| m.id == fresh_id).collect();
         let envelope = matching
             .first()
@@ -2851,9 +2636,7 @@ mod execution_input_http {
             .unwrap();
         let backlog = state.session_inbox.inspect(id).await.unwrap();
         eprintln!("new Root prompt: HTTP {status}, body={body}, admitted={admitted}, backlog={backlog:?}, provider_calls={calls}, fresh_in_provider={provider_user_count}, system_seen={provider_saw_system}, fresh_in_session={}", matching.len());
-        tokio::time::timeout(std::time::Duration::from_secs(15), state.shutdown())
-            .await
-            .unwrap();
+        within_secs(15, state.shutdown()).await;
 
         assert_eq!(
             status,
@@ -2890,26 +2673,15 @@ mod execution_input_http {
         assert!(session.last_run_status().is_none());
         assert!(session.agent_runtime_state.is_none());
         state.storage.save_session(&session).await.unwrap();
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
-        let mismatch = test::call_service(&app, test::TestRequest::post()
-            .uri("/api/v1/chat")
-            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"},
-                "client_sync":{"client_message_count":0,"client_has_pending_question":false}}}))
-            .to_request()).await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
+        let mismatch = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"},
+                "client_sync":{"client_message_count":0,"client_has_pending_question":false}}})).await;
         let mismatch_status = mismatch.status();
         let mismatch_body: serde_json::Value = test::read_body_json(mismatch).await;
         assert_eq!(mismatch_status, StatusCode::OK, "{mismatch_body}");
         assert_eq!(mismatch_body["sync"]["need_sync"], true);
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
-        let response = test::call_service(&app, test::TestRequest::post()
-            .uri("/api/v1/chat")
-            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
-            .to_request()).await;
+        let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}})).await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
         if let Some(run) = body.get("run_id").and_then(|value| value.as_str()) {
@@ -2943,7 +2715,7 @@ mod execution_input_http {
             .expect("unwanted unknown-tail run must retire before counting");
         }
         let calls = provider.calls.load(Ordering::SeqCst);
-        let after = state.storage.load_session(id).await.unwrap().unwrap();
+        let after = state.storage.expect_session(id).await;
         eprintln!(
             "unknown user tail: HTTP {status}, body={body}, provider_calls={calls}, user_count={}",
             after
@@ -2952,9 +2724,7 @@ mod execution_input_http {
                 .filter(|message| message.content == "old unproven synthetic input")
                 .count()
         );
-        tokio::time::timeout(std::time::Duration::from_secs(15), state.shutdown())
-            .await
-            .unwrap();
+        within_secs(15, state.shutdown()).await;
         assert_eq!(
             status,
             StatusCode::CONFLICT,
@@ -2990,16 +2760,8 @@ mod execution_input_http {
             .push(bamboo_agent_core::Message::assistant("finished", None));
         session.set_last_run_status("completed");
         state.storage.save_session(&session).await.unwrap();
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
-        let response = test::call_service(&app, test::TestRequest::post()
-            .uri("/api/v1/chat")
-            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
-            .to_request()).await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
+        let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}})).await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
         eprintln!("continuous retry on already completed answer: HTTP {status}, body={body}");
@@ -3007,11 +2769,9 @@ mod execution_input_http {
         assert_eq!(body["status"], "completed");
         assert!(body.get("run_id").is_none());
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
-        let after = state.storage.load_session(id).await.unwrap().unwrap();
+        let after = state.storage.expect_session(id).await;
         assert_eq!(after.messages.len(), 2);
-        tokio::time::timeout(std::time::Duration::from_secs(15), state.shutdown())
-            .await
-            .unwrap();
+        within_secs(15, state.shutdown()).await;
     }
 
     #[actix_web::test]
@@ -3022,12 +2782,7 @@ mod execution_input_http {
             .session_activation_router
             .set_spawner(Arc::new(ManualHttpOnly))
             .await;
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         for kind in ["unresolved-tool", "interrupted-assistant"] {
             let id = format!("continuous-resume-{kind}");
             let mut session = owned_http_session(&state, &id);
@@ -3045,16 +2800,13 @@ mod execution_input_http {
             session.set_last_run_error("synthetic ambiguous error");
             let original = serde_json::to_value(&session.messages).unwrap();
             state.storage.save_session(&session).await.unwrap();
-            let response = test::call_service(&app, test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
-                .to_request()).await;
+            let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}})).await;
             let status = response.status();
             let body: serde_json::Value = test::read_body_json(response).await;
             assert_eq!(status, StatusCode::CONFLICT, "{kind}: {body}");
             assert_eq!(body["error"]["code"], "retry_resume_not_prepared");
             assert!(body.get("run_id").is_none());
-            let after = state.storage.load_session(&id).await.unwrap().unwrap();
+            let after = state.storage.expect_session(&id).await;
             assert_eq!(
                 serde_json::to_value(&after.messages).unwrap(),
                 original,
@@ -3063,9 +2815,7 @@ mod execution_input_http {
             assert_eq!(after.last_run_status().as_deref(), Some("error"));
         }
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
-        tokio::time::timeout(std::time::Duration::from_secs(15), state.shutdown())
-            .await
-            .unwrap();
+        within_secs(15, state.shutdown()).await;
     }
 
     #[actix_web::test]
@@ -3086,7 +2836,7 @@ mod execution_input_http {
             .push(bamboo_agent_core::Message::assistant("old answer", None));
         cached.set_last_run_status("completed");
         state.save_and_cache_session(&mut cached).await;
-        let mut durable = state.storage.load_session(id).await.unwrap().unwrap();
+        let mut durable = state.storage.expect_session(id).await;
         durable
             .messages
             .push(bamboo_agent_core::Message::user("new durable input"));
@@ -3097,26 +2847,9 @@ mod execution_input_http {
                 &state.load_session(id).await.unwrap(),
             );
         assert_eq!(cached_snapshot.message_count, 2);
-        assert_eq!(
-            state
-                .storage
-                .load_session(id)
-                .await
-                .unwrap()
-                .unwrap()
-                .messages
-                .len(),
-            3
-        );
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
-        let response = test::call_service(&app, test::TestRequest::post()
-            .uri("/api/v1/chat")
-            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{
+        assert_eq!(state.storage.expect_session(id).await.messages.len(), 3);
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
+        let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{
                 "model":"test-model",
                 "upstream_retry":{"mode":"until_cancelled"},
                 "client_sync":{
@@ -3125,22 +2858,19 @@ mod execution_input_http {
                     "client_has_pending_question":cached_snapshot.has_pending_question,
                     "client_pending_question_tool_call_id":cached_snapshot.pending_question_tool_call_id
                 }
-            }}))
-            .to_request()).await;
+            }})).await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["error"]["code"], "retry_state_changed");
         assert!(body.get("run_id").is_none());
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
-        let after = state.storage.load_session(id).await.unwrap().unwrap();
+        let after = state.storage.expect_session(id).await;
         assert_eq!(
             serde_json::to_value(&after.messages).unwrap(),
             serde_json::to_value(&durable.messages).unwrap()
         );
-        tokio::time::timeout(std::time::Duration::from_secs(15), state.shutdown())
-            .await
-            .unwrap();
+        within_secs(15, state.shutdown()).await;
     }
 
     #[actix_web::test]
@@ -3164,31 +2894,16 @@ mod execution_input_http {
             .insert("retry_resume_pending".into(), "true".into());
         state.storage.save_session(&session).await.unwrap();
         let mut events = state.get_session_event_sender(id).await.subscribe();
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
-        let first = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
-                .to_request(),
-        )
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
+        let first = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
         .await;
         assert_eq!(first.status(), StatusCode::ACCEPTED);
         let first: serde_json::Value = test::read_body_json(first).await;
         let run_id = first["run_id"].as_str().unwrap().to_owned();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            provider.started.acquire(),
-        )
-        .await
-        .unwrap()
-        .unwrap()
-        .forget();
+        within_secs(15, provider.started.acquire())
+            .await
+            .unwrap()
+            .forget();
         assert_eq!(
             state
                 .session_activation_router
@@ -3197,16 +2912,13 @@ mod execution_input_http {
                 .as_deref(),
             Some(run_id.as_str())
         );
-        let running = state.storage.load_session(id).await.unwrap().unwrap();
+        let running = state.storage.expect_session(id).await;
         assert_eq!(
             running.messages.last().unwrap().role,
             bamboo_agent_core::Role::Tool
         );
         assert!(!running.metadata.contains_key("retry_resume_pending"));
-        let response = test::call_service(&app, test::TestRequest::post()
-            .uri("/api/v1/chat")
-            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
-            .to_request()).await;
+        let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}})).await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -3224,9 +2936,7 @@ mod execution_input_http {
         .await;
         assert_eq!(stopped.status(), StatusCode::OK);
         wait_for_owned_terminal_with_cancellation(&state, id, &run_id, &mut events, true).await;
-        tokio::time::timeout(std::time::Duration::from_secs(15), state.shutdown())
-            .await
-            .unwrap();
+        within_secs(15, state.shutdown()).await;
     }
 
     #[actix_web::test]
@@ -3237,12 +2947,7 @@ mod execution_input_http {
             .session_activation_router
             .set_spawner(Arc::new(ManualHttpOnly))
             .await;
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         for missing in [false, true] {
             let id = if missing {
                 "continuous-resume-deleted"
@@ -3260,10 +2965,7 @@ mod execution_input_http {
             if missing {
                 assert!(state.storage.delete_session(id).await.unwrap());
             }
-            let response = test::call_service(&app, test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
-                .to_request()).await;
+            let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}})).await;
             let status = response.status();
             let body: serde_json::Value = test::read_body_json(response).await;
             if missing {
@@ -3275,9 +2977,7 @@ mod execution_input_http {
             assert!(body.get("run_id").is_none());
         }
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
-        tokio::time::timeout(std::time::Duration::from_secs(15), state.shutdown())
-            .await
-            .unwrap();
+        within_secs(15, state.shutdown()).await;
     }
 
     #[actix_web::test]
@@ -3306,24 +3006,14 @@ mod execution_input_http {
         let backlog = state.session_inbox.inspect(id).await.unwrap();
         assert!(backlog.pending > 0);
         assert!(!backlog.activation_pending());
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
-        let response = test::call_service(&app, test::TestRequest::post()
-            .uri("/api/v1/chat")
-            .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
-            .to_request()).await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
+        let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}})).await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["status"], "completed");
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
-        tokio::time::timeout(std::time::Duration::from_secs(15), state.shutdown())
-            .await
-            .unwrap();
+        within_secs(15, state.shutdown()).await;
     }
 
     #[actix_web::test]
@@ -3341,26 +3031,17 @@ mod execution_input_http {
         session.set_last_run_error("synthetic previous error");
         let original = serde_json::to_value(&session.messages).unwrap();
         state.storage.save_session(&session).await.unwrap();
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         for body in [
             serde_json::json!({"model":"test-model"}),
             serde_json::json!({"model":"test-model", "upstream_retry":{"mode":"bounded"}}),
         ] {
-            let response = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri("/api/v1/chat")
-                    .set_json(
-                        serde_json::json!({"action":"resume","session_id":id,"execution":body}),
-                    )
-                    .to_request(),
-            )
-            .await;
+            let response = app
+                .post_json(
+                    "/api/v1/chat",
+                    serde_json::json!({"action":"resume","session_id":id,"execution":body}),
+                )
+                .await;
             let status = response.status();
             let body: serde_json::Value = test::read_body_json(response).await;
             assert_eq!(status, StatusCode::OK, "{body}");
@@ -3368,11 +3049,9 @@ mod execution_input_http {
             assert!(body.get("run_id").is_none());
         }
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
-        let after = state.storage.load_session(id).await.unwrap().unwrap();
+        let after = state.storage.expect_session(id).await;
         assert_eq!(serde_json::to_value(&after.messages).unwrap(), original);
-        tokio::time::timeout(std::time::Duration::from_secs(15), state.shutdown())
-            .await
-            .unwrap();
+        within_secs(15, state.shutdown()).await;
     }
 
     #[actix_web::test]
@@ -3383,12 +3062,7 @@ mod execution_input_http {
             .session_activation_router
             .set_spawner(Arc::new(ManualHttpOnly))
             .await;
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         for kind in [
             "pending-slot",
             "suspended-runtime",
@@ -3426,10 +3100,7 @@ mod execution_input_http {
                 };
                 state.agent_runners.write().await.insert(id.clone(), runner);
             }
-            let response = test::call_service(&app, test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}}))
-                .to_request()).await;
+            let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model", "upstream_retry":{"mode":"until_cancelled"}}})).await;
             let status = response.status();
             let body: serde_json::Value = test::read_body_json(response).await;
             assert_eq!(status, StatusCode::CONFLICT, "{kind}: {body}");
@@ -3443,9 +3114,7 @@ mod execution_input_http {
             }
         }
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
-        tokio::time::timeout(std::time::Duration::from_secs(15), state.shutdown())
-            .await
-            .unwrap();
+        within_secs(15, state.shutdown()).await;
     }
 
     #[actix_web::test]
@@ -3476,13 +3145,7 @@ mod execution_input_http {
             web::get().to(crate::handlers::agent::events::handler),
         ))
         .await;
-        let stream = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/events/ready-fault-child")
-                .to_request(),
-        )
-        .await;
+        let stream = app.get("/events/ready-fault-child").await;
         assert_eq!(stream.status(), StatusCode::OK);
         let (status, response) = execute(&state, &child.id, None).await;
         assert!(
@@ -3509,12 +3172,7 @@ mod execution_input_http {
             "{frames}"
         );
         assert_eq!(frames.matches("[DONE]").count(), 1, "{frames}");
-        let current = state
-            .storage
-            .load_session(&child.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let current = state.storage.expect_session(&child.id).await;
         assert!(
             current.host_run_id().is_some(),
             "the test must fail after durable Host binding"
@@ -3544,10 +3202,8 @@ mod execution_input_http {
             AgentStatusState::Failed
         );
         state.shutdown().await;
-        let reopened = bamboo_storage::SessionStoreV2::new(home.path().into())
-            .await
-            .unwrap();
-        let after = reopened.load_session(&child.id).await.unwrap().unwrap();
+        let reopened = bamboo_storage::SessionStoreV2::for_test(home.path()).await;
+        let after = reopened.expect_session(&child.id).await;
         assert_eq!(after.host_run_id(), current.host_run_id());
         assert_eq!(after.last_run_status().as_deref(), Some("error"));
         assert_eq!(
@@ -3593,7 +3249,7 @@ mod execution_input_http {
         let run = reservation.run_id().to_string();
         state.storage.begin_host_run(&child, &run).await.unwrap();
         drop(reservation);
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        within_secs(5, async {
             loop {
                 if let Ok(Some(current)) = state.storage.load_session(&child.id).await {
                     if current.last_run_status().as_deref() == Some("error") {
@@ -3612,8 +3268,7 @@ mod execution_input_http {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert!(provider.messages.lock().unwrap().is_empty());
         state.shutdown().await;
     }
@@ -3676,7 +3331,7 @@ mod execution_input_http {
             SessionExecutionReserveOutcome::Reserved(reservation) => reservation,
             _ => panic!("fixture must reserve its real idle Root"),
         };
-        let session = state.storage.load_session(id).await.unwrap().unwrap();
+        let session = state.storage.expect_session(id).await;
         reservation
             .bind_root_actor(&state.agent, &session)
             .await
@@ -3706,7 +3361,7 @@ mod execution_input_http {
             "{}",
             String::from_utf8_lossy(&body)
         );
-        let session = state.storage.load_session(id).await.unwrap().unwrap();
+        let session = state.storage.expect_session(id).await;
         // Prepare only this Chat-published fixture workspace through the real
         // SkillManager. Keep the original 15-second completion deadline.
         state
@@ -3928,7 +3583,7 @@ mod execution_input_http {
         let run = body["run_id"].as_str().unwrap();
         assert_ne!(run, initial_run);
         wait_for_owned_terminal(&state, id, run, &mut events).await;
-        let stored = state.storage.load_session(id).await.unwrap().unwrap();
+        let stored = state.storage.expect_session(id).await;
         let users: Vec<_> = stored
             .messages
             .iter()
@@ -4024,12 +3679,7 @@ mod execution_input_http {
                 .activation_pending());
             continue_tx.send(()).unwrap();
         };
-        let ((status, body), ()) =
-            tokio::time::timeout(std::time::Duration::from_secs(15), async {
-                tokio::join!(http, transition)
-            })
-            .await
-            .unwrap();
+        let ((status, body), ()) = within_secs(15, async { tokio::join!(http, transition) }).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["status"], "completed");
         let actor =
@@ -4085,7 +3735,7 @@ mod execution_input_http {
         })
         .await
         .expect("real Child terminal coordinator must publish eligible outcome");
-        let saved = state.storage.load_session(child).await.unwrap().unwrap();
+        let saved = state.storage.expect_session(child).await;
         let source: ChildCompletionSource =
             serde_json::from_str(&saved.metadata["runtime.child_completion_source_v1"]).unwrap();
         assert_eq!(source.activation_run_id, body["run_id"].as_str().unwrap());
@@ -4151,7 +3801,7 @@ mod execution_input_http {
             .current_run_id(id)
             .await
             .is_none());
-        let saved = state.storage.load_session(id).await.unwrap().unwrap();
+        let saved = state.storage.expect_session(id).await;
         assert!(!saved.has_pending_question());
         assert_eq!(
             saved
@@ -4231,7 +3881,7 @@ mod execution_input_http {
         .expect("exact unpublished preparation rollback within 15 seconds");
         assert!(token.is_cancelled());
         assert_eq!(state.session_inbox.inspect(id).await.unwrap(), backlog);
-        let prepared = state.storage.load_session(id).await.unwrap().unwrap();
+        let prepared = state.storage.expect_session(id).await;
         assert!(prepared.messages.is_empty());
         let runtime = prepared.agent_runtime_state.as_ref().unwrap();
         assert_eq!(
@@ -4468,7 +4118,7 @@ mod execution_input_http {
                 1,
                 "only the actual Child has run"
             );
-            let saved = state.storage.load_session(id).await.unwrap().unwrap();
+            let saved = state.storage.expect_session(id).await;
             assert!(
                 saved.messages.is_empty(),
                 "sole pending work is the real ChildOutcome"
@@ -4483,8 +4133,7 @@ mod execution_input_http {
                 Some(&wait)
             );
             let sibling_before =
-                serde_json::to_value(state.storage.load_session(&slow).await.unwrap().unwrap())
-                    .unwrap();
+                serde_json::to_value(state.storage.expect_session(&slow).await).unwrap();
             prepared_run =
                 Some(prepare_child_interrupt_for_http(&state, id, &initial_run, &wait).await);
             let envelope = &outcome.as_ref().unwrap().0;
@@ -4503,8 +4152,7 @@ mod execution_input_http {
                 serde_json::to_value(vec![envelope]).unwrap()
             );
             assert_eq!(
-                serde_json::to_value(state.storage.load_session(&slow).await.unwrap().unwrap())
-                    .unwrap(),
+                serde_json::to_value(state.storage.expect_session(&slow).await).unwrap(),
                 sibling_before
             );
             assert_eq!(
@@ -4580,14 +4228,7 @@ mod execution_input_http {
                 .was_admitted(id, &envelope.id)
                 .await
                 .unwrap());
-            assert!(state
-                .storage
-                .load_session(id)
-                .await
-                .unwrap()
-                .unwrap()
-                .messages
-                .is_empty());
+            assert!(state.storage.expect_session(id).await.messages.is_empty());
             assert_eq!(
                 provider.messages.lock().unwrap().len(),
                 1,
@@ -4635,7 +4276,7 @@ mod execution_input_http {
         assert_ne!(Some(run), contender_run.as_deref());
         wait_for_owned_terminal(&state, id, run, &mut events).await;
         let (envelope, completion) = outcome.unwrap();
-        let saved = state.storage.load_session(id).await.unwrap().unwrap();
+        let saved = state.storage.expect_session(id).await;
         let matches: Vec<_> = saved
             .messages
             .iter()
@@ -4701,7 +4342,7 @@ mod execution_input_http {
         assert_eq!(backlog.pending + backlog.claimed, 0);
         assert_eq!(backlog.coordinator_generation, 0);
         assert_eq!(provider.messages.lock().unwrap().len(), 2);
-        let after = state.storage.load_session(id).await.unwrap().unwrap();
+        let after = state.storage.expect_session(id).await;
         assert_eq!(
             after
                 .agent_runtime_state
@@ -4829,7 +4470,7 @@ mod execution_input_http {
         })
         .await
         .expect("actual owned Root completes within unchanged deadline");
-        let stored = state.storage.load_session(id).await.unwrap().unwrap();
+        let stored = state.storage.expect_session(id).await;
         let users: Vec<_> = stored
             .messages
             .iter()
@@ -4926,7 +4567,7 @@ mod execution_input_http {
         let run = body["run_id"].as_str().unwrap();
         wait_for_owned_terminal(&state, id, run, &mut events).await;
 
-        let stored = state.storage.load_session(id).await.unwrap().unwrap();
+        let stored = state.storage.expect_session(id).await;
         let mut users = stored
             .messages
             .iter()
@@ -5027,10 +4668,8 @@ mod execution_input_http {
         assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 1);
         assert!(!state
             .storage
-            .load_session(id)
+            .expect_session(id)
             .await
-            .unwrap()
-            .unwrap()
             .messages
             .iter()
             .any(|m| m.role == bamboo_agent_core::Role::User));
@@ -5079,7 +4718,7 @@ mod execution_input_http {
             "the paused checkpoint pins no shared runner guard"
         );
         assert!(admission.inputs.is_some());
-        let session = state.storage.load_session(id).await.unwrap().unwrap();
+        let session = state.storage.expect_session(id).await;
         assert_eq!(
             session
                 .messages
@@ -5137,10 +4776,8 @@ mod execution_input_http {
         assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 1);
         assert!(!state
             .storage
-            .load_session(id)
+            .expect_session(id)
             .await
-            .unwrap()
-            .unwrap()
             .messages
             .iter()
             .any(|m| m.role == bamboo_agent_core::Role::User));
@@ -5168,7 +4805,7 @@ mod execution_input_http {
             .as_str()
             .expect("Native Chat returns its actual Inbox receipt");
         assert!(response["ingress_seq"].as_u64().unwrap() > 0);
-        let before = state.storage.load_session(id).await.unwrap().unwrap();
+        let before = state.storage.expect_session(id).await;
         assert!(!before
             .messages
             .iter()
@@ -5186,7 +4823,7 @@ mod execution_input_http {
             .unwrap()
             .expect("real checked New admission supplies current data");
         only_id(&inputs, input);
-        let admitted = state.storage.load_session(id).await.unwrap().unwrap();
+        let admitted = state.storage.expect_session(id).await;
         assert_eq!(
             admitted.messages.iter().filter(|m| m.id == input).count(),
             1
@@ -5221,14 +4858,11 @@ mod execution_input_http {
             let mut feed = state.account_sink.subscribe();
             let failure = state.admit_chat_for_execute(&id).await.err().unwrap();
             assert_eq!(failure.status(), StatusCode::SERVICE_UNAVAILABLE);
-            let failed = state.storage.load_session(&id).await.unwrap().unwrap();
+            let failed = state.storage.expect_session(&id).await;
             assert_eq!(failed.messages.iter().filter(|m| m.id == input).count(), 1);
             assert_eq!(failed.last_run_status().as_deref(), Some("error"));
             assert!(crate::handlers::agent::events::startup_work_id(&failed).is_none());
-            let event = tokio::time::timeout(std::time::Duration::from_secs(2), feed.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let event = within_secs(2, feed.recv()).await.unwrap();
             assert!(
                 matches!(&event.event, bamboo_agent_core::AgentEvent::MessageAppended { message_id, .. } if message_id == input)
             );
@@ -5238,7 +4872,7 @@ mod execution_input_http {
                 "ACK recovery/history cannot reconstruct the previous request or startup seal"
             );
             assert!(!retry.generate_title, "NoNew cannot invent a title effect");
-            let recovered = state.storage.load_session(&id).await.unwrap().unwrap();
+            let recovered = state.storage.expect_session(&id).await;
             assert_eq!(
                 crate::handlers::agent::events::startup_work_id(&recovered).as_deref(),
                 Some(input)
@@ -5295,7 +4929,7 @@ mod execution_input_http {
                 .unwrap(),
             "current-queued-b",
         );
-        let stored = state.storage.load_session(id).await.unwrap().unwrap();
+        let stored = state.storage.expect_session(id).await;
         for input in ["current-queued-a", "current-queued-b"] {
             assert_eq!(stored.messages.iter().filter(|m| m.id == input).count(), 1);
         }
@@ -5356,7 +4990,7 @@ mod execution_input_http {
                     ),
                 "actual execution must finish successfully: {runner_status:?}"
             );
-            let stored = state.storage.load_session(id).await.unwrap().unwrap();
+            let stored = state.storage.expect_session(id).await;
             let loads = stored
                 .messages
                 .iter()
@@ -5408,7 +5042,7 @@ mod execution_input_http {
                 );
                 assert_eq!(fault.receipt_written.load(Ordering::SeqCst), after_receipt);
                 waiting_for.set("reload_prefix");
-                let stored = state.storage.load_session(&id).await.unwrap().unwrap();
+                let stored = state.storage.expect_session(&id).await;
                 assert_eq!(
                     stored
                         .messages
@@ -5508,7 +5142,7 @@ mod execution_input_http {
                     .as_mut()
                     .unwrap()
                     .model = None;
-                let mut canonical = state.storage.load_session(&id).await.unwrap().unwrap();
+                let mut canonical = state.storage.expect_session(&id).await;
                 canonical.model.clear();
                 state.save_and_cache_session(&mut canonical).await;
             }
@@ -5595,7 +5229,7 @@ mod execution_input_http {
                 .admit_chat_for_execute_with_reservation(&id, successor_reservation.as_ref())
                 .await
                 .unwrap();
-            let stored = state.storage.load_session(&id).await.unwrap().unwrap();
+            let stored = state.storage.expect_session(&id).await;
             let user = stored
                 .messages
                 .iter()
@@ -5677,14 +5311,10 @@ mod execution_input_http {
         let (status, started) = execute(&state, id, None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{started}");
         let run = started["run_id"].as_str().unwrap().to_owned();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            provider.started.acquire(),
-        )
-        .await
-        .unwrap()
-        .unwrap()
-        .forget();
+        within_secs(15, provider.started.acquire())
+            .await
+            .unwrap()
+            .forget();
         assert!(state
             .agent_runners
             .read()
@@ -5718,10 +5348,8 @@ mod execution_input_http {
         let second_id = SessionMessageId::parse(second.clone()).unwrap();
         assert!(!state
             .storage
-            .load_session(id)
+            .expect_session(id)
             .await
-            .unwrap()
-            .unwrap()
             .messages
             .iter()
             .any(|m| m.id == second));
@@ -5768,7 +5396,7 @@ mod execution_input_http {
                 .count()
                 == 1));
         }
-        let cold = state.storage.load_session(id).await.unwrap().unwrap();
+        let cold = state.storage.expect_session(id).await;
         for input in [&first, &second] {
             assert_eq!(cold.messages.iter().filter(|m| &m.id == input).count(), 1);
         }
@@ -5891,10 +5519,8 @@ mod execution_input_http {
         assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 1);
         assert!(!state
             .storage
-            .load_session(id)
+            .expect_session(id)
             .await
-            .unwrap()
-            .unwrap()
             .messages
             .iter()
             .any(|m| m.id == input));
@@ -5923,10 +5549,8 @@ mod execution_input_http {
         assert_eq!(
             state
                 .storage
-                .load_session(id)
+                .expect_session(id)
                 .await
-                .unwrap()
-                .unwrap()
                 .messages
                 .iter()
                 .filter(|m| m.id == input)
@@ -5991,7 +5615,7 @@ mod execution_input_http {
         let (_home, state, _fault) = state_with_provider(None, provider).await;
         let id = format!("vision-startup-{support:?}-{model}-{configured_vision}-{followup}");
         bootstrap(&state, &id).await;
-        let mut session = state.storage.load_session(&id).await.unwrap().unwrap();
+        let mut session = state.storage.expect_session(&id).await;
         session.model = model.into();
         session.model_ref = Some(bamboo_domain::ProviderModelRef::new("openai", model));
         let message = session
@@ -6056,7 +5680,7 @@ mod execution_input_http {
                 "rejected images are not dispatched"
             );
         }
-        let saved = state.storage.load_session(&id).await.unwrap().unwrap();
+        let saved = state.storage.expect_session(&id).await;
         assert_eq!(
             serde_json::to_vec(
                 saved
@@ -6292,7 +5916,7 @@ mod execution_input_http {
                     }
                 }
             }
-            let saved = state.storage.load_session(&id).await.unwrap().unwrap();
+            let saved = state.storage.expect_session(&id).await;
             let preserved = saved
                 .messages
                 .iter()

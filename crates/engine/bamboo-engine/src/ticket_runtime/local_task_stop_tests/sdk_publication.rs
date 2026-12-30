@@ -108,7 +108,7 @@ async fn production_sdk_ticket_automatically_publishes_once_and_replays_after_re
                         agent_complete,
                         "actual Agent completion precedes the history barrier"
                     );
-                    let canonical = f.storage.load_session(&f.child.id).await.unwrap().unwrap();
+                    let canonical = f.storage.expect_session(&f.child.id).await;
                     assert!(
                         crate::execution::ChildCompletionSource::from_committed_session(&canonical)
                             .is_some()
@@ -144,7 +144,7 @@ async fn production_sdk_ticket_automatically_publishes_once_and_replays_after_re
     .await
     .expect("the SDK must automatically publish the Ticket result");
     assert_eq!(provider.0.load(Ordering::SeqCst), 1);
-    let canonical = f.storage.load_session(&f.child.id).await.unwrap().unwrap();
+    let canonical = f.storage.expect_session(&f.child.id).await;
     assert_eq!(canonical.last_run_status().as_deref(), Some("completed"));
     assert_eq!(canonical.messages.last().unwrap().content, OUTPUT);
     let source =
@@ -222,13 +222,9 @@ async fn production_sdk_ticket_automatically_publishes_once_and_replays_after_re
     drop(runtime);
     drop(storage);
     drop(service);
-    let reopened_store = SessionStoreV2::new(dir.path().join("host")).await.unwrap();
+    let reopened_store = SessionStoreV2::for_test(dir.path().join("host")).await;
     let restarted = TicketService::open(dir.path().join("tickets"), binding).unwrap();
-    let replay_child = reopened_store
-        .load_session(&canonical.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let replay_child = reopened_store.expect_session(&canonical.id).await;
     assert_eq!(
         replay_child.metadata[TICKET_OWNED_STOP_KEY],
         canonical.metadata[TICKET_OWNED_STOP_KEY]

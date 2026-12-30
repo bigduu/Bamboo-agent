@@ -15,7 +15,7 @@ use std::{
 const MAGIC: &[u8] = b"\0BRT1";
 const LIMIT: usize = 4 * 1024 * 1024;
 fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid Main runtime reference")
+    crate::invalid_data("invalid Main runtime reference")
 }
 
 pub(super) fn linked(bytes: &[u8]) -> bool {

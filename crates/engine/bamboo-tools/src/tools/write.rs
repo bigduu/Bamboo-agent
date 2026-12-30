@@ -55,8 +55,8 @@ impl Tool for WriteTool {
         let path = Path::new(file_path);
 
         if !path.is_absolute() {
-            return Err(ToolError::InvalidArguments(
-                "file_path must be an absolute path".to_string(),
+            return Err(ToolError::invalid_arguments(
+                "file_path must be an absolute path",
             ));
         }
 
@@ -72,9 +72,8 @@ impl Tool for WriteTool {
                         return Err(read_tracker::missing_overwrite_snapshot_error())
                     }
                     Err(ReadState::Stale) => {
-                        return Err(ToolError::Execution(
-                            "Target file changed after last Read; call Read again before Write"
-                                .to_string(),
+                        return Err(ToolError::execution(
+                            "Target file changed after last Read; call Read again before Write",
                         ));
                     }
                     Err(ReadState::Fresh) => {
@@ -147,12 +146,9 @@ impl Tool for WriteTool {
         );
         content_diagnostics::attach_file_diagnostics(&mut payload, path, &next_content);
 
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result: payload.to_string(),
-            display_preference: Some("Default".to_string()),
-            images: Vec::new(),
-        }))
+        Ok(ToolOutcome::Completed(
+            ToolResult::text(true, payload.to_string()).with_display_preference("Default"),
+        ))
     }
 }
 
@@ -175,18 +171,8 @@ mod tests {
 
     fn ctx(session_id: &str) -> ToolCtx {
         ToolCtx {
-            executing_caller: None,
-            executing_supervisor: None,
             session_id: Some(std::sync::Arc::from(session_id)),
-            tool_call_id: std::sync::Arc::from("call_1"),
-            event_tx: None,
-            available_tool_schemas: std::sync::Arc::from(Vec::new()),
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            async_completion_sink: None,
-            bash_completion_sink: None,
+            ..ToolCtx::none("call_1")
         }
     }
 

@@ -1,5 +1,5 @@
 use super::*;
-
+use crate::test_http::TestApp as _;
 use actix_web::{body::to_bytes, http::header, test, App};
 use bamboo_domain::{ProjectSidebarSection, Session, Storage};
 use fs2::FileExt;
@@ -369,8 +369,7 @@ async fn sidebar_support_is_explicit_and_snapshot_reopens_with_empty_sections_an
     )
     .await;
     for uri in ["/projects".to_string(), format!("/projects/{}", project.id)] {
-        let response =
-            test::call_service(&app, test::TestRequest::get().uri(&uri).to_request()).await;
+        let response = app.get(&uri).await;
         let value: Value = test::read_body_json(response).await;
         let value = if uri == "/projects" {
             &value["projects"][0]

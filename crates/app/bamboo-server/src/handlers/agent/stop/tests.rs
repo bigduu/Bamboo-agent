@@ -1,14 +1,12 @@
 use std::time::Duration;
 
-use actix_web::web;
-
 use super::{cancel_session, handler::mark_runner_cancelled};
 use crate::app_state::{AgentRunner, AgentStatus, AppState};
 
 #[tokio::test]
 async fn modern_stop_bypasses_locked_legacy_registry_and_is_idempotent() {
     let data_dir = tempfile::tempdir().unwrap();
-    let state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
+    let state = AppState::test_data(data_dir.path()).await;
     let mut runner = AgentRunner::new();
     runner.status = AgentStatus::Running;
     let token = runner.cancel_token.clone();
@@ -38,7 +36,7 @@ async fn modern_stop_bypasses_locked_legacy_registry_and_is_idempotent() {
 #[tokio::test]
 async fn non_running_runners_are_not_reported_as_active_cancellations() {
     let data_dir = tempfile::tempdir().unwrap();
-    let state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
+    let state = AppState::test_data(data_dir.path()).await;
     for (session_id, status) in [
         ("pending", AgentStatus::Pending),
         ("done", AgentStatus::Completed),
@@ -59,7 +57,7 @@ async fn non_running_runners_are_not_reported_as_active_cancellations() {
 #[tokio::test]
 async fn stale_stop_cannot_mark_a_successor_run_cancelled() {
     let data_dir = tempfile::tempdir().unwrap();
-    let state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
+    let state = AppState::test_data(data_dir.path()).await;
     let mut successor = AgentRunner::new();
     successor.status = AgentStatus::Running;
     let successor_run_id = successor.run_id.clone();

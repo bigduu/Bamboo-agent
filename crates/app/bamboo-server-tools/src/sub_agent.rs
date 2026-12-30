@@ -48,8 +48,8 @@ fn canonical_idle_draft_args(mut args: serde_json::Value) -> serde_json::Value {
 fn child_context_packet_counts(
     child: &bamboo_domain::Session,
 ) -> Result<Option<serde_json::Value>, ToolError> {
-    let binding = bamboo_domain::ChildContextBinding::from_session(child)
-        .map_err(|error| ToolError::Execution(error.to_string()))?;
+    let binding =
+        bamboo_domain::ChildContextBinding::from_session(child).map_err(ToolError::execution)?;
     Ok(binding.map(|binding| {
         json!({
             "background_admitted": binding.payload.background.len(),
@@ -303,12 +303,7 @@ fn normalize_title(title: Option<String>, legacy_description: String) -> Result<
 }
 
 pub(super) fn tool_result(value: serde_json::Value) -> Result<ToolResult, ToolError> {
-    Ok(ToolResult {
-        success: true,
-        result: value.to_string(),
-        display_preference: Some("Collapsible".to_string()),
-        images: Vec::new(),
-    })
+    Ok(ToolResult::text(true, value.to_string()).with_display_preference("Collapsible"))
 }
 
 fn parent_question_result(
@@ -327,7 +322,7 @@ fn parent_question_result(
         question: question.to_owned(),
         options: None,
     })
-    .map_err(|_| ToolError::Execution("ask_parent question cannot be encoded".into()))?;
+    .map_err(|_| ToolError::execution("ask_parent question cannot be encoded"))?;
     Ok(ToolResult::text(true, result))
 }
 
@@ -488,12 +483,8 @@ pub(crate) fn waiting_for_children_tool_result(
         );
     }
 
-    Ok(ToolResult {
-        success: true,
-        result: value.to_string(),
-        display_preference: Some("runtime_control:waiting_for_children".to_string()),
-        images: Vec::new(),
-    })
+    Ok(ToolResult::text(true, value.to_string())
+        .with_display_preference("runtime_control:waiting_for_children"))
 }
 
 /// Split an explicit `SubAgent.wait` id list into `(targets, dropped)`:
@@ -728,8 +719,8 @@ fn parse_model_spec(
 ) -> Result<bamboo_domain::ProviderModelRef, ToolError> {
     let spec = spec.trim();
     if spec.is_empty() {
-        return Err(ToolError::InvalidArguments(
-            "model must be non-empty when provided".to_string(),
+        return Err(ToolError::invalid_arguments(
+            "model must be non-empty when provided",
         ));
     }
     if let Some((provider, model)) = spec.split_once(':') {
@@ -835,8 +826,8 @@ impl Tool for SubAgentTool {
                 .session_id()
                 .is_some_and(|id| ctx.executing_caller_for(id).is_some())
         {
-            return Err(ToolError::Execution(
-                "Child interruption requires its original Assistant tool call".into(),
+            return Err(ToolError::execution(
+                "Child interruption requires its original Assistant tool call",
             ));
         }
         let captures_draft = self.sessions.supports_idle_child_draft()
@@ -870,8 +861,8 @@ impl Tool for SubAgentTool {
         };
         let draft_assistant_message = if let Some((message_id, original)) = original_draft {
             if projection.is_some() || canonical_idle_draft_args(args.clone()) != original {
-                return Err(ToolError::InvalidArguments(
-                    "idle Child draft call conflicts with different input".into(),
+                return Err(ToolError::invalid_arguments(
+                    "idle Child draft call conflicts with different input",
                 ));
             }
             Some(message_id)
@@ -894,9 +885,8 @@ impl Tool for SubAgentTool {
                     "create" | "run" | "wait" | "update" | "send_message"
                 );
             if may_wait {
-                return Err(ToolError::Execution(
-                    "suspension_disabled: SubAgent operation may create or wait for child work"
-                        .into(),
+                return Err(ToolError::execution(
+                    "suspension_disabled: SubAgent operation may create or wait for child work",
                 ));
             }
         }
@@ -909,24 +899,25 @@ impl Tool for SubAgentTool {
                         && self.owned_tree_host.is_none()
                 })
                 .ok_or_else(|| {
-                    ToolError::InvalidArguments("Conditions require a live writable Root".into())
+                    ToolError::invalid_arguments("Conditions require a live writable Root")
                 })?;
-            return Ok(ToolOutcome::Completed(ToolResult {
-                success: true,
-                result: json!({"status":"waiting","until":args["until"]}).to_string(),
-                display_preference: Some(bamboo_orchestration::conditions::DISPLAY.into()),
-                images: vec![],
-            }));
+            return Ok(ToolOutcome::Completed(
+                ToolResult::text(
+                    true,
+                    json!({"status":"waiting","until":args["until"]}).to_string(),
+                )
+                .with_display_preference(bamboo_orchestration::conditions::DISPLAY),
+            ));
         }
         if projection == Some(Projection::Tree) {
-            let parent_id = ctx.session_id().ok_or_else(|| {
-                ToolError::Execution("SubAgent requires a current session".into())
-            })?;
+            let parent_id = ctx
+                .session_id()
+                .ok_or_else(|| ToolError::execution("SubAgent requires a current session"))?;
             let cursor = args.get("cursor").and_then(serde_json::Value::as_str);
             if let Some((bridge, actor_id, _)) = &self.owned_tree_host {
                 if parent_id != actor_id {
-                    return Err(ToolError::Execution(
-                        "Owned tree caller differs from the active logical Child".into(),
+                    return Err(ToolError::execution(
+                        "Owned tree caller differs from the active logical Child",
                     ));
                 }
                 let page = bridge
@@ -942,8 +933,8 @@ impl Tool for SubAgentTool {
         }
         if let Some((bridge, actor_id, forwarded_idle_drafts)) = &self.owned_tree_host {
             if ctx.session_id() != Some(actor_id.as_str()) {
-                return Err(ToolError::Execution(
-                    "SubAgent caller differs from the active logical Child".into(),
+                return Err(ToolError::execution(
+                    "SubAgent caller differs from the active logical Child",
                 ));
             }
             let mut local_work = None;
@@ -952,14 +943,13 @@ impl Tool for SubAgentTool {
                 && bamboo_domain::IdleChildDraftCall::is_idle_create_request(&args, false)
             {
                 let message_id = draft_assistant_message.ok_or_else(|| {
-                    ToolError::Execution(
-                        "forwarded idle Child draft requires the original Assistant checkpoint"
-                            .into(),
+                    ToolError::execution(
+                        "forwarded idle Child draft requires the original Assistant checkpoint",
                     )
                 })?;
                 Some(
                     bamboo_domain::SessionMessageId::parse(message_id.as_ref())
-                        .map_err(|error| ToolError::Execution(error.to_string()))?,
+                        .map_err(ToolError::execution)?,
                 )
             } else if self.forwarded_parent_work
                 && projection == Some(Projection::Wait)
@@ -1013,7 +1003,7 @@ impl Tool for SubAgentTool {
                 }
             }
             let result: ToolResult = serde_json::from_value(result).map_err(|_| {
-                ToolError::Execution("canonical SubAgent returned an invalid result".into())
+                ToolError::execution("canonical SubAgent returned an invalid result")
             })?;
             if let Some(work) = local_work {
                 return facade::finish_forwarded_wait(result, work);
@@ -1025,12 +1015,12 @@ impl Tool for SubAgentTool {
             // agentic clarification. A standalone/local Child tool without
             // that bridge must not park itself on an unrouteable question.
             if self.parent_request_replies.is_none() {
-                return Err(ToolError::Execution(
-                    "ask_parent requires a canonical Host-backed Child run".into(),
+                return Err(ToolError::execution(
+                    "ask_parent requires a canonical Host-backed Child run",
                 ));
             }
             let caller_id = ctx.session_id().ok_or_else(|| {
-                ToolError::Execution("ask_parent requires an active Child Session".into())
+                ToolError::execution("ask_parent requires an active Child Session")
             })?;
             let child = self
                 .sessions
@@ -1038,10 +1028,11 @@ impl Tool for SubAgentTool {
                 .await
                 .map_err(tool_error_from_child_session)?;
             let child_actor = bamboo_domain::ActorSession::from_session(&child)
-                .map_err(|_| ToolError::Execution("ask_parent Child identity is invalid".into()))?;
-            let parent_id = child.parent_session_id.as_deref().ok_or_else(|| {
-                ToolError::Execution("ask_parent requires a direct parent".into())
-            })?;
+                .map_err(|_| ToolError::execution("ask_parent Child identity is invalid"))?;
+            let parent_id = child
+                .parent_session_id
+                .as_deref()
+                .ok_or_else(|| ToolError::execution("ask_parent requires a direct parent"))?;
             if child.id != caller_id
                 || child.kind != bamboo_domain::SessionKind::Child
                 || child.pending_question.is_some()
@@ -1050,13 +1041,10 @@ impl Tool for SubAgentTool {
                     .subagent_type()
                     .as_deref()
                     .is_some_and(|role| matches!(role, "planner" | "guardian"))
-                || child
-                    .agent_runtime_state
-                    .as_ref()
-                    .is_some_and(|state| state.plan_mode.is_some())
+                || child.has_plan_overlay()
             {
-                return Err(ToolError::Execution(
-                    "ask_parent is unavailable for this Child run".into(),
+                return Err(ToolError::execution(
+                    "ask_parent is unavailable for this Child run",
                 ));
             }
             let parent = self
@@ -1065,35 +1053,35 @@ impl Tool for SubAgentTool {
                 .await
                 .map_err(tool_error_from_child_session)?;
             let parent_actor = bamboo_domain::ActorSession::from_session(&parent)
-                .map_err(|_| ToolError::Execution("ask_parent direct parent is invalid".into()))?;
+                .map_err(|_| ToolError::execution("ask_parent direct parent is invalid"))?;
             if child_actor.parent_actor_id.as_deref() != Some(parent.id.as_str())
                 || child_actor.root_actor_id != parent_actor.root_actor_id
                 || child_actor.project_id != parent_actor.project_id
                 || parent_actor.spawn_depth.checked_add(1) != Some(child_actor.spawn_depth)
             {
-                return Err(ToolError::Execution(
-                    "ask_parent direct-parent lineage changed".into(),
+                return Err(ToolError::execution(
+                    "ask_parent direct-parent lineage changed",
                 ));
             }
             let question = args["question"]
                 .as_str()
-                .ok_or_else(|| ToolError::Execution("ask_parent question is missing".into()))?;
+                .ok_or_else(|| ToolError::execution("ask_parent question is missing"))?;
             return Ok(ToolOutcome::Completed(parent_question_result(
                 &child, question,
             )?));
         }
         if projection == Some(Projection::ParentRequestReply) {
             let caller = ctx.session_id().ok_or_else(|| {
-                ToolError::Execution("SubAgent requires a current parent Session".into())
+                ToolError::execution("SubAgent requires a current parent Session")
             })?;
-            let request_id = args["reply_to"].as_str().ok_or_else(|| {
-                ToolError::Execution("Canonical ParentRequest id is missing".into())
-            })?;
+            let request_id = args["reply_to"]
+                .as_str()
+                .ok_or_else(|| ToolError::execution("Canonical ParentRequest id is missing"))?;
             let resolver = self.parent_request_replies.as_ref().ok_or_else(|| {
-                ToolError::Execution("Direct-parent reply authority is unavailable".into())
+                ToolError::execution("Direct-parent reply authority is unavailable")
             })?;
             let message = args["message"].as_str().ok_or_else(|| {
-                ToolError::Execution("Canonical ParentRequest reply message is missing".into())
+                ToolError::execution("Canonical ParentRequest reply message is missing")
             })?;
             let receipt = resolver
                 .resolve_message(caller, request_id, message)
@@ -1121,9 +1109,9 @@ impl Tool for SubAgentTool {
             )));
         }
         if projection == Some(Projection::ForcedPermissionAudit) {
-            let caller_id = ctx.session_id().ok_or_else(|| {
-                ToolError::Execution("SubAgent requires a current session".into())
-            })?;
+            let caller_id = ctx
+                .session_id()
+                .ok_or_else(|| ToolError::execution("SubAgent requires a current session"))?;
             return facade::inspect_forced_permission_audit(self.sessions.as_ref(), caller_id)
                 .await;
         }
@@ -1220,14 +1208,10 @@ impl Tool for SubAgentTool {
                     continue;
                 }
                 if over_output && projection == Some(Projection::FullResult) {
-                    return Err(ToolError::Execution(
-                        "Full Child result exceeds max_tool_output_tokens. Use inspect with view=result and follow next_cursor.".into(),
-                    ));
+                    return Err(ToolError::execution("Full Child result exceeds max_tool_output_tokens. Use inspect with view=result and follow next_cursor."));
                 }
                 if over_output {
-                    return Err(ToolError::Execution(
-                        "SubAgent content page exceeds the tool output budget; increase max_tool_output_tokens".into(),
-                    ));
+                    return Err(ToolError::execution("SubAgent content page exceeds the tool output budget; increase max_tool_output_tokens"));
                 }
                 return projected;
             }
@@ -1252,9 +1236,9 @@ fn parse_subagent_invocation<'a>(
     args: serde_json::Value,
     ctx: &'a ToolCtx,
 ) -> Result<ParsedSubAgentInvocation<'a>, ToolError> {
-    let parent_session_id = ctx.session_id().ok_or_else(|| {
-        ToolError::Execution("SubAgent requires a session_id in tool context".to_string())
-    })?;
+    let parent_session_id = ctx
+        .session_id()
+        .ok_or_else(|| ToolError::execution("SubAgent requires a session_id in tool context"))?;
 
     // Backward compatibility: legacy SubAgent calls did not include an
     // "action" field and always meant "create". If action is missing,
@@ -1441,8 +1425,8 @@ impl SubAgentTool {
         // `list_models` is read-only and session-independent.
         if let SubAgentArgs::ListModels = parsed {
             let Some(catalog) = self.catalog.as_ref() else {
-                return Err(ToolError::Execution(
-                    "model catalog is not configured on this server".to_string(),
+                return Err(ToolError::execution(
+                    "model catalog is not configured on this server",
                 ));
             };
             let providers = catalog.list_models().await;
@@ -1485,8 +1469,8 @@ impl SubAgentTool {
             // SubAgent unusable for every other corrected call; the role catalog
             // and the permission gate stay authoritative for what may run.
             if ticket_creator && (ctx.plan_read_only || parent.project_id_meta().is_none()) {
-                return Err(ToolError::InvalidArguments(
-                    "Ticket Creator requires a writable Project Session".into(),
+                return Err(ToolError::invalid_arguments(
+                    "Ticket Creator requires a writable Project Session",
                 ));
             }
         }
@@ -1693,7 +1677,7 @@ mod tests {
     fn parent_question_slot_preserves_the_first_answer_and_exact_replay() {
         use bamboo_agent_core::tools::{tool_result_requires_suspension, try_parse_agentic_result};
         use bamboo_domain::{
-            session::{FunctionCall, PendingQuestionSource, ToolCall},
+            session::{PendingQuestionSource, ToolCall},
             Message, ParentQuestion, ParentQuestionResolution, Session,
             PARENT_QUESTION_REQUEST_KEY, PARENT_QUESTION_RESOLUTION_KEY,
         };
@@ -1707,14 +1691,11 @@ mod tests {
         assert!(tool_result_requires_suspension(&first));
         child.messages.push(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "ask".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "SubAgent".into(),
-                    arguments: json!({"intent":"ask_parent","message":question}).to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "ask",
+                "SubAgent",
+                json!({"intent":"ask_parent","message":question}).to_string(),
+            )]),
         ));
         child.messages.push(Message::tool_result_with_status(
             "ask",

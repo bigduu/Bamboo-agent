@@ -44,13 +44,7 @@ fn always_blocking_config() -> AgentLoopConfig {
         // No counted loop: this is the unbudgeted shape the guard protects.
         counted_loop: None,
         model_name: Some("fake-only".into()),
-        prompt_memory_flags: PromptMemoryFlags {
-            project_prompt_injection: false,
-            relevant_recall: false,
-            relevant_recall_rerank: false,
-            project_first_dream: false,
-            ledger_agenda: false,
-        },
+        prompt_memory_flags: PromptMemoryFlags::default(),
         hook_runner: std::sync::Arc::new(runner),
         ..Default::default()
     }

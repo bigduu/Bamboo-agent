@@ -9,9 +9,7 @@ use bamboo_engine::session_app::metadata::{MetadataError, SessionMetadataService
 
 async fn make_state() -> AppState {
     let temp_dir = tempfile::tempdir().unwrap();
-    AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state init")
+    AppState::for_test(temp_dir.path()).await
 }
 
 async fn seed_session(state: &AppState, session_id: &str, title: &str) -> Session {
@@ -52,7 +50,7 @@ async fn set_title_bumps_version_and_emits_event() {
     assert_eq!(applied_title, "Hello");
     assert_eq!(version, 1);
 
-    let persisted = state.storage.load_session("s1").await.unwrap().unwrap();
+    let persisted = state.storage.expect_session("s1").await;
     assert_eq!(persisted.title, "Hello");
     assert_eq!(persisted.title_version, 1);
     assert!(persisted.title_generated);
@@ -94,7 +92,7 @@ async fn set_title_short_circuits_when_unchanged() {
         .expect("ok");
     assert!(result.is_none());
 
-    let persisted = state.storage.load_session("s1").await.unwrap().unwrap();
+    let persisted = state.storage.expect_session("s1").await;
     assert_eq!(persisted.title_version, 0);
     assert_eq!(persisted.metadata_version, 0); // unchanged
 
@@ -114,7 +112,7 @@ async fn set_title_finalizes_pending_lifecycle_even_when_text_is_unchanged() {
         .expect("pending lifecycle finalized");
     assert_eq!(result.1, 1);
 
-    let persisted = state.storage.load_session("s1").await.unwrap().unwrap();
+    let persisted = state.storage.expect_session("s1").await;
     assert_eq!(persisted.title, "Keep This Visible Title");
     assert!(persisted.title_generated);
     assert_eq!(persisted.metadata_version, 1);
@@ -142,7 +140,7 @@ async fn apply_generated_title_aborts_on_concurrent_rename() {
         "should abort because the title lifecycle is finalized"
     );
 
-    let persisted = state.storage.load_session("s1").await.unwrap().unwrap();
+    let persisted = state.storage.expect_session("s1").await;
     assert_eq!(persisted.title, "User Picked This");
 }
 
@@ -164,7 +162,7 @@ async fn apply_generated_title_force_overrides_existing() {
     assert_eq!(applied, "Forced Auto");
     assert_eq!(version, 1);
 
-    let persisted = state.storage.load_session("s1").await.unwrap().unwrap();
+    let persisted = state.storage.expect_session("s1").await;
     assert_eq!(persisted.title, "Forced Auto");
     assert!(persisted.title_generated);
     assert_eq!(persisted.metadata_version, 1);
@@ -189,7 +187,7 @@ async fn apply_generated_title_uses_lifecycle_not_visible_title_text() {
     assert_eq!(applied, "Real Generated Title");
     assert_eq!(version, 1);
 
-    let persisted = state.storage.load_session("s1").await.unwrap().unwrap();
+    let persisted = state.storage.expect_session("s1").await;
     assert_eq!(persisted.title, "Real Generated Title");
     assert_eq!(persisted.title_version, 1);
     assert!(persisted.title_generated);
@@ -239,7 +237,7 @@ async fn set_pinned_emits_event_and_updates_disk() {
         .expect("ok");
     assert_eq!(result, Some(true));
 
-    let persisted = state.storage.load_session("s1").await.unwrap().unwrap();
+    let persisted = state.storage.expect_session("s1").await;
     assert!(persisted.pinned);
     assert_eq!(persisted.metadata_version, 1); // bumped
 
@@ -279,7 +277,7 @@ async fn set_title_honors_matching_if_match() {
         .expect("matching precondition applies");
     assert_eq!(result.expect("applied").1, 1);
 
-    let persisted = state.storage.load_session("s1").await.unwrap().unwrap();
+    let persisted = state.storage.expect_session("s1").await;
     assert_eq!(persisted.metadata_version, 1);
 }
 
@@ -306,7 +304,7 @@ async fn set_title_rejects_stale_if_match() {
     }
 
     // The title must not have changed.
-    let persisted = state.storage.load_session("s1").await.unwrap().unwrap();
+    let persisted = state.storage.expect_session("s1").await;
     assert_eq!(persisted.title, "New Session");
 }
 
@@ -349,7 +347,7 @@ async fn concurrent_authoritative_title_writes_serialize() {
         "versions must be 1 and 2"
     );
 
-    let persisted = state.storage.load_session("c1").await.unwrap().unwrap();
+    let persisted = state.storage.expect_session("c1").await;
     assert!(
         persisted.title == "Title A" || persisted.title == "Title B",
         "final title must be one of the two writes"
@@ -417,7 +415,7 @@ async fn manual_title_beats_generated_title_without_lying_event() {
 
     // Whether the generated commit happens before or after the manual
     // operation starts, the serialized manual rename is the final state.
-    let persisted = state.storage.load_session("m1").await.unwrap().unwrap();
+    let persisted = state.storage.expect_session("m1").await;
     assert_eq!(persisted.title, "Manual Override");
     assert!(persisted.title_generated);
 
@@ -446,14 +444,14 @@ async fn manual_title_beats_generated_title_without_lying_event() {
 async fn set_pinned_then_runtime_save_does_not_clobber() {
     let state = make_state().await;
     seed_session(&state, "p1", "Title").await;
-    let mut runtime_copy = state.storage.load_session("p1").await.unwrap().unwrap();
+    let mut runtime_copy = state.storage.expect_session("p1").await;
 
     SessionMetadataService::set_pinned(&state, "p1", true, None)
         .await
         .expect("ok")
         .expect("applied");
 
-    let after_pin = state.storage.load_session("p1").await.unwrap().unwrap();
+    let after_pin = state.storage.expect_session("p1").await;
     assert!(after_pin.pinned);
     assert_eq!(after_pin.metadata_version, 1);
 
@@ -463,7 +461,7 @@ async fn set_pinned_then_runtime_save_does_not_clobber() {
         .await
         .expect("runtime save ok");
 
-    let after_runtime = state.storage.load_session("p1").await.unwrap().unwrap();
+    let after_runtime = state.storage.expect_session("p1").await;
     assert!(after_runtime.pinned, "runtime save must not clobber pinned");
     assert_eq!(
         after_runtime.metadata_version, 1,
@@ -473,7 +471,7 @@ async fn set_pinned_then_runtime_save_does_not_clobber() {
 
 #[tokio::test]
 async fn generated_title_and_pinned_preserve_owned_tool_checkpoint_and_terminal_closure() {
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use bamboo_agent_core::tools::ToolCall;
     use bamboo_domain::{
         ActorActivationClaim, ActorActivationFinish, ActorActivationStatus, ActorDirectoryEntry,
         ActorDirectoryPort, RootActorRuntimeWrite, RuntimeSessionPersistence, Storage,
@@ -484,7 +482,7 @@ async fn generated_title_and_pinned_preserve_owned_tool_checkpoint_and_terminal_
     for source in [TitleSource::Auto, TitleSource::Fallback] {
         for pin_first in [false, true] {
             let home = tempfile::tempdir().unwrap();
-            let state = AppState::new(home.path().to_path_buf()).await.unwrap();
+            let state = AppState::for_test(home.path()).await;
             let mut root = seed_pending_session(&state, "metadata-root", "New Session").await;
             root.set_last_run_status("running");
             root.add_message(bamboo_domain::Message::user("original input"));
@@ -497,15 +495,13 @@ async fn generated_title_and_pinned_preserve_owned_tool_checkpoint_and_terminal_
             let activation = state
                 .session_store
                 .claim_root_activation_observed(
-                    &ActorActivationClaim {
-                        actor_id: root.id.clone(),
-                        run_id: "metadata-run".into(),
-                        lease_owner: "metadata-owner".into(),
-                        lease_expires_at: now + chrono::Duration::minutes(5),
-                        inbox_generation: 0,
-                        placement_ref: None,
+                    &ActorActivationClaim::local_for(
+                        root.id.clone(),
+                        "metadata-run".into(),
+                        "metadata-owner".into(),
                         now,
-                    },
+                        chrono::Duration::minutes(5),
+                    ),
                     &root,
                 )
                 .await
@@ -525,7 +521,7 @@ async fn generated_title_and_pinned_preserve_owned_tool_checkpoint_and_terminal_
                 .save_root_actor_runtime(&owner, &root, true, Arc::new(|_| {}))
                 .await
                 .unwrap();
-            let mut runtime = state.storage.load_session(&root.id).await.unwrap().unwrap();
+            let mut runtime = state.storage.expect_session(&root.id).await;
             let writer = state
                 .persistence
                 .bind_root_actor_writer(owner.clone(), Arc::new(|_| {}))
@@ -556,14 +552,11 @@ async fn generated_title_and_pinned_preserve_owned_tool_checkpoint_and_terminal_
 
             runtime.add_message(bamboo_domain::Message::assistant_with_reasoning(
                 "checking",
-                Some(vec![ToolCall {
-                    id: "metadata-tool-call".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "read_file".into(),
-                        arguments: "{}".into(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(
+                    "metadata-tool-call",
+                    "read_file",
+                    "{}",
+                )]),
                 Some("retained reasoning".into()),
             ));
             // This is the same owned persistence port called before the
@@ -632,10 +625,8 @@ async fn generated_title_and_pinned_preserve_owned_tool_checkpoint_and_terminal_
                 .unwrap();
             assert_eq!(finished.status, ActorActivationStatus::Failed);
             state.session_store.flush_search_index().await;
-            let reopened = bamboo_storage::SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap();
-            let durable = reopened.load_session(&root.id).await.unwrap().unwrap();
+            let reopened = bamboo_storage::SessionStoreV2::for_test(home.path()).await;
+            let durable = reopened.expect_session(&root.id).await;
             assert_eq!(durable.messages.len(), 2);
             assert_eq!(durable.last_run_status().as_deref(), Some("error"));
             assert!(reopened
@@ -654,7 +645,7 @@ async fn generated_title_and_pinned_noops_reject_stale_actor_observations() {
 
     for title_noop in [false, true] {
         let home = tempfile::tempdir().unwrap();
-        let state = AppState::new(home.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(home.path()).await;
         let root = seed_session(&state, "metadata-noop", "Existing title").await;
         state.session_store.ensure_actor(&root.id).await.unwrap();
         let directory = home.path().join("sessions").join(&root.id);
@@ -700,7 +691,7 @@ async fn generated_title_and_pinned_reject_revision_overflow_without_publication
         let mut root = seed_pending_session(&state, "metadata-overflow", "New Session").await;
         root.metadata_version = u64::MAX;
         state.storage.save_session(&root).await.unwrap();
-        let before = state.storage.load_session(&root.id).await.unwrap().unwrap();
+        let before = state.storage.expect_session(&root.id).await;
         let result = if title {
             SessionMetadataService::apply_generated_title(
                 &state,
@@ -717,7 +708,7 @@ async fn generated_title_and_pinned_reject_revision_overflow_without_publication
                 .map(|_| ())
         };
         assert!(matches!(result, Err(MetadataError::Storage(_))));
-        let after = state.storage.load_session(&root.id).await.unwrap().unwrap();
+        let after = state.storage.expect_session(&root.id).await;
         assert_eq!(
             serde_json::to_value(after).unwrap(),
             serde_json::to_value(before).unwrap()

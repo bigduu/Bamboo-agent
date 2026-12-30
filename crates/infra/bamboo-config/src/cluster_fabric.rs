@@ -16,6 +16,7 @@
 //! and stays `None` until a deploy runs. This module is purely the persisted
 //! registry + its crypto.
 
+use crate::config_store::invalid_config;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
@@ -239,6 +240,22 @@ pub struct Node {
     /// Operator on/off switch (a disabled node is hidden from dispatch).
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl Node {
+    /// Enabled, trusted test node with no deployed runtime.
+    pub fn trusted_for_test(id: String, label: String, placement: NodePlacement) -> Self {
+        Self {
+            id,
+            label,
+            placement,
+            trust_level: TrustLevel::Trusted,
+            deploy: DeployProfile::default(),
+            state: None,
+            enabled: true,
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -537,28 +554,24 @@ impl Config {
                 });
         self.clear_cluster_runtime_credentials();
         if legacy_ciphertext_present {
-            return Err(crate::ConfigStoreError::Validation(
-                "legacy cluster credential appeared after migration".to_string(),
+            return Err(invalid_config(
+                "legacy cluster credential appeared after migration",
             ));
         }
 
         let mut node_ids = BTreeSet::new();
         for node in &self.cluster_fabric.nodes {
             if node.id.trim().is_empty() {
-                return Err(crate::ConfigStoreError::Validation(
-                    "cluster node id is empty".to_string(),
-                ));
+                return Err(invalid_config("cluster node id is empty"));
             }
             if !node_ids.insert(node.id.as_str()) {
-                return Err(crate::ConfigStoreError::Validation(
-                    "cluster node ids must be unique".to_string(),
-                ));
+                return Err(invalid_config("cluster node ids must be unique"));
             }
         }
         for node_id in self.cluster_fabric.credential_refs.keys() {
             if !node_ids.contains(node_id.as_str()) {
-                return Err(crate::ConfigStoreError::Validation(
-                    "cluster credential metadata references an unknown node".to_string(),
+                return Err(invalid_config(
+                    "cluster credential metadata references an unknown node",
                 ));
             }
         }
@@ -576,16 +589,16 @@ impl Config {
                                 canonical: CredentialRef|
              -> ConfigStoreResult<()> {
                 if configured != reference.is_some() {
-                    return Err(crate::ConfigStoreError::Validation(
-                        "cluster credential configured metadata is inconsistent".to_string(),
+                    return Err(invalid_config(
+                        "cluster credential configured metadata is inconsistent",
                     ));
                 }
                 let Some(reference) = reference else {
                     return Ok(());
                 };
                 if reference != &canonical {
-                    return Err(crate::ConfigStoreError::Validation(
-                        "cluster credential reference is not canonical".to_string(),
+                    return Err(invalid_config(
+                        "cluster credential reference is not canonical",
                     ));
                 }
                 // The shared inventory includes this cluster metadata slot.
@@ -594,9 +607,8 @@ impl Config {
                 if consumer_counts.get(reference).copied().unwrap_or(0) != 1
                     || !seen_refs.insert(reference.clone())
                 {
-                    return Err(crate::ConfigStoreError::Validation(
-                        "cluster credential reference is shared by another config consumer"
-                            .to_string(),
+                    return Err(invalid_config(
+                        "cluster credential reference is shared by another config consumer",
                     ));
                 }
                 requested.push((index, field, reference.clone()));
@@ -606,16 +618,16 @@ impl Config {
             match &node.placement {
                 NodePlacement::Local => {
                     if !metadata.is_empty() {
-                        return Err(crate::ConfigStoreError::Validation(
-                            "local cluster node carries SSH credential metadata".to_string(),
+                        return Err(invalid_config(
+                            "local cluster node carries SSH credential metadata",
                         ));
                     }
                 }
                 NodePlacement::Ssh(target) => match &target.auth {
                     SshAuth::SystemSshConfig => {
                         if !metadata.is_empty() {
-                            return Err(crate::ConfigStoreError::Validation(
-                                "system SSH node carries stored credential metadata".to_string(),
+                            return Err(invalid_config(
+                                "system SSH node carries stored credential metadata",
                             ));
                         }
                     }
@@ -625,9 +637,8 @@ impl Config {
                             || metadata.passphrase_credential_ref.is_some()
                             || metadata.passphrase_configured
                         {
-                            return Err(crate::ConfigStoreError::Validation(
-                                "cluster credential metadata does not match password auth"
-                                    .to_string(),
+                            return Err(invalid_config(
+                                "cluster credential metadata does not match password auth",
                             ));
                         }
                         validate(
@@ -641,9 +652,8 @@ impl Config {
                         if metadata.password_credential_ref.is_some()
                             || metadata.password_configured
                         {
-                            return Err(crate::ConfigStoreError::Validation(
-                                "cluster credential metadata does not match private-key auth"
-                                    .to_string(),
+                            return Err(invalid_config(
+                                "cluster credential metadata does not match private-key auth",
                             ));
                         }
                         validate(
@@ -665,29 +675,24 @@ impl Config {
 
         let mut resolved = Vec::with_capacity(requested.len());
         for (index, field, reference) in requested {
-            let credentials = credentials.ok_or_else(|| {
-                crate::ConfigStoreError::Validation(
-                    "referenced cluster credential is unavailable".to_string(),
-                )
-            })?;
-            let secret = credentials.resolve(&reference)?.ok_or_else(|| {
-                crate::ConfigStoreError::Validation(
-                    "referenced cluster credential is unavailable".to_string(),
-                )
-            })?;
+            let credentials = credentials
+                .ok_or_else(|| invalid_config("referenced cluster credential is unavailable"))?;
+            let secret = credentials
+                .resolve(&reference)?
+                .ok_or_else(|| invalid_config("referenced cluster credential is unavailable"))?;
             let secret = secret.expose().to_string();
             if let Some(previous) = prior_plaintext.remove(&(index, field)) {
                 if previous != secret {
-                    return Err(crate::ConfigStoreError::Validation(
-                        "legacy cluster credential appeared after migration".to_string(),
+                    return Err(invalid_config(
+                        "legacy cluster credential appeared after migration",
                     ));
                 }
             }
             resolved.push((index, field, secret));
         }
         if !prior_plaintext.is_empty() {
-            return Err(crate::ConfigStoreError::Validation(
-                "legacy cluster credential appeared after migration".to_string(),
+            return Err(invalid_config(
+                "legacy cluster credential appeared after migration",
             ));
         }
         for (index, field, secret) in resolved {
@@ -875,21 +880,17 @@ mod tests {
     use super::*;
 
     fn ssh_node(id: &str, auth: SshAuth) -> Node {
-        Node {
-            id: id.to_string(),
-            label: id.to_string(),
-            placement: NodePlacement::Ssh(SshTarget {
+        Node::trusted_for_test(
+            id.to_string(),
+            id.to_string(),
+            NodePlacement::Ssh(SshTarget {
                 host: "10.0.0.1".to_string(),
                 port: 22,
                 username: "deploy".to_string(),
                 auth,
                 host_key_fingerprint: None,
             }),
-            trust_level: TrustLevel::Trusted,
-            deploy: DeployProfile::default(),
-            state: None,
-            enabled: true,
-        }
+        )
     }
 
     #[test]
@@ -1072,15 +1073,11 @@ mod tests {
     #[test]
     fn local_node_has_no_secrets_to_touch() {
         let mut config = Config::default();
-        config.cluster_fabric.nodes.push(Node {
-            id: "local".to_string(),
-            label: "local".to_string(),
-            placement: NodePlacement::Local,
-            trust_level: TrustLevel::Trusted,
-            deploy: DeployProfile::default(),
-            state: None,
-            enabled: true,
-        });
+        config.cluster_fabric.nodes.push(Node::trusted_for_test(
+            "local".to_string(),
+            "local".to_string(),
+            NodePlacement::Local,
+        ));
         // Should be a no-op, no panic.
         config.refresh_cluster_fabric_encrypted().unwrap();
         config.sanitize_cluster_fabric_for_disk();

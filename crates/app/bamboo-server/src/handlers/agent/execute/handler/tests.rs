@@ -271,9 +271,11 @@ fn evaluate_client_sync_allows_missing_pending_question_tool_call_id() {
 }
 
 mod idempotency_e2e {
-    use actix_web::{http::StatusCode, test, web, App};
+    use crate::test_http::TestApp as _;
+    use actix_web::{http::StatusCode, test, web};
     use async_trait::async_trait;
     use bamboo_agent_core::{Message, Session};
+    use bamboo_infrastructure::test_support::within_secs;
     use bamboo_llm::{
         LLMChunk, LLMError, LLMProvider, LLMRequestOptions, LLMStream, ProviderModelRouter,
         ProviderRegistry,
@@ -464,33 +466,22 @@ mod idempotency_e2e {
         session.add_message(Message::user("one synthetic input"));
         crate::handlers::agent::events::mark_pending_turn(&mut session);
         state.save_and_cache_session(&mut session).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
-        let first = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{}}))
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
+        let first = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({"action":"resume","session_id":id,"execution":{}}),
+            )
+            .await;
         assert_eq!(first.status(), StatusCode::ACCEPTED);
         let first: serde_json::Value = test::read_body_json(first).await;
         let run_id = first["run_id"].as_str().expect("actual run id").to_owned();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            provider.started.acquire(),
-        )
-        .await
-        .unwrap()
-        .unwrap()
-        .forget();
+        within_secs(10, provider.started.acquire())
+            .await
+            .unwrap()
+            .forget();
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
-        let durable = state.storage.load_session(id).await.unwrap().unwrap();
+        let durable = state.storage.expect_session(id).await;
         let actor = state
             .session_store
             .inspect_actor(id)
@@ -517,13 +508,7 @@ mod idempotency_e2e {
             .await
             .expect("actual fenced Root checkpoint");
 
-        let waiting = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/execute/{id}/retry"))
-                .to_request(),
-        )
-        .await;
+        let waiting = app.get(&format!("/api/v1/execute/{id}/retry")).await;
         let waiting: serde_json::Value = test::read_body_json(waiting).await;
         assert_eq!(waiting["status"], "unavailable");
         let retry = |run: &str| {
@@ -556,9 +541,7 @@ mod idempotency_e2e {
         .await;
         assert_eq!(stop.status(), StatusCode::OK);
         provider.release.add_permits(1);
-        tokio::time::timeout(std::time::Duration::from_secs(10), state.shutdown())
-            .await
-            .unwrap();
+        within_secs(10, state.shutdown()).await;
     }
 
     // Invalid continuation inputs must keep their HTTP contract and must not
@@ -571,12 +554,7 @@ mod idempotency_e2e {
         let mut session = Session::new(id, "execute-model");
         session.title_generated = true;
         state.save_and_cache_session(&mut session).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         for (run, payload, message) in [
             (
@@ -613,9 +591,7 @@ mod idempotency_e2e {
         }
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
         assert!(!state.agent_runners.read().await.contains_key(id));
-        tokio::time::timeout(std::time::Duration::from_secs(10), state.shutdown())
-            .await
-            .unwrap();
+        within_secs(10, state.shutdown()).await;
     }
 
     /// #733: execute retries replay the original Accepted response (including
@@ -631,12 +607,7 @@ mod idempotency_e2e {
         crate::handlers::agent::events::mark_pending_turn(&mut session);
         state.save_and_cache_session(&mut session).await;
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let request = || {
             test::TestRequest::post()
                 .uri("/api/v1/chat")
@@ -696,24 +667,15 @@ mod idempotency_e2e {
         crate::handlers::agent::events::mark_pending_turn(&mut session);
         state.save_and_cache_session(&mut session).await;
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(
-                    serde_json::json!({"action":"resume","session_id":session_id,"execution":{
-                        "model_ref": {"provider": "openai", "model": "gpt-work"}
-                    }}),
-                )
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
+        let response = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({"action":"resume","session_id":session_id,"execution":{
+                    "model_ref": {"provider": "openai", "model": "gpt-work"}
+                }}),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         expect_instance_provider_start(&openai_provider, &default_provider).await;
 
@@ -759,22 +721,13 @@ mod idempotency_e2e {
         crate::handlers::agent::events::mark_pending_turn(&mut session);
         state.save_and_cache_session(&mut session).await;
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(
-                    serde_json::json!({"action":"resume","session_id":session_id,"execution":{}}),
-                )
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
+        let response = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({"action":"resume","session_id":session_id,"execution":{}}),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         expect_instance_provider_start(&openai_provider, &default_provider).await;
 
@@ -818,24 +771,15 @@ mod idempotency_e2e {
         crate::handlers::agent::events::mark_pending_turn(&mut session);
         state.save_and_cache_session(&mut session).await;
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(
-                    serde_json::json!({"action":"resume","session_id":session_id,"execution":{
-                        "model_ref": {"provider": "missing-instance", "model": "unknown-model"}
-                    }}),
-                )
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
+        let response = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({"action":"resume","session_id":session_id,"execution":{
+                    "model_ref": {"provider": "missing-instance", "model": "unknown-model"}
+                }}),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(default_provider.calls.load(Ordering::SeqCst), 0);
         assert_eq!(openai_provider.calls.load(Ordering::SeqCst), 0);
@@ -845,15 +789,10 @@ mod idempotency_e2e {
 
 #[actix_web::test]
 async fn startup_failure_persists_and_broadcasts_for_owned_turn() {
-    use actix_web::web;
     use bamboo_agent_core::{AgentEvent, Message, Session};
 
     let dir = tempfile::tempdir().expect("temporary app data");
-    let state = web::Data::new(
-        crate::AppState::new(dir.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = crate::AppState::test_data(dir.path()).await;
     let session_id = "owned-startup-failure";
     let mut session = Session::new(session_id, "test-model");
     session.add_message(Message::user("start"));
@@ -891,7 +830,6 @@ async fn startup_failure_persists_and_broadcasts_for_owned_turn() {
 
 #[actix_web::test]
 async fn pending_or_running_runner_wins_over_same_work_id_failure() {
-    use actix_web::web;
     use bamboo_agent_core::{Message, Session};
 
     for (suffix, status) in [
@@ -899,11 +837,7 @@ async fn pending_or_running_runner_wins_over_same_work_id_failure() {
         ("running", crate::app_state::AgentStatus::Running),
     ] {
         let dir = tempfile::tempdir().expect("temporary app data");
-        let state = web::Data::new(
-            crate::AppState::new(dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = crate::AppState::test_data(dir.path()).await;
         let session_id = format!("runner-wins-{suffix}");
         let mut session = Session::new(&session_id, "test-model");
         session.add_message(Message::user("start"));
@@ -950,15 +884,10 @@ async fn pending_or_running_runner_wins_over_same_work_id_failure() {
 
 #[actix_web::test]
 async fn overlapping_preparation_failure_defers_to_other_owner_and_runner() {
-    use actix_web::web;
     use bamboo_agent_core::{Message, Session};
 
     let dir = tempfile::tempdir().expect("temporary app data");
-    let state = web::Data::new(
-        crate::AppState::new(dir.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = crate::AppState::test_data(dir.path()).await;
     let session_id = "overlap-prep-runner-wins";
     let mut session = Session::new(session_id, "test-model");
     session.add_message(Message::user("start"));
@@ -1008,15 +937,10 @@ async fn overlapping_preparation_failure_defers_to_other_owner_and_runner() {
 
 #[actix_web::test]
 async fn last_of_two_preparation_failures_broadcasts_exactly_once() {
-    use actix_web::web;
     use bamboo_agent_core::{AgentEvent, Message, Session};
 
     let dir = tempfile::tempdir().expect("temporary app data");
-    let state = web::Data::new(
-        crate::AppState::new(dir.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = crate::AppState::test_data(dir.path()).await;
     let session_id = "overlap-prep-both-fail";
     let mut session = Session::new(session_id, "test-model");
     session.add_message(Message::user("start"));
@@ -1067,15 +991,10 @@ async fn last_of_two_preparation_failures_broadcasts_exactly_once() {
 
 #[actix_web::test]
 async fn startup_failure_waiting_on_lock_cannot_overwrite_newer_turn() {
-    use actix_web::web;
     use bamboo_agent_core::{Message, Session};
 
     let dir = tempfile::tempdir().expect("temporary app data");
-    let state = web::Data::new(
-        crate::AppState::new(dir.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = crate::AppState::test_data(dir.path()).await;
     let session_id = "stale-startup-failure";
     let mut session = Session::new(session_id, "test-model");
     session.add_message(Message::user("first"));

@@ -209,7 +209,7 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 if matches!(probe.case, Case::Duplicate | Case::Invalid) {
                     return HttpResponse::Ok().content_type("text/event-stream").body(format!("data: {}\n\ndata: [DONE]\n\n", json!({"id":"profile-rejected","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"NATIVE_ROOT_COMPLETED"},"finish_reason":"stop"}]})));
                 }
-                let disk = SessionStoreV2::new(probe.data.clone()).await.unwrap();
+                let disk = SessionStoreV2::for_test(probe.data.clone()).await;
                 let child = disk
                     .list_index_entries()
                     .await
@@ -228,7 +228,7 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                         ),
                     )
                     .unwrap();
-                    let selected = disk.load_session(&child).await.unwrap().unwrap();
+                    let selected = disk.expect_session(&child).await;
                     let binding: Value =
                         serde_json::from_str(&selected.metadata["child.named_profile.v1"]).unwrap();
                     assert_eq!(
@@ -473,7 +473,7 @@ async fn fixture(case: Case) {
         "chat: {}",
         created.text().await.unwrap()
     );
-    let store = SessionStoreV2::new(data.clone()).await.unwrap();
+    let store = SessionStoreV2::for_test(data.clone()).await;
     let mut seen_wait = false;
     let parent = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
@@ -482,7 +482,7 @@ async fn fixture(case: Case) {
                 "Host exited: {}",
                 std::fs::read_to_string(data.join("host.log")).unwrap()
             );
-            let parent = store.load_session("native-root").await.unwrap().unwrap();
+            let parent = store.expect_session("native-root").await;
             if parent
                 .agent_runtime_state
                 .as_ref()
@@ -893,8 +893,8 @@ async fn handoff_timeout_progress(
 }
 
 async fn handoff_freeze(probe: &HandoffProbe, child: &str, role: &str) {
-    let store = SessionStoreV2::new(probe.data.clone()).await.unwrap();
-    let selected = store.load_session(child).await.unwrap().unwrap();
+    let store = SessionStoreV2::for_test(probe.data.clone()).await;
+    let selected = store.expect_session(child).await;
     assert_eq!(selected.parent_session_id.as_deref(), Some(HANDOFF_ROOT));
     assert_eq!(selected.project_id_meta(), Some(probe.project_id.clone()));
     assert_eq!(selected.model, format!("handoff-{role}"));
@@ -1279,17 +1279,7 @@ async fn cold_handoff_report(data: &Path, child: &bamboo_domain::Session) {
     );
     let ctx = ToolExecutionContext {
         session_id: Some(HANDOFF_ROOT),
-        root_session_id: None,
-        tool_call_id: "cold-handoff",
-        executing_supervisor: None,
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
+        ..ToolExecutionContext::none("cold-handoff")
     }
     .to_tool_ctx();
     let ToolOutcome::Completed(result) = Box::pin(tool.invoke(args, ctx)).await.unwrap() else {
@@ -1414,7 +1404,7 @@ async fn actual_implementer_reviewer_bounded_handoff_and_correction() {
                 host.0.try_wait().unwrap().is_none(),
                 "actual Host exited during handoff"
             );
-            let parent = observer.load_session(HANDOFF_ROOT).await.unwrap().unwrap();
+            let parent = observer.expect_session(HANDOFF_ROOT).await;
             if parent
                 .messages
                 .iter()
@@ -1480,7 +1470,7 @@ async fn actual_implementer_reviewer_bounded_handoff_and_correction() {
     host.0.kill().unwrap();
     host.0.wait().unwrap();
     drop(host);
-    let store = SessionStoreV2::new(data.clone()).await.unwrap();
+    let store = SessionStoreV2::for_test(data.clone()).await;
     let entries = store.list_index_entries().await;
     let child_ids: Vec<_> = entries
         .iter()
@@ -1510,7 +1500,7 @@ async fn actual_implementer_reviewer_bounded_handoff_and_correction() {
                 && r["host_observation"]["current_run_final_snapshot"] == true
         ));
     for (id, binding) in frozen {
-        let child = store.load_session(&id).await.unwrap().unwrap();
+        let child = store.expect_session(&id).await;
         assert_eq!(child.parent_session_id.as_deref(), Some(HANDOFF_ROOT));
         assert_eq!(child.root_session_id, HANDOFF_ROOT);
         assert_eq!(child.spawn_depth, 1);

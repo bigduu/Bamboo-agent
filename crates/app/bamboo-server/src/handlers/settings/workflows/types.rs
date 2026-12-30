@@ -36,10 +36,9 @@ pub(super) struct CloneWorkflowResponse {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct WorkflowCatalogQuery {
-    #[serde(default)]
     pub session_id: Option<String>,
-    #[serde(default)]
     pub orchestration_only: bool,
 }
 

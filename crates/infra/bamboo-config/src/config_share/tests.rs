@@ -35,13 +35,9 @@ fn fixture() -> Config {
         .unwrap(),
     );
     config.env_vars = vec![EnvVarEntry {
-        name: "DEMO_TOKEN".into(),
-        value: FAKE_ENV.into(),
-        secret: true,
-        value_encrypted: None,
-        credential_ref: None,
         configured: true,
         description: Some("Never export metadata by accident".into()),
+        ..EnvVarEntry::inline("DEMO_TOKEN", FAKE_ENV, true)
     }];
     config
 }
@@ -553,13 +549,8 @@ fn env_target(names: &[&str]) -> Config {
     target.env_vars = names
         .iter()
         .map(|name| EnvVarEntry {
-            name: (*name).into(),
-            value: "synthetic-saved-value".into(),
-            secret: false,
-            value_encrypted: None,
-            credential_ref: None,
             configured: true,
-            description: None,
+            ..EnvVarEntry::inline(*name, "synthetic-saved-value", false)
         })
         .collect();
     target

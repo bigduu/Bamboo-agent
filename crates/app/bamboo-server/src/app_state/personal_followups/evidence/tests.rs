@@ -130,7 +130,7 @@ fn limit_encoded_bytes_and_check_credentials_before_clipping() {
 }
 
 async fn host(root: &Path) -> (TicketApplication, Arc<SessionStoreV2>) {
-    let storage = Arc::new(SessionStoreV2::new(root.join("host")).await.unwrap());
+    let storage = SessionStoreV2::shared_for_test(root.join("host")).await;
     let config: Config = serde_json::from_value(json!({
         "provider":"openai", "features":{"ticket_mutation":true},
         "providers":{"openai":{"api_key":"fixture","model":"fixture-model"}}

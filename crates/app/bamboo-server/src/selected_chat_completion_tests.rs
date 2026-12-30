@@ -1,5 +1,6 @@
 //! Standard responses from the production Chat Completions activation route.
 use super::*;
+use bamboo_infrastructure::test_support::within_secs;
 
 use std::{pin::Pin, task::Poll, time::Duration};
 
@@ -171,15 +172,14 @@ async fn selected_chat_completion_json_uses_measured_usage_and_replays_after_run
     let input = chat(&state, id, "JSON_INPUT").await;
     let headers = completion_headers(&input, "json-result", id);
     let mut request = Box::pin(request_headers(&state, PATH, activation_body(), &headers));
-    tokio::time::timeout(Duration::from_secs(30), async {
+    within_secs(30, async {
         tokio::select! {
             biased;
             early = &mut request => panic!("returned before the provider completed: {early:?}"),
             _ = provider.entered.notified() => {}
         }
     })
-    .await
-    .unwrap();
+    .await;
 
     let active_run = state.agent_runners.read().await[id].run_id.clone();
     let birth = input["session_created_at"].as_str().unwrap();
@@ -196,9 +196,7 @@ async fn selected_chat_completion_json_uses_measured_usage_and_replays_after_run
     fs2::FileExt::lock_exclusive(&checkpoint_lock).unwrap();
     provider.release.notify_one();
     let finalized = state.agent_runners.read().await[id].wait_for_exact_finalization();
-    tokio::time::timeout(Duration::from_secs(15), finalized)
-        .await
-        .unwrap();
+    within_secs(15, finalized).await;
     assert!(
         tokio::time::timeout(Duration::from_millis(200), &mut request)
             .await
@@ -378,12 +376,7 @@ async fn selected_chat_completion_does_not_estimate_usage_or_admit_vendor_transc
         let (status, reply, _) = request_headers(&state, PATH, invalid, &headers).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
     }
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::configure_routes).await;
     let issued = state
         .codex_run_tokens
         .issue("completion-worker-only")
@@ -474,15 +467,11 @@ impl LLMProvider for WriteApprovalProvider {
         assert!(tools.iter().any(|tool| tool.function.name == "Write"));
         Ok(Box::pin(futures::stream::iter([
             Ok(LLMChunk::ToolCalls(vec![
-                bamboo_agent_core::tools::ToolCall {
-                    id: tool_call_id.into(),
-                    tool_type: "function".into(),
-                    function: bamboo_agent_core::tools::FunctionCall {
-                        name: "Write".into(),
-                        arguments: json!({"file_path": self.path, "content": "Pending approval"})
-                            .to_string(),
-                    },
-                },
+                bamboo_agent_core::tools::ToolCall::function(
+                    tool_call_id,
+                    "Write",
+                    json!({"file_path": self.path, "content": "Pending approval"}).to_string(),
+                ),
             ])),
             Ok(LLMChunk::Done),
         ])))
@@ -513,7 +502,7 @@ async fn selected_chat_completion_waiting_for_write_approval_has_no_success_fini
     let (status, reply, _) = request_headers(&state, PATH, activation_body(), &headers).await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert_eq!(reply["error"]["code"], "selected_run_suspended");
-    let stored = state.storage.load_session(id).await.unwrap().unwrap();
+    let stored = state.storage.expect_session(id).await;
     assert!(stored.has_runtime_wait());
     assert_eq!(stored.pending_question.unwrap().tool_name, "Write");
     assert!(!path.exists());

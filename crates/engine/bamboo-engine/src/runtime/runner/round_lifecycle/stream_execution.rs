@@ -82,6 +82,30 @@ pub(in crate::runtime::runner) struct LlmStreamFrame<'a> {
     pub prompt_memory_exposure: Option<PromptMemoryExposureFrame<'a>>,
 }
 
+#[cfg(test)]
+impl<'a> LlmStreamFrame<'a> {
+    pub(in crate::runtime::runner) fn test(
+        event_tx: &'a mpsc::Sender<AgentEvent>,
+        cancel_token: &'a CancellationToken,
+        session_id: &'a str,
+        budget: &'a TokenBudget,
+    ) -> Self {
+        Self {
+            event_tx,
+            cancel_token,
+            session_id,
+            budget,
+            model: "test-model",
+            provider_name: None,
+            provider_type: None,
+            reasoning_effort: None,
+            output_limit_recovery: None,
+            observation_progress_hint: None,
+            prompt_memory_exposure: None,
+        }
+    }
+}
+
 pub(super) const SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY: &str =
     "responses.previous_response_id";
 const CONVERSATION_SUMMARY_START_MARKER: &str = "<!-- CONVERSATION_SUMMARY_START -->";
@@ -509,9 +533,7 @@ pub(crate) fn discard_latest_interrupted_assistant_output(
             return None;
         }
         (message
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("runtime_kind"))
+            .metadata_value("runtime_kind")
             .and_then(serde_json::Value::as_str)
             == Some(INTERRUPTED_ASSISTANT_OUTPUT_KIND))
         .then(|| message.id.clone())
@@ -528,8 +550,7 @@ fn session_previous_response_id(session: &Session) -> Option<&str> {
         .metadata
         .get(SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY)
         .map(String::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .and_then(bamboo_domain::trim_nonempty)
 }
 
 fn provider_supports_previous_response_id(provider_type: Option<&str>) -> bool {
@@ -3780,8 +3801,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     // are frozen. Only the independently authorized launch can run in parallel.
     let immediate = desktop
         .filter(|_| observation_checkpoint.is_none() && previous_response_id.is_none())
-        .and_then(|d| {
-            super::super::desktop::Launch::immediate(session, tool_schemas).map(|l| (d, l))
+        .and_then(|executor| {
+            let launch = super::super::desktop::Launch::immediate(session, tool_schemas)?;
+            Some((executor, launch))
         });
     let mut started_launch = None;
     let read_plan = frame

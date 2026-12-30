@@ -2,6 +2,7 @@
 //! These are publication-port tests; the two real Host/provider processes in
 //! ordinary_root_actor_writer prove the production execution claim separately.
 
+use bamboo_infrastructure::test_support::await_within;
 use std::{fs::File, path::Path, time::Duration};
 
 use bamboo_agent_core::{storage::Storage, Message, Session};
@@ -53,11 +54,11 @@ impl Fixture {
     async fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("bamboo");
-        let a = Arc::new(SessionStoreV2::new(data.clone()).await.unwrap());
+        let a = SessionStoreV2::shared_for_test(data.clone()).await;
         let mut root = Session::new(ROOT, "controlled-model");
         root.add_message(Message::user("generic Root publication fixture"));
         a.save_session(&root).await.unwrap();
-        let b = Arc::new(SessionStoreV2::new(data).await.unwrap());
+        let b = SessionStoreV2::shared_for_test(data).await;
         let sink = AccountEventSink::new(temp.path().join("events")).unwrap();
         Self {
             a,
@@ -280,10 +281,7 @@ async fn root_started_waits_for_storage_and_registry_without_nesting_the_locks()
     );
     assert_frame(&account_event(&mut live).await.event, &started);
     drop(forwarder.input);
-    tokio::time::timeout(WAIT, forwarder.task)
-        .await
-        .unwrap()
-        .unwrap();
+    await_within(WAIT, forwarder.task).await.unwrap();
     assert_eq!(
         journal::read_since(fixture.sink.events_dir(), 0)
             .unwrap()
@@ -371,10 +369,7 @@ async fn bound_generic_started_critical_and_history_wait_for_actual_account_rece
         assert_frame(&stored.event, &emitted.event);
     }
     drop(forwarder.input);
-    tokio::time::timeout(WAIT, forwarder.task)
-        .await
-        .unwrap()
-        .unwrap();
+    await_within(WAIT, forwarder.task).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -414,10 +409,7 @@ async fn reclaimed_generic_root_rejects_critical_cache_and_history_ack_without_l
         .send(clarification("obsolete A pause"))
         .await
         .unwrap();
-    tokio::time::timeout(WAIT, critical.task)
-        .await
-        .unwrap()
-        .unwrap();
+    await_within(WAIT, critical.task).await.unwrap();
     assert_root_interruption(&session_event(&mut critical.session).await);
     assert!(matches!(
         critical.session.try_recv(),
@@ -441,10 +433,7 @@ async fn reclaimed_generic_root_rejects_critical_cache_and_history_ack_without_l
         .unwrap(),
         "reclaimed A cannot acknowledge an uncommitted history event"
     );
-    tokio::time::timeout(WAIT, history.task)
-        .await
-        .unwrap()
-        .unwrap();
+    await_within(WAIT, history.task).await.unwrap();
     assert_root_interruption(&session_event(&mut history.session).await);
     assert!(matches!(
         history.session.try_recv(),
@@ -508,10 +497,7 @@ async fn reclaimed_generic_root_rejects_critical_cache_and_history_ack_without_l
         b.owner.fence
     );
     drop(successor.input);
-    tokio::time::timeout(WAIT, successor.task)
-        .await
-        .unwrap()
-        .unwrap();
+    await_within(WAIT, successor.task).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -534,10 +520,7 @@ async fn expired_current_root_rejects_started_without_account_or_legacy_publicat
 
     let mut forwarder = Forwarder::new(&fixture, fixture.a.clone(), &binding, "run-expired");
     assert_root_interruption(&session_event(&mut forwarder.session).await);
-    tokio::time::timeout(WAIT, forwarder.task)
-        .await
-        .unwrap()
-        .unwrap();
+    await_within(WAIT, forwarder.task).await.unwrap();
     assert!(matches!(
         forwarder.session.try_recv(),
         Err(TryRecvError::Empty)
@@ -601,10 +584,7 @@ async fn lost_root_authority_interrupts_live_run_without_publishing_rejected_sta
         .await
         .unwrap();
     assert_root_interruption(&session_event(&mut forwarder.session).await);
-    tokio::time::timeout(WAIT, forwarder.task)
-        .await
-        .unwrap()
-        .unwrap();
+    await_within(WAIT, forwarder.task).await.unwrap();
     assert!(cancel.is_cancelled());
     assert!(matches!(
         message_events.recv().await.unwrap().kind,
@@ -726,10 +706,7 @@ async fn lost_root_authority_before_account_receipt_still_interrupts_live_transp
         .unwrap();
     drop(claim);
     assert_root_interruption(&session_event(&mut forwarder.session).await);
-    tokio::time::timeout(WAIT, forwarder.task)
-        .await
-        .unwrap()
-        .unwrap();
+    await_within(WAIT, forwarder.task).await.unwrap();
     assert!(cancel.is_cancelled());
     assert!(matches!(
         messages.recv().await.unwrap().kind,
@@ -763,10 +740,7 @@ async fn lost_root_authority_before_started_still_closes_subscribed_transport() 
         .unwrap();
     let mut forwarder = Forwarder::new(&fixture, fixture.a.clone(), &binding, "not-started");
     assert_root_interruption(&session_event(&mut forwarder.session).await);
-    tokio::time::timeout(WAIT, forwarder.task)
-        .await
-        .unwrap()
-        .unwrap();
+    await_within(WAIT, forwarder.task).await.unwrap();
     assert!(forwarder.runners.read().await[ROOT]
         .cancel_token
         .is_cancelled());
@@ -781,10 +755,7 @@ async fn mismatched_root_forwarder_handoff_rejects_started_before_all_publicatio
     let binding = fixture.bind(fixture.a.clone(), "actual-run").await;
     let mut live = fixture.sink.subscribe();
     let mut forwarder = Forwarder::new(&fixture, fixture.a.clone(), &binding, "different-run");
-    tokio::time::timeout(WAIT, forwarder.task)
-        .await
-        .unwrap()
-        .unwrap();
+    await_within(WAIT, forwarder.task).await.unwrap();
     assert!(matches!(
         forwarder.session.try_recv(),
         Err(TryRecvError::Empty)
@@ -833,7 +804,7 @@ async fn overdue_root_checkpoints_with_original_execution() {
         .save_runtime_session(&mut session)
         .await
         .unwrap();
-    let saved = fixture.b.load_session(ROOT).await.unwrap().unwrap();
+    let saved = fixture.b.expect_session(ROOT).await;
     assert_eq!(saved.messages.last().unwrap().content, "after resume");
     let current = fixture
         .b
@@ -924,7 +895,7 @@ async fn overdue_root_cannot_renew_or_publish_after_another_host_claims() {
         .unwrap_err();
     assert_eq!(rejected.kind(), std::io::ErrorKind::WouldBlock);
     assert_eq!(fixture.b.inspect_actor(ROOT).await.unwrap(), before);
-    let saved = fixture.b.load_session(ROOT).await.unwrap().unwrap();
+    let saved = fixture.b.expect_session(ROOT).await;
     assert_eq!(saved.messages.len(), fixture.root.messages.len());
 }
 

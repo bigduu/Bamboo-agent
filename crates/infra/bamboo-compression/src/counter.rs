@@ -533,7 +533,7 @@ impl TiktokenTokenCounter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_domain::{FunctionCall, ToolCall};
+    use bamboo_domain::ToolCall;
 
     #[test]
     fn heuristic_counter_counts_text() {
@@ -566,14 +566,7 @@ mod tests {
             assert_eq!(counter.count_message(&Message::user(&long)), 10 + text);
 
             let call_tokens = |id: &str, name: &str, args: &str| {
-                let call = ToolCall {
-                    id: id.into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: name.into(),
-                        arguments: args.into(),
-                    },
-                };
+                let call = ToolCall::function(id, name, args);
                 counter.count_message(&Message::assistant("search", Some(vec![call])))
             };
             let base = call_tokens("id", "read", "{}");

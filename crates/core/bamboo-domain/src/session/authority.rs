@@ -13,6 +13,25 @@ pub const DEFAULT_SUPERVISOR_SESSION_ID: &str = "bamboo-default-supervisor";
 #[error("Session authority conflict: {0}")]
 pub struct SessionAuthorityConflict(pub String);
 
+impl SessionAuthorityConflict {
+    /// Match the typed cause, independently of the I/O error kind. Other
+    /// failures can have the same kind without invalidating session authority.
+    pub fn is_cause_of(error: &std::io::Error) -> bool {
+        error.get_ref().is_some_and(|cause| cause.is::<Self>())
+    }
+
+    /// An incoming write conflicts with durable authority. Preserve the typed
+    /// cause so the publisher can recognize it even after I/O wrapping.
+    pub fn would_block(reason: impl Into<String>) -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::WouldBlock, Self(reason.into()))
+    }
+
+    /// The authority contract cannot be honored by this writer or snapshot.
+    pub fn unsupported(reason: impl Into<String>) -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::Unsupported, Self(reason.into()))
+    }
+}
+
 /// Persisted authority assigned only through the trusted bootstrap storage port.
 /// Ordinary constructors, copies and children must not inherit Supervisor identity.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

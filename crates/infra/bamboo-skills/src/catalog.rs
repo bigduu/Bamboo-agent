@@ -206,17 +206,13 @@ pub struct WorkflowCatalogEvent {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 struct BambooWorkflowMetadata {
-    #[serde(default)]
     version: Option<serde_yaml::Value>,
-    #[serde(default)]
     invocation_policy: Option<serde_json::Value>,
-    #[serde(default)]
     argument_schema: Option<serde_json::Value>,
     // A composition is sufficient to classify legacy WorkflowDefinition YAML.
-    #[serde(default)]
     composition: Option<serde_yaml::Value>,
-    #[serde(default)]
     workflow_schema: Option<u32>,
 }
 

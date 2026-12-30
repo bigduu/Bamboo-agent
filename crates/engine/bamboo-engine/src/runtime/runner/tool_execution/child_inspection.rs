@@ -472,18 +472,11 @@ impl ChildInspectionProgress {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_agent_core::tools::FunctionCall;
+
     use serde_json::json;
 
     fn call(name: &str, args: serde_json::Value) -> ToolCall {
-        ToolCall {
-            id: "new-call-id".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: args.to_string(),
-            },
-        }
+        ToolCall::function("new-call-id", name, args.to_string())
     }
 
     fn displayed(
@@ -521,15 +514,9 @@ mod tests {
         let mut result = ToolResult::text(true, raw.to_string());
         result.display_preference = Some("Collapsible".into());
         ToolExecutionOutcome {
-            result: Ok(result),
             output_cap: Some(Some(2048)),
             portable_tool: Some(PortableToolExecution::with_input_fixture("SubAgent", args)),
-            permission_replay_origin: None,
-            needs_human: None,
-            post_tool_hook_eligible: true,
-            managed_running_violation: false,
-            rejected_before_dispatch: false,
-            tool_duration: std::time::Duration::ZERO,
+            ..ToolExecutionOutcome::with_post_hook(Ok(result))
         }
     }
 

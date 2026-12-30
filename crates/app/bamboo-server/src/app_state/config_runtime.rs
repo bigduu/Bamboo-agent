@@ -828,8 +828,8 @@ impl ConfigWatcherRuntime {
                     })
                     .unwrap_or_default();
                 let direct_watched_sections = watched_sections.clone();
-                let legacy_root_watched = config_facade.is_some()
-                    && changes.paths.iter().any(|path| {
+                let legacy_root_facade = config_facade.as_ref().filter(|_| {
+                    changes.paths.iter().any(|path| {
                         matches!(
                             path.file_name().and_then(|name| name.to_str()),
                             Some(
@@ -839,7 +839,8 @@ impl ConfigWatcherRuntime {
                                     | "config.json.bak.2"
                             )
                         )
-                    });
+                    })
+                });
                 let mut provider_watched = changes.paths.iter().any(|path| {
                     path.file_name().and_then(|name| name.to_str()) == Some("providers.json")
                 });
@@ -849,7 +850,7 @@ impl ConfigWatcherRuntime {
                 if !provider_watched
                     && !mcp_watched
                     && watched_sections.is_empty()
-                    && !legacy_root_watched
+                    && legacy_root_facade.is_none()
                 {
                     continue;
                 }
@@ -870,14 +871,11 @@ impl ConfigWatcherRuntime {
                 let mut requeue_legacy_root = false;
                 let mut retry_legacy_root_publication = false;
                 let mut canonical_root_rejections = BTreeSet::new();
-                if legacy_root_watched {
+                if let Some(facade) = legacy_root_facade {
                     let reconciliation = match changes.startup_legacy_root.take() {
                         Some(outcome) => Ok(Some(outcome)),
                         None => {
-                            let reconcile_facade = config_facade
-                                .as_ref()
-                                .expect("legacy root watching requires a facade")
-                                .clone();
+                            let reconcile_facade = facade.clone();
                             tokio::task::spawn_blocking(move || {
                                 reconcile_facade.reconcile_reappeared_legacy_root()
                             })
@@ -890,78 +888,43 @@ impl ConfigWatcherRuntime {
                             .and_then(|result| result)
                         }
                     };
-                    match reconciliation {
-                        Ok(Some(outcome)) if !outcome.duplicate => {
-                            requeue_legacy_root = outcome.partial || startup_root_batch;
-                            for event in &outcome.committed {
-                                let section = match event {
-                                    ConfigSectionEvent::Changed { section, .. }
-                                    | ConfigSectionEvent::Invalid { section, .. }
-                                    | ConfigSectionEvent::Recovered { section, .. } => section,
-                                };
-                                if let Some(id) = SectionId::from_name(section) {
-                                    watched_sections.insert(id);
-                                    synthetic_root_events.insert(id, event.clone());
-                                    if matches!(
-                                        event,
-                                        ConfigSectionEvent::Changed { .. }
-                                            | ConfigSectionEvent::Recovered { .. }
-                                    ) {
-                                        pending_root_publications.insert(id, event.clone());
-                                    }
-                                }
-                            }
-                            if let Some(facade) = config_facade.as_ref() {
-                                for id in &outcome.recovered {
-                                    queue_legacy_root_recovery(
-                                        facade,
-                                        *id,
-                                        None,
-                                        &mut watched_sections,
-                                        &mut synthetic_root_events,
-                                    );
-                                }
-                                for rejection in outcome.rejected {
-                                    canonical_root_rejections.insert(rejection.section);
-                                    if rejection.reason
-                                        == bamboo_config::LegacyRootRejectionReason::RevisionConflict
-                                    {
-                                        watched_sections.insert(rejection.section);
-                                    }
-                                    if let Some(event) = legacy_root_rejection_event(
-                                        facade,
-                                        rejection.section,
-                                        rejection.reason.diagnostic(),
-                                        startup_root_batch,
-                                    ) {
-                                        publish_registry_event(&account_sink, &event).await;
-                                    }
-                                }
-                            }
-                            if outcome.partial {
-                                tracing::warn!(
-                                    "legacy config root changed during reconciliation; awaiting the newer generation"
-                                );
-                            }
-                        }
+                    let unavailable = match reconciliation {
                         Ok(Some(outcome)) => {
                             requeue_legacy_root = outcome.partial || startup_root_batch;
-                            // Another facade/process may have committed this
-                            // exact root while this process registry still
-                            // lags. Keep its outbox pending and synthesize only
-                            // when the process already owns the exact healthy
-                            // revision; otherwise the normal reload path must
-                            // install it before the durable event is acked.
-                            if let Some(facade) = config_facade.as_ref() {
-                                for id in &outcome.recovered {
-                                    queue_legacy_root_recovery(
-                                        facade,
-                                        *id,
-                                        None,
-                                        &mut watched_sections,
-                                        &mut synthetic_root_events,
-                                    );
+                            // New commits take precedence over recovery. A replay must first
+                            // reload the registry so it can verify that the revision is current.
+                            if !outcome.duplicate {
+                                for event in &outcome.committed {
+                                    let section = match event {
+                                        ConfigSectionEvent::Changed { section, .. }
+                                        | ConfigSectionEvent::Invalid { section, .. }
+                                        | ConfigSectionEvent::Recovered { section, .. } => section,
+                                    };
+                                    if let Some(id) = SectionId::from_name(section) {
+                                        watched_sections.insert(id);
+                                        synthetic_root_events.insert(id, event.clone());
+                                        if !matches!(event, ConfigSectionEvent::Invalid { .. }) {
+                                            pending_root_publications.insert(id, event.clone());
+                                        }
+                                    }
                                 }
+                            }
+                            for id in &outcome.recovered {
+                                queue_legacy_root_recovery(
+                                    facade,
+                                    *id,
+                                    None,
+                                    &mut watched_sections,
+                                    &mut synthetic_root_events,
+                                );
+                            }
+                            if outcome.duplicate {
+                                // Another facade/process may have committed this
+                                // exact root while this process registry still
+                                // lags. Keep its outbox pending and synthesize only
+                                // when the process already owns the exact healthy
+                                // revision; otherwise the normal reload path must
+                                // install it before the durable event is acked.
                                 for event in &outcome.committed {
                                     let (section, revision) = match event {
                                         ConfigSectionEvent::Changed { section, revision }
@@ -982,68 +945,61 @@ impl ConfigWatcherRuntime {
                                         synthetic_root_events.insert(id, event.clone());
                                     }
                                 }
-                                for rejection in outcome.rejected {
-                                    canonical_root_rejections.insert(rejection.section);
-                                    if rejection.reason
-                                        == bamboo_config::LegacyRootRejectionReason::RevisionConflict
-                                    {
-                                        watched_sections.insert(rejection.section);
-                                    }
-                                    if let Some(event) = legacy_root_rejection_event(
-                                        facade,
-                                        rejection.section,
-                                        rejection.reason.diagnostic(),
-                                        startup_root_batch,
-                                    ) {
-                                        publish_registry_event(&account_sink, &event).await;
-                                    }
-                                }
                             }
-                        }
-                        Ok(None) => {
-                            if bamboo_config::modular_authority_boundary_present(&data_dir)
-                                .unwrap_or(false)
-                            {
-                                if let Some(facade) = config_facade.as_ref() {
-                                    if let Some(event) = facade.registry().mark_runtime_degraded(
-                                        SectionId::Core,
-                                        "completed modular configuration reconciliation is unavailable",
-                                    ) {
-                                        publish_registry_event(&account_sink, &event).await;
-                                    }
+                            for rejection in outcome.rejected {
+                                canonical_root_rejections.insert(rejection.section);
+                                if rejection.reason
+                                    == bamboo_config::LegacyRootRejectionReason::RevisionConflict
+                                {
+                                    watched_sections.insert(rejection.section);
                                 }
-                            }
-                        }
-                        Err(_) => {
-                            if let Some(facade) = config_facade.as_ref() {
-                                if let Some(event) = facade.registry().mark_runtime_degraded(
-                                    SectionId::Core,
-                                    "legacy config root reconciliation is unavailable",
+                                if let Some(event) = legacy_root_rejection_event(
+                                    facade,
+                                    rejection.section,
+                                    rejection.reason.diagnostic(),
+                                    startup_root_batch,
                                 ) {
                                     publish_registry_event(&account_sink, &event).await;
                                 }
                             }
-                        }
-                    }
-                    if let Some(facade) = config_facade.as_ref() {
-                        for (id, event) in pending_root_publications.clone() {
-                            let revision = config_section_event_revision(&event);
-                            if !pending_root_publication_matches_fresh_durable(
-                                &data_dir, facade, id, revision,
-                            ) {
-                                // A typed writer advanced after root
-                                // reconciliation released the migration lock.
-                                // Never materialize or journal the superseded
-                                // root revision. Catch the typed generation up
-                                // now, then requeue the root so its durable
-                                // outbox is rejected as a revision conflict.
-                                pending_root_publications.remove(&id);
-                                synthetic_root_events.remove(&id);
-                                watched_sections.insert(id);
-                                requeue_legacy_root = true;
+
+                            if !outcome.duplicate && outcome.partial {
+                                tracing::warn!("legacy config root changed during reconciliation; awaiting the newer generation");
                             }
+                            None
                         }
+                        Ok(None) => bamboo_config::modular_authority_boundary_present(&data_dir)
+                            .unwrap_or(false)
+                            .then_some(
+                                "completed modular configuration reconciliation is unavailable",
+                            ),
+                        Err(_) => Some("legacy config root reconciliation is unavailable"),
+                    };
+                    if let Some(event) = unavailable.and_then(|message| {
+                        facade
+                            .registry()
+                            .mark_runtime_degraded(SectionId::Core, message)
+                    }) {
+                        publish_registry_event(&account_sink, &event).await;
                     }
+                    pending_root_publications.retain(|&id, event| {
+                        let revision = config_section_event_revision(event);
+                        if pending_root_publication_matches_fresh_durable(
+                            &data_dir, facade, id, revision,
+                        ) {
+                            return true;
+                        }
+                        // A typed writer advanced after root
+                        // reconciliation released the migration lock.
+                        // Never materialize or journal the superseded
+                        // root revision. Catch the typed generation up
+                        // now, then requeue the root so its durable
+                        // outbox is rejected as a revision conflict.
+                        synthetic_root_events.remove(&id);
+                        watched_sections.insert(id);
+                        requeue_legacy_root = true;
+                        false
+                    });
                     provider_watched |= watched_sections.contains(&SectionId::Providers);
                     mcp_watched |= watched_sections.contains(&SectionId::Mcp);
                 }
@@ -1100,14 +1056,15 @@ impl ConfigWatcherRuntime {
                             .remove(&SectionId::Providers)
                             .or_else(|| facade.registry().reload_if_changed(SectionId::Providers))
                         {
-                            if let Some(event) = pending_root_publication_event(
-                                &data_dir,
+                            let mut staged = StagedFacadeSection {
+                                data_dir: &data_dir,
                                 facade,
-                                &account_sink,
-                                &pending_root_publications,
-                                SectionId::Providers,
-                                observed,
-                            ) {
+                                id: SectionId::Providers,
+                                health: &apply_provider_health,
+                                account_sink: &account_sink,
+                                pending: &mut pending_root_publications,
+                            };
+                            if let Some(event) = staged.publication_event(observed) {
                                 if matches!(event, ConfigSectionEvent::Invalid { .. }) {
                                     publish_section_failure(
                                         &apply_provider_health,
@@ -1123,20 +1080,11 @@ impl ConfigWatcherRuntime {
                                     let materialized =
                                         materialize_facade_effective_config(facade, &data_dir);
                                     if materialized.failures.contains(&SectionId::Providers) {
-                                        retry_legacy_root_publication |=
-                                        publish_staged_facade_section_failure(
-                                            &data_dir,
-                                            facade,
-                                            SectionId::Providers,
-                                            "provider credential hydration failed; retaining last-known-good runtime",
-                                            StagedFacadeSectionFailureContext {
-                                                health: &apply_provider_health,
-                                                account_sink: &account_sink,
-                                                section: "providers",
-                                                pending_root_publications: &pending_root_publications,
-                                            },
-                                        )
-                                        .await;
+                                        retry_legacy_root_publication |= staged
+                                            .publish_failure(
+                                                "provider credential hydration failed; retaining last-known-good runtime",
+                                            )
+                                            .await;
                                     } else {
                                         let mut candidate = config.read().await.clone();
                                         apply_runtime_section(
@@ -1180,55 +1128,9 @@ impl ConfigWatcherRuntime {
                                                 drop(live_config);
                                                 let revision =
                                                     facade.registry().providers.snapshot().revision;
-                                                if pending_root_publications
-                                                    .get(&SectionId::Providers)
-                                                    .is_some_and(|event| {
-                                                        config_section_event_revision(event)
-                                                            == revision
-                                                    })
-                                                {
-                                                    set_live_health_revision(
-                                                        &apply_provider_health,
-                                                        revision,
-                                                        Some((
-                                                            data_dir.join("providers.json"),
-                                                            SectionSourceKind::File,
-                                                        )),
-                                                    );
-                                                    retry_legacy_root_publication |=
-                                                        publish_registry_event_with_root_ack(
-                                                            &data_dir,
-                                                            &account_sink,
-                                                            &mut pending_root_publications,
-                                                            SectionId::Providers,
-                                                            &event,
-                                                        )
-                                                        .await;
-                                                } else if matches!(
-                                                    event,
-                                                    ConfigSectionEvent::Recovered { .. }
-                                                ) {
-                                                    set_live_health_revision(
-                                                        &apply_provider_health,
-                                                        revision,
-                                                        Some((
-                                                            data_dir.join("providers.json"),
-                                                            SectionSourceKind::File,
-                                                        )),
-                                                    );
-                                                    publish_registry_event(&account_sink, &event)
-                                                        .await;
-                                                } else {
-                                                    publish_section_success(
-                                                        &apply_provider_health,
-                                                        &account_sink,
-                                                        "providers",
-                                                        data_dir.join("providers.json"),
-                                                        recovered,
-                                                        Some(revision),
-                                                    )
+                                                retry_legacy_root_publication |= staged
+                                                    .publish_success(&event, revision, recovered)
                                                     .await;
-                                                }
                                             }
                                             Err(_) => {
                                                 record_application_failure(
@@ -1236,20 +1138,11 @@ impl ConfigWatcherRuntime {
                                                     ConfigConsumer::ProviderRuntime,
                                                     ConfigApplyError::ProviderInitializationFailed,
                                                 );
-                                                retry_legacy_root_publication |=
-                                                publish_staged_facade_section_failure(
-                                                    &data_dir,
-                                                    facade,
-                                                    SectionId::Providers,
-                                                    "provider runtime initialization failed; retaining last-known-good runtime",
-                                                    StagedFacadeSectionFailureContext {
-                                                        health: &apply_provider_health,
-                                                        account_sink: &account_sink,
-                                                        section: "providers",
-                                                        pending_root_publications: &pending_root_publications,
-                                                    },
-                                                )
-                                                .await;
+                                                retry_legacy_root_publication |= staged
+                                                    .publish_failure(
+                                                        "provider runtime initialization failed; retaining last-known-good runtime",
+                                                    )
+                                                    .await;
                                             }
                                         }
                                     }
@@ -1330,14 +1223,15 @@ impl ConfigWatcherRuntime {
                             })
                         });
                         if let Some(observed) = event {
-                            if let Some(event) = pending_root_publication_event(
-                                &data_dir,
+                            let mut staged = StagedFacadeSection {
+                                data_dir: &data_dir,
                                 facade,
-                                &account_sink,
-                                &pending_root_publications,
-                                SectionId::Mcp,
-                                observed,
-                            ) {
+                                id: SectionId::Mcp,
+                                health: &apply_mcp_health,
+                                account_sink: &account_sink,
+                                pending: &mut pending_root_publications,
+                            };
+                            if let Some(event) = staged.publication_event(observed) {
                                 if matches!(event, ConfigSectionEvent::Invalid { .. }) {
                                     publish_section_failure(
                                         &apply_mcp_health,
@@ -1353,20 +1247,11 @@ impl ConfigWatcherRuntime {
                                     let materialized =
                                         materialize_facade_effective_config(facade, &data_dir);
                                     if materialized.failures.contains(&SectionId::Mcp) {
-                                        retry_legacy_root_publication |=
-                                        publish_staged_facade_section_failure(
-                                            &data_dir,
-                                            facade,
-                                            SectionId::Mcp,
-                                            "MCP credential hydration failed; retaining last-known-good runtime",
-                                            StagedFacadeSectionFailureContext {
-                                                health: &apply_mcp_health,
-                                                account_sink: &account_sink,
-                                                section: "mcp",
-                                                pending_root_publications: &pending_root_publications,
-                                            },
-                                        )
-                                        .await;
+                                        retry_legacy_root_publication |= staged
+                                            .publish_failure(
+                                                "MCP credential hydration failed; retaining last-known-good runtime",
+                                            )
+                                            .await;
                                     } else {
                                         let mut candidate = config.read().await.clone();
                                         candidate.mcp = materialized.config.mcp.clone();
@@ -1386,8 +1271,7 @@ impl ConfigWatcherRuntime {
                                         );
                                         let restoring_mcp = (forced_initial_mcp
                                             || recovering_at_startup)
-                                            && !pending_root_publications
-                                                .contains_key(&SectionId::Mcp);
+                                            && !staged.pending.contains_key(&SectionId::Mcp);
                                         match apply_watched_mcp(
                                             &mcp_manager,
                                             &config,
@@ -1416,67 +1300,13 @@ impl ConfigWatcherRuntime {
                                                     // the MCP manager; it is not a config
                                                     // mutation and must not consume an
                                                     // account-feed sequence number.
-                                                    set_live_health_revision(
-                                                        &apply_mcp_health,
-                                                        revision,
-                                                        Some((
-                                                            data_dir.join("mcp.json"),
-                                                            SectionSourceKind::File,
-                                                        )),
-                                                    );
+                                                    staged.mark_installed(revision);
                                                 } else {
-                                                    if pending_root_publications
-                                                        .get(&SectionId::Mcp)
-                                                        .is_some_and(|event| {
-                                                            config_section_event_revision(event)
-                                                                == revision
-                                                        })
-                                                    {
-                                                        set_live_health_revision(
-                                                            &apply_mcp_health,
-                                                            revision,
-                                                            Some((
-                                                                data_dir.join("mcp.json"),
-                                                                SectionSourceKind::File,
-                                                            )),
-                                                        );
-                                                        retry_legacy_root_publication |=
-                                                            publish_registry_event_with_root_ack(
-                                                                &data_dir,
-                                                                &account_sink,
-                                                                &mut pending_root_publications,
-                                                                SectionId::Mcp,
-                                                                &event,
-                                                            )
-                                                            .await;
-                                                    } else if matches!(
-                                                        event,
-                                                        ConfigSectionEvent::Recovered { .. }
-                                                    ) {
-                                                        set_live_health_revision(
-                                                            &apply_mcp_health,
-                                                            revision,
-                                                            Some((
-                                                                data_dir.join("mcp.json"),
-                                                                SectionSourceKind::File,
-                                                            )),
-                                                        );
-                                                        publish_registry_event(
-                                                            &account_sink,
-                                                            &event,
+                                                    retry_legacy_root_publication |= staged
+                                                        .publish_success(
+                                                            &event, revision, recovered,
                                                         )
                                                         .await;
-                                                    } else {
-                                                        publish_section_success(
-                                                            &apply_mcp_health,
-                                                            &account_sink,
-                                                            "mcp",
-                                                            data_dir.join("mcp.json"),
-                                                            recovered,
-                                                            Some(revision),
-                                                        )
-                                                        .await;
-                                                    }
                                                 }
                                             }
                                             Err(_) => {
@@ -1485,20 +1315,11 @@ impl ConfigWatcherRuntime {
                                                     ConfigConsumer::McpRuntime,
                                                     ConfigApplyError::McpInitializationFailed,
                                                 );
-                                                retry_legacy_root_publication |=
-                                                publish_staged_facade_section_failure(
-                                                    &data_dir,
-                                                    facade,
-                                                    SectionId::Mcp,
-                                                    "MCP runtime initialization failed; retaining last-known-good runtime",
-                                                    StagedFacadeSectionFailureContext {
-                                                        health: &apply_mcp_health,
-                                                        account_sink: &account_sink,
-                                                        section: "mcp",
-                                                        pending_root_publications: &pending_root_publications,
-                                                    },
-                                                )
-                                                .await;
+                                                retry_legacy_root_publication |= staged
+                                                    .publish_failure(
+                                                        "MCP runtime initialization failed; retaining last-known-good runtime",
+                                                    )
+                                                    .await;
                                             }
                                         }
                                     }
@@ -2110,9 +1931,7 @@ fn map_exact_credential_store_error(error: ConfigStoreError) -> AppError {
             "configuration commit outcome is indeterminate: {message}"
         )),
         ConfigStoreError::Io(error) => AppError::StorageError(error),
-        ConfigStoreError::Json(_) => {
-            AppError::BadRequest("configuration document is invalid".to_string())
-        }
+        ConfigStoreError::Json(_) => AppError::bad_request("configuration document is invalid"),
         ConfigStoreError::LegacyCredential(error) => error.into(),
         ConfigStoreError::Watch(error) => {
             AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
@@ -2135,10 +1954,10 @@ async fn install_exact_credential_section_mutation_base(
     })
     .await
     .map_err(|error| {
-        AppError::InternalError(anyhow::anyhow!(
+        anyhow::anyhow!(
             "{} exact mutation snapshot task failed: {error}",
             section.descriptor().name
-        ))
+        )
     })?
     .map_err(map_exact_credential_store_error)?;
     Ok(exact.install_into(target))
@@ -2375,65 +2194,122 @@ async fn publish_section_failure(
     }
 }
 
-struct StagedFacadeSectionFailureContext<'a> {
+/// Publication state for a provider or MCP revision while its runtime is staged.
+/// Match the exact pending revision before confirming success or recording failure.
+struct StagedFacadeSection<'a> {
+    data_dir: &'a Path,
+    facade: &'a bamboo_config::ConfigFacade,
+    id: SectionId,
     health: &'a std::sync::RwLock<ConfigLiveHealth>,
     account_sink: &'a bamboo_engine::events::AccountEventSink,
-    section: &'a str,
-    pending_root_publications: &'a BTreeMap<SectionId, ConfigSectionEvent>,
+    pending: &'a mut BTreeMap<SectionId, ConfigSectionEvent>,
 }
 
-async fn publish_staged_facade_section_failure(
-    data_dir: &Path,
-    facade: &bamboo_config::ConfigFacade,
-    id: SectionId,
-    message: &str,
-    context: StagedFacadeSectionFailureContext<'_>,
-) -> bool {
-    let StagedFacadeSectionFailureContext {
-        health,
-        account_sink,
-        section,
-        pending_root_publications,
-    } = context;
-    let event = facade
-        .registry()
-        .mark_runtime_degraded(id, message)
-        .expect("every facade section exposes runtime health");
-    let exact_pending = matches!(
-        &event,
-        ConfigSectionEvent::Invalid { revision, .. }
-            if pending_root_publications
-                .get(&id)
-                .is_some_and(|event| config_section_event_revision(event) == *revision)
-    );
-    if exact_pending {
-        // Keep ConfigLiveHealth's revision as the last installed runtime, but
-        // publish the exact typed candidate revision that failed its runtime
-        // hook. AccountSink's transition state dedupes delayed retries.
-        update_live_health(
-            health,
-            SectionStatus::Degraded,
-            Some(message.to_string()),
-            false,
-            None,
-        );
-        if !confirm_legacy_root_runtime_failure(data_dir, account_sink, &event).await {
-            tracing::warn!(
-                section,
-                "root runtime failure was not confirmed against its canonical publication"
-            );
-        }
-    } else {
-        publish_section_failure(
-            health,
-            account_sink,
-            section,
-            SectionStatus::Degraded,
-            message.to_string(),
+impl StagedFacadeSection<'_> {
+    fn publication_event(&self, observed: ConfigSectionEvent) -> Option<ConfigSectionEvent> {
+        pending_root_publication_event(
+            self.data_dir,
+            self.facade,
+            self.account_sink,
+            self.pending,
+            self.id,
+            observed,
         )
-        .await;
     }
-    exact_pending
+
+    fn pending_revision(&self, revision: u64) -> bool {
+        self.pending
+            .get(&self.id)
+            .is_some_and(|event| config_section_event_revision(event) == revision)
+    }
+
+    fn mark_installed(&self, revision: u64) {
+        set_live_health_revision(
+            self.health,
+            revision,
+            Some((
+                self.data_dir.join(self.id.descriptor().file_name),
+                SectionSourceKind::File,
+            )),
+        );
+    }
+
+    async fn publish_success(
+        &mut self,
+        event: &ConfigSectionEvent,
+        revision: u64,
+        recovered: bool,
+    ) -> bool {
+        if self.pending_revision(revision) {
+            self.mark_installed(revision);
+            return publish_registry_event_with_root_ack(
+                self.data_dir,
+                self.account_sink,
+                self.pending,
+                self.id,
+                event,
+            )
+            .await;
+        }
+        if matches!(event, ConfigSectionEvent::Recovered { .. }) {
+            self.mark_installed(revision);
+            publish_registry_event(self.account_sink, event).await;
+        } else {
+            let section = self.id.descriptor();
+            publish_section_success(
+                self.health,
+                self.account_sink,
+                section.name,
+                self.data_dir.join(section.file_name),
+                recovered,
+                Some(revision),
+            )
+            .await;
+        }
+        false
+    }
+
+    async fn publish_failure(&self, message: &str) -> bool {
+        let section = self.id.descriptor().name;
+        let event = self
+            .facade
+            .registry()
+            .mark_runtime_degraded(self.id, message)
+            .expect("every facade section exposes runtime health");
+        let exact_pending = matches!(
+            &event,
+            ConfigSectionEvent::Invalid { revision, .. } if self.pending_revision(*revision)
+        );
+        if exact_pending {
+            // Keep ConfigLiveHealth's revision as the last installed runtime, but
+            // publish the exact typed candidate revision that failed its runtime
+            // hook. AccountSink's transition state dedupes delayed retries.
+            update_live_health(
+                self.health,
+                SectionStatus::Degraded,
+                Some(message.to_string()),
+                false,
+                None,
+            );
+            if !confirm_legacy_root_runtime_failure(self.data_dir, self.account_sink, &event).await
+            {
+                tracing::warn!(
+                    section,
+                    "root runtime failure was not confirmed against its canonical publication"
+                );
+            }
+        } else {
+            publish_section_failure(
+                self.health,
+                self.account_sink,
+                section,
+                SectionStatus::Degraded,
+                message.to_string(),
+            )
+            .await;
+        }
+        exact_pending
+    }
 }
 
 async fn publish_mcp_backup_lkg(
@@ -3143,10 +3019,10 @@ impl AppState {
         })
         .await
         .map_err(|error| {
-            AppError::InternalError(anyhow::anyhow!(
+            anyhow::anyhow!(
                 "{} exact read snapshot task failed: {error}",
                 section.descriptor().name
-            ))
+            )
         })?
         .map_err(map_exact_credential_store_error)?;
         let envelope = exact.section.clone();
@@ -4134,9 +4010,7 @@ impl McpEditor {
                 .any(|s| s.id == id);
         if needs_nova {
             let installed = self.official_plugins.ensure_nova().await.map_err(|_| {
-                AppError::InternalError(anyhow::anyhow!(
-                    "Nova connector unavailable. Check Settings → Plugins"
-                ))
+                anyhow::anyhow!("Nova connector unavailable. Check Settings → Plugins")
             })?;
             // Another operation could add a custom server while the installer
             // is resolving a release. Never enable that server as a fallback.
@@ -4194,8 +4068,8 @@ impl McpEditor {
             ensure_provider_mcp_migration_ready(&self.app_data_dir)
                 .map_err(map_exact_credential_store_error)?;
             let facade = self.config_facade.as_ref().ok_or_else(|| {
-                AppError::BadRequest(
-                    "legacy MCP mutations require the modular configuration facade".to_string(),
+                AppError::bad_request(
+                    "legacy MCP mutations require the modular configuration facade",
                 )
             })?;
             let current = self.config.read().await.clone();
@@ -4579,42 +4453,12 @@ impl AppState {
                 })?
                 .map_err(ConfigSectionMutationError::Store)?;
 
-            let cluster_runtime = match cluster_commit {
-                Some(commit) => {
-                    let bamboo_config::ClusterFabricTransactionCommit {
-                        revision: _,
-                        adoption,
-                        credential_adoption,
-                        committed_recovery,
-                        runtime,
-                    } = commit;
-                    let runtime = match runtime {
-                        Ok(bamboo_config::ClusterFabricRuntimeSnapshot {
-                            cluster_fabric,
-                            credential_statuses,
-                            credential_health,
-                        }) => {
-                            candidate.cluster_fabric = cluster_fabric;
-                            Ok((credential_statuses, credential_health))
-                        }
-                        Err(error) if revision == expected_revision => {
-                            // A semantic no-op did not cross a durable boundary,
-                            // so preserve the ordinary store error contract.
-                            return Err(ConfigSectionMutationError::Store(error));
-                        }
-                        Err(error) => {
-                            // The reset metadata and facade are already
-                            // committed. Publish the exact secret-free reset
-                            // candidate instead of retaining the pre-reset
-                            // runtime while reporting the post-commit failure.
-                            candidate.clear_cluster_runtime_credentials();
-                            Err(error)
-                        }
-                    };
-                    Some((adoption, credential_adoption, committed_recovery, runtime))
-                }
-                None => None,
-            };
+            let cluster_publication = cluster_commit
+                .map(|commit| {
+                    commit.prepare_publication(&mut candidate, expected_revision, "cluster reset")
+                })
+                .transpose()
+                .map_err(ConfigSectionMutationError::Store)?;
             let (section_events, exact_section) = match section_commit {
                 Some(commit) => {
                     let installed = install_credential_section_commit(
@@ -4643,22 +4487,11 @@ impl AppState {
                     .map_err(|error| ConfigSectionMutationError::Runtime(error.to_string()))?;
             }
             let commit = if id == SectionId::ClusterFabric {
-                let (cluster_adoption, credential_adoption, committed_recovery, cluster_runtime) =
-                    cluster_runtime.expect("cluster reset captures an exact runtime");
-                let event = match cluster_adoption {
-                    Some(Ok(event)) => Some(event),
-                    Some(Err(error)) => {
-                        return Err(ConfigSectionMutationError::Runtime(format!(
-                            "cluster reset committed at revision {revision} but process adoption failed: {error}"
-                        )));
-                    }
-                    None if revision == expected_revision => None,
-                    None => {
-                        return Err(ConfigSectionMutationError::Runtime(format!(
-                            "cluster reset committed at revision {revision} without a process adoption result"
-                        )));
-                    }
-                };
+                let publication =
+                    cluster_publication.expect("cluster reset captures an exact runtime");
+                let event = publication
+                    .event
+                    .map_err(ConfigSectionMutationError::Runtime)?;
                 let section = facade
                     .registry()
                     .envelope_value(SectionId::ClusterFabric)
@@ -4680,22 +4513,12 @@ impl AppState {
                 if let Some(event) = event.as_ref() {
                     publish_registry_event(&account_sink, event).await;
                 }
-                if let Err(error) = committed_recovery {
-                    return Err(ConfigSectionMutationError::Runtime(format!(
-                        "cluster reset committed at revision {revision} but transaction recovery failed: {error}"
-                    )));
-                }
-                if let Some(Err(error)) = credential_adoption {
-                    return Err(ConfigSectionMutationError::Runtime(format!(
-                        "cluster reset committed at revision {revision} but credential facade adoption failed: {error}"
-                    )));
-                }
-                let (credential_statuses, credential_health) =
-                    cluster_runtime.map_err(|error| {
-                        ConfigSectionMutationError::Runtime(format!(
-                            "cluster reset committed at revision {revision} but could not materialize its exact runtime credentials: {error}"
-                        ))
-                    })?;
+                let bamboo_config::CredentialSectionRuntimeMetadata {
+                    credential_statuses,
+                    credential_health,
+                } = publication
+                    .credentials
+                    .map_err(ConfigSectionMutationError::Runtime)?;
                 CredentialBackedResetCommit::Cluster(Box::new(
                     bamboo_server_tools::FabricCommitSnapshot {
                         config: candidate.clone(),
@@ -5193,8 +5016,8 @@ fn normalize_legacy_mcp_credentials(
         match &mut candidate_server.transport {
             TransportConfig::Stdio(candidate_stdio) => {
                 if !candidate_stdio.env_encrypted.is_empty() {
-                    return Err(AppError::BadRequest(
-                        "MCP ciphertext is server-managed and cannot be supplied".to_string(),
+                    return Err(AppError::bad_request(
+                        "MCP ciphertext is server-managed and cannot be supplied",
                     ));
                 }
                 let current_stdio = current_server.and_then(|server| match &server.transport {
@@ -5206,9 +5029,8 @@ fn normalize_legacy_mcp_credentials(
                         .and_then(|stdio| stdio.env_credential_refs.get(name))
                         .map(String::as_str);
                     if current_reference != Some(incoming_reference.as_str()) {
-                        return Err(AppError::BadRequest(
-                            "MCP credential references are server-managed and cannot be supplied"
-                                .to_string(),
+                        return Err(AppError::bad_request(
+                            "MCP credential references are server-managed and cannot be supplied",
                         ));
                     }
                 }
@@ -5219,9 +5041,7 @@ fn normalize_legacy_mcp_credentials(
                         .and_then(|stdio| stdio.env_credential_refs.get(&name))
                         .map(|raw| {
                             bamboo_config::CredentialRef::parse(raw.clone()).map_err(|_| {
-                                AppError::BadRequest(
-                                    "MCP credential reference is invalid".to_string(),
-                                )
+                                AppError::bad_request("MCP credential reference is invalid")
                             })
                         })
                         .transpose()?;
@@ -5229,14 +5049,10 @@ fn normalize_legacy_mcp_credentials(
                     let (value, reference, touched) =
                         if bamboo_config::patch::is_masked_api_key(&value) {
                             let reference = current_reference.ok_or_else(|| {
-                                AppError::BadRequest(
-                                    "masked MCP credential has no existing value".to_string(),
-                                )
+                                AppError::bad_request("masked MCP credential has no existing value")
                             })?;
                             let value = current_value.cloned().ok_or_else(|| {
-                                AppError::BadRequest(
-                                    "referenced MCP credential is unavailable".to_string(),
-                                )
+                                AppError::bad_request("referenced MCP credential is unavailable")
                             })?;
                             (value, reference, false)
                         } else if value.is_empty() {
@@ -5293,8 +5109,8 @@ fn normalize_legacy_mcp_headers(
 ) -> Result<(), AppError> {
     for header in candidate {
         if header.value_encrypted.is_some() {
-            return Err(AppError::BadRequest(
-                "MCP ciphertext is server-managed and cannot be supplied".to_string(),
+            return Err(AppError::bad_request(
+                "MCP ciphertext is server-managed and cannot be supplied",
             ));
         }
         let current_header =
@@ -5302,26 +5118,25 @@ fn normalize_legacy_mcp_headers(
         if header.credential_ref.as_deref().is_some_and(|incoming| {
             current_header.and_then(|current| current.credential_ref.as_deref()) != Some(incoming)
         }) {
-            return Err(AppError::BadRequest(
-                "MCP credential references are server-managed and cannot be supplied".to_string(),
+            return Err(AppError::bad_request(
+                "MCP credential references are server-managed and cannot be supplied",
             ));
         }
         let current_reference = current_header
             .and_then(|current| current.credential_ref.as_ref())
             .map(|raw| {
-                bamboo_config::CredentialRef::parse(raw.clone()).map_err(|_| {
-                    AppError::BadRequest("MCP credential reference is invalid".to_string())
-                })
+                bamboo_config::CredentialRef::parse(raw.clone())
+                    .map_err(|_| AppError::bad_request("MCP credential reference is invalid"))
             })
             .transpose()?;
         let current_value = current_header.map(|current| &current.value);
         if bamboo_config::patch::is_masked_api_key(&header.value) {
             let reference = current_reference.ok_or_else(|| {
-                AppError::BadRequest("masked MCP credential has no existing value".to_string())
+                AppError::bad_request("masked MCP credential has no existing value")
             })?;
-            header.value = current_value.cloned().ok_or_else(|| {
-                AppError::BadRequest("referenced MCP credential is unavailable".to_string())
-            })?;
+            header.value = current_value
+                .cloned()
+                .ok_or_else(|| AppError::bad_request("referenced MCP credential is unavailable"))?;
             header.credential_ref = Some(reference.as_str().to_string());
         } else if header.value.is_empty() {
             if let Some(reference) = current_reference {
@@ -5590,9 +5405,7 @@ impl AppState {
             Ok::<_, AppError>(new_config)
         });
         transaction.await.map_err(|error| {
-            AppError::InternalError(anyhow::anyhow!(
-                "config/runtime reload transaction task failed: {error}"
-            ))
+            anyhow::anyhow!("config/runtime reload transaction task failed: {error}")
         })?
     }
 
@@ -5619,10 +5432,7 @@ impl AppState {
         io: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<Config, AppError> {
         if self.config_facade.is_some() {
-            return Err(AppError::BadRequest(
-                "full config reset spans multiple revisioned sections and is disabled without a recoverable manifest; reset sections individually through the typed section API"
-                    .to_string(),
-            ));
+            return Err(AppError::bad_request("full config reset spans multiple revisioned sections and is disabled without a recoverable manifest; reset sections individually through the typed section API"));
         }
 
         let config = self.config.clone();
@@ -5675,9 +5485,7 @@ impl AppState {
             }
         });
         transaction.await.map_err(|error| {
-            AppError::InternalError(anyhow::anyhow!(
-                "legacy config reset transaction task failed: {error}"
-            ))
+            anyhow::anyhow!("legacy config reset transaction task failed: {error}")
         })?
     }
 
@@ -5700,9 +5508,7 @@ impl AppState {
                 result
             })
             .await
-            .map_err(|error| {
-                AppError::InternalError(anyhow::anyhow!("Config save task failed: {error}"))
-            })?
+            .map_err(|error| anyhow::anyhow!("Config save task failed: {error}"))?
             .map(Some)
             .map_err(map_exact_credential_store_error)
         } else {
@@ -5715,9 +5521,7 @@ impl AppState {
                 result
             })
             .await
-            .map_err(|error| {
-                AppError::InternalError(anyhow::anyhow!("Config save task failed: {error}"))
-            })?
+            .map_err(|error| anyhow::anyhow!("Config save task failed: {error}"))?
             .map_err(|error| {
                 crate::config_manager::map_config_write_error(
                     error.context("Failed to save config"),
@@ -6291,9 +6095,7 @@ impl AppState {
                 }
             }
             let facade = config_facade.as_ref().ok_or_else(|| {
-                AppError::BadRequest(
-                    "cluster mutations require the modular configuration facade".to_string(),
-                )
+                AppError::bad_request("cluster mutations require the modular configuration facade")
             })?;
             let mut candidate = {
                 let current = config.read().await;
@@ -6331,9 +6133,8 @@ impl AppState {
                 || exact.section.source_kind != SectionSourceKind::File
                 || exact.credential_health.status == SectionStatus::Degraded
             {
-                return Err(AppError::BadRequest(
-                    "revision-bound cluster mutations require healthy primary authorities"
-                        .to_string(),
+                return Err(AppError::bad_request(
+                    "revision-bound cluster mutations require healthy primary authorities",
                 ));
             }
             candidate.cluster_fabric = exact.cluster_fabric;
@@ -6365,40 +6166,24 @@ impl AppState {
                 ))
             })?
             .map_err(map_exact_credential_store_error)?;
-            let bamboo_config::ClusterFabricTransactionCommit {
-                revision,
-                adoption,
-                credential_adoption,
-                committed_recovery,
-                runtime,
-            } = commit;
-            let runtime = match runtime {
-                Ok(bamboo_config::ClusterFabricRuntimeSnapshot {
-                    cluster_fabric,
-                    credential_statuses,
-                    credential_health,
-                }) => {
-                    candidate.cluster_fabric = cluster_fabric;
-                    Ok((credential_statuses, credential_health))
-                }
-                Err(ConfigStoreError::LegacyCredential(
-                    error @ bamboo_config::config_crypto::LegacyCredentialError::MasterKey(_),
-                )) => return Err(error.into()),
-                Err(error) if revision == expected_revision => {
-                    return Err(AppError::InternalError(anyhow::anyhow!(
-                        "cluster configuration at revision {revision} could not materialize its exact runtime credentials: {error}"
-                    )));
-                }
-                Err(error) => {
-                    candidate.clear_cluster_runtime_credentials();
-                    Err(error)
-                }
-            };
+            let revision = commit.revision;
+            // This update API exposes master-key failures directly, including
+            // when the section was committed. Reset and deploy have distinct contracts.
+            if let Err(ConfigStoreError::LegacyCredential(
+                error @ bamboo_config::config_crypto::LegacyCredentialError::MasterKey(_),
+            )) = commit.runtime
+            {
+                return Err(error.into());
+            }
+            let publication = commit.prepare_publication(&mut candidate, expected_revision, "cluster configuration")
+                .map_err(|error| AppError::InternalError(anyhow::anyhow!(
+                    "cluster configuration at revision {revision} could not materialize its exact runtime credentials: {error}"
+                )))?;
             // Keep runtime admission in the detached transaction under config_io_lock.
             // A concurrent deploy cannot see the new revision without its broker.
             {
                 let mut services = cluster_runtime.lock().await;
-                let activate = runtime.is_ok() && matches!(adoption, Some(Ok(_)));
+                let activate = publication.activate_services;
                 if activate {
                     services.prepare_nodes(&mut candidate, &app_data_dir).await;
                 }
@@ -6407,22 +6192,9 @@ impl AppState {
                     services.start_services(&candidate).await;
                 }
             }
-            let event = match adoption {
-                Some(Ok(event)) => Some(event),
-                Some(Err(error)) => {
-                    return Err(AppError::InternalError(anyhow::anyhow!(
-                        "cluster configuration committed at revision {} but process adoption failed: {error}",
-                        revision
-                    )));
-                }
-                None if revision == expected_revision => None,
-                None => {
-                    return Err(AppError::InternalError(anyhow::anyhow!(
-                        "cluster configuration committed at revision {} without a process adoption result",
-                        revision
-                    )));
-                }
-            };
+            let event = publication
+                .event
+                .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?;
             let section = facade
                 .registry()
                 .envelope_value(SectionId::ClusterFabric)
@@ -6441,21 +6213,12 @@ impl AppState {
             if let Some(event) = event.as_ref() {
                 publish_registry_event(&account_sink, event).await;
             }
-            if let Err(error) = committed_recovery {
-                return Err(AppError::InternalError(anyhow::anyhow!(
-                    "cluster configuration committed at revision {revision} but transaction recovery failed: {error}"
-                )));
-            }
-            if let Some(Err(error)) = credential_adoption {
-                return Err(AppError::InternalError(anyhow::anyhow!(
-                    "cluster configuration committed at revision {revision} but credential facade adoption failed: {error}"
-                )));
-            }
-            let (credential_statuses, credential_health) = runtime.map_err(|error| {
-                AppError::InternalError(anyhow::anyhow!(
-                    "cluster configuration committed at revision {revision} but could not materialize its exact runtime credentials: {error}"
-                ))
-            })?;
+            let bamboo_config::CredentialSectionRuntimeMetadata {
+                credential_statuses,
+                credential_health,
+            } = publication
+                .credentials
+                .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?;
             Ok::<_, AppError>(bamboo_server_tools::FabricCommitSnapshot {
                 config: candidate,
                 section,
@@ -6750,9 +6513,7 @@ impl AppState {
             Ok::<_, AppError>(new_config)
         });
         transaction.await.map_err(|error| {
-            AppError::InternalError(anyhow::anyhow!(
-                "config replacement transaction task failed: {error}"
-            ))
+            anyhow::anyhow!("config replacement transaction task failed: {error}")
         })?
     }
 
@@ -7016,8 +6777,8 @@ impl AppState {
             let cfg = self.config.read().await;
             return match cfg.recovery_status() {
                 Some(_) => Ok(cfg.clone()),
-                None => Err(AppError::BadRequest(
-                    "No pending config-corruption recovery to resolve".to_string(),
+                None => Err(AppError::bad_request(
+                    "No pending config-corruption recovery to resolve",
                 )),
             };
         }
@@ -7027,8 +6788,8 @@ impl AppState {
             match cfg.recovery_status() {
                 Some(_) => cfg.clone(),
                 None => {
-                    return Err(AppError::BadRequest(
-                        "No pending config-corruption recovery to resolve".to_string(),
+                    return Err(AppError::bad_request(
+                        "No pending config-corruption recovery to resolve",
                     ))
                 }
             }
@@ -7041,12 +6802,8 @@ impl AppState {
                 .map(|_| candidate)
         })
         .await
-        .map_err(|e| {
-            AppError::InternalError(anyhow::anyhow!("Config recovery-confirm task failed: {e}"))
-        })?
-        .map_err(|e| {
-            AppError::InternalError(anyhow::anyhow!("Failed to save recovered config: {e}"))
-        })?;
+        .map_err(|e| anyhow::anyhow!("Config recovery-confirm task failed: {e}"))?
+        .map_err(|e| anyhow::anyhow!("Failed to save recovered config: {e}"))?;
 
         {
             let mut cfg = self.config.write().await;
@@ -7103,6 +6860,7 @@ mod dependent_runtime_tests;
 mod live_reload_tests {
     use super::*;
     use bamboo_agent_core::{Message, ToolSchema};
+    use bamboo_infrastructure::test_support::within_secs;
     use bamboo_llm::{LLMError, LLMStream};
     use bamboo_mcp::{McpServerConfig, ReconnectConfig, StdioConfig};
 
@@ -7157,14 +6915,27 @@ mod live_reload_tests {
         );
     }
 
+    fn disabled_mcp_server(id: &str, transport: TransportConfig) -> McpServerConfig {
+        McpServerConfig {
+            id: id.to_string(),
+            name: None,
+            enabled: false,
+            transport,
+            request_timeout_ms: 100,
+            healthcheck_interval_ms: 100,
+            reconnect: ReconnectConfig::default(),
+            allowed_tools: vec![],
+            denied_tools: vec![],
+            task_tools: Vec::new(),
+        }
+    }
+
     fn disabled_mcp_config(id: &str) -> McpConfig {
         McpConfig {
             version: 1,
-            servers: vec![McpServerConfig {
-                id: id.to_string(),
-                name: None,
-                enabled: false,
-                transport: TransportConfig::Stdio(StdioConfig {
+            servers: vec![disabled_mcp_server(
+                id,
+                TransportConfig::Stdio(StdioConfig {
                     command: "unused-disabled-command".to_string(),
                     args: vec![],
                     cwd: None,
@@ -7173,13 +6944,7 @@ mod live_reload_tests {
                     env_credential_refs: std::collections::HashMap::new(),
                     startup_timeout_ms: 100,
                 }),
-                request_timeout_ms: 100,
-                healthcheck_interval_ms: 100,
-                reconnect: ReconnectConfig::default(),
-                allowed_tools: vec![],
-                denied_tools: vec![],
-                task_tools: Vec::new(),
-            }],
+            )],
         }
     }
 
@@ -7260,7 +7025,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn config_update_keeps_native_backend_brokerless() {
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         assert!(state.cluster_runtime.lock().await.is_idle());
         assert!(state.config.read().await.subagents().broker.is_none());
 
@@ -7284,12 +7049,10 @@ for line in sys.stdin:
     #[test]
     fn preserve_runtime_broker_keeps_legacy_injected_broker() {
         let broker = bamboo_config::BrokerClientConfig {
-            tls_ca_cert: None,
             endpoint: "ws://127.0.0.1:41001".to_string(),
             token: "legacy-fixture".to_string(),
-            token_encrypted: None,
-            credential_ref: None,
             configured: false,
+            ..Default::default()
         };
         let mut previous = Config::default();
         previous.subagents_mut().broker = Some(broker.clone());
@@ -7304,20 +7067,16 @@ for line in sys.stdin:
     #[test]
     fn preserve_runtime_broker_keeps_explicit_broker() {
         let previous_broker = bamboo_config::BrokerClientConfig {
-            tls_ca_cert: None,
             endpoint: "ws://127.0.0.1:41001".to_string(),
             token: "previous".to_string(),
-            token_encrypted: None,
-            credential_ref: None,
             configured: false,
+            ..Default::default()
         };
         let explicit_broker = bamboo_config::BrokerClientConfig {
-            tls_ca_cert: None,
             endpoint: "wss://broker.example.test".to_string(),
             token: "explicit".to_string(),
-            token_encrypted: None,
-            credential_ref: None,
             configured: true,
+            ..Default::default()
         };
         let mut previous = Config::default();
         previous.subagents_mut().broker = Some(previous_broker);
@@ -7371,11 +7130,9 @@ for line in sys.stdin:
             bamboo_config::credential_ref("mcp", "http-server", "header_Authorization").unwrap();
         let http_current = McpConfig {
             version: 1,
-            servers: vec![McpServerConfig {
-                id: "http-server".to_string(),
-                name: None,
-                enabled: false,
-                transport: TransportConfig::StreamableHttp(bamboo_mcp::StreamableHttpConfig {
+            servers: vec![disabled_mcp_server(
+                "http-server",
+                TransportConfig::StreamableHttp(bamboo_mcp::StreamableHttpConfig {
                     url: "https://example.test/mcp".to_string(),
                     headers: vec![bamboo_mcp::HeaderConfig {
                         name: "Authorization".to_string(),
@@ -7385,13 +7142,7 @@ for line in sys.stdin:
                     }],
                     connect_timeout_ms: 100,
                 }),
-                request_timeout_ms: 100,
-                healthcheck_interval_ms: 100,
-                reconnect: ReconnectConfig::default(),
-                allowed_tools: vec![],
-                denied_tools: vec![],
-                task_tools: Vec::new(),
-            }],
+            )],
         };
         let mut http_candidate = http_current.clone();
         let TransportConfig::StreamableHttp(http) = &mut http_candidate.servers[0].transport else {
@@ -7479,11 +7230,9 @@ for line in sys.stdin:
             bamboo_config::CredentialRef::parse("mcp.shared.header_token".to_string()).unwrap();
         let current_http = McpConfig {
             version: 1,
-            servers: vec![McpServerConfig {
-                id: "http".to_string(),
-                name: None,
-                enabled: false,
-                transport: TransportConfig::StreamableHttp(bamboo_mcp::StreamableHttpConfig {
+            servers: vec![disabled_mcp_server(
+                "http",
+                TransportConfig::StreamableHttp(bamboo_mcp::StreamableHttpConfig {
                     url: "https://example.test/mcp".to_string(),
                     headers: vec![bamboo_mcp::HeaderConfig {
                         name: "Authorization".to_string(),
@@ -7493,13 +7242,7 @@ for line in sys.stdin:
                     }],
                     connect_timeout_ms: 100,
                 }),
-                request_timeout_ms: 100,
-                healthcheck_interval_ms: 100,
-                reconnect: ReconnectConfig::default(),
-                allowed_tools: vec![],
-                denied_tools: vec![],
-                task_tools: Vec::new(),
-            }],
+            )],
         };
         let mut delete_all_headers = current_http.clone();
         let TransportConfig::StreamableHttp(candidate) =
@@ -7637,7 +7380,7 @@ for line in sys.stdin:
     async fn compatibility_update_cannot_reintroduce_an_unrevisioned_cluster_mutation() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x70; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         state
             .update_cluster_fabric_credentials(
                 0,
@@ -7646,15 +7389,14 @@ for line in sys.stdin:
                     bamboo_config::ClusterNodeCredentialIntents::clear_all(),
                 )]),
                 |config| {
-                    config.cluster_fabric.nodes.push(bamboo_config::Node {
-                        id: "owned-node".to_string(),
-                        label: "revisioned-label".to_string(),
-                        placement: bamboo_config::NodePlacement::Local,
-                        trust_level: bamboo_config::TrustLevel::Trusted,
-                        deploy: bamboo_config::DeployProfile::default(),
-                        state: None,
-                        enabled: true,
-                    });
+                    config
+                        .cluster_fabric
+                        .nodes
+                        .push(bamboo_config::Node::trusted_for_test(
+                            "owned-node".to_string(),
+                            "revisioned-label".to_string(),
+                            bamboo_config::NodePlacement::Local,
+                        ));
                     Ok(())
                 },
             )
@@ -7699,7 +7441,7 @@ for line in sys.stdin:
     async fn stopped_watcher_compatibility_writers_install_only_their_owned_section() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x72; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         state
             .update_cluster_fabric_credentials(
                 0,
@@ -7708,15 +7450,14 @@ for line in sys.stdin:
                     bamboo_config::ClusterNodeCredentialIntents::clear_all(),
                 )]),
                 |config| {
-                    config.cluster_fabric.nodes.push(bamboo_config::Node {
-                        id: "shared-node".to_string(),
-                        label: "generation-one".to_string(),
-                        placement: bamboo_config::NodePlacement::Local,
-                        trust_level: bamboo_config::TrustLevel::Trusted,
-                        deploy: bamboo_config::DeployProfile::default(),
-                        state: None,
-                        enabled: true,
-                    });
+                    config
+                        .cluster_fabric
+                        .nodes
+                        .push(bamboo_config::Node::trusted_for_test(
+                            "shared-node".to_string(),
+                            "generation-one".to_string(),
+                            bamboo_config::NodePlacement::Local,
+                        ));
                     Ok(())
                 },
             )
@@ -7999,7 +7740,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn compatibility_hooks_update_publishes_lifecycle_config_without_watcher() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
         let captured = state.config.read().await.clone();
         let mut candidate = captured.clone();
@@ -8038,7 +7779,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn typed_hooks_update_publishes_lifecycle_config_for_new_runs() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
         let captured_run_config = state.config.read().await.clone();
         let facade = state.config_facade.as_ref().unwrap();
@@ -8087,7 +7828,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn external_hooks_reload_keeps_lkg_and_recovers_lifecycle_config() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
         let facade = state.config_facade.as_ref().unwrap();
         let path = dir.path().join("hooks.json");
@@ -8153,7 +7894,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn generic_core_update_publishes_context_management_without_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
 
         let published = state
             .update_config(
@@ -8230,28 +7971,14 @@ for line in sys.stdin:
     #[tokio::test]
     async fn exact_notification_publication_installs_only_its_owned_runtime_section() {
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         {
             let mut live = state.config.write().await;
             live.connect
                 .platforms
-                .push(bamboo_config::ConnectPlatformConfig {
-                    id: None,
-                    project_id: None,
-                    platform_type: "runtime-sentinel".to_string(),
-                    token: None,
-                    token_encrypted: None,
-                    token_credential_ref: None,
-                    token_configured: false,
-                    app_id: None,
-                    app_secret: None,
-                    app_secret_encrypted: None,
-                    app_secret_credential_ref: None,
-                    app_secret_configured: false,
-                    domain: None,
-                    allow_from: Vec::new(),
-                    admin_from: Vec::new(),
-                });
+                .push(bamboo_config::ConnectPlatformConfig::for_test(
+                    "runtime-sentinel".to_string(),
+                ));
             live.providers_mut().openai = Some(bamboo_config::OpenAIConfig {
                 api_key: "runtime-provider-sentinel".to_string(),
                 ..Default::default()
@@ -8311,7 +8038,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn generic_update_cannot_forge_exact_core_credential_binding() {
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         let core_before = std::fs::read(dir.path().join("core.json")).unwrap();
         let error = state
             .update_config(
@@ -8353,7 +8080,7 @@ for line in sys.stdin:
     async fn env_credential_commit_installs_owned_runtime_before_exact_events() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x73; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         state
             .update_cluster_fabric_credentials(
                 0,
@@ -8362,15 +8089,14 @@ for line in sys.stdin:
                     bamboo_config::ClusterNodeCredentialIntents::clear_all(),
                 )]),
                 |config| {
-                    config.cluster_fabric.nodes.push(bamboo_config::Node {
-                        id: "shared-node".to_string(),
-                        label: "generation-one".to_string(),
-                        placement: bamboo_config::NodePlacement::Local,
-                        trust_level: bamboo_config::TrustLevel::Trusted,
-                        deploy: bamboo_config::DeployProfile::default(),
-                        state: None,
-                        enabled: true,
-                    });
+                    config
+                        .cluster_fabric
+                        .nodes
+                        .push(bamboo_config::Node::trusted_for_test(
+                            "shared-node".to_string(),
+                            "generation-one".to_string(),
+                            bamboo_config::NodePlacement::Local,
+                        ));
                     Ok(())
                 },
             )
@@ -8427,13 +8153,8 @@ for line in sys.stdin:
                         false,
                         |config| {
                             config.env_vars.push(bamboo_config::EnvVarEntry {
-                                name: "TOKEN".to_string(),
-                                value: "exact-secret".to_string(),
-                                secret: true,
-                                value_encrypted: None,
-                                credential_ref: None,
                                 configured: true,
-                                description: None,
+                                ..bamboo_config::EnvVarEntry::inline("TOKEN", "exact-secret", true)
                             });
                             Ok(())
                         },
@@ -8547,7 +8268,7 @@ for line in sys.stdin:
     async fn env_mutation_returns_its_captured_envelope_after_a_later_section_commit() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x74; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
         let state = Arc::new(state);
 
@@ -8570,13 +8291,9 @@ for line in sys.stdin:
                         false,
                         |config| {
                             config.env_vars.push(bamboo_config::EnvVarEntry {
-                                name: "TOKEN".to_string(),
-                                value: "first-secret".to_string(),
-                                secret: true,
-                                value_encrypted: None,
-                                credential_ref: None,
                                 configured: true,
                                 description: Some("first generation".to_string()),
+                                ..bamboo_config::EnvVarEntry::inline("TOKEN", "first-secret", true)
                             });
                             Ok(())
                         },
@@ -8632,7 +8349,7 @@ for line in sys.stdin:
     async fn cluster_commit_installs_runtime_before_one_authoritative_event() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x71; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         let revision = state
             .config_facade
             .as_ref()
@@ -8674,15 +8391,11 @@ for line in sys.stdin:
             .expect("cluster event timed out")
         });
 
-        let node = bamboo_config::Node {
-            id: "event-node".to_string(),
-            label: "event-node".to_string(),
-            placement: bamboo_config::NodePlacement::Local,
-            trust_level: bamboo_config::TrustLevel::Trusted,
-            deploy: bamboo_config::DeployProfile::default(),
-            state: None,
-            enabled: true,
-        };
+        let node = bamboo_config::Node::trusted_for_test(
+            "event-node".to_string(),
+            "event-node".to_string(),
+            bamboo_config::NodePlacement::Local,
+        );
         let committed = state
             .update_cluster_fabric_credentials(
                 revision,
@@ -8733,7 +8446,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn stale_process_cluster_candidate_rebases_on_exact_durable_client_generation() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         state
             .update_cluster_fabric_credentials(
                 0,
@@ -8742,15 +8455,14 @@ for line in sys.stdin:
                     bamboo_config::ClusterNodeCredentialIntents::clear_all(),
                 )]),
                 |config| {
-                    config.cluster_fabric.nodes.push(bamboo_config::Node {
-                        id: "shared-node".to_string(),
-                        label: "generation-one".to_string(),
-                        placement: bamboo_config::NodePlacement::Local,
-                        trust_level: bamboo_config::TrustLevel::Trusted,
-                        deploy: bamboo_config::DeployProfile::default(),
-                        state: None,
-                        enabled: true,
-                    });
+                    config
+                        .cluster_fabric
+                        .nodes
+                        .push(bamboo_config::Node::trusted_for_test(
+                            "shared-node".to_string(),
+                            "generation-one".to_string(),
+                            bamboo_config::NodePlacement::Local,
+                        ));
                     Ok(())
                 },
             )
@@ -8865,7 +8577,7 @@ for line in sys.stdin:
 
     async fn stale_cluster_state(node_id: &str, label: &str) -> (tempfile::TempDir, AppState) {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
 
         let external = bamboo_config::ConfigFacade::open(dir.path()).unwrap();
@@ -8873,15 +8585,11 @@ for line in sys.stdin:
         external_candidate
             .cluster_fabric
             .nodes
-            .push(bamboo_config::Node {
-                id: node_id.to_string(),
-                label: label.to_string(),
-                placement: bamboo_config::NodePlacement::Local,
-                trust_level: bamboo_config::TrustLevel::Trusted,
-                deploy: bamboo_config::DeployProfile::default(),
-                state: None,
-                enabled: true,
-            });
+            .push(bamboo_config::Node::trusted_for_test(
+                node_id.to_string(),
+                label.to_string(),
+                bamboo_config::NodePlacement::Local,
+            ));
         assert_eq!(
             bamboo_config::persist_cluster_fabric_credential_transaction_at_revision(
                 dir.path(),
@@ -9000,7 +8708,7 @@ for line in sys.stdin:
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn generic_events_follow_serialized_local_commit_order() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
         let state = Arc::new(state);
         let baseline_seq = state.account_sink.latest_seq();
@@ -9144,7 +8852,7 @@ for line in sys.stdin:
             .to_string(),
         )
         .unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
         let state = Arc::new(state);
         let held_provider = state.provider.write().await;
@@ -9443,7 +9151,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn actual_mcp_publication_receipts_survive_event_journal_failure() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
 
         // Fail journal confirmation deterministically after real MCP publication.
@@ -9519,7 +9227,7 @@ for line in sys.stdin:
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn legacy_mcp_credentials_round_trip_without_plaintext_in_durable_or_events() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
         let state = Arc::new(state);
         let baseline_seq = state.account_sink.latest_seq();
@@ -9591,7 +9299,7 @@ for line in sys.stdin:
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn legacy_mcp_cancelled_start_finishes_before_later_delete() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
         let state = Arc::new(state);
         let secret = "legacy-mcp-cancel-secret";
@@ -9667,7 +9375,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn legacy_mcp_rejects_secret_bearing_url_before_runtime_or_commit() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
         let before = std::fs::read(dir.path().join("mcp.json")).unwrap();
         let secret = "must-never-connect-or-log";
@@ -9707,7 +9415,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn legacy_mcp_start_failure_keeps_every_authority_on_the_previous_generation() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
         let disk_before = std::fs::read(dir.path().join("mcp.json")).unwrap();
         let config_before = state.config.read().await.clone();
@@ -9829,7 +9537,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn committed_provider_start_failure_publishes_one_exact_revision() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
         let baseline_seq = state.account_sink.latest_seq();
         let previous_provider = state.provider.read().await.clone();
@@ -9904,7 +9612,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn committed_mcp_start_failure_publishes_one_exact_revision() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
         let baseline_seq = state.account_sink.latest_seq();
         let mut failing = disabled_mcp_config("committed-but-unstartable");
@@ -9981,7 +9689,7 @@ for line in sys.stdin:
         use actix_web::ResponseError;
 
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
         let working = working_stdio_mcp_config(dir.path(), "last-known-good-4230", None);
         // The ordering fixture normally advertises no tools. Give this owned
@@ -10173,7 +9881,7 @@ for line in sys.stdin:
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn generic_update_cancellation_after_commit_finishes_publication() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
         let state = Arc::new(state);
         let mut feed = state.account_sink.subscribe();
@@ -10243,7 +9951,7 @@ for line in sys.stdin:
     async fn provider_update_cancellation_after_commit_finishes_publication() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x7d; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
         let state = Arc::new(state);
         let mut feed = state.account_sink.subscribe();
@@ -10334,7 +10042,7 @@ for line in sys.stdin:
     async fn provider_metadata_cancellation_after_commit_finishes_publication() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x6d; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
         let state = Arc::new(state);
         let instance_id = "metadata-cancellation".to_string();
@@ -10433,7 +10141,7 @@ for line in sys.stdin:
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn replace_config_cancellation_after_commit_finishes_publication() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
         let state = Arc::new(state);
         let mut replacement = state.config.read().await.clone();
@@ -10498,7 +10206,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn deployed_node_delete_and_cluster_reset_reject_before_commit_and_remain_stoppable() {
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         state
             .update_cluster_fabric_credentials(
                 0,
@@ -10628,7 +10336,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn unrelated_agent_registry_entry_does_not_block_cluster_reset() {
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         state
             .update_cluster_fabric_credentials(
                 0,
@@ -10637,15 +10345,14 @@ for line in sys.stdin:
                     bamboo_config::ClusterNodeCredentialIntents::clear_all(),
                 )]),
                 |config| {
-                    config.cluster_fabric.nodes.push(bamboo_config::Node {
-                        id: "reset-node".to_string(),
-                        label: "reset-node".to_string(),
-                        placement: bamboo_config::NodePlacement::Local,
-                        trust_level: bamboo_config::TrustLevel::Trusted,
-                        deploy: bamboo_config::DeployProfile::default(),
-                        state: None,
-                        enabled: true,
-                    });
+                    config
+                        .cluster_fabric
+                        .nodes
+                        .push(bamboo_config::Node::trusted_for_test(
+                            "reset-node".to_string(),
+                            "reset-node".to_string(),
+                            bamboo_config::NodePlacement::Local,
+                        ));
                     Ok(())
                 },
             )
@@ -10684,7 +10391,7 @@ for line in sys.stdin:
     async fn operator_cluster_crud_recovers_before_finish_and_converges_once() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x72; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         let baseline_seq = state.account_sink.latest_seq();
         bamboo_config::set_cluster_exact_commit_test_fault(
             dir.path().to_path_buf(),
@@ -10699,15 +10406,14 @@ for line in sys.stdin:
                     bamboo_config::ClusterNodeCredentialIntents::clear_all(),
                 )]),
                 |config| {
-                    config.cluster_fabric.nodes.push(bamboo_config::Node {
-                        id: "recovered-crud-node".to_string(),
-                        label: "recovered-crud-node".to_string(),
-                        placement: bamboo_config::NodePlacement::Local,
-                        trust_level: bamboo_config::TrustLevel::Trusted,
-                        deploy: bamboo_config::DeployProfile::default(),
-                        state: None,
-                        enabled: true,
-                    });
+                    config
+                        .cluster_fabric
+                        .nodes
+                        .push(bamboo_config::Node::trusted_for_test(
+                            "recovered-crud-node".to_string(),
+                            "recovered-crud-node".to_string(),
+                            bamboo_config::NodePlacement::Local,
+                        ));
                     Ok(())
                 },
             )
@@ -10787,7 +10493,7 @@ for line in sys.stdin:
     async fn cluster_replace_and_keep_noop_retain_the_exact_hydrated_runtime() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x73; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         let baseline_seq = state.account_sink.latest_seq();
         let password_ref = bamboo_config::cluster_password_credential_ref("secret-node").unwrap();
         let password_from = |config: &Config| match &config
@@ -10817,24 +10523,23 @@ for line in sys.stdin:
                     },
                 )]),
                 |config| {
-                    config.cluster_fabric.nodes.push(bamboo_config::Node {
-                        id: "secret-node".to_string(),
-                        label: "secret-node".to_string(),
-                        placement: bamboo_config::NodePlacement::Ssh(bamboo_config::SshTarget {
-                            host: "secret.example.test".to_string(),
-                            port: 22,
-                            username: "operator".to_string(),
-                            auth: bamboo_config::SshAuth::Password {
-                                password: String::new(),
-                                password_encrypted: None,
-                            },
-                            host_key_fingerprint: None,
-                        }),
-                        trust_level: bamboo_config::TrustLevel::Trusted,
-                        deploy: bamboo_config::DeployProfile::default(),
-                        state: None,
-                        enabled: true,
-                    });
+                    config
+                        .cluster_fabric
+                        .nodes
+                        .push(bamboo_config::Node::trusted_for_test(
+                            "secret-node".to_string(),
+                            "secret-node".to_string(),
+                            bamboo_config::NodePlacement::Ssh(bamboo_config::SshTarget {
+                                host: "secret.example.test".to_string(),
+                                port: 22,
+                                username: "operator".to_string(),
+                                auth: bamboo_config::SshAuth::Password {
+                                    password: String::new(),
+                                    password_encrypted: None,
+                                },
+                                host_key_fingerprint: None,
+                            }),
+                        ));
                     Ok(())
                 },
             )
@@ -10942,7 +10647,7 @@ for line in sys.stdin:
     async fn later_external_credential_winner_remains_observable_after_exact_cluster_commit() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x74; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         let baseline_seq = state.account_sink.latest_seq();
         let password_ref =
             bamboo_config::cluster_password_credential_ref("credential-race-node").unwrap();
@@ -10980,24 +10685,23 @@ for line in sys.stdin:
                     },
                 )]),
                 |config| {
-                    config.cluster_fabric.nodes.push(bamboo_config::Node {
-                        id: "credential-race-node".to_string(),
-                        label: "credential-race-node".to_string(),
-                        placement: bamboo_config::NodePlacement::Ssh(bamboo_config::SshTarget {
-                            host: "race.example.test".to_string(),
-                            port: 22,
-                            username: "operator".to_string(),
-                            auth: bamboo_config::SshAuth::Password {
-                                password: String::new(),
-                                password_encrypted: None,
-                            },
-                            host_key_fingerprint: None,
-                        }),
-                        trust_level: bamboo_config::TrustLevel::Trusted,
-                        deploy: bamboo_config::DeployProfile::default(),
-                        state: None,
-                        enabled: true,
-                    });
+                    config
+                        .cluster_fabric
+                        .nodes
+                        .push(bamboo_config::Node::trusted_for_test(
+                            "credential-race-node".to_string(),
+                            "credential-race-node".to_string(),
+                            bamboo_config::NodePlacement::Ssh(bamboo_config::SshTarget {
+                                host: "race.example.test".to_string(),
+                                port: 22,
+                                username: "operator".to_string(),
+                                auth: bamboo_config::SshAuth::Password {
+                                    password: String::new(),
+                                    password_encrypted: None,
+                                },
+                                host_key_fingerprint: None,
+                            }),
+                        ));
                     Ok(())
                 },
             )
@@ -11122,30 +10826,29 @@ for line in sys.stdin:
     async fn cluster_reload_retains_the_last_known_good_runtime_while_the_key_is_locked() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x7d; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
         let facade = state.config_facade.as_ref().unwrap();
         let mut candidate = facade.effective_config();
         let revision = facade.registry().cluster_fabric.snapshot().revision;
         let node_id = "reload-node";
-        candidate.cluster_fabric.nodes.push(bamboo_config::Node {
-            id: node_id.to_string(),
-            label: "Previous label".to_string(),
-            placement: bamboo_config::NodePlacement::Ssh(bamboo_config::SshTarget {
-                host: "fixture.invalid".to_string(),
-                port: 22,
-                username: "fixture".to_string(),
-                auth: bamboo_config::SshAuth::Password {
-                    password: String::new(),
-                    password_encrypted: None,
-                },
-                host_key_fingerprint: None,
-            }),
-            trust_level: bamboo_config::TrustLevel::Trusted,
-            deploy: bamboo_config::DeployProfile::default(),
-            state: None,
-            enabled: true,
-        });
+        candidate
+            .cluster_fabric
+            .nodes
+            .push(bamboo_config::Node::trusted_for_test(
+                node_id.to_string(),
+                "Previous label".to_string(),
+                bamboo_config::NodePlacement::Ssh(bamboo_config::SshTarget {
+                    host: "fixture.invalid".to_string(),
+                    port: 22,
+                    username: "fixture".to_string(),
+                    auth: bamboo_config::SshAuth::Password {
+                        password: String::new(),
+                        password_encrypted: None,
+                    },
+                    host_key_fingerprint: None,
+                }),
+            ));
         let revision = bamboo_config::persist_cluster_fabric_credential_transaction_at_revision(
             dir.path(),
             &mut candidate,
@@ -11208,7 +10911,7 @@ for line in sys.stdin:
     async fn changed_cluster_commit_publishes_secret_free_runtime_before_materialization_error() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x75; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         let password_ref =
             bamboo_config::cluster_password_credential_ref("corrupt-secret-node").unwrap();
         state
@@ -11225,24 +10928,23 @@ for line in sys.stdin:
                     },
                 )]),
                 |config| {
-                    config.cluster_fabric.nodes.push(bamboo_config::Node {
-                        id: "corrupt-secret-node".to_string(),
-                        label: "before-corruption".to_string(),
-                        placement: bamboo_config::NodePlacement::Ssh(bamboo_config::SshTarget {
-                            host: "corrupt.example.test".to_string(),
-                            port: 22,
-                            username: "operator".to_string(),
-                            auth: bamboo_config::SshAuth::Password {
-                                password: String::new(),
-                                password_encrypted: None,
-                            },
-                            host_key_fingerprint: None,
-                        }),
-                        trust_level: bamboo_config::TrustLevel::Trusted,
-                        deploy: bamboo_config::DeployProfile::default(),
-                        state: None,
-                        enabled: true,
-                    });
+                    config
+                        .cluster_fabric
+                        .nodes
+                        .push(bamboo_config::Node::trusted_for_test(
+                            "corrupt-secret-node".to_string(),
+                            "before-corruption".to_string(),
+                            bamboo_config::NodePlacement::Ssh(bamboo_config::SshTarget {
+                                host: "corrupt.example.test".to_string(),
+                                port: 22,
+                                username: "operator".to_string(),
+                                auth: bamboo_config::SshAuth::Password {
+                                    password: String::new(),
+                                    password_encrypted: None,
+                                },
+                                host_key_fingerprint: None,
+                            }),
+                        ));
                     Ok(())
                 },
             )
@@ -11373,7 +11075,7 @@ for line in sys.stdin:
     async fn cluster_commit_adopts_exact_revision_before_later_external_winner() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x72; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         let baseline_seq = state.account_sink.latest_seq();
         let (external_done_tx, external_done_rx) = std::sync::mpsc::sync_channel(1);
         set_cluster_after_commit_before_adoption_test_hook(dir.path(), 0, move |data_dir| {
@@ -11407,15 +11109,14 @@ for line in sys.stdin:
                     bamboo_config::ClusterNodeCredentialIntents::clear_all(),
                 )]),
                 |config| {
-                    config.cluster_fabric.nodes.push(bamboo_config::Node {
-                        id: "race-node".to_string(),
-                        label: "api-commit".to_string(),
-                        placement: bamboo_config::NodePlacement::Local,
-                        trust_level: bamboo_config::TrustLevel::Trusted,
-                        deploy: bamboo_config::DeployProfile::default(),
-                        state: None,
-                        enabled: true,
-                    });
+                    config
+                        .cluster_fabric
+                        .nodes
+                        .push(bamboo_config::Node::trusted_for_test(
+                            "race-node".to_string(),
+                            "api-commit".to_string(),
+                            bamboo_config::NodePlacement::Local,
+                        ));
                     Ok(())
                 },
             )
@@ -11589,7 +11290,7 @@ for line in sys.stdin:
         assert!(error.message.contains("retaining last-known-good runtime"));
         assert!(!error.message.contains("partial-must-not-load"));
 
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         assert_eq!(
             state
                 .config
@@ -11630,7 +11331,7 @@ for line in sys.stdin:
     async fn cancelled_provider_put_cannot_commit_before_publication_guards() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x53; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         let secret = "provider-cancel-secret";
         let reference = bamboo_config::credential_ref("provider", "openai", "api_key").unwrap();
         bamboo_config::CredentialStore::open(dir.path())
@@ -11691,7 +11392,7 @@ for line in sys.stdin:
             .unwrap();
         runtime.block_on(async {
             let dir = tempfile::tempdir().unwrap();
-            let state = Arc::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+            let state = Arc::new(AppState::for_test(dir.path()).await);
             wait_for_mcp_health(&state, SectionStatus::Healthy, 0).await;
 
             let providers_path = dir.path().join("providers.json");
@@ -11772,7 +11473,7 @@ for line in sys.stdin:
             .unwrap();
         runtime.block_on(async {
             let dir = tempfile::tempdir().unwrap();
-            let state = Arc::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+            let state = Arc::new(AppState::for_test(dir.path()).await);
             wait_for_mcp_health(&state, SectionStatus::Healthy, 0).await;
 
             // Occupy Tokio's only blocking worker. The pre-fix implementation
@@ -11955,7 +11656,7 @@ for line in sys.stdin:
     async fn typed_provider_put_switches_refs_and_rejects_missing_ref_without_mutation() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x6d; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         let ref_a = bamboo_config::credential_ref("provider", "openai-a", "api_key").unwrap();
         let ref_b = bamboo_config::credential_ref("provider", "openai-b", "api_key").unwrap();
         let missing = bamboo_config::credential_ref("provider", "missing", "api_key").unwrap();
@@ -12040,7 +11741,7 @@ for line in sys.stdin:
     async fn typed_mcp_put_switches_stdio_and_header_refs_atomically() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x6e; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         let refs = [
             bamboo_config::credential_ref("mcp", "stdio-a", "env_TOKEN").unwrap(),
             bamboo_config::credential_ref("mcp", "header-a", "header_Authorization").unwrap(),
@@ -12067,11 +11768,9 @@ for line in sys.stdin:
             McpConfig {
                 version: 1,
                 servers: vec![
-                    McpServerConfig {
-                        id: "switch-stdio".to_string(),
-                        name: None,
-                        enabled: false,
-                        transport: TransportConfig::Stdio(StdioConfig {
+                    disabled_mcp_server(
+                        "switch-stdio",
+                        TransportConfig::Stdio(StdioConfig {
                             command: "unused-disabled-command".to_string(),
                             args: vec![],
                             cwd: None,
@@ -12083,36 +11782,20 @@ for line in sys.stdin:
                             )]),
                             startup_timeout_ms: 100,
                         }),
-                        request_timeout_ms: 100,
-                        healthcheck_interval_ms: 100,
-                        reconnect: ReconnectConfig::default(),
-                        allowed_tools: vec![],
-                        denied_tools: vec![],
-                        task_tools: Vec::new(),
-                    },
-                    McpServerConfig {
-                        id: "switch-header".to_string(),
-                        name: None,
-                        enabled: false,
-                        transport: TransportConfig::StreamableHttp(
-                            bamboo_mcp::StreamableHttpConfig {
-                                url: "https://example.test/mcp".to_string(),
-                                headers: vec![bamboo_mcp::HeaderConfig {
-                                    name: "Authorization".to_string(),
-                                    value: String::new(),
-                                    value_encrypted: None,
-                                    credential_ref: Some(header_ref.as_str().to_string()),
-                                }],
-                                connect_timeout_ms: 100,
-                            },
-                        ),
-                        request_timeout_ms: 100,
-                        healthcheck_interval_ms: 100,
-                        reconnect: ReconnectConfig::default(),
-                        allowed_tools: vec![],
-                        denied_tools: vec![],
-                        task_tools: Vec::new(),
-                    },
+                    ),
+                    disabled_mcp_server(
+                        "switch-header",
+                        TransportConfig::StreamableHttp(bamboo_mcp::StreamableHttpConfig {
+                            url: "https://example.test/mcp".to_string(),
+                            headers: vec![bamboo_mcp::HeaderConfig {
+                                name: "Authorization".to_string(),
+                                value: String::new(),
+                                value_encrypted: None,
+                                credential_ref: Some(header_ref.as_str().to_string()),
+                            }],
+                            connect_timeout_ms: 100,
+                        }),
+                    ),
                 ],
             }
         };
@@ -12185,22 +11868,10 @@ for line in sys.stdin:
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn stale_initial_mcp_batch_does_not_reapply_after_typed_revision_advances() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
-        let make_server = |id: &str, transport: TransportConfig| McpServerConfig {
-            id: id.to_string(),
-            name: None,
-            enabled: false,
-            transport,
-            request_timeout_ms: 100,
-            healthcheck_interval_ms: 100,
-            reconnect: ReconnectConfig::default(),
-            allowed_tools: vec![],
-            denied_tools: vec![],
-            task_tools: Vec::new(),
-        };
+        let mut state = AppState::for_test(dir.path()).await;
         let initial = McpConfig {
             version: 1,
-            servers: vec![make_server(
+            servers: vec![disabled_mcp_server(
                 "initial",
                 TransportConfig::Stdio(StdioConfig {
                     command: "unused-initial-command".to_string(),
@@ -12241,7 +11912,7 @@ for line in sys.stdin:
         let latest = McpConfig {
             version: 1,
             servers: vec![
-                make_server(
+                disabled_mcp_server(
                     "z-stdio",
                     TransportConfig::Stdio(StdioConfig {
                         command: "unused-latest-command".to_string(),
@@ -12253,7 +11924,7 @@ for line in sys.stdin:
                         startup_timeout_ms: 100,
                     }),
                 ),
-                make_server(
+                disabled_mcp_server(
                     "a-http",
                     TransportConfig::StreamableHttp(bamboo_mcp::StreamableHttpConfig {
                         url: "https://example.test/mcp".to_string(),
@@ -12304,7 +11975,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn failed_candidate_keeps_existing_provider_registry_and_runtime() {
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         let working: Arc<dyn LLMProvider> = Arc::new(WorkingProvider);
         state
             .provider_registry
@@ -12327,7 +11998,7 @@ for line in sys.stdin:
     async fn provider_watcher_retains_lkg_on_invalid_and_recovers_after_repair() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x43; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         let working: Arc<dyn LLMProvider> = Arc::new(WorkingProvider);
         state
             .provider_registry
@@ -12340,7 +12011,7 @@ for line in sys.stdin:
         let providers_path = dir.path().join("providers.json");
 
         std::fs::write(&providers_path, b"{broken").unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        within_secs(3, async {
             loop {
                 if state
                     .config_live_health
@@ -12354,8 +12025,7 @@ for line in sys.stdin:
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert_eq!(
             state
                 .config_live_health
@@ -12407,7 +12077,7 @@ for line in sys.stdin:
             serde_json::to_vec_pretty(&providers).unwrap(),
         )
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        within_secs(3, async {
             loop {
                 let health = state
                     .config_live_health
@@ -12420,8 +12090,7 @@ for line in sys.stdin:
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         let recovered = next_config_event(&mut feed, "providers").await;
         assert!(matches!(
             recovered,
@@ -12434,7 +12103,7 @@ for line in sys.stdin:
     async fn ordinary_section_watcher_updates_runtime_retains_lkg_and_recovers() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x44; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         wait_for_mcp_health(&state, SectionStatus::Healthy, 0).await;
         let mut feed = state.account_sink.subscribe();
         let path = dir.path().join("core.json");
@@ -12452,7 +12121,7 @@ for line in sys.stdin:
         std::fs::write(&path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
 
         wait_for_facade_health(&state, SectionId::Core, SectionStatus::Healthy, base + 1).await;
-        tokio::time::timeout(Duration::from_secs(3), async {
+        within_secs(3, async {
             loop {
                 if state.config.read().await.server.port == 9876 {
                     break;
@@ -12460,8 +12129,7 @@ for line in sys.stdin:
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert!(matches!(
             next_config_event(&mut feed, "core").await,
             AgentEvent::ConfigChanged { revision, .. } if revision == base + 1
@@ -12478,7 +12146,7 @@ for line in sys.stdin:
         document["server"]["port"] = serde_json::json!(9877);
         std::fs::write(&path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
         wait_for_facade_health(&state, SectionId::Core, SectionStatus::Healthy, base + 2).await;
-        tokio::time::timeout(Duration::from_secs(3), async {
+        within_secs(3, async {
             loop {
                 if state.config.read().await.server.port == 9877 {
                     break;
@@ -12486,8 +12154,7 @@ for line in sys.stdin:
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert!(matches!(
             next_config_event(&mut feed, "core").await,
             AgentEvent::ConfigRecovered { revision, .. } if revision == base + 2
@@ -12506,7 +12173,7 @@ for line in sys.stdin:
         std::fs::write(&swap, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
         std::fs::rename(&swap, &path).unwrap();
         wait_for_facade_health(&state, SectionId::Core, SectionStatus::Healthy, base + 3).await;
-        tokio::time::timeout(Duration::from_secs(3), async {
+        within_secs(3, async {
             loop {
                 if state.config.read().await.server.port == 9878 {
                     break;
@@ -12514,8 +12181,7 @@ for line in sys.stdin:
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert!(matches!(
             next_config_event(&mut feed, "core").await,
             AgentEvent::ConfigRecovered { revision, .. } if revision == base + 3
@@ -12526,7 +12192,7 @@ for line in sys.stdin:
     async fn mcp_watcher_updates_lkg_rejects_invalid_and_recovers_after_atomic_replace() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x45; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         wait_for_mcp_health(&state, SectionStatus::Healthy, 0).await;
         let mut feed = state.account_sink.subscribe();
         let path = dir.path().join("mcp.json");
@@ -12602,7 +12268,7 @@ for line in sys.stdin:
         )
         .unwrap();
 
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         let health = wait_for_mcp_health(&state, SectionStatus::Healthy, 1).await;
         assert_eq!(health.revision, 1);
         assert_eq!(health.source_kind, SectionSourceKind::File);
@@ -12652,11 +12318,8 @@ for line in sys.stdin:
                 let _ = tx.send(());
             },
         );
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(10), rx)
-            .await
-            .unwrap()
-            .unwrap();
+        let state = AppState::for_test(dir.path()).await;
+        within_secs(10, rx).await.unwrap();
         let history =
             bamboo_engine::events::journal::read_since(state.account_sink.events_dir(), 1).unwrap();
         let active_revision = state
@@ -12725,7 +12388,7 @@ for line in sys.stdin:
             .unwrap();
         std::fs::write(&path, b"{corrupt-primary").unwrap();
 
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         let health = wait_for_mcp_health(&state, SectionStatus::Degraded, 1).await;
         assert_eq!(health.revision, 1);
         assert_eq!(health.source_kind, SectionSourceKind::Backup);
@@ -12737,7 +12400,7 @@ for line in sys.stdin:
             .contains("last-known-good backup runtime"));
         assert_eq!(state.config.read().await.mcp.servers[0].id, "backup-lkg");
 
-        tokio::time::timeout(Duration::from_secs(3), async {
+        within_secs(3, async {
             loop {
                 if state.account_sink.latest_seq() > 0 {
                     break;
@@ -12745,8 +12408,7 @@ for line in sys.stdin:
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         let events =
             bamboo_engine::events::journal::read_since(state.account_sink.events_dir(), 0).unwrap();
@@ -12775,7 +12437,7 @@ for line in sys.stdin:
     async fn mcp_runtime_init_failure_marks_degraded_and_retains_lkg_config() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x46; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         wait_for_mcp_health(&state, SectionStatus::Healthy, 0).await;
         let mut feed = state.account_sink.subscribe();
         let path = dir.path().join("mcp.json");
@@ -12817,7 +12479,7 @@ for line in sys.stdin:
     async fn stopped_root_commit_is_installed_before_one_confirmed_event_on_same_facade_restart() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x52; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
         std::fs::write(
             dir.path().join("config.json"),
@@ -12884,7 +12546,7 @@ for line in sys.stdin:
     async fn pending_root_resolver_unavailable_keeps_lkg_silent_and_requests_retry() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x59; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
         let old_port = state.config.read().await.server.port;
         std::fs::write(
@@ -12935,7 +12597,7 @@ for line in sys.stdin:
     async fn pending_root_then_new_root_survives_coalesced_mcp_noop_and_requeues() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x53; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         wait_for_mcp_health(&state, SectionStatus::Healthy, 0).await;
         let mut feed = state.account_sink.subscribe();
         let io = state.config_io_lock.clone().lock_owned().await;
@@ -12972,7 +12634,7 @@ for line in sys.stdin:
             second_event,
             AgentEvent::ConfigChanged { revision: 2, .. }
         ));
-        tokio::time::timeout(Duration::from_secs(5), async {
+        within_secs(5, async {
             loop {
                 if state.config.read().await.server.port == 25_302 {
                     break;
@@ -12980,8 +12642,7 @@ for line in sys.stdin:
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         wait_for_root_outbox_to_clear(dir.path()).await;
     }
 
@@ -12989,7 +12650,7 @@ for line in sys.stdin:
     async fn startup_handoff_always_catches_root_generation_written_before_watcher_registration() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x56; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
         std::fs::write(
             dir.path().join("config.json"),
@@ -13017,7 +12678,7 @@ for line in sys.stdin:
             next_config_event(&mut feed, "core").await,
             AgentEvent::ConfigChanged { revision: 2, .. }
         ));
-        tokio::time::timeout(Duration::from_secs(5), async {
+        within_secs(5, async {
             loop {
                 if state.config.read().await.server.port == 25_602 {
                     break;
@@ -13025,8 +12686,7 @@ for line in sys.stdin:
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         wait_for_root_outbox_to_clear(dir.path()).await;
     }
 
@@ -13034,7 +12694,7 @@ for line in sys.stdin:
     async fn same_facade_restart_replays_one_rejection_and_one_lost_recovery() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x54; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         stop_config_watcher(&mut state);
         std::fs::write(
             dir.path().join("config.json"),
@@ -13280,7 +12940,7 @@ for line in sys.stdin:
 
         let _key = bamboo_config::encryption::set_test_encryption_key([0x57; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         wait_for_mcp_health(&state, SectionStatus::Healthy, 0).await;
         let lkg = state.config.read().await.mcp.clone();
         let failing = working_stdio_mcp_config(dir.path(), "root-carry", None);
@@ -13325,7 +12985,7 @@ for line in sys.stdin:
     async fn rejected_new_mcp_keeps_old_degraded_publication_dormant_until_clean_root() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x5b; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         wait_for_mcp_health(&state, SectionStatus::Healthy, 0).await;
         let failing = working_stdio_mcp_config(dir.path(), "root-dormant", None);
         let script = match &failing.servers[0].transport {
@@ -13375,7 +13035,7 @@ for line in sys.stdin:
         assert!(bamboo_config::has_pending_legacy_root_publications(dir.path()).unwrap());
 
         std::fs::write(dir.path().join("config.json"), b"{}").unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        within_secs(5, async {
             loop {
                 if !bamboo_config::legacy_root_rejected_sections(dir.path())
                     .unwrap()
@@ -13386,8 +13046,7 @@ for line in sys.stdin:
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         let repaired = working_stdio_mcp_config(dir.path(), "root-dormant", None);
         assert_eq!(repaired.servers[0].id, "root-dormant");
         assert!(matches!(
@@ -13401,7 +13060,7 @@ for line in sys.stdin:
     async fn changed_before_ack_then_runtime_failure_recovers_with_exact_kind() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x58; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         wait_for_mcp_health(&state, SectionStatus::Healthy, 0).await;
         stop_config_watcher(&mut state);
         let failing = working_stdio_mcp_config(dir.path(), "root-crash-window", None);
@@ -13481,7 +13140,7 @@ for line in sys.stdin:
     async fn invalid_journaled_before_canonical_mark_restarts_as_recovered_only() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x5b; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         wait_for_mcp_health(&state, SectionStatus::Healthy, 0).await;
         stop_config_watcher(&mut state);
         let candidate = disabled_mcp_config("root-invalid-mark-crash");
@@ -13568,7 +13227,7 @@ for line in sys.stdin:
     async fn startup_lagging_mcp_facade_installs_and_acknowledges_root_publication() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x5a; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         wait_for_mcp_health(&state, SectionStatus::Healthy, 0).await;
         stop_config_watcher(&mut state);
         let external = bamboo_config::ConfigFacade::open(dir.path()).unwrap();
@@ -13622,7 +13281,7 @@ for line in sys.stdin:
     async fn persistent_root_mcp_runtime_failure_retries_without_invalid_event_storm() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x55; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         wait_for_mcp_health(&state, SectionStatus::Healthy, 0).await;
         let failing = working_stdio_mcp_config(dir.path(), "root-retry", None);
         let script = match &failing.servers[0].transport {

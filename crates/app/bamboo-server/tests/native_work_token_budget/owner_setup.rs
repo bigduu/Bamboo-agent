@@ -1,5 +1,6 @@
 //! Owner budget HTTP over the actual FileStore/Inbox/native Host.
 use super::*;
+use bamboo_infrastructure::test_support::await_within;
 #[path = "accounting_only.rs"]
 mod accounting_only;
 use actix_web::http::Method;
@@ -70,9 +71,7 @@ impl Fixture {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().canonicalize().unwrap();
         // A pre-existing empty canonical Supervisor requires explicit Ticket init.
-        let storage = bamboo_storage::SessionStoreV2::new(root.clone())
-            .await
-            .unwrap();
+        let storage = bamboo_storage::SessionStoreV2::for_test(root.clone()).await;
         storage
             .get_or_create_default_supervisor(MODEL)
             .await
@@ -122,11 +121,7 @@ impl Fixture {
             .bind_workspace(
                 &project.id,
                 project.revision,
-                WorkspaceBinding {
-                    path: workspace.repo.clone(),
-                    label: None,
-                    git_common_dir: None,
-                },
+                WorkspaceBinding::path_only(workspace.repo.clone()),
             )
             .unwrap();
         let (service, authority) = state.tickets.authority(owner()).await.unwrap();
@@ -143,13 +138,7 @@ impl Fixture {
                 &authority,
                 "http-budget-create",
                 vec![
-                    Operation::Create {
-                        temp_id: "work".into(),
-                        kind: TicketKind::Work,
-                        parent: None,
-                        contract: contract.clone(),
-                        depends_on: BTreeSet::new(),
-                    },
+                    Operation::create_work("work".into(), contract.clone()),
                     Operation::AssociateProject {
                         ticket_id: "work".into(),
                         project_id: project.id.clone(),
@@ -243,13 +232,10 @@ impl Fixture {
         );
     }
     async fn next(&mut self) -> native_work::ModelRequest {
-        tokio::time::timeout(WAIT, self.requests.recv())
-            .await
-            .unwrap()
-            .unwrap()
+        await_within(WAIT, self.requests.recv()).await.unwrap()
     }
     async fn terminal(&self, submitted: bool) {
-        tokio::time::timeout(WAIT, async {
+        await_within(WAIT, async {
             loop {
                 let snapshot = self.service().published().unwrap().1;
                 if let Some(assignment) = snapshot.assignments.values().next() {
@@ -263,14 +249,13 @@ impl Fixture {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
     }
 }
 
 fn task(request: native_work::ModelRequest) {
     assert!(request.tools.iter().any(|t| t.function.name == "Task"));
-    request.reply.send(LLMChunk::ToolCalls(vec![ToolCall{id:"owner-budget-task".into(),tool_type:"function".into(),function:FunctionCall{name:"Task".into(),arguments:json!({"tasks":[{"id":"step","content":"Complete the bounded Task","status":"completed"}]}).to_string()}}])).unwrap();
+    request.reply.send(LLMChunk::ToolCalls(vec![ToolCall::function("owner-budget-task", "Task", json!({"tasks":[{"id":"step","content":"Complete the bounded Task","status":"completed"}]}).to_string())])).unwrap();
 }
 
 #[actix_web::test]

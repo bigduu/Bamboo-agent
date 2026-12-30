@@ -99,10 +99,9 @@ impl Fixture {
                 .unwrap();
             }
         }
-        let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-            skills_dir: skills,
-            ..Default::default()
-        }));
+        let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+            skills,
+        )));
         manager.initialize().await.unwrap();
         let storage = Arc::new(bamboo_storage::JsonlStorage::new(
             directory.path().join("sessions"),
@@ -3194,10 +3193,8 @@ async fn skill_factory_caller_revocation_during_final_storage_is_denied() {
         fixture
             .repo
             .storage()
-            .load_session("catalog-session")
-            .await
-            .unwrap()
-            .unwrap(),
+            .expect_session("catalog-session")
+            .await,
     )
     .unwrap();
     let (factory, gate) = gated_factory(&fixture, 2, 0);
@@ -3223,10 +3220,8 @@ async fn skill_factory_caller_revocation_during_final_storage_is_denied() {
         fixture
             .repo
             .storage()
-            .load_session("catalog-session")
-            .await
-            .unwrap()
-            .unwrap(),
+            .expect_session("catalog-session")
+            .await,
     )
     .unwrap();
     assert_eq!(before, after, "authority revocation did not alter Session");
@@ -3572,10 +3567,8 @@ async fn skill_factory_borrowed_owner_cold_cache_hook_candidate_preserves_exact_
     let checkpoint = fixture
         .repo
         .storage()
-        .load_session("catalog-session")
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session("catalog-session")
+        .await;
     let mut candidate = checkpoint.clone();
     let mut runtime = bamboo_domain::AgentRuntimeState::new(&candidate.id);
     runtime.hook_contexts.push("actual hook observation".into());
@@ -3628,10 +3621,8 @@ async fn skill_factory_borrowed_owner_cold_cache_hook_candidate_preserves_exact_
             fixture
                 .repo
                 .storage()
-                .load_session("catalog-session")
+                .expect_session("catalog-session")
                 .await
-                .unwrap()
-                .unwrap()
         )
         .unwrap(),
         serde_json::to_value(&checkpoint).unwrap()
@@ -3668,10 +3659,8 @@ async fn skill_factory_borrowed_owner_rejects_foreign_map_session_and_legacy_res
     let checkpoint = fixture
         .repo
         .storage()
-        .load_session("catalog-session")
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session("catalog-session")
+        .await;
     let factory = fixture.input_factory();
     let foreign = bamboo_storage::LockedSessionStore::new(fixture.repo.storage().clone());
     for wrong_session in [false, true] {
@@ -3729,10 +3718,8 @@ async fn skill_factory_borrowed_owner_checks_full_checkpoint_and_candidate_autho
     let checkpoint = fixture
         .repo
         .storage()
-        .load_session("catalog-session")
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session("catalog-session")
+        .await;
     let factory = fixture.input_factory();
     let owner = fixture
         .repo
@@ -3817,10 +3804,8 @@ async fn skill_factory_borrowed_owner_checks_full_checkpoint_and_candidate_autho
             fixture
                 .repo
                 .storage()
-                .load_session("catalog-session")
+                .expect_session("catalog-session")
                 .await
-                .unwrap()
-                .unwrap()
         )
         .unwrap(),
         serde_json::to_value(&checkpoint).unwrap()
@@ -3911,10 +3896,8 @@ async fn skill_factory_borrowed_owner_final_caller_revocation_unknown_and_busy_d
         let checkpoint = fixture
             .repo
             .storage()
-            .load_session("catalog-session")
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session("catalog-session")
+            .await;
         let owner = fixture
             .repo
             .persistence()
@@ -3995,10 +3978,8 @@ async fn skill_factory_borrowed_owner_rechecks_config_after_preparation() {
     let checkpoint = fixture
         .repo
         .storage()
-        .load_session("catalog-session")
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session("catalog-session")
+        .await;
     let owner = fixture
         .repo
         .persistence()
@@ -4037,10 +4018,8 @@ async fn skill_factory_borrowed_owner_rechecks_source_and_durable_at_final_await
         let checkpoint = fixture
             .repo
             .storage()
-            .load_session("catalog-session")
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session("catalog-session")
+            .await;
         let owner = fixture
             .repo
             .persistence()
@@ -4102,10 +4081,8 @@ async fn skill_factory_borrowed_owner_storage_errors_never_become_new_or_success
         let checkpoint = fixture
             .repo
             .storage()
-            .load_session("catalog-session")
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session("catalog-session")
+            .await;
         let owner = fixture
             .repo
             .persistence()
@@ -4143,10 +4120,8 @@ async fn skill_factory_borrowed_owner_ordinary_input_checks_authority_without_so
     let mut checkpoint = fixture
         .repo
         .storage()
-        .load_session("catalog-session")
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session("catalog-session")
+        .await;
     checkpoint.set_workspace_path_meta("/nonexistent-unrelated-skill-scope");
     fixture
         .repo
@@ -4268,11 +4243,10 @@ async fn supervisor_delegation_first_catalog_and_factory_keep_skill_authority_de
 {
     for ultra in [false, true] {
         let mut fixture = Fixture::new(2).await;
-        let storage = Arc::new(
-            bamboo_storage::SessionStoreV2::new(fixture._directory.path().join("supervisor-data"))
-                .await
-                .unwrap(),
-        );
+        let storage = bamboo_storage::SessionStoreV2::shared_for_test(
+            fixture._directory.path().join("supervisor-data"),
+        )
+        .await;
         fixture.repo = bamboo_engine::SessionRepository::new(
             bamboo_engine::SessionCache::default(),
             storage.clone(),
@@ -4293,10 +4267,8 @@ async fn supervisor_delegation_first_catalog_and_factory_keep_skill_authority_de
         let mut session = fixture
             .repo
             .storage()
-            .load_session(&bootstrap.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(&bootstrap.session_id)
+            .await;
         session.set_root_orchestration_only(ultra).unwrap();
         fixture.repo.save(&mut session).await.unwrap();
         let (user, selections) = fixture.fresh_input(&["catalog-0"]).await;
@@ -4324,16 +4296,7 @@ async fn supervisor_delegation_first_catalog_and_factory_keep_skill_authority_de
             "Supervisor Ultra={ultra}: factory prepared an execution Skill"
         );
         assert_eq!(
-            serde_json::to_value(
-                fixture
-                    .repo
-                    .storage()
-                    .load_session(&session.id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-            )
-            .unwrap(),
+            serde_json::to_value(fixture.repo.storage().expect_session(&session.id).await).unwrap(),
             before
         );
 
@@ -4359,16 +4322,7 @@ async fn supervisor_delegation_first_catalog_and_factory_keep_skill_authority_de
             .await
             .is_err());
         assert_eq!(
-            serde_json::to_value(
-                fixture
-                    .repo
-                    .storage()
-                    .load_session(&session.id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-            )
-            .unwrap(),
+            serde_json::to_value(fixture.repo.storage().expect_session(&session.id).await).unwrap(),
             before
         );
     }

@@ -126,7 +126,8 @@ pub async fn handler(state: web::Data<AppState>) -> impl Responder {
 
 #[cfg(test)]
 mod tests {
-    use actix_web::{test, web, App};
+    use crate::test_http::TestApp as _;
+    use actix_web::{test, web};
     use serde_json::Value;
     use tempfile::tempdir;
 
@@ -136,11 +137,7 @@ mod tests {
     async fn new_state() -> web::Data<AppState> {
         let temp_dir = tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        )
+        AppState::test_data(temp_dir.path()).await
     }
 
     #[actix_web::test]
@@ -163,23 +160,18 @@ mod tests {
                 ..Default::default()
             });
             config.defaults = Some(bamboo_config::DefaultsConfig {
-                chat: bamboo_domain::ProviderModelRef::new("openai", "gpt-chat"),
                 fast: Some(bamboo_domain::ProviderModelRef::new("openai", "gpt-fast")),
                 task_summary: Some(bamboo_domain::ProviderModelRef::new(
                     "openai",
                     "gpt-summary",
                 )),
-                vision: None,
                 memory_background: Some(bamboo_domain::ProviderModelRef::new(
                     "openai",
                     "gpt-memory",
                 )),
-                planning: None,
-                search: None,
-                code_review: None,
-                work_review: None,
-                sub_agent: None,
-                subagent_models: Default::default(),
+                ..bamboo_config::DefaultsConfig::for_chat(bamboo_domain::ProviderModelRef::new(
+                    "openai", "gpt-chat",
+                ))
             });
             state
                 .provider_registry
@@ -188,20 +180,9 @@ mod tests {
                 .expect("provider registry should reload with the openai provider registered");
         }
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let resp = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/execute/defaults")
-                .to_request(),
-        )
-        .await;
+        let resp = app.get("/api/v1/execute/defaults").await;
 
         assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
         let body: Value = test::read_body_json(resp).await;
@@ -233,15 +214,9 @@ mod tests {
             .expect("permission config")
             .set_default_session_permission_mode(bamboo_domain::SessionPermissionMode::Auto);
 
-        let app = test::init_service(App::new().app_data(state).configure(configure_routes)).await;
+        let app = crate::test_http::app(state, configure_routes).await;
 
-        let resp = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/execute/defaults")
-                .to_request(),
-        )
-        .await;
+        let resp = app.get("/api/v1/execute/defaults").await;
 
         assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
         let body: Value = test::read_body_json(resp).await;
@@ -261,20 +236,9 @@ mod tests {
             });
         }
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let resp = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/execute/defaults")
-                .to_request(),
-        )
-        .await;
+        let resp = app.get("/api/v1/execute/defaults").await;
 
         assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
         let body = test::read_body(resp).await;

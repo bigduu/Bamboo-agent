@@ -59,7 +59,7 @@ struct ObservedWait {
 
 fn require_owner(principal: &Principal) -> Result<()> {
     if !matches!(principal, Principal::User { user_id } if user_id == "host-owner") {
-        return Err(Error::ScopeDenied("owner patrol read required".into()));
+        return Err(Error::denied("owner patrol read required"));
     }
     Ok(())
 }
@@ -79,7 +79,7 @@ fn current_scope(
         .as_deref()
         != Some(assignment)
     {
-        return Err(Error::ScopeDenied("current patrol attempt required".into()));
+        return Err(Error::denied("current patrol attempt required"));
     }
     Ok(scope)
 }
@@ -203,7 +203,7 @@ impl TicketApplication {
         let read =
             tokio::task::spawn_blocking(move || checkpoint_store::read_existing(&root, &selector))
                 .await
-                .map_err(|_| Error::AuthorityUnavailable("Patrol status reader stopped".into()))?;
+                .map_err(|_| Error::unavailable("Patrol status reader stopped"))?;
         // Missing/busy/corrupt results require the same fresh proof as records.
         let (fresh, authority) = self.authority(Principal::Runtime).await?;
         if !Arc::ptr_eq(&fresh, &service) || fresh.published()?.0 != commit {

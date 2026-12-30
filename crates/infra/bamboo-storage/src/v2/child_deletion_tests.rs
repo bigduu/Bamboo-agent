@@ -12,7 +12,7 @@ async fn cleanup_admission_does_not_create_unknown_session_lock_files() {
         result
     }
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let path = home.path().join(".session-write-locks");
     let before = names(&path);
     for id in [
@@ -32,7 +32,7 @@ use std::sync::{Condvar, Mutex as StdMutex};
 
 async fn unindexed_child_fixture() -> (tempfile::TempDir, SessionStoreV2, Session, Session) {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let root = Session::new("canonical-deletion-root", "model");
     let child = Session::new_child_of("canonical-deletion-child", &root, "model", "child");
     store.save_session(&root).await.unwrap();
@@ -81,7 +81,7 @@ async fn root_cleanup_progress_includes_canonical_children_missing_from_index() 
 #[tokio::test]
 async fn root_deletion_progress_rejects_a_linked_sessions_container() {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let root = Session::new("linked-canonical-root", "model");
     store.save_session(&root).await.unwrap();
     store.flush_search_index().await;
@@ -107,7 +107,7 @@ async fn root_deletion_progress_rejects_a_linked_sessions_container() {
 #[tokio::test]
 async fn root_deletion_reports_late_children_without_relying_on_a_root_index_row() {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let root = Session::new("deletion-progress-root", "model");
     store.save_session(&root).await.unwrap();
     let preflight = store.list_index_entries().await;
@@ -141,7 +141,7 @@ async fn root_deletion_reports_late_children_without_relying_on_a_root_index_row
 async fn failed_cleanup_retains_the_exact_locked_batch_for_terminal_resource_cleanup() {
     use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let blocked = Session::new("cleanup-progress-blocked", "model");
     let other = Session::new("cleanup-progress-other", "model");
     store.save_session(&blocked).await.unwrap();
@@ -309,7 +309,7 @@ fn cancellation_keeps_started_child_deletion_locked(operation: Delete, shutdown:
     let home = tempfile::tempdir().unwrap();
     let mut deleting_runtime = Some(runtime());
     let (first, second, mut root) = deleting_runtime.as_ref().unwrap().block_on(async {
-        let first = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let first = SessionStoreV2::shared_for_test(home.path()).await;
         let root = Session::new(ROOT, "model");
         first.save_session(&root).await.unwrap();
         let child = Session::new_child_of(CHILD, &root, "model", "child");
@@ -318,7 +318,7 @@ fn cancellation_keeps_started_child_deletion_locked(operation: Delete, shutdown:
         sibling.pinned = true;
         first.save_session(&sibling).await.unwrap();
         first.flush_search_index().await;
-        let second = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let second = SessionStoreV2::for_test(home.path()).await;
         (first, second, root)
     });
     let hook = ChildDeleteHook::install(&first);
@@ -355,11 +355,8 @@ fn cancellation_keeps_started_child_deletion_locked(operation: Delete, shutdown:
     root.title = "writer admitted after deletion".into();
     successor_runtime.block_on(async {
         second.save_session(&root).await.unwrap();
-        assert_eq!(
-            second.load_session(ROOT).await.unwrap().unwrap().title,
-            root.title
-        );
-        assert!(second.load_session(SIBLING).await.unwrap().unwrap().pinned);
+        assert_eq!(second.expect_session(ROOT).await.title, root.title);
+        assert!(second.expect_session(SIBLING).await.pinned);
     });
     assert!(!directory.exists());
     assert!(first.session_lifecycle_lock.try_read().is_ok());
@@ -409,7 +406,7 @@ async fn child_deletion_preserves_pin_force_and_missing_results() {
         error.to_string(),
         "refusing to delete pinned session without force"
     );
-    assert!(store.load_session(CHILD).await.unwrap().unwrap().pinned);
+    assert!(store.expect_session(CHILD).await.pinned);
     assert!(store.delete_session_recursive(CHILD, true).await.unwrap());
     assert!(store.get_index_entry(CHILD).await.is_none());
     assert!(store.load_session(CHILD).await.unwrap().is_none());
@@ -428,7 +425,7 @@ async fn child_cleanup_preserves_pinned_sibling_and_root_delete_still_removes_tr
     assert_eq!(result.deleted_count, 1);
     assert_eq!(result.deleted_session_ids, [CHILD]);
     assert!(store.load_session(CHILD).await.unwrap().is_none());
-    assert!(store.load_session(SIBLING).await.unwrap().unwrap().pinned);
+    assert!(store.expect_session(SIBLING).await.pinned);
     assert!(store.load_session(ROOT).await.unwrap().is_some());
     let result = store.cleanup(CleanupMode::All, true).await.unwrap();
     assert_eq!(result.deleted_count, 0);
@@ -464,15 +461,13 @@ const GRANDCHILD: &str = "delete-guard-grandchild";
 
 fn descendant_claim(id: &str) -> bamboo_domain::ActorActivationClaim {
     let now = Utc::now();
-    bamboo_domain::ActorActivationClaim {
-        actor_id: id.into(),
-        run_id: format!("run-{id}"),
-        lease_owner: "deletion-test".into(),
-        lease_expires_at: now + chrono::Duration::minutes(5),
-        inbox_generation: 0,
-        placement_ref: None,
+    bamboo_domain::ActorActivationClaim::local_for(
+        id.into(),
+        format!("run-{id}"),
+        "deletion-test".into(),
         now,
-    }
+        chrono::Duration::minutes(5),
+    )
 }
 
 async fn active_descendant_fixture(
@@ -520,7 +515,7 @@ async fn descendant_cancellation_covers_deeper_rows_and_preserves_other_scopes()
     };
     let home = tempfile::tempdir().unwrap();
     let (store, root, child, old) = active_descendant_fixture(home.path()).await;
-    let grandchild = store.load_session(GRANDCHILD).await.unwrap().unwrap();
+    let grandchild = store.expect_session(GRANDCHILD).await;
     let deep = Session::new_child_of("delete-deep", &grandchild, "model", "deep");
     let sibling = Session::new_child_of(SIBLING, &root, "model", "sibling");
     let foreign_root = Session::new("delete-foreign-root", "model");
@@ -565,7 +560,7 @@ async fn descendant_cancellation_covers_deeper_rows_and_preserves_other_scopes()
         before_foreign
     );
     store.save_session(&child).await.unwrap();
-    let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let reopened = SessionStoreV2::for_test(home.path()).await;
     for owner in [&old, &deep_owner] {
         assert_eq!(
             reopened
@@ -590,7 +585,7 @@ async fn child_deletion_preserves_legacy_and_interrupted_inert_actor_initializat
     use bamboo_domain::{ActorDirectoryEntry, ActorDirectoryPort, ActorSession};
     let home = tempfile::tempdir().unwrap();
     let (store, root, child, _) = active_descendant_fixture(home.path()).await;
-    let grandchild = store.load_session(GRANDCHILD).await.unwrap().unwrap();
+    let grandchild = store.expect_session(GRANDCHILD).await;
     let inert = Session::new_child_of("delete-inert", &grandchild, "model", "inert");
     let legacy = Session::new_child_of(SIBLING, &root, "model", "legacy");
     store.save_session(&inert).await.unwrap();
@@ -631,7 +626,7 @@ async fn descendant_preflight_failure_keeps_ancestor_and_all_live_rows() {
     for failure in ["missing-marker", "epoch-overflow", "revision-overflow"] {
         let home = tempfile::tempdir().unwrap();
         let (store, _, _, _) = active_descendant_fixture(home.path()).await;
-        let grandchild = store.load_session(GRANDCHILD).await.unwrap().unwrap();
+        let grandchild = store.expect_session(GRANDCHILD).await;
         let deep = Session::new_child_of("delete-preflight-deep", &grandchild, "model", "deep");
         store.save_session(&deep).await.unwrap();
         store
@@ -715,15 +710,8 @@ async fn cleanup_cancels_surviving_pinned_descendant_before_ancestor_removal() {
     store.save_session(&sibling).await.unwrap();
     let result = store.cleanup(CleanupMode::Children, true).await.unwrap();
     assert_eq!(result.deleted_session_ids, [CHILD]);
-    assert!(
-        store
-            .load_session(GRANDCHILD)
-            .await
-            .unwrap()
-            .unwrap()
-            .pinned
-    );
-    assert!(store.load_session(SIBLING).await.unwrap().unwrap().pinned);
+    assert!(store.expect_session(GRANDCHILD).await.pinned);
+    assert!(store.expect_session(SIBLING).await.pinned);
     store.save_session(&child).await.unwrap();
     assert_eq!(
         store
@@ -748,7 +736,7 @@ fn cancelled_descendant_invalidation_retains_guards(shutdown: bool) {
     let mut deleting_runtime = Some(runtime());
     let (first, second, mut root, old) = deleting_runtime.as_ref().unwrap().block_on(async {
         let (first, root, _, old) = active_descendant_fixture(home.path()).await;
-        let second = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let second = SessionStoreV2::for_test(home.path()).await;
         (first, second, root, old)
     });
     let hook = ActorWriteHook::install(

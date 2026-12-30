@@ -244,20 +244,14 @@ pub enum TaskEvidenceKind {
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
 pub struct TaskEvidence {
-    #[serde(default)]
     pub kind: TaskEvidenceKind,
-    #[serde(default)]
     pub summary: String,
-    #[serde(default)]
     pub reference: Option<String>,
-    #[serde(default)]
     pub tool_name: Option<String>,
-    #[serde(default)]
     pub tool_call_id: Option<String>,
-    #[serde(default)]
     pub round: Option<u32>,
-    #[serde(default)]
     pub success: Option<bool>,
 }
 
@@ -274,80 +268,57 @@ pub enum TaskBlockerKind {
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
 pub struct TaskBlocker {
-    #[serde(default)]
     pub kind: TaskBlockerKind,
-    #[serde(default)]
     pub summary: String,
-    #[serde(default)]
     pub waiting_on: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
 pub struct TaskTransition {
-    #[serde(default)]
     pub from_status: TaskItemStatus,
-    #[serde(default)]
     pub to_status: TaskItemStatus,
-    #[serde(default)]
     pub reason: Option<String>,
-    #[serde(default)]
     pub round: Option<u32>,
-    #[serde(default)]
     pub changed_at: String,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
 pub struct TaskItem {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub description: String,
-    #[serde(default)]
     pub status: TaskItemStatus,
-    #[serde(default)]
     pub depends_on: Vec<String>,
-    #[serde(default)]
     pub notes: String,
-    #[serde(default, alias = "activeForm")]
+    #[serde(alias = "activeForm")]
     pub active_form: Option<String>,
-    #[serde(default)]
     pub parent_id: Option<String>,
-    #[serde(default)]
     pub phase: TaskPhase,
-    #[serde(default)]
     pub priority: TaskPriority,
-    #[serde(default)]
     pub completion_criteria: Vec<String>,
-    #[serde(default)]
     pub evidence: Vec<TaskEvidence>,
-    #[serde(default)]
     pub blockers: Vec<TaskBlocker>,
-    #[serde(default)]
     pub transitions: Vec<TaskTransition>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
 pub struct TaskList {
-    #[serde(default)]
     pub session_id: String,
-    #[serde(default)]
     pub title: String,
-    #[serde(default)]
     pub items: Vec<TaskItem>,
-    #[serde(default)]
     pub created_at: String,
-    #[serde(default)]
     pub updated_at: String,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
 pub struct TaskProgress {
-    #[serde(default)]
     pub completed: usize,
-    #[serde(default)]
     pub total: usize,
-    #[serde(default)]
     pub percentage: u8,
 }
 

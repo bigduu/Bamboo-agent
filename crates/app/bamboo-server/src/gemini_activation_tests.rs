@@ -269,12 +269,7 @@ async fn gemini_activation_strict_presence_null_headers_foreign_and_owner_reject
             "missing{missing}"
         );
     }
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::configure_routes).await;
     for duplicate in [
         "Bamboo-Activation",
         "Bamboo-Session-Id",
@@ -493,12 +488,7 @@ async fn gemini_activation_preserves_ordinary_native_dto_model_provider_routes_s
 
     // Existing Gemini streaming uses the default provider even with that flag.
     // This slice preserves that original routing behavior.
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::configure_routes).await;
     default.inner.release.notify_one();
     let request = test::TestRequest::post().uri(streaming)
         .peer_addr("127.0.0.1:5700".parse().unwrap())

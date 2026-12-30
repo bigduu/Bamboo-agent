@@ -74,7 +74,7 @@ pub(super) fn resume(text: &str) -> bool {
     RESUME.is_match(control_text(text))
 }
 
-pub(super) fn has_mentioned_interval(text: &str) -> bool {
+pub(crate) fn has_mentioned_interval(text: &str) -> bool {
     ENGLISH_INTERVAL.is_match(text) || CHINESE_INTERVAL.is_match(text)
 }
 

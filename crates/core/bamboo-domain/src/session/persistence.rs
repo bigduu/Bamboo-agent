@@ -131,9 +131,7 @@ pub fn restore_missing_admitted_inbox_messages(session: &mut Session, durable: &
     let mut restored = 0;
     for (durable_index, message) in durable.messages.iter().enumerate() {
         let typed_marker = message
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("session_message"))
+            .metadata_value("session_message")
             .is_some_and(|marker| {
                 marker.get("id").and_then(serde_json::Value::as_str) == Some(message.id.as_str())
                     && marker
@@ -198,11 +196,8 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         &self,
         _inherited: InheritedChildWait,
     ) -> io::Result<Arc<dyn RuntimeSessionPersistence>> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            crate::SessionAuthorityConflict(
-                "execution-scoped inherited child wait persistence is unsupported".into(),
-            ),
+        Err(crate::SessionAuthorityConflict::unsupported(
+            "execution-scoped inherited child wait persistence is unsupported",
         ))
     }
 
@@ -250,10 +245,7 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         _session_birth: chrono::DateTime<chrono::Utc>,
         _call: crate::ProviderModelCallUsage,
     ) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "execution does not support Root model call usage",
-        ))
+        crate::storage::unsupported_storage("execution does not support Root model call usage")
     }
 
     /// Execution-private input restriction. A selector carries no authority;
@@ -263,10 +255,7 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         &self,
         _receipt: crate::SessionInboxReceipt,
     ) -> io::Result<Arc<dyn RuntimeSessionPersistence>> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Root receipt binding unsupported",
-        ))
+        crate::storage::unsupported_storage("Root receipt binding unsupported")
     }
 
     /// A separate Host-only selector for one runtime-owned paced loop input.
@@ -275,10 +264,7 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         &self,
         _receipt: crate::SessionInboxReceipt,
     ) -> io::Result<Arc<dyn RuntimeSessionPersistence>> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "paced Loop receipt binding unsupported",
-        ))
+        crate::storage::unsupported_storage("paced Loop receipt binding unsupported")
     }
 
     fn root_inbox_receipt(&self) -> Option<&crate::SessionInboxReceipt> {
@@ -309,10 +295,7 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         _run_id: &str,
         _predecessor: &crate::ActorActivationFence,
     ) -> io::Result<Option<RootActorExecutionBinding>> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "planned update requires a fenced Root predecessor",
-        ))
+        crate::storage::unsupported_storage("planned update requires a fenced Root predecessor")
     }
 
     /// Claim the same fenced Root writer for direct compaction without
@@ -341,11 +324,8 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         _session: &mut Session,
         _expected: &Session,
     ) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            crate::SessionAuthorityConflict(
-                "conditional bound startup persistence is unsupported".into(),
-            ),
+        Err(crate::SessionAuthorityConflict::unsupported(
+            "conditional bound startup persistence is unsupported",
         ))
     }
 
@@ -367,11 +347,8 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         inherited: &crate::session::runtime_state::WaitingForChildrenState,
     ) -> io::Result<()> {
         let _ = (session, inherited);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            crate::SessionAuthorityConflict(
-                "atomic inherited child wait finalization is unsupported".into(),
-            ),
+        Err(crate::SessionAuthorityConflict::unsupported(
+            "atomic inherited child wait finalization is unsupported",
         ))
     }
 
@@ -388,10 +365,9 @@ pub trait RuntimeSessionPersistence: Send + Sync {
     /// runs. Custom persisters therefore fail closed until they implement this
     /// authority boundary deliberately.
     async fn seed_runtime_activation(&self, _session: &mut Session) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
+        crate::storage::unsupported_storage(
             "runtime persistence does not support authoritative activation seeding",
-        ))
+        )
     }
 
     /// Atomically persist a worker-declared executor mapping for the current
@@ -408,10 +384,9 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         _expected_audit_revision: Option<u64>,
         _seed: &PermissionAuditSeed,
     ) -> io::Result<Option<Session>> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
+        crate::storage::unsupported_storage(
             "runtime persistence does not support atomic permission posture activation",
-        ))
+        )
     }
 
     /// Persist only the runtime control-plane for a session.
@@ -600,12 +575,7 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         if let Some(durable) = self.load_runtime_session(&session.id).await? {
             session
                 .check_conversation_generation(&durable)
-                .map_err(|error| {
-                    io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        crate::SessionAuthorityConflict(error.to_string()),
-                    )
-                })?;
+                .map_err(|error| crate::SessionAuthorityConflict::would_block(error.to_string()))?;
             append_missing_runtime_messages(session, &durable);
             merge_session_inbox_admission(session, &durable);
         }
@@ -620,10 +590,7 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         _inbox: Arc<dyn crate::SessionInboxPort>,
         _gate: crate::AdmissionGate,
     ) -> io::Result<crate::LiveBootstrapProof> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "live bootstrap checkpoint unsupported",
-        ))
+        crate::storage::unsupported_storage("live bootstrap checkpoint unsupported")
     }
 
     async fn confirm_live_bootstrap(
@@ -632,10 +599,7 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         _inbox: Arc<dyn crate::SessionInboxPort>,
         _publish: crate::RootActorRuntimeEventPublisher,
     ) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "live bootstrap confirmation unsupported",
-        ))
+        crate::storage::unsupported_storage("live bootstrap confirmation unsupported")
     }
 
     /// Only the existing owner may claim structured Loop inputs. Unsupported
@@ -647,10 +611,7 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         _active_run_id: &str,
         _limit: usize,
     ) -> io::Result<Vec<crate::ScopedLoopControlClaim>> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "scoped Loop claims unsupported",
-        ))
+        crate::storage::unsupported_storage("scoped Loop claims unsupported")
     }
 
     /// State, immutable control outcome and typed consumption proof share the
@@ -665,19 +626,13 @@ pub trait RuntimeSessionPersistence: Send + Sync {
             crate::ScopedLoopControlClaim,
         )>,
     ) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "scoped Loop checkpoint unsupported",
-        ))
+        crate::storage::unsupported_storage("scoped Loop checkpoint unsupported")
     }
 
     /// Canonical read after a failed/uncertain checkpoint. A cached Session or
     /// the proposed caller snapshot is not confirmation of what was written.
     async fn load_loop_control_checkpoint(&self, _session_id: &str) -> io::Result<Option<Session>> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "strict Loop checkpoint reload unsupported",
-        ))
+        crate::storage::unsupported_storage("strict Loop checkpoint reload unsupported")
     }
 
     /// Consume one selected Runtime receipt with this Root's exact writer.
@@ -690,10 +645,7 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         _startup: &crate::SessionRuntimeStartup,
         _run_id: &str,
     ) -> io::Result<crate::Message> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "exact Root Runtime Inbox startup unsupported",
-        ))
+        crate::storage::unsupported_storage("exact Root Runtime Inbox startup unsupported")
     }
 
     /// Read control state only when this writer can prove an empty
@@ -752,10 +704,7 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         _run_id: &str,
         _expected: &crate::SessionMessageId,
     ) -> io::Result<RootInboxAdmission> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "managed Work Inbox unsupported",
-        ))
+        crate::storage::unsupported_storage("managed Work Inbox unsupported")
     }
 
     /// Atomically commit a staged archive transcript rewrite.
@@ -779,10 +728,9 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         _expected_base: &Session,
         _staged: &mut Session,
     ) -> io::Result<RetrievalWindowCheckpointOutcome> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
+        crate::storage::unsupported_storage(
             "runtime persistence does not support retrieval-window checkpoints",
-        ))
+        )
     }
 
     /// Atomically commit a provider-visible System-prompt rewrite.
@@ -798,10 +746,9 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         _expected_base: &Session,
         _staged: &mut Session,
     ) -> io::Result<RetrievalWindowCheckpointOutcome> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
+        crate::storage::unsupported_storage(
             "runtime persistence does not support prompt-rewrite checkpoints",
-        ))
+        )
     }
 
     /// Atomically commit one permanently rejected `archive_context` result.
@@ -816,10 +763,9 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         _expected_base: &Session,
         _staged: &mut Session,
     ) -> io::Result<RetrievalWindowCheckpointOutcome> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
+        crate::storage::unsupported_storage(
             "runtime persistence does not support manual archive-rejection checkpoints",
-        ))
+        )
     }
 
     /// Atomically consume one successful no-op `archive_context` request.
@@ -834,10 +780,9 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         _expected_base: &Session,
         _staged: &mut Session,
     ) -> io::Result<RetrievalWindowCheckpointOutcome> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
+        crate::storage::unsupported_storage(
             "runtime persistence does not support manual archive-consumption checkpoints",
-        ))
+        )
     }
 
     /// Load the latest runtime-visible session snapshot when the persistence

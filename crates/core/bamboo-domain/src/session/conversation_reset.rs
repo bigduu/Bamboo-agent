@@ -6,6 +6,7 @@
 //! snapshot and idle authority under its final physical guards before publishing
 //! the proposed Session and reset ledger atomically. No HTTP route is installed.
 
+use crate::is_lowercase_hex_64;
 use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
@@ -135,13 +136,6 @@ pub enum ConversationResetPreparation {
     Rejected(ConversationResetRejection),
 }
 
-fn hash64(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 fn valid_operation_id(value: &str, revision: u64) -> bool {
     let Some((epoch, uuid)) = value.split_once(':') else {
         return false;
@@ -193,7 +187,7 @@ impl ConversationResetState {
         let mut previous = None;
         for receipt in &self.receipts {
             if receipt.birth_token != birth_token
-                || !hash64(&receipt.expected_snapshot_sha256)
+                || !is_lowercase_hex_64(&receipt.expected_snapshot_sha256)
                 || !valid_operation_id(&receipt.operation_id, receipt.previous_revision)
                 || receipt.previous_revision.checked_add(1) != Some(receipt.conversation_revision)
                 || receipt.retained_system_messages > 1
@@ -339,8 +333,8 @@ pub fn prepare_conversation_reset(
     use ConversationResetPreparation::{AlreadyRecorded, Prepared, Rejected};
     use ConversationResetRejection as Rejection;
     if request.session_id != session.id
-        || !hash64(&request.expected_birth_token)
-        || !hash64(&request.expected_snapshot_sha256)
+        || !is_lowercase_hex_64(&request.expected_birth_token)
+        || !is_lowercase_hex_64(&request.expected_snapshot_sha256)
         || !valid_operation_id(
             &request.operation_id,
             request.expected_conversation_revision,

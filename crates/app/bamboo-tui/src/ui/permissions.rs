@@ -45,13 +45,11 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
     );
     f.render_widget(
         Paragraph::new(vec![
-            Line::from(Span::styled(header, Style::default().fg(colors::brand()))),
+            Line::from(Span::styled(header, colors::brand())),
             Line::from(Span::styled(
                 session,
                 if app.chat.bypass_permissions {
-                    Style::default()
-                        .fg(colors::error())
-                        .add_modifier(Modifier::BOLD)
+                    crate::theme::bold(colors::error())
                 } else {
                     Style::default().fg(colors::inactive())
                 },
@@ -70,10 +68,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
                 .iter()
                 .map(|rule| {
                     ListItem::new(Line::from(vec![
-                        Span::styled(
-                            format!("{} ", rule.id),
-                            Style::default().fg(colors::brand()),
-                        ),
+                        Span::styled(format!("{} ", rule.id), colors::brand()),
                         Span::raw(format!(
                             "{:?}/{:?} · {} = {}",
                             rule.effect,
@@ -147,7 +142,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
     );
     f.render_widget(
         Paragraph::new(crate::text::clip_cells(&footer, chunks[3].width as usize))
-            .style(Style::default().fg(colors::inactive())),
+            .style(colors::inactive()),
         chunks[3],
     );
 }
@@ -163,10 +158,7 @@ pub fn render_editor(f: &mut Frame, app: &App) {
         PermissionEditorMode::Edit { .. } => " Edit permission rule ",
         PermissionEditorMode::Diagnose => " Diagnose permission (read-only) ",
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(colors::brand()))
-        .title(title);
+    let block = crate::theme::bordered(colors::brand()).title(title);
     let inner = block.inner(area);
     f.render_widget(block, area);
     let chunks = Layout::vertical([
@@ -179,7 +171,7 @@ pub fn render_editor(f: &mut Frame, app: &App) {
     if let Some(error) = &editor.error {
         f.render_widget(
             Paragraph::new(crate::text::clip_cells(error, chunks[1].width as usize))
-                .style(Style::default().fg(colors::error())),
+                .style(colors::error()),
             chunks[1],
         );
     }
@@ -198,7 +190,7 @@ pub fn render_editor(f: &mut Frame, app: &App) {
     };
     f.render_widget(
         Paragraph::new(crate::text::clip_cells(&status, chunks[2].width as usize))
-            .style(Style::default().fg(colors::inactive())),
+            .style(colors::inactive()),
         chunks[2],
     );
 }
@@ -209,10 +201,7 @@ pub fn render_rule_confirm(f: &mut Frame, app: &App) {
     };
     let area = centered(f.area(), 92, 86);
     f.render_widget(Clear, area);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(colors::error()))
-        .title(" ⚠ CONFIRM GLOBAL ALLOW RULE ");
+    let block = crate::theme::bordered(colors::error()).title(" ⚠ CONFIRM GLOBAL ALLOW RULE ");
     let inner = block.inner(area);
     f.render_widget(block, area);
     let chunks = Layout::vertical([
@@ -227,17 +216,12 @@ pub fn render_rule_confirm(f: &mut Frame, app: &App) {
                 "This {:?} grants authority in every session and workspace at policy revision {}.",
                 confirm.mode, confirm.expected_revision
             ),
-            Style::default()
-                .fg(colors::error())
-                .add_modifier(Modifier::BOLD),
+            crate::theme::bold(colors::error()),
         )),
         Line::raw("Review the complete exact rule below before the independent confirmation."),
     ];
     if let Some(error) = &confirm.error {
-        warning.push(Line::from(Span::styled(
-            error.clone(),
-            Style::default().fg(colors::error()),
-        )));
+        warning.push(Line::from(Span::styled(error.clone(), colors::error())));
     }
     f.render_widget(
         Paragraph::new(warning).wrap(Wrap { trim: false }),
@@ -282,10 +266,7 @@ pub fn render_delete_confirm(f: &mut Frame, app: &App) {
     };
     let area = centered(f.area(), 82, 65);
     f.render_widget(Clear, area);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(colors::error()))
-        .title(" Delete permission rule ");
+    let block = crate::theme::bordered(colors::error()).title(" Delete permission rule ");
     let inner = block.inner(area);
     f.render_widget(block, area);
     let mut lines = vec![
@@ -315,10 +296,7 @@ pub fn render_delete_confirm(f: &mut Frame, app: &App) {
         Line::from("This changes durable authorization policy."),
     ];
     if let Some(error) = &confirm.error {
-        lines.push(Line::from(Span::styled(
-            error.clone(),
-            Style::default().fg(colors::error()),
-        )));
+        lines.push(Line::from(Span::styled(error.clone(), colors::error())));
     }
     lines.push(Line::from(if confirm.submitting {
         "Deleting...".to_string()
@@ -339,18 +317,16 @@ pub fn render_mode_confirm(f: &mut Frame, app: &App) {
     let area = centered(f.area(), 82, 48);
     f.render_widget(Clear, area);
     let enabling = confirm.to == crate::api::types::SessionPermissionMode::Bypass;
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(if enabling {
-            colors::error()
-        } else {
-            colors::warning()
-        }))
-        .title(if enabling {
-            " ⚠ ENABLE SESSION BYPASS "
-        } else {
-            " Disable session bypass "
-        });
+    let block = crate::theme::bordered(if enabling {
+        colors::error()
+    } else {
+        colors::warning()
+    })
+    .title(if enabling {
+        " ⚠ ENABLE SESSION BYPASS "
+    } else {
+        " Disable session bypass "
+    });
     let inner = block.inner(area);
     f.render_widget(block, area);
     let mut lines = vec![
@@ -371,10 +347,7 @@ pub fn render_mode_confirm(f: &mut Frame, app: &App) {
         Line::from("This requires this separate confirmation and a fresh session revision."),
     ];
     if let Some(error) = &confirm.error {
-        lines.push(Line::from(Span::styled(
-            error.clone(),
-            Style::default().fg(colors::error()),
-        )));
+        lines.push(Line::from(Span::styled(error.clone(), colors::error())));
     }
     lines.push(Line::from(if confirm.submitting {
         "Applying...".to_string()

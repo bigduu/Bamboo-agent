@@ -20,13 +20,7 @@ fn only_the_owner_can_resolve_the_current_brief() {
         &supervisor(),
         "brief",
         vec![
-            Operation::Create {
-                temp_id: "work".into(),
-                kind: TicketKind::Work,
-                parent: None,
-                contract: contract("Clarify"),
-                depends_on: BTreeSet::new(),
-            },
+            Operation::create_work("work".into(), contract("Clarify")),
             Operation::AssociateProject {
                 ticket_id: "work".into(),
                 project_id: bamboo_domain::ProjectId::parse("project-a").unwrap(),
@@ -141,13 +135,7 @@ fn managed_admission_requires_the_exact_frozen_input_on_every_replay() {
             &host,
             "create",
             vec![
-                Operation::Create {
-                    temp_id: "work".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract("managed"),
-                    depends_on: BTreeSet::new(),
-                },
+                Operation::create_work("work".into(), contract("managed")),
                 Operation::Ready {
                     work_id: "work".into(),
                 },

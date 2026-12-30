@@ -1,6 +1,6 @@
 use super::*;
 use bamboo_domain::{
-    FunctionCall, SessionChildOutcome, SessionMessageContent, SessionMessageId, SessionMessageKind,
+    SessionChildOutcome, SessionMessageContent, SessionMessageId, SessionMessageKind,
     SessionProviderMessage, ToolCall,
 };
 
@@ -15,14 +15,11 @@ fn fixture(text: &str) -> (Session, Session) {
     parent.add_message(Message::user("compare bills"));
     parent.add_message(Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "SubAgent".into(),
-                arguments: json!({"message":"WEST_BILLS"}).to_string(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "call",
+            "SubAgent",
+            json!({"message":"WEST_BILLS"}).to_string(),
+        )]),
     ));
     let mut child = Session::new_child_of("west", &parent, "model", "West");
     child.set_subagent_type("worker");
@@ -541,14 +538,7 @@ async fn first_read_requires_the_whole_fresh_assignment_and_a_regular_file() {
 fn subagent_call(id: &str, args: Value) -> Message {
     Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "SubAgent".into(),
-                arguments: args.to_string(),
-            },
-        }]),
+        Some(vec![ToolCall::function(id, "SubAgent", args.to_string())]),
     )
 }
 
@@ -728,17 +718,7 @@ fn clarified_wait_requires_the_original_child_and_answer() {
 fn same_batch_read_before_question_still_requires_an_exact_pair() {
     let (parent, mut child) = clarified();
     let calls = child.messages[1].tool_calls.as_mut().unwrap();
-    calls.insert(
-        0,
-        ToolCall {
-            id: "read".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Read".into(),
-                arguments: "{}".into(),
-            },
-        },
-    );
+    calls.insert(0, ToolCall::function("read", "Read", "{}"));
     child
         .messages
         .insert(2, Message::tool_result("read", "WEST"));

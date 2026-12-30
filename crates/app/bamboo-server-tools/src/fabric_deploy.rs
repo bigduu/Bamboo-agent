@@ -600,49 +600,13 @@ impl FabricDeployer {
             // The transaction returns the exact hydrated candidate it
             // installed. Adopt that runtime before exposing the already
             // captured section event; do not reread a later disk winner.
-            let bamboo_config::ClusterFabricTransactionCommit {
-                revision,
-                adoption,
-                credential_adoption,
-                committed_recovery,
-                runtime,
-            } = commit;
-            let runtime = match runtime {
-                Ok(bamboo_config::ClusterFabricRuntimeSnapshot {
-                    cluster_fabric,
-                    credential_statuses,
-                    credential_health,
-                }) => {
-                    candidate.cluster_fabric = cluster_fabric;
-                    Ok((credential_statuses, credential_health))
-                }
-                Err(error) if revision == expected_revision => {
-                    return Err(FabricError::Internal(format!(
-                        "cluster configuration at revision {revision} could not materialize its exact runtime credentials: {error}"
-                    )));
-                }
-                Err(error) => {
-                    candidate.clear_cluster_runtime_credentials();
-                    Err(error)
-                }
-            };
+            let revision = commit.revision;
+            let publication = commit.prepare_publication(&mut candidate, expected_revision, "cluster configuration")
+                .map_err(|error| FabricError::Internal(format!(
+                    "cluster configuration at revision {revision} could not materialize its exact runtime credentials: {error}"
+                )))?;
             *self.config.write().await = candidate.clone();
-            let event = match adoption {
-                Some(Ok(event)) => Some(event),
-                Some(Err(error)) => {
-                    return Err(FabricError::Committed(format!(
-                        "cluster configuration committed at revision {} but process adoption failed: {error}",
-                        revision
-                    )));
-                }
-                None if revision == expected_revision => None,
-                None => {
-                    return Err(FabricError::Committed(format!(
-                        "cluster configuration committed at revision {} without a process adoption result",
-                        revision
-                    )));
-                }
-            };
+            let event = publication.event.map_err(FabricError::Committed)?;
             let section = facade
                 .registry()
                 .envelope_value(SectionId::ClusterFabric)
@@ -662,21 +626,10 @@ impl FabricDeployer {
             if let (Some(event), Some(publish)) = (event.as_ref(), self.publish_event.as_ref()) {
                 publish(event).await;
             }
-            if let Err(error) = committed_recovery {
-                return Err(FabricError::Committed(format!(
-                    "cluster configuration committed at revision {revision} but transaction recovery failed: {error}"
-                )));
-            }
-            if let Some(Err(error)) = credential_adoption {
-                return Err(FabricError::Committed(format!(
-                    "cluster configuration committed at revision {revision} but credential facade adoption failed: {error}"
-                )));
-            }
-            let (credential_statuses, credential_health) = runtime.map_err(|error| {
-                FabricError::Committed(format!(
-                    "cluster configuration committed at revision {revision} but could not materialize its exact runtime credentials: {error}"
-                ))
-            })?;
+            let bamboo_config::CredentialSectionRuntimeMetadata {
+                credential_statuses,
+                credential_health,
+            } = publication.credentials.map_err(FabricError::Committed)?;
             return Ok(FabricCommitSnapshot {
                 config: candidate,
                 section,
@@ -2168,12 +2121,10 @@ mod lifecycle_persistence_tests {
             .hydrate_cluster_credentials_from_store(data_dir.path())
             .unwrap();
         runtime.subagents_mut().broker = Some(BrokerClientConfig {
-            tls_ca_cert: None,
             endpoint: "ws://127.0.0.1:9".to_string(),
             token: "test-token".to_string(),
-            token_encrypted: None,
-            credential_ref: None,
             configured: false,
+            ..Default::default()
         });
         let config = Arc::new(RwLock::new(runtime));
         let config_io_lock = Arc::new(Mutex::new(()));
@@ -2364,10 +2315,10 @@ mod lifecycle_persistence_tests {
         let initial_facade = ConfigFacade::open_or_migrate(data_dir.path()).unwrap();
         let password_ref = bamboo_config::cluster_password_credential_ref("secret-node").unwrap();
         let mut candidate = initial_facade.effective_config();
-        candidate.cluster_fabric.nodes.push(Node {
-            id: "secret-node".to_string(),
-            label: "before-corruption".to_string(),
-            placement: NodePlacement::Ssh(SshTarget {
+        candidate.cluster_fabric.nodes.push(Node::trusted_for_test(
+            "secret-node".to_string(),
+            "before-corruption".to_string(),
+            NodePlacement::Ssh(SshTarget {
                 host: "corrupt.example.test".to_string(),
                 port: 22,
                 username: "operator".to_string(),
@@ -2377,11 +2328,7 @@ mod lifecycle_persistence_tests {
                 },
                 host_key_fingerprint: None,
             }),
-            trust_level: TrustLevel::Trusted,
-            deploy: DeployProfile::default(),
-            state: None,
-            enabled: true,
-        });
+        ));
         let revision = bamboo_config::persist_cluster_fabric_credential_transaction_at_revision(
             data_dir.path(),
             &mut candidate,
@@ -2520,12 +2467,10 @@ mod lifecycle_persistence_tests {
         endpoint: &str,
     ) -> bamboo_broker::BrokerClient {
         fixture.config.write().await.subagents_mut().broker = Some(BrokerClientConfig {
-            tls_ca_cert: None,
             endpoint: endpoint.to_string(),
             token: "test-token".to_string(),
-            token_encrypted: None,
-            credential_ref: None,
             configured: false,
+            ..Default::default()
         });
         let node = fixture
             .config
@@ -3166,15 +3111,11 @@ mod lifecycle_persistence_tests {
         std::fs::write(&invalid_data_dir, b"file").unwrap();
 
         let mut config = Config::default();
-        config.cluster_fabric.nodes.push(Node {
-            id: "n1".to_string(),
-            label: "node".to_string(),
-            placement: NodePlacement::Local,
-            trust_level: TrustLevel::Trusted,
-            deploy: DeployProfile::default(),
-            state: None,
-            enabled: true,
-        });
+        config.cluster_fabric.nodes.push(Node::trusted_for_test(
+            "n1".to_string(),
+            "node".to_string(),
+            NodePlacement::Local,
+        ));
         let config = Arc::new(RwLock::new(config));
         let deployer = FabricDeployer::new(
             config.clone(),
@@ -4196,12 +4137,10 @@ mod presence_verify_tests {
 
     fn cfg(endpoint: &str) -> BrokerClientConfig {
         BrokerClientConfig {
-            tls_ca_cert: None,
             endpoint: endpoint.to_string(),
             token: "t".into(),
-            token_encrypted: None,
-            credential_ref: None,
             configured: false,
+            ..Default::default()
         }
     }
 
@@ -4405,12 +4344,10 @@ mod health_check_tests {
         let mut cfg = Config::default();
         cfg.cluster_fabric.nodes = nodes;
         cfg.subagents_mut().broker = Some(BrokerClientConfig {
-            tls_ca_cert: None,
             endpoint: endpoint.into(),
             token: "t".into(),
-            token_encrypted: None,
-            credential_ref: None,
             configured: false,
+            ..Default::default()
         });
         Arc::new(FabricDeployer::new(
             Arc::new(RwLock::new(cfg)),
@@ -4448,12 +4385,10 @@ mod health_check_tests {
 
         let mut runtime = facade.effective_config();
         runtime.subagents_mut().broker = Some(BrokerClientConfig {
-            tls_ca_cert: None,
             endpoint: endpoint.into(),
             token: "t".into(),
-            token_encrypted: None,
-            credential_ref: None,
             configured: false,
+            ..Default::default()
         });
         let config = Arc::new(RwLock::new(runtime));
         let events = Arc::new(StdMutex::new(Vec::new()));

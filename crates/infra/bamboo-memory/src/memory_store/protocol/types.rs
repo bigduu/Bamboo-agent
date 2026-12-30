@@ -391,14 +391,12 @@ pub struct SessionState {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct MemoryQueryOptions {
-    #[serde(default)]
     pub limit: Option<usize>,
-    #[serde(default)]
     pub max_chars: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
-    #[serde(default)]
     pub include_related: bool,
 }
 

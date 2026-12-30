@@ -261,7 +261,7 @@ async fn openai_config_registers_models_and_completion_routes() {
         ("POST", "/openai/v1/responses"),
     ] {
         let req = match method {
-            "GET" => actix_web::test::TestRequest::get().uri(uri).to_request(),
+            "GET" => crate::test_http::get(uri),
             "POST" => actix_web::test::TestRequest::post().uri(uri).to_request(),
             _ => unreachable!("unexpected HTTP method"),
         };
@@ -473,7 +473,7 @@ async fn chat_and_responses_keep_distinct_defaults_and_options_in_both_modes() {
         "openai".into(),
     ));
     let state = web::Data::new(state);
-    let app = test::init_service(App::new().app_data(state.clone()).configure(super::config)).await;
+    let app = crate::test_http::app(state.clone(), super::config).await;
 
     for stream in [false, true] {
         for (path, body, expected, limit) in [
@@ -496,10 +496,7 @@ async fn chat_and_responses_keep_distinct_defaults_and_options_in_both_modes() {
                 53,
             ),
         ] {
-            let req = test::TestRequest::post()
-                .uri(path)
-                .set_json(body)
-                .to_request();
+            let req = crate::test_http::post_json(path, body);
             req.extensions_mut()
                 .insert(crate::codex_run_tokens::CodexRunAuthContext {
                     session_id: "run-session".into(),

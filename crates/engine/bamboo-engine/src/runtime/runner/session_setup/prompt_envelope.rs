@@ -769,8 +769,7 @@ pub(crate) fn build_workspace_context_block(session: &Session) -> Option<Context
         .metadata
         .get(crate::project_context::PROJECT_CONTEXT_RENDERED_KEY)
         .map(String::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
+        .and_then(bamboo_domain::trim_nonempty);
     let content = project
         .into_iter()
         .chain(std::iter::once(workspace.trim()))
@@ -842,9 +841,7 @@ pub(crate) fn build_task_list_context_block(session: &Session) -> Option<Context
 }
 
 /// Rebuild the existing durable WorkflowRuntime block through the legacy adapter.
-pub(crate) fn build_active_workflow_context_block(session: &Session) -> Option<ContextBlock> {
-    super::legacy_instruction::active_context_block(session)
-}
+pub(crate) use super::legacy_instruction::active_context_block as build_active_workflow_context_block;
 
 /// Build the per-round session-goal block directly from the active goal.
 ///
@@ -853,7 +850,7 @@ pub(crate) fn build_active_workflow_context_block(session: &Session) -> Option<C
 /// prefix. Replaces the old `inject_goal_into_system_message` path, which leaked
 /// the goal into the `base` system block. Returns `None` when there is no goal.
 pub(crate) fn build_goal_context_block(goal: Option<&str>) -> Option<ContextBlock> {
-    let objective = goal.map(str::trim).filter(|value| !value.is_empty())?;
+    let objective = goal.and_then(bamboo_domain::trim_nonempty)?;
     Some(ContextBlock::new(
         ContextBlockType::GoalState,
         ContextBlockPriority::Critical,
@@ -1072,7 +1069,6 @@ mod tests {
     use super::*;
     use bamboo_agent_core::agent::types::{TaskItem, TaskItemStatus, TaskList};
     use bamboo_agent_core::{Message, Role};
-    use chrono::Utc;
 
     #[test]
     fn render_context_block_message_marks_runtime_context_and_metadata() {
@@ -1324,18 +1320,15 @@ mod tests {
     #[test]
     fn build_task_list_context_block_uses_formatted_prompt_content() {
         let mut session = Session::new("session-task-block", "model");
-        session.task_list = Some(TaskList {
-            session_id: session.id.clone(),
-            title: "Agent Tasks".to_string(),
-            items: vec![TaskItem {
-                id: "task-1".to_string(),
-                description: "Implement prompt envelope".to_string(),
-                status: TaskItemStatus::InProgress,
-                ..TaskItem::default()
-            }],
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        });
+        session.task_list = Some(TaskList::for_test(
+            session.id.clone(),
+            "Agent Tasks".to_string(),
+            vec![TaskItem::new(
+                "task-1".to_string(),
+                "Implement prompt envelope".to_string(),
+                TaskItemStatus::InProgress,
+            )],
+        ));
 
         let block = build_task_list_context_block(&session).expect("task block should exist");
 

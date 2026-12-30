@@ -2,7 +2,7 @@
 use super::*;
 use bamboo_domain::{
     storage::{DerivedSessionScope, RepairCase, RepairRunner, TestAttempt},
-    FunctionCall, ToolCall,
+    ToolCall,
 };
 use sha2::{Digest, Sha256};
 
@@ -30,14 +30,11 @@ fn attempt(session: &mut Session, name: &str, failure: Option<[u8; 32]>) -> Test
         suite: [3; 32],
         failure,
     };
-    let call = ToolCall {
-        id: name.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "exec_command".into(),
-            arguments: json!({"cmd":RUNNER.command()}).to_string(),
-        },
-    };
+    let call = ToolCall::function(
+        name,
+        "exec_command",
+        json!({"cmd":RUNNER.command()}).to_string(),
+    );
     let mut tool = Message::tool_result_with_status(name, "private: tests passed", true);
     tool.metadata = Some(
         json!({"tool_name":"exec_command","elapsed_ms":1,"is_mutating":true,"auto_approved":false,"success":true}),
@@ -106,12 +103,7 @@ async fn compares_first_tests_excluding_retries_missing_receipts_and_repairs() {
     let root = tempfile::tempdir().unwrap();
     let (state, mut session) =
         fixture(root.path(), MemoryStore::new(root.path().join("data"))).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let at = session.created_at;
     let later = at + chrono::Duration::days(1);
     session.messages.clear();
@@ -213,12 +205,7 @@ async fn repair_without_two_consistent_attempts_is_not_an_anchor() {
     let mut source = correction(&mut session, at);
     source[1].suite = [0; 32];
     save(&state, &session, &source, true).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let get = test::TestRequest::get()
         .uri("/api/v1/sessions/format-review/correction-evidence")
         .peer_addr("127.0.0.1:1234".parse().unwrap())

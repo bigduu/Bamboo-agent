@@ -8,8 +8,8 @@ use std::sync::{
 use async_trait::async_trait;
 use bamboo_agent_core::tools::{
     with_executing_session_caller, with_retained_tool_execution, FrameworkSessionToolKind as Kind,
-    FunctionCall, RetainedToolExecution, Tool, ToolCall, ToolCtx, ToolError, ToolExecutionContext,
-    ToolExecutor, ToolOutcome, ToolResult, FRAMEWORK_ROOT_SPAWN_CONTRACT_V1,
+    RetainedToolExecution, Tool, ToolCall, ToolCtx, ToolError, ToolExecutionContext, ToolExecutor,
+    ToolOutcome, ToolResult, FRAMEWORK_ROOT_SPAWN_CONTRACT_V1,
 };
 use bamboo_domain::{Session, SessionCallerReference, Storage};
 use bamboo_server_tools::framework_session_tools::assemble_framework_session_tools;
@@ -103,7 +103,7 @@ struct Fixture {
 impl Fixture {
     async fn new(port: Option<Arc<dyn SessionRootCreatePort>>) -> Self {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let config = Arc::new(RwLock::new(bamboo_llm::Config::default()));
         let permissions = Arc::new(bamboo_tools::BuiltinToolExecutor::new_with_config(
             config.clone(),
@@ -134,19 +134,16 @@ impl Fixture {
         }
     }
     fn call(name: &str) -> ToolCall {
-        ToolCall {
-            id: "fresh-root-fixture".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: json!({
-                    "operation_id":uuid::Uuid::new_v4(), "expected_state_revision":1,
-                    "project_id":"explicit-project", "workspace_path":"/explicit/host-bound",
-                    "message":"one bounded instruction"
-                })
-                .to_string(),
-            },
-        }
+        ToolCall::function(
+            "fresh-root-fixture",
+            name,
+            json!({
+                "operation_id":uuid::Uuid::new_v4(), "expected_state_revision":1,
+                "project_id":"explicit-project", "workspace_path":"/explicit/host-bound",
+                "message":"one bounded instruction"
+            })
+            .to_string(),
+        )
     }
     async fn invoke(
         &self,

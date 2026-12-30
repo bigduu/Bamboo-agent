@@ -6,8 +6,7 @@ use serde_json::json;
 use std::collections::HashSet;
 
 use super::helpers::{
-    excerpt_around_match, extract_image_urls, map_index_entry, normalize_contains, role_to_str,
-    truncate_string,
+    excerpt_around_match, extract_image_urls, map_index_entry, normalize_contains, truncate_string,
 };
 use super::SessionInspectorTool;
 
@@ -26,9 +25,7 @@ fn current_request_excluded_message_ids(
         .unwrap_or_default()
 }
 
-fn search_content_matches(content: &str, query: &str) -> bool {
-    bamboo_storage::search_index::session_message_content_matches(content, query)
-}
+use bamboo_storage::search_index::session_message_content_matches as search_content_matches;
 
 pub(super) async fn handle_search_current(
     tool: &SessionInspectorTool,
@@ -41,8 +38,8 @@ pub(super) async fn handle_search_current(
     let current_tool_call_id = ctx.tool_call_id.as_ref();
     let query = query.trim();
     if query.is_empty() {
-        return Err(ToolError::InvalidArguments(
-            "query must be a non-empty string".to_string(),
+        return Err(ToolError::invalid_arguments(
+            "query must be a non-empty string",
         ));
     }
     if query.chars().count() > SEARCH_CURRENT_MAX_QUERY_CHARS {
@@ -65,7 +62,7 @@ pub(super) async fn handle_search_current(
             super::self_history::ranked(&session, boundary, &query, limit)
         })
         .await
-        .map_err(|_| ToolError::Execution("Could not rank current history".into()))?;
+        .map_err(|_| ToolError::execution("Could not rank current history"))?;
     }
 
     // Foreground saves enqueue index work. This action is an explicit
@@ -161,7 +158,7 @@ pub(super) async fn handle_search_current(
                 matches.push(json!({
                     "id": message.id,
                     "index": hit.message_index,
-                    "role": role_to_str(&message.role),
+                    "role": message.role.as_str(),
                     "created_at": message.created_at,
                     "compressed": message.compressed,
                     "content_len": message.content.chars().count(),
@@ -221,7 +218,7 @@ pub(super) async fn handle_search_current(
             matches.push(json!({
                 "id": message.id,
                 "index": index,
-                "role": role_to_str(&message.role),
+                "role": message.role.as_str(),
                 "created_at": message.created_at,
                 "compressed": message.compressed,
                 "content_len": message.content.chars().count(),
@@ -258,9 +255,7 @@ pub(super) async fn handle_search_current(
         matches = argument_hits;
     }
 
-    Ok(ToolResult {
-        success: true,
-        result: json!({
+    Ok(ToolResult::text(true, json!({
             "session_id": caller_session_id,
             "query": query,
             "limit": limit,
@@ -274,10 +269,7 @@ pub(super) async fn handle_search_current(
             "matches": matches,
             "note": "Matches are bounded read-only excerpts from this Session's stored messages. Compressed messages are searched directly; no message is restored and no compressed flag or context epoch is changed."
         })
-        .to_string(),
-        display_preference: Some("Collapsible".to_string()),
-        images: Vec::new(),
-    })
+        .to_string()).with_display_preference("Collapsible"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -356,19 +348,14 @@ pub(super) async fn handle_list(
         .map(|e| map_index_entry(&e))
         .collect::<Vec<_>>();
 
-    Ok(ToolResult {
-        success: true,
-        result: json!({
+    Ok(ToolResult::text(true, json!({
             "total": total,
             "offset": offset,
             "limit": limit,
             "sessions": page,
             "note": "Use get_meta/read_messages with a small limit. Keep inspection local unless the user explicitly asks for delegated sub-session work."
         })
-        .to_string(),
-        display_preference: Some("Collapsible".to_string()),
-        images: Vec::new(),
-    })
+        .to_string()).with_display_preference("Collapsible"))
 }
 
 pub(super) async fn handle_get_meta(
@@ -377,8 +364,8 @@ pub(super) async fn handle_get_meta(
 ) -> Result<ToolResult, ToolError> {
     let session_id = session_id.trim().to_string();
     if session_id.is_empty() {
-        return Err(ToolError::InvalidArguments(
-            "session_id must be a non-empty string".to_string(),
+        return Err(ToolError::invalid_arguments(
+            "session_id must be a non-empty string",
         ));
     }
 
@@ -388,12 +375,11 @@ pub(super) async fn handle_get_meta(
         )));
     };
 
-    Ok(ToolResult {
-        success: true,
-        result: json!({ "session": map_index_entry(&entry) }).to_string(),
-        display_preference: Some("Collapsible".to_string()),
-        images: Vec::new(),
-    })
+    Ok(ToolResult::text(
+        true,
+        json!({ "session": map_index_entry(&entry) }).to_string(),
+    )
+    .with_display_preference("Collapsible"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -419,8 +405,8 @@ pub(super) async fn handle_read_messages(
 ) -> Result<ToolResult, ToolError> {
     let session_id = session_id.trim().to_string();
     if session_id.is_empty() {
-        return Err(ToolError::InvalidArguments(
-            "session_id must be a non-empty string".to_string(),
+        return Err(ToolError::invalid_arguments(
+            "session_id must be a non-empty string",
         ));
     }
 
@@ -440,12 +426,7 @@ pub(super) async fn handle_read_messages(
         include_image_urls,
         view,
     );
-    Ok(ToolResult {
-        success: true,
-        result: page.to_string(),
-        display_preference: Some("Collapsible".to_string()),
-        images: Vec::new(),
-    })
+    Ok(ToolResult::text(true, page.to_string()).with_display_preference("Collapsible"))
 }
 
 /// Page the visible dialogue in a snapshot the Host has already authorized.
@@ -542,7 +523,7 @@ fn message_page(
             json!({
                 "index": idx,
                 "id": m.id,
-                "role": role_to_str(&m.role),
+                "role": m.role.as_str(),
                 "created_at": m.created_at,
                 "content_len": m.content.len(),
                 "content": truncate_string(&m.content, truncate_chars),
@@ -581,8 +562,8 @@ pub(super) async fn handle_read_compressed_cache(
 ) -> Result<ToolResult, ToolError> {
     let session_id = session_id.trim().to_string();
     if session_id.is_empty() {
-        return Err(ToolError::InvalidArguments(
-            "session_id must be a non-empty string".to_string(),
+        return Err(ToolError::invalid_arguments(
+            "session_id must be a non-empty string",
         ));
     }
 
@@ -651,7 +632,7 @@ pub(super) async fn handle_read_compressed_cache(
                     json!({
                         "id": message.id,
                         "index": index,
-                        "role": role_to_str(&message.role),
+                        "role": message.role.as_str(),
                         "created_at": message.created_at,
                         "content_len": message.content.chars().count(),
                         "content": truncate_string(&message.content, truncate_chars),
@@ -662,9 +643,7 @@ pub(super) async fn handle_read_compressed_cache(
         }
     };
 
-    Ok(ToolResult {
-        success: true,
-        result: json!({
+    Ok(ToolResult::text(true, json!({
             "session_id": session_id,
             "source": source,
             "offset": offset,
@@ -675,10 +654,7 @@ pub(super) async fn handle_read_compressed_cache(
             "messages": messages,
             "note": "Use this for bounded recall from compressed history. Prioritize current task list and recent turns when conflicts appear."
         })
-        .to_string(),
-        display_preference: Some("Collapsible".to_string()),
-        images: Vec::new(),
-    })
+        .to_string()).with_display_preference("Collapsible"))
 }
 
 pub(super) async fn handle_search(
@@ -692,15 +668,14 @@ pub(super) async fn handle_search(
 ) -> Result<ToolResult, ToolError> {
     let q = query.trim();
     if q.is_empty() {
-        return Err(ToolError::InvalidArguments(
-            "query must be a non-empty string".to_string(),
+        return Err(ToolError::invalid_arguments(
+            "query must be a non-empty string",
         ));
     }
     let case_sensitive = case_sensitive.unwrap_or(false);
     let mode = mode
         .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
+        .and_then(bamboo_domain::trim_nonempty)
         .unwrap_or("title")
         .to_ascii_lowercase();
     let max_matches = max_matches.unwrap_or(50).min(200);
@@ -737,9 +712,7 @@ pub(super) async fn handle_search(
                     })
                     .collect::<Vec<_>>();
 
-                return Ok(ToolResult {
-                    success: true,
-                    result: json!({
+                return Ok(ToolResult::text(true, json!({
                         "query": q,
                         "mode": mode,
                         "case_sensitive": case_sensitive,
@@ -747,10 +720,7 @@ pub(super) async fn handle_search(
                         "matches": matches,
                         "note": "Results came from the local SQLite FTS session search index. Use read_messages for bounded inspection of matched sessions."
                     })
-                    .to_string(),
-                    display_preference: Some("Collapsible".to_string()),
-                    images: Vec::new(),
-                });
+                    .to_string()).with_display_preference("Collapsible"));
             }
             Ok(_) => {}
             Err(error) => {
@@ -810,7 +780,7 @@ pub(super) async fn handle_search(
                     "session_title": e.title,
                     "message_index": idx,
                     "message_id": m.id,
-                    "role": role_to_str(&m.role),
+                    "role": m.role.as_str(),
                     "created_at": m.created_at,
                     "content_preview": truncate_string(&m.content, 240),
                 }));
@@ -818,17 +788,12 @@ pub(super) async fn handle_search(
         }
     }
 
-    Ok(ToolResult {
-        success: true,
-        result: json!({
+    Ok(ToolResult::text(true, json!({
             "query": q,
             "mode": mode,
             "case_sensitive": case_sensitive,
             "matches": results,
             "note": "Consider narrowing by session_id + read_messages. Keep summarization local unless the user explicitly asks for delegated child-session work."
         })
-        .to_string(),
-        display_preference: Some("Collapsible".to_string()),
-        images: Vec::new(),
-    })
+        .to_string()).with_display_preference("Collapsible"))
 }

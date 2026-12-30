@@ -254,14 +254,11 @@ async fn required_packet_optional_fit_and_final_safe_cap_guard() {
     )
     .await
     .unwrap();
-    let tools = vec![ToolSchema {
-        schema_type: "function".into(),
-        function: FunctionSchema {
-            name: "bounded_lookup".into(),
-            description: "Known provider tool".into(),
-            parameters: serde_json::json!({"type":"object","properties":{"query":{"type":"string"}}}),
-        },
-    }];
+    let tools = vec![ToolSchema::function(
+        "bounded_lookup",
+        "Known provider tool",
+        serde_json::json!({"type":"object","properties":{"query":{"type":"string"}}}),
+    )];
     let final_usage = super::super::stream_execution::project_request_usage(
         &session,
         &prepared.prepared_context,
@@ -285,19 +282,12 @@ async fn required_packet_optional_fit_and_final_safe_cap_guard() {
         &llm,
         &prepared.prepared_context,
         &tools,
-        &super::super::stream_execution::LlmStreamFrame {
-            event_tx: &event_tx,
-            cancel_token: &tokio_util::sync::CancellationToken::new(),
-            session_id: "packet-child",
-            model: "test-model",
-            provider_name: None,
-            provider_type: None,
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &prepared.budget,
-            observation_progress_hint: None,
-            prompt_memory_exposure: None,
-        },
+        &super::super::stream_execution::LlmStreamFrame::test(
+            &event_tx,
+            &tokio_util::sync::CancellationToken::new(),
+            "packet-child",
+            &prepared.budget,
+        ),
     )
     .await
     .err()
@@ -320,7 +310,7 @@ use super::{
     surface_manual_archive_rejection, LAST_MANUAL_ARCHIVE_OCCURRENCE_KEY, LAST_PRESSURE_LEVEL_KEY,
 };
 use crate::runtime::config::{AgentLoopConfig, ImageFallbackConfig, ImageFallbackMode};
-use bamboo_agent_core::tools::{FunctionCall, FunctionSchema, ToolCall, ToolSchema};
+use bamboo_agent_core::tools::{ToolCall, ToolSchema};
 use bamboo_agent_core::{
     AgentError, AgentEvent, AgentHook, CompressionTriggerType, Message, Role, Session,
     TokenBudgetUsage,
@@ -345,7 +335,7 @@ use bamboo_domain::{
 };
 use bamboo_llm::models::{ContentPart, ImageUrl};
 use bamboo_llm::provider::{
-    LLMProvider, LLMRequestOptions, LLMStream, ProviderModelInfo, ProviderVisibleToolFootprint,
+    LLMProvider, LLMStream, ProviderModelInfo, ProviderVisibleToolFootprint,
     ProviderVisibleToolSegment, ProviderVisibleToolSegmentKind,
 };
 use bamboo_llm::{LLMChunk, LLMError};
@@ -673,36 +663,30 @@ impl RuntimeSessionPersistence for RebaseOnceRetrievalPersistence {
 }
 
 fn retrieval_history_tool_schema() -> ToolSchema {
-    ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: "session_history_current".to_string(),
-            description: "Search or read exact messages in the current Session".to_string(),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string" },
-                    "query": { "type": "string" }
-                },
-                "required": ["action"]
-            }),
-        },
-    }
+    ToolSchema::function(
+        "session_history_current",
+        "Search or read exact messages in the current Session",
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "action": { "type": "string" },
+                "query": { "type": "string" }
+            },
+            "required": ["action"]
+        }),
+    )
 }
 
 fn load_skill_tool_schema() -> ToolSchema {
-    ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: "load_skill".to_string(),
-            description: "Load the explicitly selected workflow".to_string(),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": { "skill_id": { "type": "string" } },
-                "required": ["skill_id"]
-            }),
-        },
-    }
+    ToolSchema::function(
+        "load_skill",
+        "Load the explicitly selected workflow",
+        serde_json::json!({
+            "type": "object",
+            "properties": { "skill_id": { "type": "string" } },
+            "required": ["skill_id"]
+        }),
+    )
 }
 
 fn retrieval_window_session(id: &str) -> Session {
@@ -756,14 +740,11 @@ fn retrieval_window_config(persistence: Arc<dyn RuntimeSessionPersistence>) -> A
 
 fn append_archive_context_request(session: &mut Session, call_id: &str) {
     let mut assistant = Message::assistant("", None);
-    assistant.tool_calls = Some(vec![ToolCall {
-        id: call_id.to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "archive_context".to_string(),
-            arguments: "{}".to_string(),
-        },
-    }]);
+    assistant.tool_calls = Some(vec![ToolCall::function(
+        call_id.to_string(),
+        "archive_context",
+        "{}",
+    )]);
     session.add_message(assistant);
     let mut result = Message::tool_result(call_id, "Retrieval-window archive requested");
     result.id = format!("result-{call_id}-{}", session.messages.len());
@@ -798,14 +779,11 @@ fn manual_archive_consumption_tracks_result_occurrence_when_call_id_is_reused() 
     assert!(pending_manual_archive_request(&session).is_none());
 
     let mut unrelated = Message::assistant("", None);
-    unrelated.tool_calls = Some(vec![ToolCall {
-        id: "reused-call-id".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "read_file".to_string(),
-            arguments: r#"{"path":"README.md"}"#.to_string(),
-        },
-    }]);
+    unrelated.tool_calls = Some(vec![ToolCall::function(
+        "reused-call-id",
+        "read_file",
+        r#"{"path":"README.md"}"#,
+    )]);
     session.add_message(unrelated);
     let mut unrelated_result = Message::tool_result("reused-call-id", "unrelated result");
     unrelated_result.id = "result-unrelated-reused-id".to_string();
@@ -900,19 +878,17 @@ fn system_prompt(session: &Session) -> String {
 }
 
 fn sample_task_list(session_id: &str, status: TaskItemStatus) -> TaskList {
-    TaskList {
-        session_id: session_id.to_string(),
-        title: "Compression Tasks".to_string(),
-        items: vec![TaskItem {
+    TaskList::for_test(
+        session_id.to_string(),
+        "Compression Tasks".to_string(),
+        vec![TaskItem {
             id: "task_1".to_string(),
             description: "Unify compression context".to_string(),
             status,
             notes: "Ensure unified context blocks reach summarization".to_string(),
             ..TaskItem::default()
         }],
-        created_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
-    }
+    )
 }
 
 #[test]
@@ -1066,18 +1042,6 @@ impl LLMProvider for PromptCaptureLlmProvider {
             Ok::<LLMChunk, LLMError>(LLMChunk::Token("summary".to_string())),
             Ok::<LLMChunk, LLMError>(LLMChunk::Done),
         ])))
-    }
-
-    async fn chat_stream_with_options(
-        &self,
-        messages: &[Message],
-        tools: &[bamboo_agent_core::tools::ToolSchema],
-        max_output_tokens: Option<u32>,
-        model: &str,
-        _options: Option<&LLMRequestOptions>,
-    ) -> bamboo_llm::provider::Result<LLMStream> {
-        self.chat_stream(messages, tools, max_output_tokens, model)
-            .await
     }
 }
 
@@ -1272,19 +1236,12 @@ fn bounded_compression_session(id: &str) -> Session {
     session.messages.insert(5, never_compress);
     session.token_usage = Some(TokenBudgetUsage {
         system_tokens: 100,
-        summary_tokens: 0,
         window_tokens: 20_000,
         total_tokens: 20_100,
         max_context_tokens: 24_000,
         budget_limit: 24_000,
         truncation_occurred: true,
-        segments_removed: 0,
-        context_pressure: None,
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-        thinking_tokens: 0,
-        cache_read_input_tokens: 0,
-        provider_prompt_usage: None,
+        ..Default::default()
     });
     session.force_manual_compression = Some("Preserve concrete evidence".to_string());
     session
@@ -1328,14 +1285,11 @@ async fn bounded_host_compression_uses_auxiliary_model_budget_and_exact_candidat
     let mut session = bounded_compression_session("bounded-success-763");
     let mut sticky_call = Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "sticky-compression-call".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME.to_string(),
-                arguments: r#"{"query":"archive"}"#.to_string(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "sticky-compression-call",
+            bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME.to_string(),
+            r#"{"query":"archive"}"#,
+        )]),
     );
     sticky_call.never_compress = true;
     let sticky_call_id = sticky_call.id.clone();
@@ -1512,19 +1466,12 @@ async fn same_size_chat_and_summary_windows_still_split_near_critical_pressure()
     budget.compression_target_percent = 25;
     session.token_usage = Some(TokenBudgetUsage {
         system_tokens: 100,
-        summary_tokens: 0,
         window_tokens: 23_500,
         total_tokens: 23_600,
         max_context_tokens: 24_000,
         budget_limit: 24_000,
         truncation_occurred: true,
-        segments_removed: 0,
-        context_pressure: None,
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-        thinking_tokens: 0,
-        cache_read_input_tokens: 0,
-        provider_prompt_usage: None,
+        ..Default::default()
     });
     let (summary_llm, captured) =
         bounded_compression_llm_with_limits(BoundedFailureMode::None, 24_000, 6_000);
@@ -1716,19 +1663,13 @@ async fn maybe_apply_host_context_compression_uses_fast_model_for_every_summary_
     }
     session.token_usage = Some(TokenBudgetUsage {
         system_tokens: 100,
-        summary_tokens: 0,
         window_tokens: 26_500,
         total_tokens: 26_600,
         max_context_tokens: 32_000,
         budget_limit: 32_000,
         truncation_occurred: true,
         segments_removed: 8,
-        context_pressure: None,
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-        thinking_tokens: 0,
-        cache_read_input_tokens: 0,
-        provider_prompt_usage: None,
+        ..Default::default()
     });
 
     let config = AgentLoopConfig {
@@ -1785,19 +1726,13 @@ async fn host_context_compression_skips_when_no_background_model_is_configured()
     }
     session.token_usage = Some(TokenBudgetUsage {
         system_tokens: 100,
-        summary_tokens: 0,
         window_tokens: 900,
         total_tokens: 1000,
         max_context_tokens: 1200,
         budget_limit: 1200,
         truncation_occurred: true,
         segments_removed: 8,
-        context_pressure: None,
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-        thinking_tokens: 0,
-        cache_read_input_tokens: 0,
-        provider_prompt_usage: None,
+        ..Default::default()
     });
 
     let config = AgentLoopConfig {
@@ -2210,18 +2145,15 @@ async fn projected_refit_handles_over_limit_vision_transform_exactly_once() {
         .map(Into::into)
         .collect(),
     ));
-    session.task_list = Some(TaskList {
-        session_id: session.id.clone(),
-        title: "Active ledger context".to_string(),
-        items: vec![TaskItem {
-            id: "task-vision-refit".to_string(),
-            description: "current task state must survive the epoch reseed ".repeat(120),
-            status: TaskItemStatus::InProgress,
-            ..TaskItem::default()
-        }],
-        created_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
-    });
+    session.task_list = Some(TaskList::for_test(
+        session.id.clone(),
+        "Active ledger context".to_string(),
+        vec![TaskItem::new(
+            "task-vision-refit".to_string(),
+            "current task state must survive the epoch reseed ".repeat(120),
+            TaskItemStatus::InProgress,
+        )],
+    ));
     session.model_context_state = Some(ModelContextState {
         state_revision: 5,
         prefix_epoch: 3,
@@ -2374,14 +2306,7 @@ async fn request_budget_refits_native_images_without_dropping_the_latest_user_me
 
     let call = Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "image-tool".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "screenshot".into(),
-                arguments: "{}".into(),
-            },
-        }]),
+        Some(vec![ToolCall::function("image-tool", "screenshot", "{}")]),
     );
     let mut result = Message::tool_result("image-tool", "Screenshot taken.");
     result.content_parts = Some(vec![image.clone()]);
@@ -2470,22 +2395,19 @@ async fn prepare_round_context_refits_for_provider_visible_tool_schemas() {
         context_compactions: Some(Default::default()),
         ..Default::default()
     };
-    let tool = ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: "large_lookup".to_string(),
-            description: "Large lookup".to_string(),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "provider-visible parameter ".repeat(320)
-                    }
+    let tool = ToolSchema::function(
+        "large_lookup",
+        "Large lookup",
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "provider-visible parameter ".repeat(320)
                 }
-            }),
-        },
-    };
+            }
+        }),
+    );
     let llm = noop_llm();
 
     let mut without_tools = base.clone();
@@ -2606,19 +2528,12 @@ async fn protected_history_omission_reaches_provider_after_refit_without_history
         &llm,
         &refitted,
         &[],
-        &LlmStreamFrame {
-            event_tx: &event_tx,
-            cancel_token: &tokio_util::sync::CancellationToken::new(),
-            session_id: "protected-history-refit",
-            model: "test-model",
-            provider_name: None,
-            provider_type: None,
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &budget,
-            observation_progress_hint: None,
-            prompt_memory_exposure: None,
-        },
+        &LlmStreamFrame::test(
+            &event_tx,
+            &tokio_util::sync::CancellationToken::new(),
+            "protected-history-refit",
+            &budget,
+        ),
     )
     .await
     .expect("the exact refit should allow provider dispatch");
@@ -2761,14 +2676,7 @@ async fn prepare_round_context_drops_orphan_tool_results_only_from_prepared_cont
     session.messages.push(Message::user("Run tool"));
     session.messages.push(Message::assistant(
         "Calling tool",
-        Some(vec![ToolCall {
-            id: "call_1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "session_note".to_string(),
-                arguments: "{}".to_string(),
-            },
-        }]),
+        Some(vec![ToolCall::function("call_1", "session_note", "{}")]),
     ));
     session
         .messages
@@ -2821,14 +2729,11 @@ async fn prepare_round_context_prunes_unresolved_tool_calls_from_prepared_contex
     session.messages.push(Message::user("Run tool"));
     session.messages.push(Message::assistant(
         "This text should stay",
-        Some(vec![ToolCall {
-            id: "call_missing".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "session_note".to_string(),
-                arguments: "{}".to_string(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "call_missing",
+            "session_note",
+            "{}",
+        )]),
     ));
     session.messages.push(Message::user("continue"));
 
@@ -3008,19 +2913,13 @@ async fn maybe_apply_host_context_compression_supports_mid_turn_phase() {
     }
     session.token_usage = Some(TokenBudgetUsage {
         system_tokens: 100,
-        summary_tokens: 0,
         window_tokens: 26_500,
         total_tokens: 26_600,
         max_context_tokens: 32_000,
         budget_limit: 32_000,
         truncation_occurred: true,
         segments_removed: 8,
-        context_pressure: None,
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-        thinking_tokens: 0,
-        cache_read_input_tokens: 0,
-        provider_prompt_usage: None,
+        ..Default::default()
     });
 
     let config = AgentLoopConfig {
@@ -3242,19 +3141,13 @@ async fn mid_turn_host_context_compression_includes_unified_context_blocks_in_su
     }
     session.token_usage = Some(TokenBudgetUsage {
         system_tokens: 100,
-        summary_tokens: 0,
         window_tokens: 53_660,
         total_tokens: 53_760,
         max_context_tokens: 64_000,
         budget_limit: 64_000,
         truncation_occurred: true,
         segments_removed: 8,
-        context_pressure: None,
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-        thinking_tokens: 0,
-        cache_read_input_tokens: 0,
-        provider_prompt_usage: None,
+        ..Default::default()
     });
 
     let config = AgentLoopConfig {
@@ -3365,19 +3258,13 @@ async fn pre_turn_host_context_compression_includes_available_context_blocks_in_
     }
     session.token_usage = Some(TokenBudgetUsage {
         system_tokens: 100,
-        summary_tokens: 0,
         window_tokens: 53_660,
         total_tokens: 53_760,
         max_context_tokens: 64_000,
         budget_limit: 64_000,
         truncation_occurred: true,
         segments_removed: 8,
-        context_pressure: None,
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-        thinking_tokens: 0,
-        cache_read_input_tokens: 0,
-        provider_prompt_usage: None,
+        ..Default::default()
     });
     assert!(session.messages.iter().all(|message| {
         !message.content.contains("WORKFLOW_PRIVATE_INSTRUCTION_872")
@@ -4335,14 +4222,7 @@ async fn retrieval_window_marker_exception_never_bypasses_an_unfinished_exchange
     session.add_message(Message::user(" protected".repeat(8_000)));
     session.add_message(Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "private-call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Read".into(),
-                arguments: "{}".into(),
-            },
-        }]),
+        Some(vec![ToolCall::function("private-call", "Read", "{}")]),
     ));
     let (persistence, checkpoints) = RetrievalCheckpointPersistence::succeeding();
     let config = retrieval_window_config(persistence);
@@ -4510,14 +4390,11 @@ async fn automatic_retrieval_window_delivers_fresh_slices_above_trigger() {
     for (index, call_id) in ["slice-a", "slice-b"].iter().enumerate() {
         session.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: call_id.to_string(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "session_history_current".into(),
-                    arguments: r#"{"action":"read_slice"}"#.into(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                call_id.to_string(),
+                "session_history_current",
+                r#"{"action":"read_slice"}"#,
+            )]),
         ));
         let result = Message::tool_result(*call_id, format!("recovered evidence {index}"));
         session.add_message(result.clone());
@@ -4548,14 +4425,7 @@ async fn retrieval_window_archives_oversized_tool_batch_inside_the_only_turn() {
     session.add_message(request.clone());
     let calls = ["read-a", "read-b"]
         .into_iter()
-        .map(|id| ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Read".into(),
-                arguments: format!(r#"{{"path":"{id}.log"}}"#),
-            },
-        })
+        .map(|id| ToolCall::function(id, "Read", format!(r#"{{"path":"{id}.log"}}"#)))
         .collect();
     let mut call = Message::assistant("", Some(calls));
     call.never_compress = true;
@@ -6163,19 +6033,13 @@ async fn prepare_round_context_auto_compresses_when_context_window_usage_crosses
     // total_tokens/context_window = 28_000/32_000 = 87.5% >= 80%
     session.token_usage = Some(TokenBudgetUsage {
         system_tokens: 100,
-        summary_tokens: 0,
         window_tokens: 27_900,
         total_tokens: 28_000,
         max_context_tokens: 32_000,
         budget_limit: 32_000,
         truncation_occurred: true,
         segments_removed: 8,
-        context_pressure: None,
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-        thinking_tokens: 0,
-        cache_read_input_tokens: 0,
-        provider_prompt_usage: None,
+        ..Default::default()
     });
 
     let config = AgentLoopConfig {
@@ -6249,19 +6113,13 @@ async fn prepare_round_context_skips_host_auto_compression_below_trigger() {
     // kept short so estimated usage stays below trigger (80%).
     session.token_usage = Some(TokenBudgetUsage {
         system_tokens: 100,
-        summary_tokens: 0,
         window_tokens: 1150,
         total_tokens: 1250,
         max_context_tokens: 2000,
         budget_limit: 2000,
         truncation_occurred: true,
         segments_removed: 4,
-        context_pressure: None,
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-        thinking_tokens: 0,
-        cache_read_input_tokens: 0,
-        provider_prompt_usage: None,
+        ..Default::default()
     });
 
     let config = AgentLoopConfig {
@@ -6335,19 +6193,11 @@ async fn force_overflow_context_recovery_can_bypass_regular_trigger_gate() {
     }
     session.token_usage = Some(TokenBudgetUsage {
         system_tokens: 100,
-        summary_tokens: 0,
         window_tokens: 780,
         total_tokens: 880,
         max_context_tokens: 10_000,
         budget_limit: 10_000,
-        truncation_occurred: false,
-        segments_removed: 0,
-        context_pressure: None,
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-        thinking_tokens: 0,
-        cache_read_input_tokens: 0,
-        provider_prompt_usage: None,
+        ..Default::default()
     });
 
     let mut config = AgentLoopConfig {
@@ -6648,12 +6498,7 @@ async fn multi_round_compression_cycle() {
         budget_limit: 2000,
         truncation_occurred: true,
         segments_removed: 2,
-        context_pressure: None,
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-        thinking_tokens: 0,
-        cache_read_input_tokens: 0,
-        provider_prompt_usage: None,
+        ..Default::default()
     });
 
     // ---- Compress round 2 (anchor_index == 0 or small) ----
@@ -7094,19 +6939,13 @@ async fn pre_summarization_degradation_skips_llm_for_auto_triggered_compression(
     // Real token count of 24 short messages is ~4-5K, well under 98K.
     session.token_usage = Some(TokenBudgetUsage {
         system_tokens: 100,
-        summary_tokens: 0,
         window_tokens: 80_000,
         total_tokens: 85_000,
         max_context_tokens: 100_000,
         budget_limit: 100_000,
         truncation_occurred: true,
         segments_removed: 8,
-        context_pressure: None,
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-        thinking_tokens: 0,
-        cache_read_input_tokens: 0,
-        provider_prompt_usage: None,
+        ..Default::default()
     });
 
     let config = AgentLoopConfig {
@@ -7185,19 +7024,13 @@ async fn tokens_saved_is_computed_from_compressed_messages() {
     }
     session.token_usage = Some(bamboo_agent_core::TokenBudgetUsage {
         system_tokens: 100,
-        summary_tokens: 0,
         window_tokens: 80_000,
         total_tokens: 85_000,
         max_context_tokens: 100_000,
         budget_limit: 100_000,
         truncation_occurred: true,
         segments_removed: 8,
-        context_pressure: None,
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-        thinking_tokens: 0,
-        cache_read_input_tokens: 0,
-        provider_prompt_usage: None,
+        ..Default::default()
     });
 
     let config = AgentLoopConfig {
@@ -7250,20 +7083,10 @@ async fn tokens_saved_is_computed_from_compressed_messages() {
 /// is `total / max * 100` percent. `max_context_tokens` doubles as `budget_limit`.
 fn pressure_usage(total_tokens: u32, max_context_tokens: u32) -> TokenBudgetUsage {
     TokenBudgetUsage {
-        system_tokens: 0,
-        summary_tokens: 0,
-        window_tokens: 0,
         total_tokens,
         max_context_tokens,
         budget_limit: max_context_tokens,
-        truncation_occurred: false,
-        segments_removed: 0,
-        context_pressure: None,
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-        thinking_tokens: 0,
-        cache_read_input_tokens: 0,
-        provider_prompt_usage: None,
+        ..Default::default()
     }
 }
 

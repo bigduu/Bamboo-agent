@@ -269,15 +269,13 @@ async fn publish_successor_and_claim(store: &SessionStoreV2) -> Result {
         store.save_session(&current).await?;
         let now = Utc::now();
         let activation = store
-            .claim_activation(&ActorActivationClaim {
-                actor_id: id.into(),
-                run_id: format!("successor-{id}"),
-                lease_owner: "successor".into(),
-                lease_expires_at: now + ChronoDuration::minutes(5),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                id.into(),
+                format!("successor-{id}"),
+                "successor".into(),
                 now,
-            })
+                ChronoDuration::minutes(5),
+            ))
             .await?;
         assert_eq!(activation.attempt, 1);
         let loaded = store.load_session(id).await?.unwrap();

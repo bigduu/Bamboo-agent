@@ -4,9 +4,7 @@ use std::sync::{
 };
 
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{
-    FunctionCall, FunctionSchema, ToolCall, ToolExecutor, ToolResult, ToolSchema,
-};
+use bamboo_agent_core::tools::{ToolCall, ToolExecutor, ToolResult, ToolSchema};
 use bamboo_agent_core::{Message, Role, Session};
 use bamboo_llm::{LLMChunk, LLMError, LLMProvider, LLMRequestOptions, LLMStream, PromptIR};
 use futures::stream;
@@ -156,20 +154,13 @@ impl LLMProvider for ObservationProvider {
             vec![
                 Ok(LLMChunk::ToolCalls(
                     (0..2)
-                        .map(|offset| ToolCall {
-                            id: format!("observation-{}-{round}-{offset}", self.call_namespace),
-                            tool_type: "function".into(),
-                            function: FunctionCall {
-                                name: self.tool_name.into(),
-                                arguments: if self.tool_name == "write_stdin" {
+                        .map(|offset| ToolCall::function(format!("observation-{}-{round}-{offset}", self.call_namespace), self.tool_name, if self.tool_name == "write_stdin" {
                                     serde_json::json!({"session_id":"mock-polled-session", "chars":""}).to_string()
                                 } else if round.is_multiple_of(2) {
                                     format!(r#"{{"path":"file","offset":{offset}}}"#)
                                 } else {
                                     format!(r#"{{"offset":{offset},"path":"file"}}"#)
-                                },
-                            },
-                        })
+                                }))
                         .collect(),
                 )),
                 Ok(LLMChunk::Done),
@@ -215,14 +206,11 @@ impl ToolExecutor for ObservationExecutor {
     }
 
     fn list_tools(&self) -> Vec<ToolSchema> {
-        vec![ToolSchema {
-            schema_type: "function".into(),
-            function: FunctionSchema {
-                name: self.tool_name.into(),
-                description: "Observation progress probe".into(),
-                parameters: serde_json::json!({"type":"object","properties":{}}),
-            },
-        }]
+        vec![ToolSchema::function(
+            self.tool_name,
+            "Observation progress probe",
+            serde_json::json!({"type":"object","properties":{}}),
+        )]
     }
 }
 
@@ -258,13 +246,7 @@ async fn run_observation_loop_with_retry(
     let config = AgentLoopConfig {
         system_prompt: Some("Complete the bounded task using collected evidence.".into()),
         model_name: Some("model".into()),
-        prompt_memory_flags: PromptMemoryFlags {
-            project_prompt_injection: false,
-            relevant_recall: false,
-            relevant_recall_rerank: false,
-            project_first_dream: false,
-            ledger_agenda: false,
-        },
+        prompt_memory_flags: PromptMemoryFlags::default(),
         run_budget: bamboo_config::RunBudgetConfig {
             max_rounds: Some(10),
             ..Default::default()
@@ -573,11 +555,7 @@ async fn observation_progress_real_loop_resets_when_output_changes_and_leaves_po
 async fn observation_progress_new_human_input_resets_streak_before_exhaustion() {
     for wrapped in [false, true] {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.path().into())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
         let storage: Arc<dyn bamboo_agent_core::storage::Storage> = store.clone();
         let persistence: Arc<dyn bamboo_domain::RuntimeSessionPersistence> =
             Arc::new(bamboo_storage::LockedSessionStore::new(storage.clone()));
@@ -609,13 +587,7 @@ async fn observation_progress_new_human_input_resets_streak_before_exhaustion() 
             storage: Some(storage),
             persistence: Some(persistence),
             session_inbox: Some(inbox),
-            prompt_memory_flags: PromptMemoryFlags {
-                project_prompt_injection: false,
-                relevant_recall: false,
-                relevant_recall_rerank: false,
-                project_first_dream: false,
-                ledger_agenda: false,
-            },
+            prompt_memory_flags: PromptMemoryFlags::default(),
             ..Default::default()
         };
         let (tx, mut rx) = mpsc::channel(256);
@@ -664,14 +636,11 @@ async fn observation_progress_hidden_resume_keeps_question_with_zero_model_dispa
     session.add_message(Message::user("Inspect the file and finish the task."));
     session.add_message(Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "legacy-progress-read".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Read".into(),
-                arguments: serde_json::json!({"path":"file","offset":1}).to_string(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "legacy-progress-read",
+            "Read",
+            serde_json::json!({"path":"file","offset":1}).to_string(),
+        )]),
     ));
     let mut result = Message::tool_result("legacy-progress-read", "same evidence");
     result.tool_success = Some(true);

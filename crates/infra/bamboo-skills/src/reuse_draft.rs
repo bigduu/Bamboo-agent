@@ -915,7 +915,7 @@ async fn write_json(path: &Path, value: &impl Serialize) -> SkillResult<()> {
 mod tests {
     use std::path::Path;
 
-    use bamboo_domain::{FunctionCall, Message, Session, ToolCall};
+    use bamboo_domain::{Message, Session, ToolCall};
     use serde_json::json;
     use tempfile::TempDir;
     use walkdir::WalkDir;
@@ -929,14 +929,11 @@ mod tests {
     };
 
     fn call(id: &str, name: &str, arguments: Value) -> ToolCall {
-        ToolCall {
-            id: id.to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: serde_json::to_string(&arguments).expect("arguments"),
-            },
-        }
+        ToolCall::function(
+            id.to_string(),
+            name.to_string(),
+            serde_json::to_string(&arguments).expect("arguments"),
+        )
     }
 
     fn completed_session(id: &str, first_path: &str, limit: u64) -> Session {
@@ -1402,10 +1399,7 @@ mod tests {
         let temp = TempDir::new().expect("temp");
         let skills_dir = temp.path().join("skills");
         let manager = crate::SkillManager::with_config_and_reuse_drafts(
-            crate::SkillStoreConfig {
-                skills_dir,
-                ..Default::default()
-            },
+            crate::SkillStoreConfig::for_directory(skills_dir),
             ReuseDraftConfig {
                 repetition_threshold: 2,
                 ..Default::default()
@@ -1451,10 +1445,7 @@ mod tests {
             .expect("generated Skill parses");
         assert_eq!(parsed.id, artifact.proposed_name);
 
-        let store = crate::SkillStore::new(crate::SkillStoreConfig {
-            skills_dir,
-            ..Default::default()
-        });
+        let store = crate::SkillStore::new(crate::SkillStoreConfig::for_directory(skills_dir));
         store.initialize().await.expect("initialize store");
         assert!(!store
             .get_all_skills()

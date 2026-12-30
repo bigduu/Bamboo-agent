@@ -14,9 +14,7 @@ pub(super) fn current_turn(session: &Session) -> &[Message] {
                 && !bamboo_domain::session::is_system_resume_message(message)
                 && !matches!(
                     message
-                        .metadata
-                        .as_ref()
-                        .and_then(|metadata| metadata.get("runtime_kind"))
+                        .metadata_value("runtime_kind")
                         .and_then(|kind| kind.as_str()),
                     Some(
                         "stop_hook_continuation"

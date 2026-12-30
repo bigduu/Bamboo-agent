@@ -30,6 +30,18 @@ pub enum ToolError {
     InvalidArguments(String),
 }
 
+impl ToolError {
+    /// Keep the display text of errors raised while running a tool.
+    pub fn execution(message: impl std::fmt::Display) -> Self {
+        Self::Execution(message.to_string())
+    }
+
+    /// Report invalid input separately from failures during execution.
+    pub fn invalid_arguments(message: impl std::fmt::Display) -> Self {
+        Self::InvalidArguments(message.to_string())
+    }
+}
+
 /// Convenient result type for tool execution operations
 pub type Result<T> = std::result::Result<T, ToolError>;
 
@@ -514,7 +526,7 @@ mod tests {
     use async_trait::async_trait;
     use serde_json::json;
 
-    use crate::tools::{FunctionCall, Tool, ToolCtx, ToolOutcome, ToolRegistry};
+    use crate::tools::{Tool, ToolCtx, ToolOutcome, ToolRegistry};
 
     use super::*;
 
@@ -560,24 +572,15 @@ mod tests {
             _args: serde_json::Value,
             _ctx: ToolCtx,
         ) -> std::result::Result<ToolOutcome, ToolError> {
-            Ok(ToolOutcome::Completed(ToolResult {
-                success: true,
-                result: "from-composition".to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            }))
+            Ok(ToolOutcome::Completed(ToolResult::text(
+                true,
+                "from-composition",
+            )))
         }
     }
 
     fn make_tool_call(name: &str) -> ToolCall {
-        ToolCall {
-            id: "call_1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: "{}".to_string(),
-            },
-        }
+        ToolCall::function("call_1", name.to_string(), "{}")
     }
 
     #[tokio::test]
@@ -585,12 +588,7 @@ mod tests {
         let mut results = HashMap::new();
         results.insert(
             "fallback_tool".to_string(),
-            ToolResult {
-                success: true,
-                result: "from-fallback".to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            },
+            ToolResult::text(true, "from-fallback"),
         );
 
         let tools = StaticExecutor { results };

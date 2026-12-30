@@ -1,6 +1,7 @@
 //! Capacity and per-Work durability regressions over the real file adapter.
 //! Controlled filesystem fixtures only; no provider/admission claim is made.
 use super::*;
+use bamboo_infrastructure::test_support::within_secs;
 use bamboo_orchestration::{ready_recovery::VersionedReadyRetry, ReadyBlockKind};
 use serde_json::{json, Value};
 use std::{
@@ -730,10 +731,7 @@ async fn cancelling_first_leaf_creation_retains_the_stable_writer_until_its_char
     let write_key = new_key.clone();
     let writer =
         tokio::spawn(async move { store.compare_exchange(&write_key, None, reserved()).await });
-    tokio::time::timeout(Duration::from_secs(5), receive)
-        .await
-        .unwrap()
-        .unwrap();
+    within_secs(5, receive).await.unwrap();
     assert_eq!(
         capacity_json(&capacity_marker(root.path()))["state"]["schema"],
         3
@@ -759,7 +757,7 @@ async fn cancelling_first_leaf_creation_retains_the_stable_writer_until_its_char
         "the original stable lock protects both legacy and leaf paths"
     );
     release.release();
-    let charged = tokio::time::timeout(Duration::from_secs(5), async {
+    let charged = within_secs(5, async {
         loop {
             match reopened.load(&new_key).await {
                 Ok(Some(value)) => break value,
@@ -770,8 +768,7 @@ async fn cancelling_first_leaf_creation_retains_the_stable_writer_until_its_char
             }
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(charged.record, reserved());
     assert_eq!(charged.revision, 1);
     assert_eq!(

@@ -1,5 +1,5 @@
 use bamboo_config::AccessControlConfig;
-use bamboo_domain::{FunctionCall, Message, ProviderModelRef, Session, ToolCall};
+use bamboo_domain::{Message, ProviderModelRef, Session, ToolCall};
 use bamboo_storage::local_chat::{self, Input, Store, Transcript, DELEGATION_LINEAGE_ORIGIN};
 use reqwest::{header, StatusCode};
 use serde_json::{json, Value};
@@ -52,10 +52,7 @@ async fn session_content_search_navigates_committed_matches_within_scope() {
     store.flush_index().unwrap();
     store.flush_search_index().unwrap();
 
-    let state = AppState::new(home.path().to_path_buf())
-        .await
-        .unwrap()
-        .into_http_data();
+    let state = AppState::for_test(home.path()).await.into_http_data();
     let project = state.project_store.create("Planning", None).unwrap().id;
     let other_project = state.project_store.create("Operations", None).unwrap().id;
     let mut actor = Session::new("search-actor", "fixture");
@@ -63,14 +60,11 @@ async fn session_content_search_navigates_committed_matches_within_scope() {
     actor.set_project_id_meta(project.as_str());
     let visible = Message::assistant(
         format!("请核对{MATCH}"),
-        Some(vec![ToolCall {
-            id: "history-call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "session_history".into(),
-                arguments: json!({"action":"read_current"}).to_string(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "history-call",
+            "session_history",
+            json!({"action":"read_current"}).to_string(),
+        )]),
     );
     let actor_message_id = visible.id.clone();
     actor.add_message(visible);

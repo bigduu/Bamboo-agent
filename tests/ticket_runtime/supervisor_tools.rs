@@ -47,14 +47,10 @@ async fn actual_supervisor_work_tools_return_before_held_native_worker_finishes(
         "message":"TICKET_SUPERVISOR_E2E create and start one Work then reply without waiting for the Worker.", "model":"ticket-model","provider":"openai",
         "model_ref":{"provider":"openai","model":"ticket-model"}})).await;
     assert_eq!(executed["status"], "started");
-    let store = SessionStoreV2::new(f.data.clone()).await.unwrap();
+    let store = SessionStoreV2::for_test(f.data.clone()).await;
     let root = tokio::time::timeout(Duration::from_secs(25), async {
         loop {
-            let root = store
-                .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-                .await
-                .unwrap()
-                .unwrap();
+            let root = store.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
             assert_ne!(
                 root.last_run_status().as_deref(),
                 Some("error"),
@@ -107,11 +103,7 @@ async fn actual_supervisor_work_tools_return_before_held_native_worker_finishes(
     assert_eq!(next["status"], "started");
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let current = store
-                .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-                .await
-                .unwrap()
-                .unwrap();
+            let current = store.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
             if current.last_run_status().as_deref() == Some("completed")
                 && current
                     .messages

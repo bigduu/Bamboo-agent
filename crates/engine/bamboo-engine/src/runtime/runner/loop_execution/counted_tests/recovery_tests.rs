@@ -15,11 +15,7 @@ async fn fixture_with_cache(
     provider: Arc<FakeProvider>,
     cache: crate::SessionCache,
 ) -> (Arc<Agent>, Arc<dyn Storage>) {
-    let store = Arc::new(
-        bamboo_storage::SessionStoreV2::new(dir.join("sessions"))
-            .await
-            .unwrap(),
-    );
+    let store = bamboo_storage::SessionStoreV2::shared_for_test(dir.join("sessions")).await;
     let storage: Arc<dyn Storage> = store.clone();
     let agent = Agent::builder()
         .storage(storage.clone())
@@ -105,7 +101,7 @@ async fn counted_registered_refusal_uses_canonical_snapshot_and_skips_direct_fin
         .contains("recovery unsupported"));
     assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
     assert!(rx.try_recv().is_err());
-    let durable = storage.load_session(&canonical.id).await.unwrap().unwrap();
+    let durable = storage.expect_session(&canonical.id).await;
     assert_eq!(
         serde_json::to_value(&durable.messages).unwrap(),
         serde_json::to_value(&canonical.messages).unwrap()
@@ -207,7 +203,7 @@ async fn counted_recovery_fences_only_exact_execution_and_preserves_suspension()
             Some(expected_runtime.clone()),
             "{identity}/{status:?}"
         );
-        let durable = storage.load_session(&session.id).await.unwrap().unwrap();
+        let durable = storage.expect_session(&session.id).await;
         assert_eq!(
             durable.agent_runtime_state,
             Some(expected_runtime),
@@ -229,7 +225,7 @@ async fn counted_stale_registered_clone_cannot_erase_a_newer_durable_generation(
         let (agent, storage) = fixture(dir.path(), provider.clone()).await;
         let canonical = interrupted();
         storage.save_session(&canonical).await.unwrap();
-        let durable_before = storage.load_session(&canonical.id).await.unwrap().unwrap();
+        let durable_before = storage.expect_session(&canonical.id).await;
         let mut rejected = canonical.clone();
         match stale {
             "missing" => {
@@ -268,8 +264,7 @@ async fn counted_stale_registered_clone_cannot_erase_a_newer_durable_generation(
         );
         assert_eq!(serde_json::to_value(&rejected).unwrap(), before, "{stale}");
         assert_eq!(
-            serde_json::to_value(storage.load_session(&canonical.id).await.unwrap().unwrap())
-                .unwrap(),
+            serde_json::to_value(storage.expect_session(&canonical.id).await).unwrap(),
             serde_json::to_value(&durable_before).unwrap(),
             "{stale}"
         );
@@ -339,20 +334,19 @@ async fn counted_spawn_refusal_skips_completion_hooks_and_final_checkpoint() {
         child_completion_handler: None,
     });
     let mut events = Vec::new();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    bamboo_infrastructure::test_support::within_secs(5, async {
         while let Some(event) = rx.recv().await {
             events.push(event);
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(complete_count(&events), 0);
     assert!(events.iter().any(
         |e| matches!(e, AgentEvent::Error { message } if message.contains("recovery unsupported"))
     ));
     assert_eq!(hooks.load(Ordering::SeqCst), 0);
     assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
-    let durable = storage.load_session(&canonical.id).await.unwrap().unwrap();
+    let durable = storage.expect_session(&canonical.id).await;
     assert_eq!(
         serde_json::to_value(&durable.messages).unwrap(),
         serde_json::to_value(&canonical.messages).unwrap()
@@ -406,8 +400,7 @@ async fn counted_recovery_requires_real_current_owner_and_existing_actor_writer(
         storage.save_session(&session).await.unwrap();
         let before = serde_json::to_value(&session).unwrap();
         let durable_before =
-            serde_json::to_value(storage.load_session(&session.id).await.unwrap().unwrap())
-                .unwrap();
+            serde_json::to_value(storage.expect_session(&session.id).await).unwrap();
         let router = agent.activation_router().unwrap();
         let mut registration = Some(
             router
@@ -445,8 +438,7 @@ async fn counted_recovery_requires_real_current_owner_and_existing_actor_writer(
         assert_eq!(persistence.checkpoints.load(Ordering::SeqCst), 0);
         assert_eq!(serde_json::to_value(&session).unwrap(), before);
         assert_eq!(
-            serde_json::to_value(storage.load_session(&session.id).await.unwrap().unwrap())
-                .unwrap(),
+            serde_json::to_value(storage.expect_session(&session.id).await).unwrap(),
             durable_before
         );
         if let Some(registration) = registration {
@@ -463,8 +455,7 @@ async fn counted_admission_checkpoint_failure_has_no_outer_error_save() {
     let mut session = interrupted();
     storage.save_session(&session).await.unwrap();
     let before = serde_json::to_value(&session).unwrap();
-    let durable_before =
-        serde_json::to_value(storage.load_session(&session.id).await.unwrap().unwrap()).unwrap();
+    let durable_before = serde_json::to_value(storage.expect_session(&session.id).await).unwrap();
     let persistence = Arc::new(AdmissionPersistence {
         inner: agent.persistence().clone(),
         checkpoints: AtomicUsize::new(0),
@@ -486,7 +477,7 @@ async fn counted_admission_checkpoint_failure_has_no_outer_error_save() {
     assert!(rx.try_recv().is_err());
     assert_eq!(serde_json::to_value(&session).unwrap(), before);
     assert_eq!(
-        serde_json::to_value(storage.load_session(&session.id).await.unwrap().unwrap()).unwrap(),
+        serde_json::to_value(storage.expect_session(&session.id).await).unwrap(),
         durable_before
     );
 }

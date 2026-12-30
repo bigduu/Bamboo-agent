@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 use bamboo_agent_core::tools::{
-    ExecutingSupervisorObservation, FunctionCall, Tool, ToolCall, ToolClass, ToolCtx, ToolError,
+    ExecutingSupervisorObservation, Tool, ToolCall, ToolClass, ToolCtx, ToolError,
     ToolExecutionContext, ToolExecutionSessionFlags, ToolExecutor, ToolOutcome, ToolResult,
 };
 use bamboo_domain::{Session, Storage, DEFAULT_SUPERVISOR_SESSION_ID};
@@ -65,12 +65,10 @@ impl Tool for ReadProbe {
             plan: ctx.plan_read_only,
             args,
         });
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result: "provider observation recorded".into(),
-            display_preference: None,
-            images: vec![],
-        }))
+        Ok(ToolOutcome::Completed(ToolResult::text(
+            true,
+            "provider observation recorded",
+        )))
     }
 }
 
@@ -109,14 +107,11 @@ impl Tool for PausedLoadSkill {
 }
 
 fn load_call(id: &str) -> ToolCall {
-    ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "load_skill".into(),
-            arguments: serde_json::json!({"skill_id":"dispatch-probe"}).to_string(),
-        },
-    }
+    ToolCall::function(
+        id,
+        "load_skill",
+        serde_json::json!({"skill_id":"dispatch-probe"}).to_string(),
+    )
 }
 
 fn flags() -> ToolExecutionSessionFlags {
@@ -198,20 +193,16 @@ Use the declared context.
 "#,
     )
     .unwrap();
-    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: home.path().join("skills"),
-        ..Default::default()
-    }));
+    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        home.path().join("skills"),
+    )));
     manager.initialize().await.unwrap();
-    let store: Arc<dyn Storage> =
-        Arc::new(SessionStoreV2::new(home.path().join("data")).await.unwrap());
+    let store: Arc<dyn Storage> = SessionStoreV2::shared_for_test(home.path().join("data")).await;
     let service = SupervisorSessionService::new(store.clone());
     service.get_or_create_default("initial").await.unwrap();
     let mut original_session = store
-        .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     configure(&mut original_session, &old_workspace);
     store.save_session(&original_session).await.unwrap();
     let original =
@@ -267,10 +258,8 @@ Use the declared context.
             .unwrap());
         service.get_or_create_default("replacement").await.unwrap();
         let mut fresh = store
-            .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+            .await;
         configure(&mut fresh, &new_workspace);
         repo.save(&mut fresh).await.unwrap();
         let replacement = ExecutingSupervisorObservation::capture_from_executing_session(&fresh);

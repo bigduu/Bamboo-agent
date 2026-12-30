@@ -112,13 +112,7 @@ fn reply(name: &str, input: Value, result: Value) -> ToolExecutionOutcome {
     ToolExecutionOutcome {
         portable_tool: Some(PortableToolExecution::with_input_fixture(name, input)),
         output_cap: Some(None),
-        permission_replay_origin: None,
-        result: Ok(ToolResult::text(true, result.to_string())),
-        needs_human: None,
-        post_tool_hook_eligible: true,
-        managed_running_violation: false,
-        rejected_before_dispatch: false,
-        tool_duration: std::time::Duration::ZERO,
+        ..ToolExecutionOutcome::with_post_hook(Ok(ToolResult::text(true, result.to_string())))
     }
 }
 

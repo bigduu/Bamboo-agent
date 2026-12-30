@@ -15,9 +15,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{
-    FunctionCall, ToolCall, ToolError, ToolExecutionContext, ToolExecutor, ToolResult, ToolSchema,
-};
+use bamboo_agent_core::tools::{ToolCall, ToolError, ToolExecutor, ToolResult, ToolSchema};
 use bamboo_subagent::{AgentRef, InboxKind, InboxMessage, MsgId};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -522,14 +520,8 @@ async fn handle_mcp_request(
                     ..Default::default()
                 };
             }
-            let call = ToolCall {
-                id: format!("mcp-{}", MsgId::new().as_str()),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: tool,
-                    arguments,
-                },
-            };
+            let call =
+                ToolCall::function(format!("mcp-{}", MsgId::new().as_str()), tool, arguments);
             match backend.execute(&call).await {
                 Ok(r) => McpReply {
                     result: Some(ProxiedResult {
@@ -728,10 +720,10 @@ impl McpProxyExecutor {
         let current = self
             .snapshot
             .read()
-            .map_err(|_| ToolError::Execution("MCP discovery state unavailable".into()))?;
-        let snapshot = current.as_ref().ok_or_else(|| {
-            ToolError::Execution("MCP discovery unavailable before dispatch".into())
-        })?;
+            .map_err(|_| ToolError::execution("MCP discovery state unavailable"))?;
+        let snapshot = current
+            .as_ref()
+            .ok_or_else(|| ToolError::execution("MCP discovery unavailable before dispatch"))?;
         if !snapshot.tools.iter().any(|s| s.function.name == name) {
             return Err(ToolError::NotFound(name.to_owned()));
         }
@@ -755,8 +747,8 @@ impl McpProxyExecutor {
                 backoff = std::cmp::min(backoff * 2, WORKER_RECONNECT_MAX_BACKOFF);
             }
         }
-        Err(ToolError::Execution(
-            "MCP discovery unavailable before dispatch".into(),
+        Err(ToolError::execution(
+            "MCP discovery unavailable before dispatch",
         ))
     }
 }
@@ -787,21 +779,8 @@ impl ToolExecutor for McpProxyExecutor {
         }
         let r = reply
             .result
-            .ok_or_else(|| ToolError::Execution("mcp reply missing result".to_string()))?;
-        Ok(ToolResult {
-            success: r.success,
-            result: r.result,
-            display_preference: None,
-            images: Vec::new(),
-        })
-    }
-
-    async fn execute_with_context(
-        &self,
-        call: &ToolCall,
-        _ctx: ToolExecutionContext<'_>,
-    ) -> Result<ToolResult, ToolError> {
-        self.execute(call).await
+            .ok_or_else(|| ToolError::execution("mcp reply missing result"))?;
+        Ok(ToolResult::text(r.success, r.result))
     }
 
     fn list_tools(&self) -> Vec<ToolSchema> {
@@ -822,7 +801,7 @@ mod tests {
     use super::*;
     use crate::core::BrokerCore;
     use crate::server::BrokerServer;
-    use bamboo_agent_core::tools::FunctionSchema;
+
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use tokio::net::TcpListener;
@@ -835,32 +814,20 @@ mod tests {
     #[async_trait]
     impl ToolExecutor for StubMcp {
         async fn execute(&self, call: &ToolCall) -> Result<ToolResult, ToolError> {
-            Ok(ToolResult {
-                success: true,
-                result: format!(
+            Ok(ToolResult::text(
+                true,
+                format!(
                     "ran {} args={}",
                     call.function.name, call.function.arguments
                 ),
-                display_preference: None,
-                images: Vec::new(),
-            })
-        }
-        async fn execute_with_context(
-            &self,
-            call: &ToolCall,
-            _ctx: ToolExecutionContext<'_>,
-        ) -> Result<ToolResult, ToolError> {
-            self.execute(call).await
+            ))
         }
         fn list_tools(&self) -> Vec<ToolSchema> {
-            vec![ToolSchema {
-                schema_type: "function".into(),
-                function: FunctionSchema {
-                    name: "nova_click".into(),
-                    description: "click a mark".into(),
-                    parameters: json!({ "type": "object" }),
-                },
-            }]
+            vec![ToolSchema::function(
+                "nova_click",
+                "click a mark",
+                json!({ "type": "object" }),
+            )]
         }
     }
 
@@ -870,31 +837,15 @@ mod tests {
     #[async_trait]
     impl ToolExecutor for MultiToolMcp {
         async fn execute(&self, call: &ToolCall) -> Result<ToolResult, ToolError> {
-            Ok(ToolResult {
-                success: true,
-                result: format!("ran {}", call.function.name),
-                display_preference: None,
-                images: Vec::new(),
-            })
-        }
-        async fn execute_with_context(
-            &self,
-            call: &ToolCall,
-            _ctx: ToolExecutionContext<'_>,
-        ) -> Result<ToolResult, ToolError> {
-            self.execute(call).await
+            Ok(ToolResult::text(
+                true,
+                format!("ran {}", call.function.name),
+            ))
         }
         fn list_tools(&self) -> Vec<ToolSchema> {
             ["nova_screenshot", "nova_click", "fetch_url"]
                 .into_iter()
-                .map(|name| ToolSchema {
-                    schema_type: "function".into(),
-                    function: FunctionSchema {
-                        name: name.into(),
-                        description: "t".into(),
-                        parameters: json!({ "type": "object" }),
-                    },
-                })
+                .map(|name| ToolSchema::function(name, "t", json!({ "type": "object" })))
                 .collect()
         }
     }
@@ -902,17 +853,15 @@ mod tests {
     /// Build a worker `McpRequest` inbox message with a given role, as the broker
     /// would deliver it to the orchestrator's `handle_mcp_request`.
     fn worker_request(role: Option<&str>, req: McpRequest) -> InboxMessage {
-        InboxMessage {
-            id: MsgId::new(),
-            from: AgentRef {
+        InboxMessage::new(
+            MsgId::new(),
+            AgentRef {
                 session_id: "worker#mcp".into(),
                 role: role.map(Into::into),
             },
-            kind: InboxKind::McpRequest,
-            body: serde_json::to_value(req).unwrap(),
-            created_at: Utc::now(),
-            correlation_id: None,
-        }
+            InboxKind::McpRequest,
+            serde_json::to_value(req).unwrap(),
+        )
     }
 
     fn manifest_names(reply: &McpReply) -> Vec<String> {
@@ -1111,14 +1060,6 @@ mod tests {
             StubMcp.execute(call).await
         }
 
-        async fn execute_with_context(
-            &self,
-            call: &ToolCall,
-            _ctx: ToolExecutionContext<'_>,
-        ) -> Result<ToolResult, ToolError> {
-            self.execute(call).await
-        }
-
         fn list_tools(&self) -> Vec<ToolSchema> {
             self.lists.fetch_add(1, Ordering::SeqCst);
             if self.available.load(Ordering::SeqCst) {
@@ -1165,10 +1106,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = serve_mcp_proxy(
                 &ep,
-                AgentRef {
-                    session_id: "orchestrator".into(),
-                    role: None,
-                },
+                AgentRef::session("orchestrator"),
                 TOKEN,
                 host,
                 Arc::new(RoleToolAllowlist::unrestricted()),
@@ -1182,14 +1120,7 @@ mod tests {
             Err(ToolError::NotFound(_))
         ));
         assert!(proxy.list_tools().is_empty());
-        let call = ToolCall {
-            id: "once".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "nova_click".into(),
-                arguments: "{}".into(),
-            },
-        };
+        let call = ToolCall::function("once", "nova_click", "{}");
         tools.available.store(true, Ordering::SeqCst);
         let (first, second) = tokio::join!(proxy.refresh_manifest(), proxy.refresh_manifest());
         assert_eq!((first.unwrap(), second.unwrap()), (1, 1));
@@ -1223,10 +1154,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = serve_mcp_proxy(
                 &ep,
-                AgentRef {
-                    session_id: "orchestrator".into(),
-                    role: None,
-                },
+                AgentRef::session("orchestrator"),
                 TOKEN,
                 Arc::new(StubMcp),
                 Arc::new(RoleToolAllowlist::unrestricted()),
@@ -1253,27 +1181,13 @@ mod tests {
         assert!(!proxy.owns_exact_tool("default::nova_click"));
 
         // A call is forwarded to the orchestrator and the result comes back.
-        let call = ToolCall {
-            id: "c1".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "nova_click".into(),
-                arguments: "{\"mark\":7}".into(),
-            },
-        };
+        let call = ToolCall::function("c1", "nova_click", "{\"mark\":7}");
         let result = proxy.execute(&call).await.expect("proxied call returns");
         assert!(result.success);
         assert_eq!(result.result, "ran nova_click args={\"mark\":7}");
 
         // Unknown tools are not handled by the proxy.
-        let miss = ToolCall {
-            id: "c2".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "not_proxied".into(),
-                arguments: "{}".into(),
-            },
-        };
+        let miss = ToolCall::function("c2", "not_proxied", "{}");
         assert!(matches!(
             proxy.execute(&miss).await,
             Err(ToolError::NotFound(_))
@@ -1306,10 +1220,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = serve_mcp_proxy(
                 &ep,
-                AgentRef {
-                    session_id: "orchestrator".into(),
-                    role: None,
-                },
+                AgentRef::session("orchestrator"),
                 TOKEN,
                 Arc::new(MultiToolMcp),
                 Arc::new(RoleToolAllowlist::unrestricted().with_role("researcher", ["fetch_url"])),
@@ -1342,14 +1253,7 @@ mod tests {
         );
 
         // The allowed tool executes normally...
-        let ok_call = ToolCall {
-            id: "c1".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "fetch_url".into(),
-                arguments: "{}".into(),
-            },
-        };
+        let ok_call = ToolCall::function("c1", "fetch_url", "{}");
         let result = restricted
             .execute(&ok_call)
             .await
@@ -1360,14 +1264,7 @@ mod tests {
         // "not in my manifest" check rejects it before it is even sent —
         // proving the manifest filtering (not just the orchestrator's
         // defense-in-depth Call check) actually took effect end-to-end.
-        let denied_call = ToolCall {
-            id: "c2".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "nova_screenshot".into(),
-                arguments: "{}".into(),
-            },
-        };
+        let denied_call = ToolCall::function("c2", "nova_screenshot", "{}");
         assert!(matches!(
             restricted.execute(&denied_call).await,
             Err(ToolError::NotFound(_))
@@ -1404,10 +1301,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = serve_mcp_proxy(
                 &ep,
-                AgentRef {
-                    session_id: "orchestrator".into(),
-                    role: None,
-                },
+                AgentRef::session("orchestrator"),
                 TOKEN,
                 Arc::new(StubMcp),
                 Arc::new(RoleToolAllowlist::unrestricted()),
@@ -1437,14 +1331,8 @@ mod tests {
         for i in 0..8u32 {
             let p = proxy.clone();
             handles.push(tokio::spawn(async move {
-                let call = ToolCall {
-                    id: format!("c{i}"),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "nova_click".into(),
-                        arguments: format!("{{\"mark\":{i}}}"),
-                    },
-                };
+                let call =
+                    ToolCall::function(format!("c{i}"), "nova_click", format!("{{\"mark\":{i}}}"));
                 let r = p.execute(&call).await.expect("proxied call returns");
                 (i, r.result)
             }));
@@ -1494,29 +1382,17 @@ mod tests {
                 self.rendezvous.wait().await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 self.in_flight.fetch_sub(1, Ordering::SeqCst);
-                Ok(ToolResult {
-                    success: true,
-                    result: format!("done {}", call.function.arguments),
-                    display_preference: None,
-                    images: Vec::new(),
-                })
-            }
-            async fn execute_with_context(
-                &self,
-                call: &ToolCall,
-                _ctx: ToolExecutionContext<'_>,
-            ) -> Result<ToolResult, ToolError> {
-                self.execute(call).await
+                Ok(ToolResult::text(
+                    true,
+                    format!("done {}", call.function.arguments),
+                ))
             }
             fn list_tools(&self) -> Vec<ToolSchema> {
-                vec![ToolSchema {
-                    schema_type: "function".into(),
-                    function: FunctionSchema {
-                        name: "nova_click".into(),
-                        description: "click a mark".into(),
-                        parameters: json!({ "type": "object" }),
-                    },
-                }]
+                vec![ToolSchema::function(
+                    "nova_click",
+                    "click a mark",
+                    json!({ "type": "object" }),
+                )]
             }
         }
         const N: u32 = 4;
@@ -1541,10 +1417,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = serve_mcp_proxy(
                 &ep,
-                AgentRef {
-                    session_id: "orchestrator".into(),
-                    role: None,
-                },
+                AgentRef::session("orchestrator"),
                 TOKEN,
                 mcp_for_server,
                 Arc::new(RoleToolAllowlist::unrestricted()),
@@ -1572,14 +1445,8 @@ mod tests {
         for i in 0..N {
             let p = proxy.clone();
             handles.push(tokio::spawn(async move {
-                let call = ToolCall {
-                    id: format!("c{i}"),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "nova_click".into(),
-                        arguments: format!("{{\"i\":{i}}}"),
-                    },
-                };
+                let call =
+                    ToolCall::function(format!("c{i}"), "nova_click", format!("{{\"i\":{i}}}"));
                 p.execute(&call).await.expect("returns")
             }));
         }
@@ -1666,14 +1533,11 @@ mod tests {
     fn answer_mcp_request(req_msg: InboxMessage, orch: &AgentRef) -> InboxMessage {
         let reply_body = match serde_json::from_value::<McpRequest>(req_msg.body) {
             Ok(McpRequest::Manifest) => McpReply {
-                manifest: Some(vec![ToolSchema {
-                    schema_type: "function".into(),
-                    function: FunctionSchema {
-                        name: "nova_click".into(),
-                        description: "click a mark".into(),
-                        parameters: json!({ "type": "object" }),
-                    },
-                }]),
+                manifest: Some(vec![ToolSchema::function(
+                    "nova_click",
+                    "click a mark",
+                    json!({ "type": "object" }),
+                )]),
                 ..Default::default()
             },
             Ok(McpRequest::Call { tool, arguments }) => McpReply {
@@ -1688,14 +1552,13 @@ mod tests {
                 ..Default::default()
             },
         };
-        InboxMessage {
-            id: MsgId::new(),
-            from: orch.clone(),
-            kind: InboxKind::McpReply,
-            body: serde_json::to_value(reply_body).unwrap_or_default(),
-            created_at: Utc::now(),
-            correlation_id: Some(req_msg.id),
-        }
+        InboxMessage::new(
+            MsgId::new(),
+            orch.clone(),
+            InboxKind::McpReply,
+            serde_json::to_value(reply_body).unwrap_or_default(),
+        )
+        .with_correlation_id(req_msg.id)
     }
 
     /// A stand-in broker that ALSO answers `McpRequest`s as the orchestrator
@@ -1711,10 +1574,7 @@ mod tests {
 
         use crate::proto::{BrokerFrame, ClientFrame};
 
-        let orch = AgentRef {
-            session_id: "orchestrator".into(),
-            role: None,
-        };
+        let orch = AgentRef::session("orchestrator");
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let first_taken = Arc::new(AtomicBool::new(false));
@@ -1833,14 +1693,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let call = ToolCall {
-            id: "one".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "nova_click".into(),
-                arguments: "{}".into(),
-            },
-        };
+        let call = ToolCall::function("one", "nova_click", "{}");
         assert!(matches!(
             proxy.execute(&call).await,
             Err(ToolError::Execution(_))
@@ -1869,14 +1722,7 @@ mod tests {
         .expect("proxy connects + fetches manifest");
         assert_eq!(proxy.list_tools().len(), 1);
 
-        let call = |n: usize| ToolCall {
-            id: format!("c{n}"),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "nova_click".into(),
-                arguments: "{}".into(),
-            },
-        };
+        let call = |n: usize| ToolCall::function(format!("c{n}"), "nova_click", "{}");
 
         // conn1: the first call succeeds before the (simulated) drop.
         let r1 = proxy.execute(&call(1)).await.expect("call1 on conn1");

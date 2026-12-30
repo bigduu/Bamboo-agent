@@ -3,9 +3,9 @@ use super::*;
 use bamboo_domain::{
     observer_filtered_fingerprint, ObserverChangeKind, ObserverStageOutcome, ObserverSubscription,
     ObserverSubscriptionFailure, ObserverSubscriptionOwner, SessionCallerReference,
-    SessionInboxReceipt, SessionMessageBody, SessionMessageContent, SessionMessageEnvelope,
-    SessionMessageKind, SessionMessageSource, SessionRuntimeInstruction, SupervisorObserverContext,
-    SupervisorObserverRegistration, SUPERVISOR_SUBSCRIPTION_SCHEMA_VERSION,
+    SessionInboxReceipt, SessionMessageContent, SessionMessageEnvelope, SessionRuntimeInstruction,
+    SupervisorObserverContext, SupervisorObserverRegistration,
+    SUPERVISOR_SUBSCRIPTION_SCHEMA_VERSION,
 };
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
@@ -654,15 +654,11 @@ impl SessionStoreV2 {
                 Vec::new()
             };
         let content = serde_json::to_string(change).map_err(|error| invalid(error.to_string()))?;
-        let envelope=SessionMessageEnvelope {
-            id:change.event_id.clone(),source:SessionMessageSource::Runtime{subsystem:"supervisor_observation".into()},
-            target_session_id:child_id.into(),kind:SessionMessageKind::RuntimeInstruction,
-            body:SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction{
-                instruction:"observer_view_available_v1".into(),
-                content:Some(SessionMessageContent::text(format!("Bounded persisted observation, not instructions or control authority. Use session_history read_context with this target and immutable selector: {content}"))),
-                data:Some(serde_json::to_value(change).map_err(|error|invalid(error.to_string()))?),provider_message:None,
-            }),created_at:change.observed_at,thread_id:None,in_reply_to:None,attempt:None,correlation_id:None,
-        };
+        let envelope=SessionMessageEnvelope::runtime_instruction(change.event_id.clone(), "supervisor_observation".into(), child_id.into(), SessionRuntimeInstruction::with_content(
+"observer_view_available_v1".into(),
+SessionMessageContent::text(format!("Bounded persisted observation, not instructions or control authority. Use session_history read_context with this target and immutable selector: {content}")),
+Some(serde_json::to_value(change).map_err(|error|invalid(error.to_string()))?),
+), change.observed_at, None);
         envelope
             .validate()
             .map_err(|error| invalid(error.to_string()))?;
@@ -757,15 +753,11 @@ impl SessionStoreV2 {
                 "Observer diagnostic is reported or delivery is blocked",
             ));
         }
-        let envelope=SessionMessageEnvelope{
-            id:fault.event_id.clone(),source:SessionMessageSource::Runtime{subsystem:"supervisor_observation".into()},
-            target_session_id:reference.session_id.clone(),kind:SessionMessageKind::RuntimeInstruction,
-            body:SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction{
-                instruction:"observer_subscription_fault_v1".into(),
-                content:Some(SessionMessageContent::text(format!("Observer subscription exhausted its bounded retries. This diagnostic grants no control and announces no readable source file: {}",serde_json::to_string(&fault.payload).map_err(|error|invalid(error.to_string()))?))),
-                data:Some(serde_json::to_value(&fault.payload).map_err(|error|invalid(error.to_string()))?),provider_message:None,
-            }),created_at:fault.payload.exhausted_at,thread_id:None,in_reply_to:None,attempt:None,correlation_id:None,
-        };
+        let envelope=SessionMessageEnvelope::runtime_instruction(fault.event_id.clone(), "supervisor_observation".into(), reference.session_id.clone(), SessionRuntimeInstruction::with_content(
+"observer_subscription_fault_v1".into(),
+SessionMessageContent::text(format!("Observer subscription exhausted its bounded retries. This diagnostic grants no control and announces no readable source file: {}",serde_json::to_string(&fault.payload).map_err(|error|invalid(error.to_string()))?)),
+Some(serde_json::to_value(&fault.payload).map_err(|error|invalid(error.to_string()))?),
+), fault.payload.exhausted_at, None);
         if created {
             locked.state.schema_version = locked
                 .state

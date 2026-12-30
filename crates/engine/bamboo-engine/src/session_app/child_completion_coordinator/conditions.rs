@@ -430,11 +430,7 @@ fn notice(receipt: &WaitReceipt, observed: &watch::Observed) -> Message {
 }
 
 pub(super) fn record(session: &mut Session, plan: &ConditionWait, notice: &Message) {
-    let Some(value) = notice
-        .metadata
-        .as_ref()
-        .and_then(|m| m.get("condition_receipt"))
-    else {
+    let Some(value) = notice.metadata_value("condition_receipt") else {
         return;
     };
     let Ok(receipt) = serde_json::from_value::<WaitReceipt>(value.clone()) else {
@@ -444,9 +440,7 @@ pub(super) fn record(session: &mut Session, plan: &ConditionWait, notice: &Messa
         return;
     }
     if let Some(observed) = notice
-        .metadata
-        .as_ref()
-        .and_then(|m| m.get("worker_observations"))
+        .metadata_value("worker_observations")
         .and_then(|raw| serde_json::from_value::<watch::Observed>(raw.clone()).ok())
     {
         watch::acknowledge(session, &observed);

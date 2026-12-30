@@ -221,17 +221,10 @@ impl Default for MessageSegmenter {
 mod tests {
     use super::*;
     use bamboo_domain::Message;
-    use bamboo_domain::{FunctionCall, ToolCall};
+    use bamboo_domain::ToolCall;
 
     fn create_tool_call(id: &str, name: &str, args: &str) -> ToolCall {
-        ToolCall {
-            id: id.to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: args.to_string(),
-            },
-        }
+        ToolCall::function(id.to_string(), name.to_string(), args.to_string())
     }
 
     #[test]

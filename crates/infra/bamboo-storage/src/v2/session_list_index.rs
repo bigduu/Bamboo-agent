@@ -267,8 +267,7 @@ fn import_legacy(directory: &Path) -> io::Result<(SessionsIndex, bool)> {
 fn has_pending_recovery(path: &Path) -> io::Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => Ok(true),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+        Ok(_) => Err(crate::invalid_data(
             "session list recovery path must be a directory",
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -395,10 +394,9 @@ fn open_database(directory: &Path, rebuild: bool) -> io::Result<(Connection, Ses
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(sql)?;
     if schema > SCHEMA_VERSION {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unsupported session list SQLite schema {schema}"),
-        ));
+        return Err(crate::invalid_data(format!(
+            "unsupported session list SQLite schema {schema}"
+        )));
     }
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)

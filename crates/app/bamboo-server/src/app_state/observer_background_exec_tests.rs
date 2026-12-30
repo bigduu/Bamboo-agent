@@ -95,14 +95,7 @@ pub(super) async fn stream(probe: &Probe, messages: &[Message]) -> Result<LLMStr
     assert!(messages
         .iter()
         .any(|message| { message.content.contains("Managed Session Delivery Summary") }));
-    let tool = |id: String, name: &str, args: Value| ToolCall {
-        id,
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: name.into(),
-            arguments: args.to_string(),
-        },
-    };
+    let tool = |id: String, name: &str, args: Value| ToolCall::function(id, name, args.to_string());
     let chunk = if let Some(completion) = messages.iter().find_map(callback) {
         let bamboo_domain::SessionMessageBody::RuntimeInstruction(instruction) = completion.body
         else {
@@ -288,7 +281,7 @@ async fn pull_terminal_result(source_id: &str, handle: &str) -> Value {
 }
 
 pub(in crate::app_state) async fn exercise_exact_background_snapshot() {
-    use actix_web::{http::StatusCode, test, App};
+    use actix_web::{http::StatusCode, test};
 
     // The relative script uses a workspace keyed by Session ID in the process-wide registry.
     // Give this fixture its own key when other Observer fixtures run in parallel.
@@ -300,12 +293,7 @@ pub(in crate::app_state) async fn exercise_exact_background_snapshot() {
     let script_path = f.home.path().join("source-workspace").join(SCRIPT_NAME);
     let recorded_script = std::fs::read_to_string(&script_path).unwrap();
     std::fs::remove_file(script_path).unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(f.state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(f.state.clone(), crate::routes::configure_routes).await;
     let read = |session: &str, run: &str, birth: chrono::DateTime<chrono::Utc>, peer: &str| {
         test::TestRequest::get()
             .uri(&format!(
@@ -429,7 +417,7 @@ pub(in crate::app_state) async fn exercise_exact_background_snapshot() {
 }
 
 pub(in crate::app_state) async fn exercise_exact_background_stop() {
-    use actix_web::{http::StatusCode, test, App};
+    use actix_web::{http::StatusCode, test};
 
     let f = Fixture::new_with_native_source(true).await;
     let _gate = ReleaseGate(f.home.path().join(RELEASE_FILE));
@@ -469,12 +457,7 @@ pub(in crate::app_state) async fn exercise_exact_background_stop() {
     let pid = std::fs::read_to_string(f.home.path().join(PID_FILE)).unwrap();
     let pid = pid.trim().parse::<u32>().unwrap();
     assert!(pid > 1);
-    let app = test::init_service(
-        App::new()
-            .app_data(f.state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(f.state.clone(), crate::routes::configure_routes).await;
     let stop = |session: &str, handle: &str, peer: &str| {
         test::TestRequest::post()
             .uri(&format!(

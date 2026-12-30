@@ -1,6 +1,7 @@
 use super::request::{optional_non_empty, resolve_model, resolve_session_id};
 use super::sync_runtime_workspace;
 use bamboo_agent_core::Session;
+use bamboo_infrastructure::test_support::within_secs;
 /// Expose only admission when a fixture deliberately owns the next Inbox claim
 /// or interrupts the Host between input publication and activation.
 pub(super) fn configure_admission_only(cfg: &mut actix_web::web::ServiceConfig) {
@@ -35,10 +36,10 @@ async fn consume_native_bootstrap(state: &actix_web::web::Data<crate::AppState>,
 
 #[actix_web::test]
 async fn ql_http_existing_queue_fit_or_overflow_keeps_prefix_events_and_pending_handoff() {
-    use actix_web::{test, web};
+    use actix_web::test;
     for overflow in [false, true] {
         let home = tempfile::tempdir().unwrap();
-        let state = web::Data::new(crate::AppState::new(home.path().into()).await.unwrap());
+        let state = crate::AppState::test_data(home.path()).await;
         let id = "ql-http-queued";
         let session = Session::new(id, "test-model");
         state.storage.save_session(&session).await.unwrap();
@@ -65,7 +66,7 @@ async fn ql_http_existing_queue_fit_or_overflow_keeps_prefix_events_and_pending_
             .unwrap()
             .unwrap();
         }
-        let mut latest = state.storage.load_session(id).await.unwrap().unwrap();
+        let mut latest = state.storage.expect_session(id).await;
         latest.metadata.insert(
             "chat.queued_ingress.v1".into(),
             format!("ql-http-{}", count - 1),
@@ -104,7 +105,7 @@ async fn ql_http_existing_queue_fit_or_overflow_keeps_prefix_events_and_pending_
                 .map(|i| format!("ql-http-{i}"))
                 .collect::<Vec<_>>()
         );
-        let cold = state.storage.load_session(id).await.unwrap().unwrap();
+        let cold = state.storage.expect_session(id).await;
         assert!(!cold.metadata.contains_key("chat.queued_ingress.v1"));
         assert_eq!(
             cold.messages
@@ -209,12 +210,7 @@ async fn partial_queued_ingress_emits_every_committed_message_before_retry() {
         response.status(),
         actix_web::http::StatusCode::SERVICE_UNAVAILABLE
     );
-    let history = state
-        .storage
-        .load_session("partial-batch-root")
-        .await
-        .unwrap()
-        .unwrap();
+    let history = state.storage.expect_session("partial-batch-root").await;
     assert_eq!(
         history
             .messages
@@ -282,10 +278,7 @@ async fn partial_queued_ingress_emits_every_committed_message_before_retry() {
              (backlog, (marker, tail ID present), admitted receipt)={durable_evidence:?}"
         );
     }
-    let change = tokio::time::timeout(std::time::Duration::from_secs(1), feed.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let change = within_secs(1, feed.recv()).await.unwrap();
     let AgentEvent::MessageAppended { message_id, .. } = &change.event else {
         panic!("tail event");
     };
@@ -298,12 +291,7 @@ async fn partial_queued_ingress_emits_every_committed_message_before_retry() {
         feed.try_recv(),
         Err(tokio::sync::broadcast::error::TryRecvError::Empty)
     ));
-    let history = state
-        .storage
-        .load_session("partial-batch-root")
-        .await
-        .unwrap()
-        .unwrap();
+    let history = state.storage.expect_session("partial-batch-root").await;
     assert_eq!(
         history
             .messages
@@ -323,11 +311,7 @@ async fn ticket_review_queued_ingress_does_not_requeue_activated_root_history() 
     use actix_web::{test, web};
     use bamboo_engine::execution::{reserve_session_execution, SessionExecutionReserveOutcome};
     let home = tempfile::tempdir().unwrap();
-    let state = web::Data::new(
-        crate::AppState::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let state = crate::AppState::test_data(home.path()).await;
     let request = |message: &str, message_id: Option<&str>| {
         serde_json::from_value::<super::ChatRequest>(serde_json::json!({
             "session_id":"queued-owned-root", "message":message, "message_id":message_id,
@@ -343,12 +327,7 @@ async fn ticket_review_queued_ingress_does_not_requeue_activated_root_history() 
     .await;
     assert_eq!(first.status(), actix_web::http::StatusCode::CREATED);
     consume_native_bootstrap(&state, "queued-owned-root").await;
-    let session = state
-        .storage
-        .load_session("queued-owned-root")
-        .await
-        .unwrap()
-        .unwrap();
+    let session = state.storage.expect_session("queued-owned-root").await;
     let before_messages = serde_json::to_value(&session.messages).unwrap();
     let sender = state.get_session_event_sender(&session.id).await;
     let mut reservation = match reserve_session_execution(
@@ -396,12 +375,7 @@ async fn ticket_review_queued_ingress_does_not_requeue_activated_root_history() 
             "new-owned-input"
         );
     }
-    let mut queued = state
-        .storage
-        .load_session(&session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut queued = state.storage.expect_session(&session.id).await;
     assert_eq!(
         serde_json::to_value(&queued.messages).unwrap(),
         before_messages
@@ -453,18 +427,13 @@ async fn ticket_review_queued_ingress_does_not_requeue_activated_root_history() 
 
 #[actix_web::test]
 async fn activated_root_referenced_prompt_conflict_leaves_no_delayed_input() {
-    use actix_web::{http::StatusCode, test, web, App};
+    use actix_web::{http::StatusCode, test};
     use bamboo_engine::execution::{reserve_session_execution, SessionExecutionReserveOutcome};
     use serde_json::{json, Value};
 
     let home = tempfile::tempdir().unwrap();
-    let state = web::Data::new(crate::AppState::new(home.path().into()).await.unwrap());
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_admission_only),
-    )
-    .await;
+    let state = crate::AppState::test_data(home.path()).await;
+    let app = crate::test_http::app(state.clone(), configure_admission_only).await;
     let id = "owned-referenced-prompt";
     let post = |body: &Value| {
         test::TestRequest::post()
@@ -477,7 +446,7 @@ async fn activated_root_referenced_prompt_conflict_leaves_no_delayed_input() {
     let initial = test::call_service(&app, post(&first)).await;
     assert_eq!(initial.status(), StatusCode::CREATED);
     consume_native_bootstrap(&state, id).await;
-    let root = state.storage.load_session(id).await.unwrap().unwrap();
+    let root = state.storage.expect_session(id).await;
     let sender = state.get_session_event_sender(id).await;
     let SessionExecutionReserveOutcome::Reserved(mut owner) = reserve_session_execution(
         &state.agent,
@@ -496,7 +465,7 @@ async fn activated_root_referenced_prompt_conflict_leaves_no_delayed_input() {
         .root_actor_input_required(&root)
         .await
         .unwrap());
-    let original = state.storage.load_session(id).await.unwrap().unwrap();
+    let original = state.storage.expect_session(id).await;
     let generation = state.session_inbox.inspect(id).await.unwrap().generation;
     for (reference, prompt) in [
         ("message_id", "system_prompt"),
@@ -518,7 +487,7 @@ async fn activated_root_referenced_prompt_conflict_leaves_no_delayed_input() {
             "{reference}: {result}"
         );
         assert_eq!(result["error"]["code"], "root_chat_prompt_conflict");
-        let saved = state.storage.load_session(id).await.unwrap().unwrap();
+        let saved = state.storage.expect_session(id).await;
         assert_eq!(saved.metadata, original.metadata);
         assert_eq!(json!(saved.messages), json!(original.messages));
     }
@@ -537,7 +506,7 @@ async fn activated_root_referenced_prompt_conflict_leaves_no_delayed_input() {
         let inbox = state.session_inbox.inspect(id).await.unwrap();
         assert_eq!(inbox.pending + inbox.claimed, pending);
         if pending == 1 {
-            let mut saved = state.storage.load_session(id).await.unwrap().unwrap();
+            let mut saved = state.storage.expect_session(id).await;
             let admitted = owner
                 .execution_persistence()
                 .unwrap()
@@ -554,7 +523,7 @@ async fn activated_root_referenced_prompt_conflict_leaves_no_delayed_input() {
             assert_eq!(admitted.committed_messages[0].content, "only accepted turn");
         }
     }
-    let saved = state.storage.load_session(id).await.unwrap().unwrap();
+    let saved = state.storage.expect_session(id).await;
     assert_eq!(saved.messages.len(), original.messages.len() + 1);
     assert_eq!(saved.messages[0].content, original.messages[0].content);
     assert_eq!(saved.messages.last().unwrap().id, "stable-input");
@@ -570,11 +539,7 @@ async fn activated_root_chat_handoff_fixture() {
     use actix_web::{test, web};
     use bamboo_engine::execution::{reserve_session_execution, SessionExecutionReserveOutcome};
     let home = tempfile::tempdir().unwrap();
-    let state = web::Data::new(
-        crate::AppState::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let state = crate::AppState::test_data(home.path()).await;
     let request = || {
         serde_json::from_value::<super::ChatRequest>(serde_json::json!({
             "session_id": "owned-chat-image", "message": "first", "model": "test-model",
@@ -589,12 +554,7 @@ async fn activated_root_chat_handoff_fixture() {
     .await;
     assert_eq!(first.status(), actix_web::http::StatusCode::CREATED);
     consume_native_bootstrap(&state, "owned-chat-image").await;
-    let mut session = state
-        .storage
-        .load_session("owned-chat-image")
-        .await
-        .unwrap()
-        .unwrap();
+    let mut session = state.storage.expect_session("owned-chat-image").await;
     session.set_last_run_status("error");
     session.set_last_run_error("previous execution");
     state.save_and_cache_session(&mut session).await;
@@ -657,12 +617,7 @@ async fn activated_root_chat_handoff_fixture() {
         }
         returned_receipt = Some(receipt);
     }
-    let queued = state
-        .storage
-        .load_session(&session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let queued = state.storage.expect_session(&session.id).await;
     assert_eq!(
         serde_json::to_value(&queued.messages).unwrap(),
         serde_json::to_value(&before_messages).unwrap(),
@@ -742,12 +697,7 @@ async fn activated_root_chat_handoff_fixture() {
             .pending,
         0
     );
-    let durable = state
-        .storage
-        .load_session(&session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = state.storage.expect_session(&session.id).await;
     assert_eq!(
         durable
             .messages
@@ -772,9 +722,7 @@ async fn activated_root_chat_handoff_fixture() {
 async fn typed_workflow_candidate_is_pinned_exactly_and_stale_revision_fails_closed() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-    let state = crate::AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state");
+    let state = crate::AppState::for_test(temp_dir.path()).await;
     let catalog = state.skill_manager.store().skill_catalog_snapshot().await;
     let review = catalog
         .entries
@@ -873,9 +821,7 @@ async fn typed_workflow_candidate_is_pinned_exactly_and_stale_revision_fails_clo
 async fn typed_workflow_capacity_failure_is_sanitized_and_retryable() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-    let state = crate::AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state");
+    let state = crate::AppState::for_test(temp_dir.path()).await;
     let catalog = state.skill_manager.store().skill_catalog_snapshot().await;
     let review = catalog
         .entries
@@ -945,9 +891,7 @@ async fn goal_off_and_clear_remove_stale_goal_state() {
 
     let temp_dir = tempdir().expect("tempdir");
     bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state");
+    let state = AppState::for_test(temp_dir.path()).await;
 
     for (session_id, cmd) in [
         ("goal-off-test", GoalCommand::Off),
@@ -1122,9 +1066,7 @@ fn resolve_workspace_path_uses_request_then_metadata() {
 #[actix_web::test]
 async fn sync_runtime_workspace_materializes_with_the_states_provider() {
     let app_home = tempfile::tempdir().expect("app home");
-    let state = crate::AppState::new(app_home.path().to_path_buf())
-        .await
-        .expect("app state");
+    let state = crate::AppState::for_test(app_home.path()).await;
     let root = bamboo_config::paths::resolve_workspace_root_in(app_home.path());
     let workspace = root.join("session-runtime-workspace");
     let session_id = "session-runtime-workspace";
@@ -1233,9 +1175,11 @@ fn clear_skill_runtime_state_removes_loaded_skill_markers() {
 
 mod optional_model_e2e {
     use super::configure_admission_only;
+    use crate::test_http::TestApp as _;
     use actix_web::{http::StatusCode, test, web, App};
     use async_trait::async_trait;
     use bamboo_agent_core::{AgentEvent, Session};
+    use bamboo_infrastructure::test_support::await_within;
     use bamboo_llm::{
         LLMChunk, LLMError, LLMProvider, LLMRequestOptions, LLMStream, ProviderModelRouter,
         ProviderRegistry,
@@ -1266,12 +1210,7 @@ mod optional_model_e2e {
     #[actix_web::test]
     async fn ultra_first_chat_is_independent_and_cannot_change_existing_or_child_authority() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         for (id, selector, expected) in [
             (
                 "ultra-first",
@@ -1295,43 +1234,20 @@ mod optional_model_e2e {
             body["message"] = "Preserve required constraints while coordinating".into();
             body["model"] = "test-model".into();
             body["reasoning_effort"] = "max".into();
-            let response = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri("/api/v1/chat")
-                    .set_json(&body)
-                    .to_request(),
-            )
-            .await;
+            let response = app.post_json("/api/v1/chat", &body).await;
             assert_eq!(response.status(), StatusCode::ACCEPTED, "{id}");
-            let detail: Value = test::call_and_read_body_json(
-                &app,
-                test::TestRequest::get()
-                    .uri(&format!("/api/v1/sessions/{id}"))
-                    .to_request(),
-            )
-            .await;
+            let detail: Value = app.get_json(&format!("/api/v1/sessions/{id}")).await;
             assert_eq!(detail["session"]["thinking_mode"], expected);
             assert_eq!(detail["session"]["reasoning_effort"], "max");
         }
-        let root_before = state
-            .storage
-            .load_session("ultra-first")
-            .await
-            .unwrap()
-            .unwrap();
+        let root_before = state.storage.expect_session("ultra-first").await;
         for mode in ["standard", "ultra"] {
-            let response = test::call_service(&app, test::TestRequest::post().uri("/api/v1/chat").set_json(serde_json::json!({"session_id":"ultra-first", "message":"must not admit", "model":"test-model", "thinking_mode":mode})).to_request()).await;
+            let response = app.post_json("/api/v1/chat", serde_json::json!({"session_id":"ultra-first", "message":"must not admit", "model":"test-model", "thinking_mode":mode})).await;
             assert_eq!(response.status(), StatusCode::PRECONDITION_REQUIRED);
             let body: Value = test::read_body_json(response).await;
             assert_eq!(body["error"]["code"], "root_mode_operation_required");
         }
-        let root_after = state
-            .storage
-            .load_session("ultra-first")
-            .await
-            .unwrap()
-            .unwrap();
+        let root_after = state.storage.expect_session("ultra-first").await;
         assert_eq!(root_after.messages.len(), root_before.messages.len());
         assert_eq!(
             root_after.root_tool_authority_revision,
@@ -1347,14 +1263,7 @@ mod optional_model_e2e {
             body["session_id"] = "invalid-ultra-first".into();
             body["message"] = "must not create".into();
             body["model"] = "test-model".into();
-            let response = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri("/api/v1/chat")
-                    .set_json(&body)
-                    .to_request(),
-            )
-            .await;
+            let response = app.post_json("/api/v1/chat", &body).await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert!(state
                 .storage
@@ -1366,45 +1275,32 @@ mod optional_model_e2e {
         let mut child =
             Session::new_child_of("ultra-first-child", &root_after, "test-model", "child");
         state.save_and_cache_session(&mut child).await;
-        let response = test::call_service(&app, test::TestRequest::post().uri("/api/v1/chat").set_json(serde_json::json!({"session_id":child.id, "message":"must not enable", "model":"test-model", "thinking_mode":"ultra"})).to_request()).await;
+        let response = app.post_json("/api/v1/chat", serde_json::json!({"session_id":child.id, "message":"must not enable", "model":"test-model", "thinking_mode":"ultra"})).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body: Value = test::read_body_json(response).await;
         assert_eq!(body["error"]["code"], "root_orchestration_requires_root");
-        let detail: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/sessions/{}", child.id))
-                .to_request(),
-        )
-        .await;
+        let detail: Value = app
+            .get_json(&format!("/api/v1/sessions/{}", child.id))
+            .await;
         assert_eq!(detail["session"]["thinking_mode"], "standard");
     }
 
     #[actix_web::test]
     async fn provider_ultra_default_seeds_new_chat_without_overriding_existing_roots() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let saved: Value = test::call_and_read_body_json(
             &app,
-            test::TestRequest::post()
-                .uri("/api/v1/bamboo/config")
-                .set_json(serde_json::json!({"features": {"chat_ultra_by_default": true}}))
-                .to_request(),
+            crate::test_http::post_json(
+                "/api/v1/bamboo/config",
+                serde_json::json!({"features": {"chat_ultra_by_default": true}}),
+            ),
         )
         .await;
         assert_eq!(saved["features"]["chat_ultra_by_default"], true);
-        let providers: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/bamboo/settings/provider-instances")
-                .to_request(),
-        )
-        .await;
+        let providers: Value = app
+            .get_json("/api/v1/bamboo/settings/provider-instances")
+            .await;
         assert_eq!(providers["features"]["chat_ultra_by_default"], true);
         for (id, selection, expected) in [
             ("default-ultra", None, "ultra"),
@@ -1418,20 +1314,13 @@ mod optional_model_e2e {
             if let Some(mode) = selection {
                 body["thinking_mode"] = mode.into();
             }
-            let response = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri("/api/v1/chat")
-                    .set_json(body)
-                    .to_request(),
-            )
-            .await;
+            let response = app.post_json("/api/v1/chat", body).await;
             assert!(
                 response.status().is_success(),
                 "{id}: {}",
                 response.status()
             );
-            let session = state.storage.load_session(id).await.unwrap().unwrap();
+            let session = state.storage.expect_session(id).await;
             assert_eq!(
                 serde_json::to_value(session.root_thinking_mode()).unwrap(),
                 expected
@@ -1454,71 +1343,53 @@ mod optional_model_e2e {
         )
         .await;
         let id = "root-tool-chat-selection";
-        let create = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/__test/chat/admit")
-                .set_json(serde_json::json!({
+        let create = app
+            .post_json(
+                "/__test/chat/admit",
+                serde_json::json!({
                     "session_id": id,
                     "message": "coordinate the task",
                     "model": "test-model",
                     "root_orchestration_only": true,
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(create.status(), StatusCode::CREATED);
-        let list: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions")
-                .to_request(),
-        )
-        .await;
+        let list: Value = app.get_json("/api/v1/sessions").await;
         assert!(list["sessions"][0].get("root_orchestration_only").is_none());
-        let detail: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/sessions/{id}"))
-                .to_request(),
-        )
-        .await;
+        let detail: Value = app.get_json(&format!("/api/v1/sessions/{id}")).await;
         assert_eq!(detail["session"]["root_orchestration_only"], true);
 
-        let resume = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/__test/chat/admit")
-                .set_json(serde_json::json!({
+        let resume = app
+            .post_json(
+                "/__test/chat/admit",
+                serde_json::json!({
                     "session_id": id,
                     "message": "check progress",
                     "model": "test-model",
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(resume.status(), StatusCode::CREATED);
-        let before_conflict = state.storage.load_session(id).await.unwrap().unwrap();
+        let before_conflict = state.storage.expect_session(id).await;
         assert!(before_conflict.root_orchestration_only_enabled());
 
         // Existing-Root inline mode changes are rejected before attachment
         // processing or message persistence.
-        let failed_disable = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/__test/chat/admit")
-                .set_json(serde_json::json!({
+        let failed_disable = app
+            .post_json(
+                "/__test/chat/admit",
+                serde_json::json!({
                     "session_id": id,
                     "message": "attachment is invalid",
                     "model": "test-model",
                     "root_orchestration_only": false,
                     "images": [{"base64": "not-valid-base64%%%", "type": "image/png"}],
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(failed_disable.status(), StatusCode::PRECONDITION_REQUIRED);
-        let after_failed_disable = state.storage.load_session(id).await.unwrap().unwrap();
+        let after_failed_disable = state.storage.expect_session(id).await;
         assert!(after_failed_disable.root_orchestration_only_enabled());
         assert_eq!(
             after_failed_disable.root_tool_authority_revision,
@@ -1541,103 +1412,85 @@ mod optional_model_e2e {
             "revision": review.revision,
             "args": {},
         });
-        let admitted = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/__test/chat/admit")
-                .set_json(serde_json::json!({
+        let admitted = app
+            .post_json(
+                "/__test/chat/admit",
+                serde_json::json!({
                     "session_id": id,
                     "message": "review from an Ultra conversation",
                     "model": "test-model",
                     "workflow_selection": workflow_selection,
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(admitted.status(), StatusCode::CREATED);
-        let after_workflow = state.storage.load_session(id).await.unwrap().unwrap();
+        let after_workflow = state.storage.expect_session(id).await;
         assert!(after_workflow.root_orchestration_only_enabled());
         assert_eq!(
             after_workflow.root_tool_authority_revision,
             before_conflict.root_tool_authority_revision
         );
 
-        let unfenced_switch = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/__test/chat/admit")
-                .set_json(serde_json::json!({
+        let unfenced_switch = app
+            .post_json(
+                "/__test/chat/admit",
+                serde_json::json!({
                     "session_id": id,
                     "message": "review the task",
                     "model": "test-model",
                     "root_orchestration_only": false,
                     "workflow_selection": workflow_selection,
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(unfenced_switch.status(), StatusCode::PRECONDITION_REQUIRED);
-        let before_switch = state.storage.load_session(id).await.unwrap().unwrap();
+        let before_switch = state.storage.expect_session(id).await;
         assert!(before_switch.root_orchestration_only_enabled());
         let operation_id = format!("0:{}", uuid::Uuid::new_v4());
-        let switched_mode = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!(
-                    "/api/v1/sessions/{id}/root-mode-operations/{operation_id}"
-                ))
-                .set_json(serde_json::json!({
+        let switched_mode = app
+            .post_json(
+                &format!("/api/v1/sessions/{id}/root-mode-operations/{operation_id}"),
+                serde_json::json!({
                     "birth_token": before_switch.root_mode_birth_token(),
                     "expected_epoch": 0,
                     "enabled": false,
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(switched_mode.status(), StatusCode::OK);
-        let switched = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/__test/chat/admit")
-                .set_json(serde_json::json!({
+        let switched = app
+            .post_json(
+                "/__test/chat/admit",
+                serde_json::json!({
                     "session_id": id,
                     "message": "review the task",
                     "model": "test-model",
                     "workflow_selection": workflow_selection,
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(switched.status(), StatusCode::CREATED);
-        let detail: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/sessions/{id}"))
-                .to_request(),
-        )
-        .await;
+        let detail: Value = app.get_json(&format!("/api/v1/sessions/{id}")).await;
         assert_eq!(detail["session"]["root_orchestration_only"], false);
 
         // A combined Workflow clear and inline mode change has no fence and
         // cannot use the old chat path.
-        let before_failed_enable = state.storage.load_session(id).await.unwrap().unwrap();
-        let failed_enable = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/__test/chat/admit")
-                .set_json(serde_json::json!({
+        let before_failed_enable = state.storage.expect_session(id).await;
+        let failed_enable = app
+            .post_json(
+                "/__test/chat/admit",
+                serde_json::json!({
                     "session_id": id,
                     "message": "attachment is invalid",
                     "model": "test-model",
                     "root_orchestration_only": true,
                     "selected_skill_ids": [],
                     "images": [{"base64": "not-valid-base64%%%", "type": "image/png"}],
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(failed_enable.status(), StatusCode::PRECONDITION_REQUIRED);
-        let after_failed_enable = state.storage.load_session(id).await.unwrap().unwrap();
+        let after_failed_enable = state.storage.expect_session(id).await;
         assert!(!after_failed_enable.root_orchestration_only_enabled());
         assert_eq!(
             after_failed_enable.root_tool_authority_revision,
@@ -1710,7 +1563,7 @@ mod optional_model_e2e {
         ));
         let state = web::Data::new(app_state);
         seed_active_instruction_workflow(&state, id, "review").await;
-        let mut seeded = state.storage.load_session(id).await.unwrap().unwrap();
+        let mut seeded = state.storage.expect_session(id).await;
         seeded.title_generated = true;
         seeded.metadata.insert(
             "skill.context".into(),
@@ -1733,41 +1586,35 @@ mod optional_model_e2e {
         .await;
         // Existing Roots change mode through a recoverable operation. First
         // retire the Workflow in chat, while its user turn is committed.
-        let cleared = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/__test/chat/admit")
-                .set_json(serde_json::json!({
+        let cleared = app
+            .post_json(
+                "/__test/chat/admit",
+                serde_json::json!({
                     "session_id": id,
                     "message": "delegate bounded work",
                     "model": "test-model",
                     "selected_skill_ids": selected_skill_ids,
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(cleared.status(), StatusCode::CREATED);
-        let cleared = state.storage.load_session(id).await.unwrap().unwrap();
+        let cleared = state.storage.expect_session(id).await;
         assert!(!cleared.root_orchestration_only_enabled());
         assert!(cleared.selected_skill_ids().is_none());
         let epoch = cleared.root_mode_transition_epoch;
         let operation_id = format!("{epoch}:{}", uuid::Uuid::new_v4());
-        let switched = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!(
-                    "/api/v1/sessions/{id}/root-mode-operations/{operation_id}"
-                ))
-                .set_json(serde_json::json!({
+        let switched = app
+            .post_json(
+                &format!("/api/v1/sessions/{id}/root-mode-operations/{operation_id}"),
+                serde_json::json!({
                     "birth_token": cleared.root_mode_birth_token(),
                     "expected_epoch": epoch,
                     "enabled": true,
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(switched.status(), StatusCode::OK);
-        let saved = state.storage.load_session(id).await.unwrap().unwrap();
+        let saved = state.storage.expect_session(id).await;
         assert!(saved.root_orchestration_only_enabled());
         assert!(saved.selected_skill_ids().is_none());
         for key in [
@@ -1788,14 +1635,12 @@ mod optional_model_e2e {
             .unwrap()
             .is_none());
 
-        let execute = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({"action": "resume", "session_id": id}))
-                .to_request(),
-        )
-        .await;
+        let execute = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({"action": "resume", "session_id": id}),
+            )
+            .await;
         assert_eq!(execute.status(), StatusCode::ACCEPTED);
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -1837,33 +1682,21 @@ mod optional_model_e2e {
         state.save_and_cache_session(&mut root).await;
         let mut child = Session::new_child_of("root-tool-child", &root, "test-model", "child");
         state.save_and_cache_session(&mut child).await;
-        let child_before = state
-            .storage
-            .load_session(&child.id)
-            .await
-            .unwrap()
-            .unwrap();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let child_before = state.storage.expect_session(&child.id).await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         for enabled in [false, true] {
-            let rejected = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri("/api/v1/chat")
-                    .set_json(serde_json::json!({
+            let rejected = app
+                .post_json(
+                    "/api/v1/chat",
+                    serde_json::json!({
                         "session_id": child.id,
                         "message": "cannot select Root mode",
                         "model": "test-model",
                         "root_orchestration_only": enabled,
-                    }))
-                    .to_request(),
-            )
-            .await;
+                    }),
+                )
+                .await;
             assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
             let rejected: Value = test::read_body_json(rejected).await;
             assert_eq!(
@@ -1871,12 +1704,7 @@ mod optional_model_e2e {
                 "root_orchestration_requires_root"
             );
         }
-        let child_after = state
-            .storage
-            .load_session(&child.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let child_after = state.storage.expect_session(&child.id).await;
         assert_eq!(child_after.messages.len(), child_before.messages.len());
         assert_eq!(
             child_after.root_tool_authority_revision,
@@ -1899,12 +1727,7 @@ mod optional_model_e2e {
             ..bamboo_domain::AgentRuntimeState::default()
         });
         state.save_and_cache_session(&mut root).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         let operation_id = format!("0:{}", uuid::Uuid::new_v4());
         let path = format!("/api/v1/sessions/{id}/root-mode-operations/{operation_id}");
@@ -1913,18 +1736,11 @@ mod optional_model_e2e {
             "expected_epoch": 0,
             "enabled": true,
         });
-        let admitted = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&path)
-                .set_json(&body)
-                .to_request(),
-        )
-        .await;
+        let admitted = app.post_json(&path, &body).await;
         assert_eq!(admitted.status(), StatusCode::OK);
         let admitted: Value = test::read_body_json(admitted).await;
         assert_eq!(admitted["status"], "committed");
-        let after = state.storage.load_session(id).await.unwrap().unwrap();
+        let after = state.storage.expect_session(id).await;
         assert!(after.root_orchestration_only_enabled());
         assert_eq!(after.root_tool_authority_revision, 1);
         assert_eq!(after.root_mode_transition_epoch, 1);
@@ -1933,14 +1749,7 @@ mod optional_model_e2e {
             .agent_runtime_state
             .as_ref()
             .is_some_and(|runtime| runtime.plan_mode.is_some()));
-        let recovered = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!("{path}/recover"))
-                .set_json(&body)
-                .to_request(),
-        )
-        .await;
+        let recovered = app.post_json(&format!("{path}/recover"), &body).await;
         assert_eq!(recovered.status(), StatusCode::OK);
         let recovered: Value = test::read_body_json(recovered).await;
         assert_eq!(recovered["status"], "committed");
@@ -1954,26 +1763,19 @@ mod optional_model_e2e {
         let mut root = Session::new(id, "test-model");
         root.set_root_orchestration_only(true).unwrap();
         state.save_and_cache_session(&mut root).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let admitted = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({
+        let admitted = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({
                     "session_id": id,
                     "message": "Use the review Skill",
                     "model": "test-model",
                     "selected_skill_ids": ["review"],
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(admitted.status(), StatusCode::ACCEPTED);
         let receipt: Value = test::read_body_json(admitted).await;
         let input_id = receipt["message_id"].as_str().unwrap();
@@ -1986,7 +1788,7 @@ mod optional_model_e2e {
                     .await
                     .unwrap()
                 {
-                    break state.storage.load_session(id).await.unwrap().unwrap();
+                    break state.storage.expect_session(id).await;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
@@ -2185,26 +1987,24 @@ mod optional_model_e2e {
         )
         .await;
         let id = bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/__test/chat/admit")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/__test/chat/admit",
+                serde_json::json!({
                     "session_id":id,"message":"ordinary chat","model":"chat-model",
                     "authority_identity":{"kind":"supervisor","incarnation_id":uuid::Uuid::new_v4()}
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::CREATED);
-        let persisted = state.storage.load_session(id).await.unwrap().unwrap();
+        let persisted = state.storage.expect_session(id).await;
         assert!(persisted.authority_identity.is_ordinary());
         assert!(!persisted
             .messages
             .iter()
             .any(|m| m.role == bamboo_agent_core::Role::User));
         drop(state.admit_chat_for_execute(id).await.unwrap());
-        let persisted = state.storage.load_session(id).await.unwrap().unwrap();
+        let persisted = state.storage.expect_session(id).await;
         assert!(persisted
             .messages
             .iter()
@@ -2220,10 +2020,8 @@ mod optional_model_e2e {
         );
         assert!(state
             .storage
-            .load_session(id)
+            .expect_session(id)
             .await
-            .unwrap()
-            .unwrap()
             .authority_identity
             .is_ordinary());
     }
@@ -2239,12 +2037,7 @@ mod optional_model_e2e {
     async fn native_title_handoff() {
         let provider = BlockingTitleProvider::new();
         let state = title_test_state(provider.clone()).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let session_id = "chat-title-ready";
         let mut parent = Session::new("native-title-parent", "chat-model");
         state.save_and_cache_session(&mut parent).await;
@@ -2256,18 +2049,16 @@ mod optional_model_e2e {
         let sender = state.get_session_event_sender(session_id).await;
         let mut title_events = sender.subscribe();
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({
                     "session_id": session_id,
                     "message": "Fix title generation timing",
                     "model": "chat-model"
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         let status = response.status();
         let execution_body: Value = test::read_body_json(response).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{execution_body}");
@@ -2319,18 +2110,16 @@ mod optional_model_e2e {
         })
         .await
         .unwrap_or_else(|error| panic!("first exact Runtime completes and releases its original activation owner: {error:?}; {session_id} {first_run} last observed {pending_phase}"));
-        let second = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({
+        let second = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({
                     "session_id": session_id,
                     "message": "Second durable user message",
                     "model": "chat-model"
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         let status = second.status();
         let second_body: Value = test::read_body_json(second).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{second_body}");
@@ -2494,25 +2283,18 @@ mod optional_model_e2e {
         let mut session = Session::new(id, "chat-model");
         state.save_and_cache_session(&mut session).await;
         let mut events = state.get_session_event_sender(id).await.subscribe();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let chat = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({
+        let chat = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({
                     "session_id": id,
                     "message": "https://example.test/issues/37 我想了解这里的背景",
                     "model": "chat-model",
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(chat.status(), StatusCode::ACCEPTED);
 
         tokio::time::timeout(CONCURRENCY_ASSERT_TIMEOUT, async {
@@ -2526,7 +2308,7 @@ mod optional_model_e2e {
                     break;
                 }
             }
-            let pending = state.storage.load_session(id).await.unwrap().unwrap();
+            let pending = state.storage.expect_session(id).await;
             assert!(pending
                 .messages
                 .iter()
@@ -2568,24 +2350,17 @@ mod optional_model_e2e {
             require_followup: true,
         }))
         .await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
-        let chat = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
+        let chat = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({
                     "message": "https://example.test/issues/37",
                     "model": "chat-model",
                     "workspace_path": state.app_data_dir,
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(chat.status(), StatusCode::ACCEPTED);
         let chat: Value = test::read_body_json(chat).await;
         let id = chat["session_id"].as_str().unwrap();
@@ -2593,7 +2368,7 @@ mod optional_model_e2e {
 
         tokio::time::timeout(CONCURRENCY_ASSERT_TIMEOUT, async {
             assert_eq!(requests.recv().await, Some(TitleFixtureStage::Initial));
-            let initial = state.storage.load_session(id).await.unwrap().unwrap();
+            let initial = state.storage.expect_session(id).await;
             assert!(initial
                 .messages
                 .iter()
@@ -2604,17 +2379,15 @@ mod optional_model_e2e {
                 (TITLE_FOLLOWUP, TitleFixtureStage::UnclearFollowUp),
                 (TITLE_TOPIC, TitleFixtureStage::IdentifiedTopic),
             ] {
-                let chat = test::call_service(
-                    &app,
-                    test::TestRequest::post()
-                        .uri("/api/v1/chat")
-                        .set_json(serde_json::json!({
+                let chat = app
+                    .post_json(
+                        "/api/v1/chat",
+                        serde_json::json!({
                             "session_id": id, "message": input, "model": "chat-model",
                             "workspace_path": state.app_data_dir,
-                        }))
-                        .to_request(),
-                )
-                .await;
+                        }),
+                    )
+                    .await;
                 let status = chat.status();
                 let chat: Value = test::read_body_json(chat).await;
                 assert!(
@@ -2638,7 +2411,7 @@ mod optional_model_e2e {
                 }
 
                 if expected_stage == TitleFixtureStage::UnclearFollowUp {
-                    let second = state.storage.load_session(id).await.unwrap().unwrap();
+                    let second = state.storage.expect_session(id).await;
                     assert!(second
                         .messages
                         .iter()
@@ -2679,12 +2452,7 @@ mod optional_model_e2e {
             "Please investigate why rendering stalls after a transport reconnect.",
         ));
         state.save_and_cache_session(&mut session).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         let regenerate = test::call_service(
             &app,
@@ -2702,14 +2470,12 @@ mod optional_model_e2e {
             }
         }
 
-        let rename = test::call_service(
-            &app,
-            test::TestRequest::patch()
-                .uri(&format!("/api/v1/sessions/{id}"))
-                .set_json(serde_json::json!({ "title": "User's chosen title" }))
-                .to_request(),
-        )
-        .await;
+        let rename = app
+            .patch_json(
+                &format!("/api/v1/sessions/{id}"),
+                serde_json::json!({ "title": "User's chosen title" }),
+            )
+            .await;
         assert_eq!(rename.status(), StatusCode::OK);
 
         provider.release.add_permits(1);
@@ -2722,7 +2488,7 @@ mod optional_model_e2e {
             outcome,
             serde_json::json!({ "status": "superseded", "session_id": id })
         );
-        let persisted = state.storage.load_session(id).await.unwrap().unwrap();
+        let persisted = state.storage.expect_session(id).await;
         assert_eq!(persisted.title, "User's chosen title");
         assert_eq!(persisted.title_version, 1);
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
@@ -2744,21 +2510,11 @@ mod optional_model_e2e {
             });
         }
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let resp = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({ "message": "hello" }))
-                .to_request(),
-        )
-        .await;
+        let resp = app
+            .post_json("/api/v1/chat", serde_json::json!({ "message": "hello" }))
+            .await;
 
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
         let body: Value = test::read_body_json(resp).await;
@@ -2780,12 +2536,7 @@ mod optional_model_e2e {
 
         let state = new_state().await;
         // Inspect admission itself, before execution can fill in a missing pair.
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_admission_only),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_admission_only).await;
         let first = ProviderModelRef::new("magpie-first", "gateway/first");
         let second = ProviderModelRef::new("magpie-second", "gateway/second");
         for (id, default, explicit, expected) in [
@@ -2809,16 +2560,9 @@ mod optional_model_e2e {
             if let Some(target) = explicit {
                 payload["model_ref"] = json!(target);
             }
-            let response = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri("/__test/chat/admit")
-                    .set_json(payload)
-                    .to_request(),
-            )
-            .await;
+            let response = app.post_json("/__test/chat/admit", payload).await;
             assert_eq!(response.status(), StatusCode::CREATED);
-            let saved = state.storage.load_session(id).await.unwrap().unwrap();
+            let saved = state.storage.expect_session(id).await;
             assert_eq!(saved.model, expected.model);
             assert_eq!(saved.model_ref.as_ref(), Some(expected));
             assert_eq!(
@@ -2851,24 +2595,17 @@ mod optional_model_e2e {
             });
         }
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let resp = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({
+        let resp = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({
                     "message": "hello",
                     "model": "gpt-explicit-override"
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
 
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
         let body: Value = test::read_body_json(resp).await;
@@ -2890,12 +2627,7 @@ mod optional_model_e2e {
         use bamboo_agent_core::Role;
 
         let state = title_test_state(BlockingTitleProvider::new()).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         let request = || {
             test::TestRequest::post()
@@ -3005,7 +2737,7 @@ mod optional_model_e2e {
     #[actix_web::test]
     async fn first_chat_disconnect_and_concurrent_retries_preserve_one_admission() {
         let home = tempdir().unwrap();
-        let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let state = AppState::test_data(home.path()).await;
         let key = "first-chat-disconnect";
         let payload = serde_json::json!({"message":"only one initial input","model":"chat-model"});
         let operation = reserve_first_chat(&state, key, &payload).await;
@@ -3038,12 +2770,12 @@ mod optional_model_e2e {
                     tokio::task::yield_now().await;
                 }
             };
-            tokio::time::timeout(CONCURRENCY_ASSERT_TIMEOUT, async {
+            await_within(CONCURRENCY_ASSERT_TIMEOUT, async {
                 tokio::select! {
                     _ = claimed => (),
                     unexpected = &mut response => panic!("chat returned before the save gate: {}", unexpected.status()),
                 }
-            }).await.unwrap();
+            }).await;
             assert!(state
                 .session_store
                 .probe_root_session_from_disk(id)
@@ -3057,13 +2789,13 @@ mod optional_model_e2e {
         let retry = test::call_service(&app, first_chat_request(key, &payload).to_request());
         let concurrent = test::call_service(&app, first_chat_request(key, &payload).to_request());
         tokio::pin!(retry, concurrent);
-        tokio::time::timeout(CONCURRENCY_ASSERT_TIMEOUT, async {
+        await_within(CONCURRENCY_ASSERT_TIMEOUT, async {
             tokio::select! {
                 reached = after_save.reached.acquire() => reached.unwrap().forget(),
                 unexpected = &mut retry => panic!("retry returned before the owned commit: {}", unexpected.status()),
                 unexpected = &mut concurrent => panic!("concurrent retry returned before the owned commit: {}", unexpected.status()),
             }
-        }).await.unwrap();
+        }).await;
         let pending = state
             .session_create_operations
             .load(&operation.key_digest)
@@ -3075,11 +2807,10 @@ mod optional_model_e2e {
         assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 1);
         after_save.resume.add_permits(1);
 
-        let (first, second) = tokio::time::timeout(CONCURRENCY_ASSERT_TIMEOUT, async {
+        let (first, second) = await_within(CONCURRENCY_ASSERT_TIMEOUT, async {
             tokio::join!(&mut retry, &mut concurrent)
         })
-        .await
-        .unwrap();
+        .await;
         assert_eq!(first.status(), StatusCode::CREATED);
         assert_eq!(second.status(), StatusCode::CREATED);
         let first: Value = test::read_body_json(first).await;
@@ -3109,7 +2840,7 @@ mod optional_model_e2e {
             serde_json::json!({"message":"persist one input across reopen","model":"chat-model"});
         let identity = first_chat_identity(key, &payload);
         let expected = {
-            let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+            let state = AppState::test_data(home.path()).await;
             let app = test::init_service(
                 App::new()
                     .app_data(state.clone())
@@ -3141,7 +2872,7 @@ mod optional_model_e2e {
             body
         };
 
-        let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let state = AppState::test_data(home.path()).await;
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
@@ -3165,7 +2896,7 @@ mod optional_model_e2e {
         assert_eq!(replay, expected);
         let id = replay["session_id"].as_str().unwrap();
         let input = replay["message_id"].as_str().unwrap();
-        let session = state.storage.load_session(id).await.unwrap().unwrap();
+        let session = state.storage.expect_session(id).await;
         assert_eq!(
             session
                 .messages
@@ -3195,7 +2926,7 @@ mod optional_model_e2e {
     #[actix_web::test]
     async fn first_chat_recovery_distinguishes_partial_input_and_terminal_rejection() {
         let home = tempdir().unwrap();
-        let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let state = AppState::test_data(home.path()).await;
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
@@ -3298,7 +3029,7 @@ mod optional_model_e2e {
         let payload = serde_json::json!({"message":"a delayed first input","model":"chat-model"});
         let delayed = first_chat_request(key, &payload).to_request();
         let (session_id, count) = {
-            let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+            let state = AppState::test_data(home.path()).await;
             let operation = reserve_first_chat(&state, key, &payload).await;
             state
                 .storage
@@ -3325,7 +3056,7 @@ mod optional_model_e2e {
             (operation.session_id, before)
         };
 
-        let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let state = AppState::test_data(home.path()).await;
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
@@ -3356,21 +3087,11 @@ mod optional_model_e2e {
     async fn chat_without_model_and_without_default_errors() {
         let state = new_state().await;
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let resp = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({ "message": "hello" }))
-                .to_request(),
-        )
-        .await;
+        let resp = app
+            .post_json("/api/v1/chat", serde_json::json!({ "message": "hello" }))
+            .await;
 
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
@@ -3390,24 +3111,17 @@ mod optional_model_e2e {
         });
         ids.sort();
         let other = state.project_store.create("Outsider", None).unwrap();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         for project in [None, Some(&other.id)] {
-            let rejected = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri("/api/v1/chat")
-                    .set_json(serde_json::json!({
+            let rejected = app
+                .post_json(
+                    "/api/v1/chat",
+                    serde_json::json!({
                         "session_id": "shared-rejected", "message": "reject", "model": "test-model",
                         "workspace_path": nested, "project_id": project
-                    }))
-                    .to_request(),
-            )
-            .await;
+                    }),
+                )
+                .await;
             assert_eq!(rejected.status(), StatusCode::CONFLICT);
             let body: Value = test::read_body_json(rejected).await;
             assert_eq!(body["error"]["code"], "project_workspace_conflict");
@@ -3432,16 +3146,9 @@ mod optional_model_e2e {
             if i == 0 {
                 request["workspace_path"] = serde_json::json!(nested);
             }
-            let accepted = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri("/api/v1/chat")
-                    .set_json(request)
-                    .to_request(),
-            )
-            .await;
+            let accepted = app.post_json("/api/v1/chat", request).await;
             assert_eq!(accepted.status(), StatusCode::ACCEPTED);
-            let stored = state.storage.load_session(&id).await.unwrap().unwrap();
+            let stored = state.storage.expect_session(&id).await;
             assert_eq!(stored.project_id_meta().as_deref(), Some(project.as_str()));
             let resolved = state
                 .project_context_resolver
@@ -3469,34 +3176,25 @@ mod optional_model_e2e {
             .create_with_bindings(
                 "Owner",
                 None,
-                vec![bamboo_domain::WorkspaceBinding {
-                    path: workspace.path().to_string_lossy().to_string(),
-                    label: None,
-                    git_common_dir: None,
-                }],
+                vec![bamboo_domain::WorkspaceBinding::path_only(
+                    workspace.path().to_string_lossy().to_string(),
+                )],
             )
             .expect("Project");
         let nested = nested.to_string_lossy().to_string();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let conflict = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({
+        let conflict = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({
                     "session_id": "chat-cross-project",
                     "message": "must not persist",
                     "model": "test-model",
                     "workspace_path": nested.clone(),
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(conflict.status(), StatusCode::CONFLICT);
         let conflict: Value = test::read_body_json(conflict).await;
         assert_eq!(conflict["error"]["code"], "project_workspace_conflict");
@@ -3511,20 +3209,18 @@ mod optional_model_e2e {
         );
 
         let mut feed = state.account_sink.subscribe();
-        let created = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({
+        let created = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({
                     "session_id": "chat-owned-project",
                     "project_id": owner.id.to_string(),
                     "message": "hello",
                     "model": "test-model",
                     "workspace_path": nested,
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(created.status(), StatusCode::ACCEPTED);
         let created_event = tokio::time::timeout(std::time::Duration::from_secs(1), feed.recv())
             .await
@@ -3618,26 +3314,19 @@ mod optional_model_e2e {
         let state = new_state().await;
         let fixture = tempdir().expect("fixture");
         let missing = fixture.path().join("missing");
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({
                     "session_id": "chat-invalid-workspace",
                     "message": "must not persist",
                     "model": "test-model",
                     "workspace_path": missing,
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         let status = response.status();
         let body: Value = test::read_body_json(response).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "body={body}");
@@ -3664,27 +3353,20 @@ mod optional_model_e2e {
                 Vec::new(),
             )
             .expect("Project");
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({
                     "session_id": "chat-unbound-workspace",
                     "project_id": project.id,
                     "message": "must not persist",
                     "model": "test-model",
                     "workspace_path": unbound.path(),
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body: Value = test::read_body_json(response).await;
         assert_eq!(body["error"]["code"], "project_workspace_unbound");
@@ -3732,16 +3414,13 @@ mod optional_model_e2e {
         // reaches the lock after its lock-free preflight, then commit workspace
         // B before allowing chat's authoritative reload to proceed.
         let guard = state.persistence.acquire_lock(session_id).await;
-        let chat = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/__test/chat/admit")
-                .set_json(serde_json::json!({
-                    "session_id": session_id,
-                    "message": "workspace field intentionally omitted",
-                    "model": "test-model"
-                }))
-                .to_request(),
+        let chat = app.post_json(
+            "/__test/chat/admit",
+            serde_json::json!({
+                "session_id": session_id,
+                "message": "workspace field intentionally omitted",
+                "model": "test-model"
+            }),
         );
         tokio::pin!(chat);
         assert!(
@@ -3751,13 +3430,7 @@ mod optional_model_e2e {
             "chat should wait at the per-session transaction lock"
         );
 
-        let mut latest = state
-            .persistence
-            .storage()
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut latest = state.persistence.storage().expect_session(session_id).await;
         latest.set_workspace_path_meta(workspace_b.to_string_lossy().into_owned());
         state
             .persistence
@@ -3777,12 +3450,7 @@ mod optional_model_e2e {
 
         let response = chat.await;
         assert_eq!(response.status(), StatusCode::CREATED);
-        let persisted = state
-            .storage
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let persisted = state.storage.expect_session(session_id).await;
         let workspace_b = workspace_b.canonicalize().unwrap();
         assert_eq!(
             persisted.workspace_path_meta().as_deref(),
@@ -3828,32 +3496,20 @@ mod optional_model_e2e {
             session_id.to_string(),
             std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(stale_cache)),
         );
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({
                     "session_id": session_id,
                     "message": "use durable membership",
                     "model": "test-model"
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
-        let persisted = state
-            .storage
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let persisted = state.storage.expect_session(session_id).await;
         assert_eq!(
             persisted.project_id_meta().as_deref(),
             Some(project_b.id.as_str())
@@ -3886,26 +3542,19 @@ mod optional_model_e2e {
         state.config.write().await.default_work_area = Some(bamboo_config::DefaultWorkAreaConfig {
             path: Some(workspace.path().to_string_lossy().into_owned()),
         });
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({
                     "session_id": "chat-project-default",
                     "project_id": other.id.to_string(),
                     "message": "use Project path",
                     "model": "test-model"
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let persisted = state
             .storage
@@ -3945,26 +3594,19 @@ mod optional_model_e2e {
         state.config.write().await.default_work_area = Some(bamboo_config::DefaultWorkAreaConfig {
             path: Some(foreign_default.path().to_string_lossy().into_owned()),
         });
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({
                     "session_id": "chat-default-owned",
                     "project_id": project.id.to_string(),
                     "message": "hello",
                     "model": "test-model"
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let canonical = workspace.path().canonicalize().expect("canonical");
         let canonical_display = bamboo_config::paths::path_to_display_string(&canonical);
@@ -4032,26 +3674,19 @@ mod optional_model_e2e {
             .project_store
             .create("Legacy unconfigured", None)
             .expect("legacy Project");
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({
                     "session_id": "chat-project-path-missing",
                     "project_id": project.id.to_string(),
                     "message": "must not persist",
                     "model": "test-model"
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body: Value = test::read_body_json(response).await;
         assert_eq!(body["error"]["code"], "project_path_missing");
@@ -4071,7 +3706,7 @@ mod optional_model_e2e {
     async fn queued_chat_delivers_hook_context_but_ticket_provenance_stays_raw() {
         let root = tempdir().unwrap();
         bamboo_config::paths::init_bamboo_dir(root.path().to_path_buf());
-        let mut state = AppState::new(root.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(root.path()).await;
         {
             let mut config = state.config.write().await;
             *config = serde_json::from_value(serde_json::json!({
@@ -4169,12 +3804,7 @@ mod optional_model_e2e {
                     assert_eq!(record.text, "raw Human request");
                     assert!(!record.text.contains("Approve Invoice"));
                 }
-                let mut session = state
-                    .storage
-                    .load_session(session_id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let mut session = state.storage.expect_session(session_id).await;
                 session.messages.push(message);
                 state.storage.save_session(&session).await.unwrap();
                 for claim in &claims {
@@ -4218,17 +3848,11 @@ mod optional_model_e2e {
             };
         }
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
+        let response = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({
                     "session_id": session_id,
                     "message": "must not persist",
                     "model": "test-model",
@@ -4238,10 +3862,9 @@ mod optional_model_e2e {
                         "revision": review.revision,
                         "args": {}
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
 
         let status = response.status();
         let body: Value = test::read_body_json(response).await;
@@ -4299,18 +3922,12 @@ mod optional_model_e2e {
             .iter()
             .find(|entry| entry.id == "review" && entry.winner)
             .expect("builtin review Workflow");
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({
                     "session_id": session_id,
                     "message": "must not persist",
                     "model": "test-model",
@@ -4324,10 +3941,9 @@ mod optional_model_e2e {
                         "base64": "not-valid-base64%%%",
                         "type": "image/png"
                     }]
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let after = state
@@ -4380,17 +3996,11 @@ mod optional_model_e2e {
             .await
             .insert(session_id.to_string(), runner);
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
+        let response = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({
                     "session_id": session_id,
                     "message": "must wait",
                     "model": "test-model",
@@ -4400,10 +4010,9 @@ mod optional_model_e2e {
                         "revision": review.revision,
                         "args": {}
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
 
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body: Value = test::read_body_json(response).await;
@@ -4524,28 +4133,20 @@ mod optional_model_e2e {
             .expect("builtin review Workflow");
         prepare_reservation_catalog(&state, &before).await;
         let barrier = super::super::install_workflow_commit_test_barrier(session_id);
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({
-                    "session_id": session_id,
-                    "message": "must lose the reservation race",
-                    "model": "test-model",
-                    "workflow_selection": {
-                        "id": review.id,
-                        "source": review.source,
-                        "revision": review.revision,
-                        "args": {}
-                    }
-                }))
-                .to_request(),
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
+        let response = app.post_json(
+            "/api/v1/chat",
+            serde_json::json!({
+                "session_id": session_id,
+                "message": "must lose the reservation race",
+                "model": "test-model",
+                "workflow_selection": {
+                    "id": review.id,
+                    "source": review.source,
+                    "revision": review.revision,
+                    "args": {}
+                }
+            }),
         );
         // Span the real HTTP future, including admission before handle_chat.
         let finish_request = begin(Some(&barrier), Phase::Request);
@@ -4709,22 +4310,19 @@ mod optional_model_e2e {
         .await;
 
         {
-            let response = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri("/__test/chat/admit")
-                    .set_json(serde_json::json!({
-                        "session_id": session_id,
-                        "message": "commit despite response cancellation",
-                        "model": "test-model",
-                        "workflow_selection": {
-                            "id": review.id,
-                            "source": review.source,
-                            "revision": review.revision,
-                            "args": {}
-                        }
-                    }))
-                    .to_request(),
+            let response = app.post_json(
+                "/__test/chat/admit",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "message": "commit despite response cancellation",
+                    "model": "test-model",
+                    "workflow_selection": {
+                        "id": review.id,
+                        "source": review.source,
+                        "revision": review.revision,
+                        "args": {}
+                    }
+                }),
             );
             let finish_request = begin(Some(&barrier), Phase::Request);
             let response = response.inspect(|_| finish_request());
@@ -4769,12 +4367,7 @@ mod optional_model_e2e {
                 .is_err(),
                 "final save does not drop/reacquire the original persistence guard"
             );
-            let durable = state
-                .storage
-                .load_session(session_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let durable = state.storage.expect_session(session_id).await;
             let snapshot: bamboo_skills::SkillActivationSnapshot = serde_json::from_str(
                 durable
                     .metadata
@@ -4849,12 +4442,7 @@ mod optional_model_e2e {
             .await
             .unwrap()
             .is_none());
-        let before_consumer = state
-            .storage
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let before_consumer = state.storage.expect_session(session_id).await;
         assert!(!before_consumer
             .messages
             .iter()
@@ -4945,12 +4533,7 @@ mod optional_model_e2e {
         let state = new_state().await;
         let session_id = "legacy-stale-full-checkpoint";
         let selection = seed_active_instruction_workflow(&state, session_id, "plan").await;
-        let mut before = state
-            .storage
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut before = state.storage.expect_session(session_id).await;
         for (key, value) in [
             ("workflow.future.private", "workflow opaque bytes"),
             ("skill_runtime_future_private", "runtime opaque bytes"),
@@ -4978,26 +4561,15 @@ mod optional_model_e2e {
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect()
         };
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
-        let response = test::call_service(&app, test::TestRequest::post()
-            .uri("/api/v1/chat").set_json(serde_json::json!({
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
+        let response = app.post_json("/api/v1/chat", serde_json::json!({
                 "session_id": session_id, "message": "stale request must not append", "model": "test-model",
                 "workflow_selection": {"id": selection.id, "source": selection.source, "revision": selection.revision + 1, "args": selection.args}
-            })).to_request()).await;
+            })).await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body: Value = test::read_body_json(response).await;
         assert_eq!(body["error"]["code"], "workflow_revision_mismatch");
-        let after = state
-            .storage
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let after = state.storage.expect_session(session_id).await;
         assert_eq!(checkpoint(&after), checkpoint(&before));
         assert_eq!(
             after.metadata.get("unrelated.private"),
@@ -5048,12 +4620,7 @@ mod optional_model_e2e {
         let first = test::call_service(&app, request()).await;
         assert_eq!(first.status(), StatusCode::CREATED);
         let first_body = test::read_body(first).await;
-        let first_session = state
-            .storage
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let first_session = state.storage.expect_session(session_id).await;
         let users = |session: &Session| -> Vec<bamboo_agent_core::Message> {
             session
                 .messages
@@ -5081,20 +4648,10 @@ mod optional_model_e2e {
         let retry = test::call_service(&app, request()).await;
         assert_eq!(retry.status(), StatusCode::CREATED);
         assert_eq!(test::read_body(retry).await, first_body);
-        let before_consumer = state
-            .storage
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let before_consumer = state.storage.expect_session(session_id).await;
         assert!(users(&before_consumer).is_empty());
         drop(state.admit_chat_for_execute(session_id).await.unwrap());
-        let replayed = state
-            .storage
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let replayed = state.storage.expect_session(session_id).await;
         assert_eq!(
             serde_json::to_value(users(&replayed)).unwrap(),
             serde_json::to_value(original).unwrap(),
@@ -5315,12 +4872,7 @@ mod optional_model_e2e {
         ));
         // Existing ordinary append/persistence and inbox acknowledgement; no
         // Skill helper or active metadata enters a production handler path.
-        let mut session = state
-            .storage
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut session = state.storage.expect_session(session_id).await;
         session.add_message(queued);
         state.storage.save_session(&session).await.unwrap();
         state
@@ -5347,12 +4899,7 @@ mod optional_model_e2e {
                 .pending,
             0
         );
-        let history = state
-            .storage
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let history = state.storage.expect_session(session_id).await;
         assert_eq!(
             history
                 .messages
@@ -5386,12 +4933,7 @@ mod optional_model_e2e {
                 };
             }
             let session_id = format!("pure-skill-denied-{rejection}");
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
             let mut body = serde_json::json!({"session_id":session_id,"message":prepared.content,"message_id":prepared.id,"model":"test-model"});
             if rejection == "image" {
                 body["images"] = serde_json::json!([{"base64":"invalid%%%","type":"image/png"}]);
@@ -5478,22 +5020,10 @@ mod optional_model_e2e {
                 // the separate Root constructor below carries a changed prompt.
                 initial_body["system_prompt"] = "REQUEST_ROOT_SYSTEM".into();
             }
-            let initial = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri("/__test/chat/admit")
-                    .set_json(initial_body)
-                    .to_request(),
-            )
-            .await;
+            let initial = app.post_json("/__test/chat/admit", initial_body).await;
             assert_eq!(initial.status(), StatusCode::CREATED);
             super::consume_native_bootstrap(&state, session_id).await;
-            let original = state
-                .storage
-                .load_session(session_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let original = state.storage.expect_session(session_id).await;
             let sender = state.get_session_event_sender(session_id).await;
             let mut reservation = match bamboo_engine::execution::reserve_session_execution(
                 &state.agent,
@@ -5614,12 +5144,7 @@ mod optional_model_e2e {
             assert_eq!(presentation.created_at, envelope.created_at);
             assert_eq!(presentation.content, content.text);
             assert_eq!(presentation.content_parts.as_ref().unwrap(), &content.parts);
-            let persisted = state
-                .storage
-                .load_session(session_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let persisted = state.storage.expect_session(session_id).await;
             assert_eq!(
                 serde_json::to_value((
                     &persisted.messages,
@@ -5651,12 +5176,7 @@ mod optional_model_e2e {
                 "skill-request-rejected-image"
             };
             let selection = seed_active_instruction_workflow(&state, session_id, "review").await;
-            let before = state
-                .storage
-                .load_session(session_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let before = state.storage.expect_session(session_id).await;
             if reject_hook {
                 state.config.write().await.lifecycle_hooks = bamboo_config::LifecycleHooksConfig {
                     enabled: true,
@@ -5671,12 +5191,7 @@ mod optional_model_e2e {
                     ..Default::default()
                 };
             }
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
             let mut body = serde_json::json!({"session_id":session_id,"message_id":"rejected-request-id","message":"not admitted",
                 "model":"test-model","workflow_selection":selection});
             if !reject_hook {
@@ -5698,12 +5213,7 @@ mod optional_model_e2e {
                 .await
                 .unwrap()
                 .is_empty());
-            let after = state
-                .storage
-                .load_session(session_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let after = state.storage.expect_session(session_id).await;
             let users = |session: &Session| {
                 session
                     .messages
@@ -5727,10 +5237,10 @@ mod optional_model_e2e {
 
 #[actix_web::test]
 async fn constructor_parity_queue_preserves_envelope_and_deduplicated_retry() {
-    use actix_web::{test, web};
+    use actix_web::test;
     use bamboo_domain::{SessionMessageBody, SessionMessageKind, SessionMessageSource};
     let root = tempfile::tempdir().unwrap();
-    let state = web::Data::new(crate::AppState::new(root.path().into()).await.unwrap());
+    let state = crate::AppState::test_data(root.path()).await;
     let session = Session::new("constructor-queue", "test-model");
     state.storage.save_session(&session).await.unwrap();
     let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jF0cAAAAASUVORK5CYII=";
@@ -5824,12 +5334,7 @@ async fn constructor_parity_queue_preserves_envelope_and_deduplicated_retry() {
         conflict.status(),
         actix_web::http::StatusCode::SERVICE_UNAVAILABLE
     );
-    let persisted = state
-        .storage
-        .load_session(&session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let persisted = state.storage.expect_session(&session.id).await;
     assert!(persisted.messages.is_empty());
     state
         .session_inbox
@@ -5870,10 +5375,8 @@ async fn constructor_parity_queue_preserves_envelope_and_deduplicated_retry() {
     assert_eq!(user.content, "plain raw");
     assert!(state
         .storage
-        .load_session(&fresh.id)
+        .expect_session(&fresh.id)
         .await
-        .unwrap()
-        .unwrap()
         .messages
         .is_empty());
     state
@@ -5885,9 +5388,9 @@ async fn constructor_parity_queue_preserves_envelope_and_deduplicated_retry() {
 
 #[actix_web::test]
 async fn constructor_parity_queue_rejects_before_canonical_creation_or_delivery() {
-    use actix_web::{test, web};
+    use actix_web::test;
     let root = tempfile::tempdir().unwrap();
-    let state = web::Data::new(crate::AppState::new(root.path().into()).await.unwrap());
+    let state = crate::AppState::test_data(root.path()).await;
     let http = test::TestRequest::post()
         .peer_addr("127.0.0.1:5700".parse().unwrap())
         .to_http_request();
@@ -5938,9 +5441,9 @@ async fn constructor_parity_queue_rejects_before_canonical_creation_or_delivery(
 
 #[actix_web::test]
 async fn skill_request_existing_queue_retains_original_data_and_images() {
-    use actix_web::{test, web};
+    use actix_web::test;
     let root = tempfile::tempdir().unwrap();
-    let state = web::Data::new(crate::AppState::new(root.path().into()).await.unwrap());
+    let state = crate::AppState::test_data(root.path()).await;
     let session = Session::new("skill-request-queue", "test-model");
     state.storage.save_session(&session).await.unwrap();
     let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jF0cAAAAASUVORK5CYII=";
@@ -6003,7 +5506,7 @@ async fn skill_request_real_inbox_rejection_preserves_queue_proof_and_retry_iden
     };
     let policy = bamboo_domain::SessionActivationPolicy::InterruptSpecificWait;
     let root = tempfile::tempdir().unwrap();
-    let state = crate::AppState::new(root.path().into()).await.unwrap();
+    let state = crate::AppState::for_test(root.path()).await;
     let mut session = Session::new("skill-request-inbox", "test-model");
     state.storage.save_session(&session).await.unwrap();
     let mut valid = SessionMessageEnvelope::user_input(&session.id, "ordinary text");
@@ -6020,15 +5523,8 @@ async fn skill_request_real_inbox_rejection_preserves_queue_proof_and_retry_iden
         });
     }
     let queue_before = state.session_inbox.inspect(&session.id).await.unwrap();
-    let transcript_before = serde_json::to_vec(
-        &state
-            .storage
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap();
+    let transcript_before =
+        serde_json::to_vec(&state.storage.expect_session(&session.id).await).unwrap();
     for depth in [65, 180] {
         let mut invalid = valid.clone();
         if let SessionMessageBody::Content(content) = &mut invalid.body {
@@ -6052,15 +5548,7 @@ async fn skill_request_real_inbox_rejection_preserves_queue_proof_and_retry_iden
             .await
             .unwrap());
         assert_eq!(
-            serde_json::to_vec(
-                &state
-                    .storage
-                    .load_session(&session.id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-            )
-            .unwrap(),
+            serde_json::to_vec(&state.storage.expect_session(&session.id).await).unwrap(),
             transcript_before
         );
     }
@@ -6132,12 +5620,7 @@ async fn skill_request_real_inbox_rejection_preserves_queue_proof_and_retry_iden
             state.session_inbox.inspect(&session.id).await.unwrap(),
             admitted_queue
         );
-        let history = state
-            .storage
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let history = state.storage.expect_session(&session.id).await;
         assert_eq!(history.messages.len(), 1);
         assert_eq!(
             history.messages[0].metadata.as_ref().unwrap()["session_message"],
@@ -6177,7 +5660,7 @@ async fn native_http_rejects_semantic_empty_and_complete_utf8_oversize_without_u
         ),
     ] {
         let home = tempfile::tempdir().unwrap();
-        let state = web::Data::new(crate::AppState::new(home.path().into()).await.unwrap());
+        let state = crate::AppState::test_data(home.path()).await;
         let mut original = Session::new(id, "test-model");
         original.add_message(bamboo_agent_core::Message::user(
             "older canonical User bytes",
@@ -6205,7 +5688,7 @@ async fn native_http_rejects_semantic_empty_and_complete_utf8_oversize_without_u
         .unwrap();
         assert_eq!(status, expected, "{body}");
         assert!(body.get("message_id").is_none());
-        let cold = state.storage.load_session(id).await.unwrap().unwrap();
+        let cold = state.storage.expect_session(id).await;
         assert_eq!(
             serde_json::to_value(
                 cold.messages
@@ -6281,7 +5764,7 @@ mod native_inbox_wait_boundaries {
     }
 
     async fn cold(state: &web::Data<crate::AppState>, id: &str) -> Session {
-        state.storage.load_session(id).await.unwrap().unwrap()
+        state.storage.expect_session(id).await
     }
     async fn pending(state: &web::Data<crate::AppState>, id: &str, n: usize) {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -6311,12 +5794,11 @@ mod native_inbox_wait_boundaries {
             subsystem: "bash".into(),
         };
         e.kind = SessionMessageKind::RuntimeInstruction;
-        e.body = SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-            instruction: "bash_completion".into(),
-            content: Some(SessionMessageContent::text("bare Bash control")),
-            data: None,
-            provider_message: None,
-        });
+        e.body = SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction::with_content(
+            "bash_completion".into(),
+            SessionMessageContent::text("bare Bash control"),
+            None,
+        ));
         e.validate().unwrap();
         e
     }
@@ -6585,7 +6067,7 @@ mod native_inbox_wait_boundaries {
     #[actix_web::test]
     async fn native_respect_and_child_callbacks_leave_unrelated_bare_controls_inert() {
         let home = tempfile::tempdir().unwrap();
-        let state = web::Data::new(crate::AppState::new(home.path().into()).await.unwrap());
+        let state = crate::AppState::test_data(home.path()).await;
         let spawner = Arc::new(CountingSpawner::default());
         state
             .session_activation_router
@@ -6782,7 +6264,7 @@ mod native_inbox_wait_boundaries {
     async fn native_respect_does_not_release_bare_bash_before_real_last_shell_completion() {
         use bamboo_tools::tools::bash_runtime::{remove_shell, spawn_background};
         let home = tempfile::tempdir().unwrap();
-        let state = web::Data::new(crate::AppState::new(home.path().into()).await.unwrap());
+        let state = crate::AppState::test_data(home.path()).await;
         let spawner = Arc::new(CountingSpawner::default());
         state
             .session_activation_router
@@ -6923,11 +6405,11 @@ mod native_inbox_wait_boundaries {
 
 #[actix_web::test]
 async fn root_chat_receipt_disconnected_commit_retains_real_owner_and_single_durable_input() {
-    use actix_web::{test, web, App};
+    use actix_web::{test, App};
     use bamboo_engine::execution::{reserve_session_execution, SessionExecutionReserveOutcome};
     use serde_json::Value;
     let home = tempfile::tempdir().unwrap();
-    let state = web::Data::new(crate::AppState::new(home.path().into()).await.unwrap());
+    let state = crate::AppState::test_data(home.path()).await;
     let id = "root-chat-disconnected-receipt";
     // The real owner is bound before Chat. Preserve its exact Workspace scope
     // so this request exercises disconnect-safe admission, not a live scope
@@ -6935,7 +6417,7 @@ async fn root_chat_receipt_disconnected_commit_retains_real_owner_and_single_dur
     let mut root = Session::new(id, "test-model");
     root.set_workspace_path_meta(home.path().canonicalize().unwrap().to_string_lossy());
     state.storage.save_session(&root).await.unwrap();
-    let root = state.storage.load_session(id).await.unwrap().unwrap();
+    let root = state.storage.expect_session(id).await;
     let sender = state.get_session_event_sender(id).await;
     let mut owner = match reserve_session_execution(
         &state.agent,
@@ -6987,7 +6469,7 @@ async fn root_chat_receipt_disconnected_commit_retains_real_owner_and_single_dur
         .await
         .is_err());
         assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 1);
-        let saved = state.storage.load_session(id).await.unwrap().unwrap();
+        let saved = state.storage.expect_session(id).await;
         assert!(!saved
             .messages
             .iter()
@@ -6996,14 +6478,9 @@ async fn root_chat_receipt_disconnected_commit_retains_real_owner_and_single_dur
         // the persistence lock and the already accepted message afterwards.
     }
     barrier.resume.add_permits(1);
-    let guard = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        state.persistence.acquire_lock(id),
-    )
-    .await
-    .unwrap();
+    let guard = within_secs(20, state.persistence.acquire_lock(id)).await;
     drop(guard);
-    let mut saved = state.storage.load_session(id).await.unwrap().unwrap();
+    let mut saved = state.storage.expect_session(id).await;
     assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 1);
     assert!(!saved
         .messages
@@ -7028,7 +6505,7 @@ async fn root_chat_receipt_disconnected_commit_retains_real_owner_and_single_dur
         "ROOT_CHAT_SURVIVES_DISCONNECT"
     );
     assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 0);
-    let durable = state.storage.load_session(id).await.unwrap().unwrap();
+    let durable = state.storage.expect_session(id).await;
     assert_eq!(
         durable
             .messages
@@ -7044,11 +6521,12 @@ mod native_chat_scope {
     use super::configure_admission_only;
     use actix_web::{http::StatusCode, test, web, App};
     use async_trait::async_trait;
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolSchema};
+    use bamboo_agent_core::tools::{ToolCall, ToolSchema};
     use bamboo_agent_core::{Message, Session};
     use bamboo_engine::execution::{
         reserve_session_execution, SessionExecutionReservation, SessionExecutionReserveOutcome,
     };
+    use bamboo_infrastructure::test_support::within_secs;
     use bamboo_llm::{LLMError, LLMProvider, LLMStream, ProviderModelRouter, ProviderRegistry};
     use serde_json::{json, Value};
     use std::path::PathBuf;
@@ -7129,14 +6607,11 @@ mod native_chat_scope {
             session.add_message(Message::user("Keep the completed synthetic action"));
             session.add_message(Message::assistant(
                 "",
-                Some(vec![ToolCall {
-                    id: "completed-synthetic-command".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "exec_command".into(),
-                        arguments: json!({"cmd":"synthetic action; never execute"}).to_string(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(
+                    "completed-synthetic-command",
+                    "exec_command",
+                    json!({"cmd":"synthetic action; never execute"}).to_string(),
+                )]),
             ));
             session.add_message(Message::tool_result(
                 "completed-synthetic-command",
@@ -7164,13 +6639,7 @@ mod native_chat_scope {
         }
 
         async fn owner(&self) -> SessionExecutionReservation {
-            let session = self
-                .state
-                .storage
-                .load_session(&self.id)
-                .await
-                .unwrap()
-                .unwrap();
+            let session = self.state.storage.expect_session(&self.id).await;
             let sender = self.state.get_session_event_sender(&self.id).await;
             let mut owner = match reserve_session_execution(
                 &self.state.agent,
@@ -7273,15 +6742,7 @@ mod native_chat_scope {
         } else {
             Some(fixture.owner().await)
         };
-        let load = || async {
-            fixture
-                .state
-                .storage
-                .load_session(&fixture.id)
-                .await
-                .unwrap()
-                .unwrap()
-        };
+        let load = || async { fixture.state.storage.expect_session(&fixture.id).await };
         let before = load().await;
         assert_eq!(
             fixture
@@ -7555,13 +7016,7 @@ mod native_chat_scope {
             .await;
         assert_eq!(status, StatusCode::CREATED, "{retry}");
         assert_eq!(first["ingress_seq"], retry["ingress_seq"]);
-        let current = fixture
-            .state
-            .storage
-            .load_session(&fixture.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let current = fixture.state.storage.expect_session(&fixture.id).await;
         assert!(current.root_orchestration_prompt_enabled());
         assert_eq!(
             current
@@ -7612,10 +7067,8 @@ mod native_chat_scope {
         assert!(!fixture
             .state
             .storage
-            .load_session(&fixture.id)
+            .expect_session(&fixture.id)
             .await
-            .unwrap()
-            .unwrap()
             .root_orchestration_prompt_enabled());
         assert_eq!(fixture.provider.0.load(Ordering::Relaxed), 0);
         owner.abandon().await;
@@ -7629,13 +7082,7 @@ mod native_chat_scope {
             .post(json!({"message":"/goal Check the samples"}))
             .await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
-        let saved = fixture
-            .state
-            .storage
-            .load_session(&fixture.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = fixture.state.storage.expect_session(&fixture.id).await;
         let kickoff = saved.messages.last().unwrap();
         assert_eq!(
             kickoff.metadata.as_ref().unwrap()["runtime_kind"],
@@ -7669,13 +7116,7 @@ mod native_chat_scope {
             let startup = (phase == "startup").then(|| {
                 crate::handlers::agent::events::begin_execute_startup(&fixture.state, &fixture.id)
             });
-            let before = fixture
-                .state
-                .storage
-                .load_session(&fixture.id)
-                .await
-                .unwrap()
-                .unwrap();
+            let before = fixture.state.storage.expect_session(&fixture.id).await;
             let cache = fixture
                 .state
                 .sessions
@@ -7701,13 +7142,7 @@ mod native_chat_scope {
                 response["error"]["code"],
                 "session_project_running_conflict"
             );
-            let after = fixture
-                .state
-                .storage
-                .load_session(&fixture.id)
-                .await
-                .unwrap()
-                .unwrap();
+            let after = fixture.state.storage.expect_session(&fixture.id).await;
             assert_eq!(
                 serde_json::to_value(after).unwrap(),
                 serde_json::to_value(before).unwrap()
@@ -7759,13 +7194,7 @@ mod native_chat_scope {
                 Vec::new(),
             )
             .unwrap();
-        let mut session = fixture
-            .state
-            .storage
-            .load_session(&fixture.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut session = fixture.state.storage.expect_session(&fixture.id).await;
         session.set_project_id_meta(project.id.to_string());
         session.metadata_version += 1;
         session.metadata.insert(
@@ -7790,13 +7219,7 @@ mod native_chat_scope {
                 |_| Ok(()),
             )
             .unwrap();
-        let before = fixture
-            .state
-            .storage
-            .load_session(&fixture.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let before = fixture.state.storage.expect_session(&fixture.id).await;
         let inbox = fixture
             .state
             .session_inbox
@@ -7814,16 +7237,7 @@ mod native_chat_scope {
             "session_project_running_conflict"
         );
         assert_eq!(
-            serde_json::to_value(
-                fixture
-                    .state
-                    .storage
-                    .load_session(&fixture.id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-            )
-            .unwrap(),
+            serde_json::to_value(fixture.state.storage.expect_session(&fixture.id).await).unwrap(),
             serde_json::to_value(&before).unwrap(),
         );
         assert_eq!(
@@ -7860,16 +7274,7 @@ mod native_chat_scope {
             "session_project_reassignment_required"
         );
         assert_eq!(
-            serde_json::to_value(
-                fixture
-                    .state
-                    .storage
-                    .load_session(&fixture.id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-            )
-            .unwrap(),
+            serde_json::to_value(fixture.state.storage.expect_session(&fixture.id).await).unwrap(),
             serde_json::to_value(before).unwrap(),
         );
         assert_eq!(fixture.provider.0.load(Ordering::Relaxed), 0);
@@ -7887,13 +7292,7 @@ mod native_chat_scope {
                 std::os::unix::fs::symlink(&fixture.a, &alias).unwrap();
                 #[cfg(not(unix))]
                 let alias = fixture.a.join(".");
-                let mut session = fixture
-                    .state
-                    .storage
-                    .load_session(&fixture.id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let mut session = fixture.state.storage.expect_session(&fixture.id).await;
                 session.set_workspace_path_meta(alias.to_string_lossy());
                 fixture.state.storage.save_session(&session).await.unwrap();
                 fixture.state.sessions.insert(
@@ -7902,13 +7301,7 @@ mod native_chat_scope {
                 );
             }
             let owner = fixture.owner().await;
-            let before = fixture
-                .state
-                .storage
-                .load_session(&fixture.id)
-                .await
-                .unwrap()
-                .unwrap();
+            let before = fixture.state.storage.expect_session(&fixture.id).await;
             let mut body = json!({"message":"SAME_SCOPE_CONTINUATION"});
             if spelling != "omitted" {
                 body["workspace_path"] = json!(fixture.a);
@@ -7925,13 +7318,7 @@ mod native_chat_scope {
                     .pending,
                 1
             );
-            let mut stored = fixture
-                .state
-                .storage
-                .load_session(&fixture.id)
-                .await
-                .unwrap()
-                .unwrap();
+            let mut stored = fixture.state.storage.expect_session(&fixture.id).await;
             let admitted = owner
                 .execution_persistence()
                 .unwrap()
@@ -7945,13 +7332,7 @@ mod native_chat_scope {
                 .unwrap();
             assert!(admitted.admission_error.is_none());
             assert_eq!(admitted.committed_messages.len(), 1);
-            let stored = fixture
-                .state
-                .storage
-                .load_session(&fixture.id)
-                .await
-                .unwrap()
-                .unwrap();
+            let stored = fixture.state.storage.expect_session(&fixture.id).await;
             for message in &before.messages {
                 assert!(stored.messages.iter().any(|saved| {
                     serde_json::to_value(saved).unwrap() == serde_json::to_value(message).unwrap()
@@ -7980,13 +7361,7 @@ mod native_chat_scope {
             }))
             .await;
         assert_eq!(status, StatusCode::CREATED, "{response}");
-        let stored = fixture
-            .state
-            .storage
-            .load_session(&fixture.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let stored = fixture.state.storage.expect_session(&fixture.id).await;
         assert_eq!(
             crate::skill_runtime::workspace_identity(&stored).unwrap(),
             Some(fixture.b.canonicalize().unwrap()),
@@ -8017,32 +7392,21 @@ mod native_chat_scope {
                 "message":"Commit the idle workspace change once", "workspace_path":fixture.b,
             }));
             tokio::pin!(chat);
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            within_secs(10, async {
                 tokio::select! {
                     permit = barrier.reached.acquire() => permit.unwrap().forget(),
                     response = &mut chat => panic!("Chat returned before owned commit: {response:?}"),
                 }
-            }).await.unwrap();
+            }).await;
             assert!(fixture.state.agent_runners.try_write().is_err());
             // The real response future is dropped while its owned commit waits.
         }
         assert!(fixture.state.agent_runners.try_write().is_err());
         barrier.resume.add_permits(1);
-        let saved = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            fixture.state.persistence.acquire_lock(&fixture.id),
-        )
-        .await
-        .unwrap();
+        let saved = within_secs(10, fixture.state.persistence.acquire_lock(&fixture.id)).await;
         drop(saved);
         assert!(fixture.state.agent_runners.try_write().is_ok());
-        let session = fixture
-            .state
-            .storage
-            .load_session(&fixture.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let session = fixture.state.storage.expect_session(&fixture.id).await;
         assert_eq!(
             crate::skill_runtime::workspace_identity(&session).unwrap(),
             Some(fixture.b.canonicalize().unwrap()),

@@ -375,9 +375,7 @@ impl ExistingWorkRoot {
                 .parse::<u64>()
                 .ok()
                 .and_then(|version| version.checked_add(1))
-                .ok_or_else(|| {
-                    crate::Error::ResourceBlocked("Session Task version cannot advance".into())
-                }),
+                .ok_or_else(|| crate::Error::blocked("Session Task version cannot advance")),
         }
     }
 
@@ -838,4 +836,17 @@ pub enum Operation {
     AttachLegacy {
         source: ImportSource,
     },
+}
+
+impl Operation {
+    /// Create an independent work item without a parent or dependencies.
+    pub fn create_work(temp_id: String, contract: Contract) -> Self {
+        Self::Create {
+            temp_id,
+            kind: TicketKind::Work,
+            parent: None,
+            contract,
+            depends_on: BTreeSet::new(),
+        }
+    }
 }

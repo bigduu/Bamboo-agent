@@ -149,14 +149,7 @@ fn track_check(session: &mut Session, pass: usize) {
     use crate::runtime::TaskLoopContext;
     use bamboo_agent_core::tools::ToolResult;
     let success = pass == 2;
-    let call = ToolCall {
-        id: format!("attempt-{pass}"),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "check".into(),
-            arguments: "{}".into(),
-        },
-    };
+    let call = ToolCall::function(format!("attempt-{pass}"), "check", "{}");
     let output = if success {
         "verified schema"
     } else {
@@ -265,7 +258,7 @@ async fn repeated_summary_reopens_current_goal_tasks_and_authority_without_priva
         });
         provider.release.add_permits(8);
         {
-            let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+            let store = SessionStoreV2::shared_for_test(home.path()).await;
             store.save_session(&session).await.unwrap();
             let mut config = replay_config(&session, provider.clone());
             config.storage = Some(store.clone());
@@ -283,8 +276,8 @@ async fn repeated_summary_reopens_current_goal_tasks_and_authority_without_priva
             .await
             .unwrap();
         }
-        let store = SessionStoreV2::new(home.path().into()).await.unwrap();
-        session = store.load_session("replay").await.unwrap().unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
+        session = store.expect_session("replay").await;
         session.token_budget = Some(budget.clone());
         assert_eq!(session.compression_events.len(), pass);
         assert_eq!(
@@ -402,11 +395,11 @@ async fn legacy_message_summary_checks_archived_sources_before_first_prompt_and_
         session.add_message(Message::assistant("PUBLIC-CURRENT ".repeat(180), None));
         session.add_message(human("live", "continue"));
         {
-            let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+            let store = SessionStoreV2::for_test(home.path()).await;
             store.save_session(&session).await.unwrap();
         }
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
-        let mut session = store.load_session("replay").await.unwrap().unwrap();
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
+        let mut session = store.expect_session("replay").await;
         session.token_budget = Some(budget.clone());
         let provider = Arc::new(GatedBackgroundSummary::default());
         provider.release.add_permits(8);
@@ -454,8 +447,8 @@ async fn legacy_message_summary_checks_archived_sources_before_first_prompt_and_
         for body in [&prepared, &main, &sent] {
             assert!(!body.contains("ARCHIVED-DRAFT"));
         }
-        let store = SessionStoreV2::new(home.path().into()).await.unwrap();
-        let mut latest = store.load_session("replay").await.unwrap().unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
+        let mut latest = store.expect_session("replay").await;
         latest.token_budget = Some(budget);
         assert_eq!(latest.compression_events.len(), 2);
         let raw = latest.reopened_compaction_history().unwrap();
@@ -667,7 +660,7 @@ async fn measure_committed_memory_across_fifty_cycles() {
     });
     let mut stats = Metrics::default();
     let mut expected = Vec::new();
-    let mut store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let mut store = SessionStoreV2::shared_for_test(home.path()).await;
     for cycle in 1..=50 {
         let from = session.messages.len();
         append(&mut session, cycle);
@@ -735,7 +728,7 @@ async fn measure_committed_memory_across_fifty_cycles() {
                 _ => {
                     assert!(result.unwrap().is_some(), "cycle {cycle}");
                     stats.committed_us.push(elapsed);
-                    let mut saved = store.load_session("replay").await.unwrap().unwrap();
+                    let mut saved = store.expect_session("replay").await;
                     saved.token_budget = Some(budget.clone());
                     assert_eq!(saved.compression_events.len(), cycle);
                     if cycle == 10 {
@@ -750,10 +743,8 @@ async fn measure_committed_memory_across_fifty_cycles() {
             assert_eq!(session.compression_events.len(), cycle - 1);
             assert_eq!(
                 store
-                    .load_session("replay")
+                    .expect_session("replay")
                     .await
-                    .unwrap()
-                    .unwrap()
                     .compression_events
                     .len(),
                 cycle - 1
@@ -762,8 +753,8 @@ async fn measure_committed_memory_across_fifty_cycles() {
                 config.storage = None;
                 config.persistence = None;
                 drop(store);
-                store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
-                session = store.load_session("replay").await.unwrap().unwrap();
+                store = SessionStoreV2::shared_for_test(home.path()).await;
+                session = store.expect_session("replay").await;
                 session.token_budget = Some(budget.clone());
             }
         }

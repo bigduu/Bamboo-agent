@@ -209,12 +209,7 @@ fn waiting(session: &Session) -> Option<&WaitingForChildrenState> {
 }
 
 async fn seed_pending_children(h: &TestHarness) {
-    let mut a = h
-        .storage
-        .load_session(&h.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut a = h.storage.expect_session(&h.child_session_id).await;
     a.set_last_run_status("running");
     h.storage.save_session(&a).await.unwrap();
     let mut b = Session::new_child("proof-child-b", &h.parent_session_id, "gpt-5", "B");
@@ -227,7 +222,7 @@ async fn sealed_completion(h: &TestHarness) -> ChildCompletion {
 }
 
 async fn sealed_completion_for(h: &TestHarness, child_id: &str) -> ChildCompletion {
-    let mut child = h.storage.load_session(child_id).await.unwrap().unwrap();
+    let mut child = h.storage.expect_session(child_id).await;
     child.set_last_run_status("completed");
     child.add_message(Message::assistant("sealed #1312 child A answer", None));
     bamboo_engine::test_utils::prepare_child_completion_source(
@@ -236,7 +231,7 @@ async fn sealed_completion_for(h: &TestHarness, child_id: &str) -> ChildCompleti
         &Default::default(),
     );
     h.storage.save_session(&child).await.unwrap();
-    let committed = h.storage.load_session(&child.id).await.unwrap().unwrap();
+    let committed = h.storage.expect_session(&child.id).await;
     let source = bamboo_engine::test_utils::committed_child_completion_source(&committed);
     assert!(
         source.is_some(),
@@ -272,12 +267,7 @@ async fn register(
 /// and a freshly reopened store all agree. session.json alone intentionally
 /// keeps its prior runtime fields when the production API saves only runtime.
 async fn settled_views(h: &TestHarness, label: &str) -> Session {
-    let full = h
-        .storage
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let full = h.storage.expect_session(&h.parent_session_id).await;
     let sidecar = h
         .storage
         .load_runtime_control_plane(&h.parent_session_id)
@@ -294,11 +284,7 @@ async fn settled_views(h: &TestHarness, label: &str) -> Session {
     let reopened = SessionStoreV2::new(h.workspace_path.parent().unwrap().into())
         .await
         .unwrap();
-    let restarted = reopened
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let restarted = reopened.expect_session(&h.parent_session_id).await;
     for (name, other) in [
         ("sidecar", sidecar),
         ("cache", cached),
@@ -442,14 +428,7 @@ async fn stale_registration(policy: ChildWaitPolicy, independent: bool) {
     coordinator
         .on_child_completed(sealed_completion(&h).await)
         .await;
-    assert!(waiting(
-        &h.storage
-            .load_session(&h.parent_session_id)
-            .await
-            .unwrap()
-            .unwrap()
-    )
-    .is_none());
+    assert!(waiting(&h.storage.expect_session(&h.parent_session_id).await).is_none());
     barrier.release.notify_one();
     task.await.unwrap();
     let parent = settled_views(
@@ -480,15 +459,9 @@ async fn stale_completion(policy: ChildWaitPolicy, independent: bool) {
         "proof-arm-a",
     )
     .await;
-    let first_arm = waiting(
-        &h.storage
-            .load_session(&h.parent_session_id)
-            .await
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap()
-    .clone();
+    let first_arm = waiting(&h.storage.expect_session(&h.parent_session_id).await)
+        .unwrap()
+        .clone();
     let (storage, persistence): (Arc<dyn Storage>, _) = if independent {
         let store = Arc::new(
             SessionStoreV2::new(h.workspace_path.parent().unwrap().into())
@@ -515,12 +488,7 @@ async fn stale_completion(policy: ChildWaitPolicy, independent: bool) {
         "proof-arm-b",
     )
     .await;
-    let newer = h
-        .storage
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let newer = h.storage.expect_session(&h.parent_session_id).await;
     assert_eq!(
         waiting(&newer).unwrap().child_session_ids,
         vec![h.child_session_id.clone(), "proof-child-b".into()],
@@ -576,15 +544,9 @@ async fn sequential_baselines(policy: ChildWaitPolicy) {
             "proof-arm-a",
         )
         .await;
-        let original = waiting(
-            &h.storage
-                .load_session(&h.parent_session_id)
-                .await
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap()
-        .clone();
+        let original = waiting(&h.storage.expect_session(&h.parent_session_id).await)
+            .unwrap()
+            .clone();
         let coordinator =
             coordinator_with_storage(&h, h.storage.clone(), h.adapter.persistence.clone()).await;
         if complete_first {
@@ -600,12 +562,7 @@ async fn sequential_baselines(policy: ChildWaitPolicy) {
             "proof-arm-b",
         )
         .await;
-        let registered = h
-            .storage
-            .load_session(&h.parent_session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let registered = h.storage.expect_session(&h.parent_session_id).await;
         let wait = waiting(&registered).unwrap();
         if complete_first {
             assert_eq!(wait.child_session_ids, vec!["proof-child-b"]);
@@ -748,12 +705,7 @@ async fn initialized_owned_root_accepts_tagged_registration_and_sealed_completio
     let h = build_test_harness_with_storage(None, None, true).await;
     seed_pending_children(&h).await;
     let store = h.adapter.session_store.clone();
-    let original = h
-        .storage
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let original = h.storage.expect_session(&h.parent_session_id).await;
     let host = bamboo_engine::SessionRepository::new(
         h.adapter.sessions_cache.clone(),
         h.storage.clone(),
@@ -968,16 +920,8 @@ async fn terminal_main_only_legacy_sibling_is_still_admitted_before_all_clear() 
 async fn registration_and_completion_preserve_cache_local_inbox_admission() {
     let h = build_test_harness_with_storage(None, None, true).await;
     seed_pending_children(&h).await;
-    let parent = h
-        .storage
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
-    h.adapter.sessions_cache.insert(
-        parent.id.clone(),
-        Arc::new(bamboo_engine::SessionSnapshot::new(parent)),
-    );
+    let parent = h.storage.expect_session(&h.parent_session_id).await;
+    h.adapter.sessions_cache.publish(parent);
     let cached = h.adapter.sessions_cache.get(&h.parent_session_id).unwrap();
     cached.update(|current| {
         current.session_inbox_admission_mut().last_admitted_sequence = 7;
@@ -1021,16 +965,8 @@ async fn registration_and_completion_preserve_cache_local_inbox_admission() {
 async fn registration_does_not_reuse_a_cached_predecessor_transcript() {
     let h = build_test_harness_with_storage(None, None, true).await;
     seed_pending_children(&h).await;
-    let durable = h
-        .storage
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
-    h.adapter.sessions_cache.insert(
-        durable.id.clone(),
-        Arc::new(bamboo_engine::SessionSnapshot::new(durable.clone())),
-    );
+    let durable = h.storage.expect_session(&h.parent_session_id).await;
+    h.adapter.sessions_cache.publish(durable.clone());
     let cached = h.adapter.sessions_cache.get(&h.parent_session_id).unwrap();
     cached.update(|current| {
         current.created_at -= chrono::Duration::seconds(1);
@@ -1062,12 +998,7 @@ async fn registration_does_not_reuse_a_cached_predecessor_transcript() {
 async fn explicit_terminal_wait_completes_but_a_new_launch_still_arms() {
     for use_v2 in [false, true] {
         let h = build_test_harness_with_storage(None, None, use_v2).await;
-        let mut child = h
-            .storage
-            .load_session(&h.child_session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut child = h.storage.expect_session(&h.child_session_id).await;
         child.set_last_run_status("completed");
         h.storage.save_session(&child).await.unwrap();
         assert_eq!(
@@ -1082,24 +1013,12 @@ async fn explicit_terminal_wait_completes_but_a_new_launch_still_arms() {
                 .unwrap(),
             0
         );
-        assert!(waiting(
-            &h.storage
-                .load_session(&h.parent_session_id)
-                .await
-                .unwrap()
-                .unwrap()
-        )
-        .is_none());
+        assert!(waiting(&h.storage.expect_session(&h.parent_session_id).await).is_none());
         h.adapter
             .register_parent_wait_for_child(&h.parent_session_id, &child.id, Some("new-launch-arm"))
             .await
             .unwrap();
-        let parent = h
-            .storage
-            .load_session(&h.parent_session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = h.storage.expect_session(&h.parent_session_id).await;
         let wait = waiting(&parent).expect(
             "a new launch must arm before enqueue despite its predecessor's terminal status",
         );
@@ -1195,12 +1114,7 @@ async fn prelaunch_adds_sibling_without_replacing_policy_and_explicit_wait_can_c
             .register_parent_wait_for_child(&h.parent_session_id, "proof-child-b", Some("launch-b"))
             .await
             .unwrap();
-        let parent = h
-            .storage
-            .load_session(&h.parent_session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = h.storage.expect_session(&h.parent_session_id).await;
         let wait = waiting(&parent).unwrap();
         assert_eq!(wait.wait_for, ChildWaitPolicy::FirstError);
         assert_eq!(
@@ -1220,12 +1134,7 @@ async fn prelaunch_adds_sibling_without_replacing_policy_and_explicit_wait_can_c
             "wait-for-all",
         )
         .await;
-        let parent = h
-            .storage
-            .load_session(&h.parent_session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = h.storage.expect_session(&h.parent_session_id).await;
         assert_eq!(waiting(&parent).unwrap().wait_for, ChildWaitPolicy::All);
     }
 }
@@ -1381,11 +1290,7 @@ async fn exact_retry_settles_only_its_wait_after_reopening_the_host_stores() {
     let activation = Arc::new(RecordingActivation::default());
     activation.fail_next();
     let (cold, store, inbox) = reopen_delivery_host(&h, activation).await;
-    let parent = store
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let parent = store.expect_session(&h.parent_session_id).await;
     let persisted = waiting(&parent).unwrap();
     assert!(persisted.provisional_deliveries[&h.child_session_id]
         .iter()
@@ -1404,11 +1309,7 @@ async fn exact_retry_settles_only_its_wait_after_reopening_the_host_stores() {
     let backlog = inbox.inspect(&h.child_session_id).await.unwrap();
     assert_eq!(backlog.generation, 1);
     assert_eq!(backlog.pending + backlog.claimed, 1);
-    let final_parent = store
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let final_parent = store.expect_session(&h.parent_session_id).await;
     let remaining = waiting(&final_parent).unwrap();
     assert_eq!(remaining.child_session_ids, ["other-child"]);
     assert!(remaining.provisional_deliveries.is_empty());
@@ -1487,12 +1388,11 @@ async fn failed_second_arm_releases_its_own_interest_before_inbox_admission() {
         )
         .await
     });
-    tokio::time::timeout(
-        Duration::from_secs(10),
+    bamboo_infrastructure::test_support::within_secs(
+        10,
         h.activation.activation_entered.notified(),
     )
-    .await
-    .unwrap();
+    .await;
     let failed = Arc::new(WaitOrderPort::new(h.adapter.clone(), h.storage.clone()));
     failed.fail_wait_after_persist.store(true, Ordering::SeqCst);
     let other = SubAgentTool::new(failed, h.adapter.clone());
@@ -1579,11 +1479,7 @@ async fn cold_coalesced_retry_reports_an_unconfirmed_earlier_reservation_and_kee
         inbox.inspect(&h.child_session_id).await.unwrap().generation,
         1
     );
-    let parent = store
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let parent = store.expect_session(&h.parent_session_id).await;
     let previous = &waiting(&parent).unwrap().provisional_deliveries[&h.child_session_id];
     assert_eq!(previous.len(), 1);
     assert!(!previous[0].cleanup_pending);

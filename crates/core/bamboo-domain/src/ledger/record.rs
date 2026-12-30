@@ -368,10 +368,7 @@ impl LedgerRecord {
         self.transitions.push(RecordTransition {
             from_status: self.status,
             to_status: status,
-            reason: reason
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToOwned::to_owned),
+            reason: reason.and_then(crate::trim_nonempty_owned),
             changed_at: now,
         });
         self.status = status;

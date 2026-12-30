@@ -224,7 +224,7 @@ pub use semantic::{SemanticRecovery, Unavailable};
 mod tests {
     use super::*;
     use crate::{prepare_hybrid_context, TiktokenTokenCounter, TokenBudget};
-    use bamboo_domain::{CompressionEvent, FunctionCall, ToolCall};
+    use bamboo_domain::{CompressionEvent, ToolCall};
 
     fn fixture() -> (Session, PreparedContext) {
         let mut session = Session::new("recovery", "offline");
@@ -236,14 +236,7 @@ mod tests {
             Message::user("Inspect the record"),
             Message::assistant(
                 "Checking",
-                Some(vec![ToolCall {
-                    id: "r1".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "Read".into(),
-                        arguments: "{}".into(),
-                    },
-                }]),
+                Some(vec![ToolCall::function("r1", "Read", "{}")]),
             ),
             Message::tool_result("r1", "部署验收标准要求同步两次"),
             Message::assistant("Done", None),

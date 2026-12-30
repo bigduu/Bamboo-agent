@@ -13,7 +13,7 @@ impl Batch<'_> {
         let work = snapshot
             .tickets
             .get_mut(&id)
-            .ok_or_else(|| invalid("Work not found"))?;
+            .ok_or_else(|| Error::invalid("Work not found"))?;
         if work.record_revision != expected_record_revision {
             return Err(Error::RevisionConflict);
         }
@@ -26,7 +26,7 @@ impl Batch<'_> {
             || work.active_assignment.is_some()
             || work.current_submission.is_some()
         {
-            return Err(invalid(
+            return Err(Error::invalid(
                 "Clarification needs an idle, unstarted Draft or Ready Ticket",
             ));
         }
@@ -34,9 +34,9 @@ impl Batch<'_> {
             .draft_brief
             .as_mut()
             .filter(|b| !b.open_questions.is_empty())
-            .ok_or_else(|| invalid("No pending draft questions"))?;
+            .ok_or_else(|| Error::invalid("No pending draft questions"))?;
         if resolution.trim().is_empty() || resolution.len() > 2048 {
-            return Err(invalid("Enter a resolution of 1 to 2048 bytes"));
+            return Err(Error::invalid("Enter a resolution of 1 to 2048 bytes"));
         }
         // Preserve the cleared questions with the owner's answer in the
         // same bounded brief passed to the Worker. No execution grant.
@@ -47,7 +47,7 @@ impl Batch<'_> {
             resolution.trim()
         ));
         if canonical_bytes(brief)?.len() > 8192 {
-            return Err(invalid("Resolved brief exceeds the 8192 byte limit"));
+            return Err(Error::invalid("Resolved brief exceeds the 8192 byte limit"));
         }
         touch(work, snapshot.seq);
         Ok(())
@@ -58,18 +58,20 @@ impl Batch<'_> {
         self.authority.supervisor()?;
         let id = resolve(work_id, &self.ids);
         if !snapshot.project.links.contains_key(&id) {
-            return Err(invalid("Draft brief requires a Project"));
+            return Err(Error::invalid("Draft brief requires a Project"));
         }
         let work = snapshot
             .tickets
             .get_mut(&id)
-            .ok_or_else(|| invalid("Work not found"))?;
+            .ok_or_else(|| Error::invalid("Work not found"))?;
         if work.kind != TicketKind::Work
             || work.state != WorkState::Draft
             || work.generation != 0
             || work.draft_brief.is_some()
         {
-            return Err(invalid("Draft brief must be adopted once on a new Draft"));
+            return Err(Error::invalid(
+                "Draft brief must be adopted once on a new Draft",
+            ));
         }
         if brief.source_session_id.is_empty()
             || brief.sources.is_empty()
@@ -84,7 +86,9 @@ impl Batch<'_> {
                         .all(|byte| byte.is_ascii_hexdigit())
             })
         {
-            return Err(invalid("Draft brief needs bounded source references"));
+            return Err(Error::invalid(
+                "Draft brief needs bounded source references",
+            ));
         }
         if brief.required_files.len() > 8
             || brief
@@ -93,7 +97,7 @@ impl Batch<'_> {
                 .any(|path| !crate::workspace_files::valid_relative_input(path))
             || (!brief.required_files.is_empty() && !work.contract.allowed_tools.contains("Read"))
         {
-            return Err(invalid(
+            return Err(Error::invalid(
                 "Required files need Read and at most eight worktree-relative paths",
             ));
         }
@@ -113,7 +117,7 @@ impl Batch<'_> {
         let snapshot = &mut *self.snapshot;
         self.authority.supervisor()?;
         if kind == TicketKind::Step {
-            return Err(invalid("Steps belong to Worker LocalPlan"));
+            return Err(Error::invalid("Steps belong to Worker LocalPlan"));
         }
         validate_contract(contract)?;
         let id = allocate(temp_id, &mut self.ids)?;
@@ -141,9 +145,11 @@ impl Batch<'_> {
         let work = snapshot
             .tickets
             .get_mut(&id)
-            .ok_or_else(|| invalid("ticket not found"))?;
+            .ok_or_else(|| Error::invalid("ticket not found"))?;
         if work.state != WorkState::Draft && !(work.paused && work.active_assignment.is_none()) {
-            return Err(invalid("ready requires draft or a stopped explicit pause"));
+            return Err(Error::invalid(
+                "ready requires draft or a stopped explicit pause",
+            ));
         }
         work.state = WorkState::Ready;
         work.paused = false;
@@ -163,7 +169,7 @@ impl Batch<'_> {
             return Ok(());
         }
         if old.kind != TicketKind::Work && old.kind != TicketKind::Goal {
-            return Err(invalid("cannot edit Step contract"));
+            return Err(Error::invalid("cannot edit Step contract"));
         }
         let waits_for_stop = old.active_assignment.is_some();
         let paused = old.paused;
@@ -171,7 +177,7 @@ impl Batch<'_> {
             let a = snapshot
                 .assignments
                 .get_mut(&id)
-                .ok_or_else(|| invalid("assignment missing"))?;
+                .ok_or_else(|| Error::invalid("assignment missing"))?;
             a.request_cancellation(seq);
         }
         let work = snapshot.tickets.get_mut(&work_id).expect("work");
@@ -210,11 +216,13 @@ impl Batch<'_> {
         let work = snapshot
             .tickets
             .get_mut(&id)
-            .ok_or_else(|| invalid("work not found"))?;
+            .ok_or_else(|| Error::invalid("work not found"))?;
         if work.active_assignment.is_some()
             || !matches!(work.state, WorkState::Draft | WorkState::Ready)
         {
-            return Err(invalid("dependencies frozen during execution/review"));
+            return Err(Error::invalid(
+                "dependencies frozen during execution/review",
+            ));
         }
         work.depends_on = depends_on.iter().map(|id| resolve(id, &self.ids)).collect();
         work.contract_revision += 1;
@@ -240,7 +248,7 @@ impl Batch<'_> {
             || source.task_id.is_empty()
             || source.snapshot_hash.len() != 64
         {
-            return Err(invalid("import source identity incomplete"));
+            return Err(Error::invalid("import source identity incomplete"));
         }
         if let Some(work) = snapshot.tickets.values().find(|w| {
             w.import_source.as_ref().is_some_and(|s| {
@@ -274,7 +282,7 @@ impl Batch<'_> {
             || source.task_id != "_scope_attach"
             || source.artifact.is_none()
         {
-            return Err(invalid(
+            return Err(Error::invalid(
                 "attach requires a verified complete Supervisor snapshot",
             ));
         }

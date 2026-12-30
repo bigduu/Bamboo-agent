@@ -369,16 +369,13 @@ impl ProjectWorkspaceTool {
         let requested = args
             .get("path")
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|path| !path.is_empty());
+            .and_then(bamboo_domain::trim_nonempty);
 
         let (workspace, relocated_from, binding_status, workspace_source) = if let Some(requested) =
             requested
         {
             let session_id = session_id.ok_or_else(|| {
-                ToolError::Execution(
-                    "Workspace(set) requires a session_id in tool context".to_string(),
-                )
+                ToolError::execution("Workspace(set) requires a session_id in tool context")
             })?;
             if let Some(log) = diagnostic {
                 log.stage("probe_destination");
@@ -409,9 +406,7 @@ impl ProjectWorkspaceTool {
                     };
                     let base = if path_project.is_some() {
                         preferred.ok_or_else(|| {
-                            ToolError::Execution(
-                                "assigned Project has no configured project_path".to_string(),
-                            )
+                            ToolError::execution("assigned Project has no configured project_path")
                         })?
                     } else {
                         path_resolver
@@ -530,7 +525,7 @@ impl ProjectWorkspaceTool {
                         "failed to reload Workspace session authority: {error}"
                     ))
                 })?
-                .ok_or_else(|| ToolError::Execution("session was not found".to_string()))?;
+                .ok_or_else(|| ToolError::execution("session was not found"))?;
             let authoritative_project =
                 match ProjectContextResolver::session_project_identity(&authoritative) {
                     SessionProjectIdentity::Assigned(project_id) => {
@@ -594,7 +589,7 @@ impl ProjectWorkspaceTool {
                     .metadata_version
                     .checked_add(1)
                     .ok_or_else(|| {
-                        ToolError::Execution("Session metadata revision cannot advance".to_string())
+                        ToolError::execution("Session metadata revision cannot advance")
                     })?;
                 authoritative.updated_at = chrono::Utc::now();
             }
@@ -665,8 +660,8 @@ impl ProjectWorkspaceTool {
         } else {
             let (workspace, workspace_source) = if let Some(project) = project.as_ref() {
                 let Some(session) = session.as_ref() else {
-                    return Err(ToolError::Execution(
-                        "assigned Project has no session context".to_string(),
+                    return Err(ToolError::execution(
+                        "assigned Project has no session context",
                     ));
                 };
                 match effective_project_workspace(session, project, &self.workspace_resolver) {
@@ -773,21 +768,19 @@ impl ProjectTool {
         &self,
         ctx: &ToolCtx,
     ) -> Result<(String, Session, ProjectManifest), ToolError> {
-        let session_id = ctx.session_id().ok_or_else(|| {
-            ToolError::Execution("Project requires a session_id in tool context".to_string())
-        })?;
+        let session_id = ctx
+            .session_id()
+            .ok_or_else(|| ToolError::execution("Project requires a session_id in tool context"))?;
         let session = self
             .sessions
             .try_load(session_id)
             .await
             .map_err(|error| ToolError::Execution(format!("failed to load session: {error}")))?
-            .ok_or_else(|| ToolError::Execution("session was not found".to_string()))?;
+            .ok_or_else(|| ToolError::execution("session was not found"))?;
         let project_id = match ProjectContextResolver::session_project_identity(&session) {
             SessionProjectIdentity::Assigned(project_id) => project_id,
             SessionProjectIdentity::Unassigned => {
-                return Err(ToolError::Execution(
-                    "session is not assigned to a Project".to_string(),
-                ));
+                return Err(ToolError::execution("session is not assigned to a Project"));
             }
             SessionProjectIdentity::Invalid { raw, message } => {
                 return Err(ToolError::Execution(format!(
@@ -840,7 +833,7 @@ impl Tool for ProjectTool {
         let action = args
             .get("action")
             .and_then(Value::as_str)
-            .ok_or_else(|| ToolError::InvalidArguments("action is required".to_string()))?;
+            .ok_or_else(|| ToolError::invalid_arguments("action is required"))?;
         match action {
             "inspect" => {
                 let summary = self
@@ -919,15 +912,14 @@ impl Tool for ProjectTool {
                 let path = args
                     .get("path")
                     .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|path| !path.is_empty())
-                    .ok_or_else(|| ToolError::InvalidArguments("path is required".to_string()))?;
+                    .and_then(bamboo_domain::trim_nonempty)
+                    .ok_or_else(|| ToolError::invalid_arguments("path is required"))?;
                 let expected = args
                     .get("expected_revision")
                     .and_then(Value::as_u64)
                     .ok_or_else(|| {
-                        ToolError::InvalidArguments(
-                            "expected_revision is required for binding mutations".to_string(),
+                        ToolError::invalid_arguments(
+                            "expected_revision is required for binding mutations",
                         )
                     })?;
                 let updated = if action == "bind_workspace" {
@@ -1012,12 +1004,9 @@ fn project_tool_error(error: ProjectStoreError) -> ToolError {
 }
 
 fn completed(success: bool, value: Value) -> ToolOutcome {
-    ToolOutcome::Completed(ToolResult {
-        success,
-        result: value.to_string(),
-        display_preference: Some("Default".to_string()),
-        images: Vec::new(),
-    })
+    ToolOutcome::Completed(
+        ToolResult::text(success, value.to_string()).with_display_preference("Default"),
+    )
 }
 
 #[cfg(test)]
@@ -1059,18 +1048,8 @@ mod tests {
 
     fn context(session_id: &str, tool: &str) -> ToolCtx {
         ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some(session_id),
-            root_session_id: None,
-            tool_call_id: tool,
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none(tool)
         }
         .to_tool_ctx()
     }
@@ -1252,11 +1231,9 @@ mod tests {
                 "Deleted persisted workspace",
                 None,
                 project_path.to_string_lossy(),
-                vec![WorkspaceBinding {
-                    path: persisted_workspace.to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                }],
+                vec![WorkspaceBinding::path_only(
+                    persisted_workspace.to_string_lossy().into_owned(),
+                )],
             )
             .unwrap();
         let mut session = Session::new("workspace-deleted-persisted", "model");
@@ -1396,11 +1373,9 @@ mod tests {
             .create_with_bindings(
                 "Owner",
                 None,
-                vec![WorkspaceBinding {
-                    path: owned_workspace.to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                }],
+                vec![WorkspaceBinding::path_only(
+                    owned_workspace.to_string_lossy().into_owned(),
+                )],
             )
             .unwrap();
         let session_project = store.create("Other", None).unwrap();
@@ -1467,12 +1442,7 @@ mod tests {
         let repository = repository(session.clone()).await;
         let tool = ProjectWorkspaceTool::new(repository.clone(), store);
 
-        let mut durable = repository
-            .storage()
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut durable = repository.storage().expect_session(&session.id).await;
         durable.add_message(bamboo_agent_core::Message::assistant(
             "concurrently appended durable message",
             None,
@@ -1488,12 +1458,7 @@ mod tests {
             .unwrap(),
         );
         assert!(output.success);
-        let persisted = repository
-            .storage()
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let persisted = repository.storage().expect_session(&session.id).await;
         assert_eq!(persisted.messages.len(), 2);
         assert_eq!(
             persisted.messages[1].content,
@@ -1511,11 +1476,9 @@ mod tests {
             .create_with_bindings(
                 "Original owner",
                 None,
-                vec![WorkspaceBinding {
-                    path: workspace.to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                }],
+                vec![WorkspaceBinding::path_only(
+                    workspace.to_string_lossy().into_owned(),
+                )],
             )
             .unwrap();
         let reassigned = store.create("Reassigned", None).unwrap();
@@ -1524,12 +1487,7 @@ mod tests {
         let repository = repository(session.clone()).await;
         let tool = ProjectWorkspaceTool::new(repository.clone(), store);
 
-        let mut durable = repository
-            .storage()
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut durable = repository.storage().expect_session(&session.id).await;
         durable.set_project_id_meta(reassigned.id.to_string());
         repository.storage().save_session(&durable).await.unwrap();
 
@@ -1545,12 +1503,7 @@ mod tests {
         let value: Value = serde_json::from_str(&output.result).unwrap();
         assert_eq!(value["code"], "project_workspace_conflict");
         assert_eq!(value["session_project_id"], reassigned.id.to_string());
-        let persisted = repository
-            .storage()
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let persisted = repository.storage().expect_session(&session.id).await;
         assert_eq!(
             persisted.project_id_meta().as_deref(),
             Some(reassigned.id.as_str())
@@ -1571,11 +1524,9 @@ mod tests {
             .create_with_bindings(
                 "Owner",
                 None,
-                vec![WorkspaceBinding {
-                    path: foreign_workspace.to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                }],
+                vec![WorkspaceBinding::path_only(
+                    foreign_workspace.to_string_lossy().into_owned(),
+                )],
             )
             .unwrap();
         let assigned = store.create("Assigned", None).unwrap();

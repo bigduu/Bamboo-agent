@@ -68,8 +68,8 @@ where
         | PROJECT_WORKER_SEND_CONTRACT),
     ) = selected_contract
     else {
-        return Err(ToolError::Execution(
-            "scoped_session_send_permission_owner_unavailable".into(),
+        return Err(ToolError::execution(
+            "scoped_session_send_permission_owner_unavailable",
         ));
     };
     SELECTED_SEND
@@ -87,8 +87,8 @@ where
                 {
                     // An opaque/configless base's default allow cannot stand
                     // in for the required single canonical policy evaluation.
-                    return Err(ToolError::Execution(
-                        "scoped_session_send_permission_config_unsupported".into(),
+                    return Err(ToolError::execution(
+                        "scoped_session_send_permission_config_unsupported",
                     ));
                 }
                 Ok(outcome)
@@ -128,18 +128,15 @@ pub(crate) fn selected_framework_scoped_session_send(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_agent_core::FunctionCall;
+
     use serde_json::json;
 
     fn call() -> ToolCall {
-        ToolCall {
-            id: "original".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "session_message".into(),
-                arguments: r#"{"action":"send","target_session_id":"private"}"#.into(),
-            },
-        }
+        ToolCall::function(
+            "original",
+            "session_message",
+            r#"{"action":"send","target_session_id":"private"}"#,
+        )
     }
 
     #[test]

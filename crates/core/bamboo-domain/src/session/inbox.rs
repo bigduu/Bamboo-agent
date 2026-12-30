@@ -510,6 +510,22 @@ pub struct SessionRuntimeInstruction {
     pub provider_message: Option<SessionProviderMessage>,
 }
 
+impl SessionRuntimeInstruction {
+    /// Build an instruction with session content and no provider-specific presentation.
+    pub fn with_content(
+        instruction: String,
+        content: SessionMessageContent,
+        data: Option<serde_json::Value>,
+    ) -> Self {
+        Self {
+            instruction,
+            content: Some(content),
+            data,
+            provider_message: None,
+        }
+    }
+}
+
 /// Correlates a later Runtime input with one paired MCP running receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -526,25 +542,18 @@ impl SessionMcpTaskCompletion {
         target_session_id: String,
         content: SessionMessageContent,
     ) -> SessionMessageEnvelope {
-        SessionMessageEnvelope {
+        SessionMessageEnvelope::runtime_instruction(
             id,
-            source: SessionMessageSource::Runtime {
-                subsystem: MCP_TASK_SUBSYSTEM.into(),
-            },
+            MCP_TASK_SUBSYSTEM.into(),
             target_session_id,
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-                instruction: MCP_TASK_RESULT_INSTRUCTION.into(),
-                content: Some(content),
-                data: Some(serde_json::to_value(self).expect("MCP task correlation serializes")),
-                provider_message: None,
-            }),
-            created_at: Utc::now(),
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
-        }
+            SessionRuntimeInstruction::with_content(
+                MCP_TASK_RESULT_INSTRUCTION.into(),
+                content,
+                Some(serde_json::to_value(self).expect("MCP task correlation serializes")),
+            ),
+            Utc::now(),
+            None,
+        )
     }
 }
 
@@ -579,6 +588,30 @@ pub struct SessionMessageEnvelope {
 }
 
 impl SessionMessageEnvelope {
+    /// Tie a runtime source to the matching instruction kind and body.
+    /// The caller supplies the original identity, time and correlation for replay.
+    pub fn runtime_instruction(
+        id: SessionMessageId,
+        subsystem: String,
+        target_session_id: String,
+        instruction: SessionRuntimeInstruction,
+        created_at: DateTime<Utc>,
+        correlation_id: Option<String>,
+    ) -> Self {
+        Self {
+            id,
+            source: SessionMessageSource::Runtime { subsystem },
+            target_session_id,
+            kind: SessionMessageKind::RuntimeInstruction,
+            body: SessionMessageBody::RuntimeInstruction(instruction),
+            created_at,
+            thread_id: None,
+            in_reply_to: None,
+            attempt: None,
+            correlation_id,
+        }
+    }
+
     pub fn is_discussion_mention(&self) -> bool {
         matches!((&self.source, &self.body),
             (SessionMessageSource::Runtime { subsystem }, SessionMessageBody::RuntimeInstruction(item))
@@ -1671,9 +1704,7 @@ impl SessionInboxActivationIntent {
     /// v3 is an active-run-only QueueOnly input. Older readers reject it.
     pub fn for_expected_run(expected_run_id: &str) -> Result<Self, SessionInboxError> {
         if !valid_session_run_id(expected_run_id) {
-            return Err(SessionInboxError::InvalidClaim(
-                "invalid expected run id".into(),
-            ));
+            return Err(SessionInboxError::invalid_claim("invalid expected run id"));
         }
         Ok(Self {
             version: 3,
@@ -1714,8 +1745,8 @@ impl SessionInboxActivationIntent {
         if !matches!(self.version, 1 | 2)
             || self.policy != SessionActivationPolicy::RespectSpecificWait
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "Supervisor origin requires an existing wait-respecting intent".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Supervisor origin requires an existing wait-respecting intent",
             ));
         }
         self.version = 4;
@@ -1771,8 +1802,8 @@ impl SessionInboxActivationIntent {
             _ => false,
         };
         if !supported {
-            return Err(SessionInboxError::InvalidClaim(
-                "unsupported SessionInbox activation intent version".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "unsupported SessionInbox activation intent version",
             ));
         }
         Ok(self.policy)
@@ -1849,13 +1880,13 @@ impl SessionInboxLeaseRequest {
             || self.duration <= chrono::Duration::zero()
             || self.duration > chrono::Duration::hours(1)
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "invalid Inbox lease request".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "invalid Inbox lease request",
             ));
         }
         self.now
             .checked_add_signed(self.duration)
-            .ok_or_else(|| SessionInboxError::InvalidClaim("Inbox lease expiry overflow".into()))
+            .ok_or_else(|| SessionInboxError::invalid_claim("Inbox lease expiry overflow"))
     }
 }
 
@@ -1941,8 +1972,8 @@ impl SessionInboxFailureReport {
                     || matches!(byte, b'_' | b'-' | b'.')
             })
         {
-            return Err(SessionInboxError::InvalidClaim(
-                "Inbox failure requires a bounded diagnostic code".into(),
+            return Err(SessionInboxError::invalid_claim(
+                "Inbox failure requires a bounded diagnostic code",
             ));
         }
         Ok(())
@@ -2078,7 +2109,26 @@ pub enum SessionInboxError {
     Storage(String),
 }
 
+// Inbox storage failures preserve the backend's display text. Keep explicit
+// mappings at call sites that add operation context or classify a conflict.
+impl From<std::io::Error> for SessionInboxError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Storage(error.to_string())
+    }
+}
+
+impl From<serde_json::Error> for SessionInboxError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Storage(error.to_string())
+    }
+}
+
 impl SessionInboxError {
+    /// Reject a malformed claim without reporting a storage failure.
+    pub fn invalid_claim(message: impl Into<String>) -> Self {
+        Self::InvalidClaim(message.into())
+    }
+
     pub fn rejected_root_chat_input(error: &std::io::Error) -> Option<SessionInboxReceipt> {
         match error.get_ref()?.downcast_ref::<Self>()? {
             Self::RootChatModeExecutionConflict {
@@ -2130,8 +2180,8 @@ pub trait SessionInboxPort: Send + Sync {
         _envelope: &SessionMessageEnvelope,
         _activation: std::sync::Arc<dyn SessionActivationPort>,
     ) -> Result<SessionInboxSteerReceipt, SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "scoped Loop delivery unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "scoped Loop delivery unsupported",
         ))
     }
 
@@ -2143,8 +2193,8 @@ pub trait SessionInboxPort: Send + Sync {
         _limit: usize,
         _active_run_id: Option<&str>,
     ) -> Result<Vec<SessionInboxClaim>, SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "scoped Loop claims unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "scoped Loop claims unsupported",
         ))
     }
 
@@ -2155,8 +2205,8 @@ pub trait SessionInboxPort: Send + Sync {
         _active_run_id: Option<&str>,
         _request: &SessionInboxLeaseRequest,
     ) -> Result<Vec<SessionInboxOwnedClaim>, SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "owned scoped Loop claims unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "owned scoped Loop claims unsupported",
         ))
     }
 
@@ -2169,8 +2219,8 @@ pub trait SessionInboxPort: Send + Sync {
         _active_run_id: Option<&str>,
         _request: &SessionInboxLeaseRequest,
     ) -> Result<Vec<SessionInboxOwnedClaim>, SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "owned Inbox leases unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "owned Inbox leases unsupported",
         ))
     }
 
@@ -2195,8 +2245,8 @@ pub trait SessionInboxPort: Send + Sync {
         _active_run_id: Option<&str>,
         _request: &SessionInboxLeaseRequest,
     ) -> Result<Option<SessionInboxOwnedClaim>, SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "exact-receipt owned Inbox leases unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "exact-receipt owned Inbox leases unsupported",
         ))
     }
 
@@ -2220,8 +2270,8 @@ pub trait SessionInboxPort: Send + Sync {
         _receipt: Option<&SessionInboxReceipt>,
         _consumer: &SessionInboxConsumerId,
     ) -> Result<Option<SessionInboxOwnedClaim>, SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "ordinary Root input claims unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "ordinary Root input claims unsupported",
         ))
     }
 
@@ -2247,8 +2297,8 @@ pub trait SessionInboxPort: Send + Sync {
         _active_run_id: &str,
         _consumer: &SessionInboxConsumerId,
     ) -> Result<Option<SessionInboxOwnedClaim>, SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "Root interjection claims unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "Root interjection claims unsupported",
         ))
     }
 
@@ -2261,8 +2311,8 @@ pub trait SessionInboxPort: Send + Sync {
         _active_run_id: &str,
         _consumer: &SessionInboxConsumerId,
     ) -> Result<Option<SessionInboxOwnedClaim>, SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "native Child input claims unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "native Child input claims unsupported",
         ))
     }
 
@@ -2272,8 +2322,8 @@ pub trait SessionInboxPort: Send + Sync {
         _claim: &SessionInboxOwnedClaim,
         _request: &SessionInboxLeaseRequest,
     ) -> Result<SessionInboxOwnedClaim, SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "owned Inbox leases unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "owned Inbox leases unsupported",
         ))
     }
 
@@ -2285,8 +2335,8 @@ pub trait SessionInboxPort: Send + Sync {
         _claim: &SessionInboxOwnedClaim,
         _now: DateTime<Utc>,
     ) -> Result<(), SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "owned Inbox leases unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "owned Inbox leases unsupported",
         ))
     }
 
@@ -2296,8 +2346,8 @@ pub trait SessionInboxPort: Send + Sync {
         _limit: usize,
         _now: DateTime<Utc>,
     ) -> Result<Vec<SessionInboxLeaseInspection>, SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "owned Inbox leases unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "owned Inbox leases unsupported",
         ))
     }
 
@@ -2308,8 +2358,8 @@ pub trait SessionInboxPort: Send + Sync {
         _target_session_id: &str,
         _claim: &SessionInboxOwnedClaim,
     ) -> Result<(), SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "owned Inbox release unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "owned Inbox release unsupported",
         ))
     }
 
@@ -2320,8 +2370,8 @@ pub trait SessionInboxPort: Send + Sync {
         _target_session_id: &str,
         _now: DateTime<Utc>,
     ) -> Result<SessionInboxWakeReadiness, SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "exact Inbox wake inspection unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "exact Inbox wake inspection unsupported",
         ))
     }
 
@@ -2333,8 +2383,8 @@ pub trait SessionInboxPort: Send + Sync {
         _target_session_id: &str,
         _generation: u64,
     ) -> Result<Option<SessionRuntimeStartup>, SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "exact Runtime Inbox startup inspection unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "exact Runtime Inbox startup inspection unsupported",
         ))
     }
 
@@ -2346,8 +2396,8 @@ pub trait SessionInboxPort: Send + Sync {
         _claim: &SessionInboxOwnedClaim,
         _report: &SessionInboxFailureReport,
     ) -> Result<SessionInboxFailureOutcome, SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "owned Inbox failure reporting unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "owned Inbox failure reporting unsupported",
         ))
     }
 
@@ -2357,8 +2407,8 @@ pub trait SessionInboxPort: Send + Sync {
         _limit: usize,
         _principal: &SessionInboxAdministrationPrincipal,
     ) -> Result<Vec<SessionInboxDeadLetterInspection>, SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "Inbox dead-letter inspection unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "Inbox dead-letter inspection unsupported",
         ))
     }
 
@@ -2372,8 +2422,8 @@ pub trait SessionInboxPort: Send + Sync {
         _now: DateTime<Utc>,
         _principal: &SessionInboxAdministrationPrincipal,
     ) -> Result<SessionInboxReceipt, SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "Inbox dead-letter retry unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "Inbox dead-letter retry unsupported",
         ))
     }
 
@@ -2406,8 +2456,8 @@ pub trait SessionInboxPort: Send + Sync {
         _envelope: &SessionMessageEnvelope,
         _target_created_at: DateTime<Utc>,
     ) -> Result<SessionInboxReceipt, SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "lifetime-bound Runtime admission is unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "lifetime-bound Runtime admission is unsupported",
         ))
     }
 
@@ -2418,8 +2468,8 @@ pub trait SessionInboxPort: Send + Sync {
         _envelope: &SessionMessageEnvelope,
         _target_created_at: DateTime<Utc>,
     ) -> Result<SessionInboxReceipt, SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "lifetime-bound Runtime queuing is unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "lifetime-bound Runtime queuing is unsupported",
         ))
     }
 
@@ -2430,8 +2480,8 @@ pub trait SessionInboxPort: Send + Sync {
         _envelope: &SessionMessageEnvelope,
         _target_created_at: DateTime<Utc>,
     ) -> Result<SessionInboxReceipt, SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "lifetime-bound Runtime wake admission is unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "lifetime-bound Runtime wake admission is unsupported",
         ))
     }
 
@@ -2446,8 +2496,8 @@ pub trait SessionInboxPort: Send + Sync {
         _intent: SessionMessageDeliveryIntent,
         _gate: &super::AdmissionGate,
     ) -> Result<SessionInboxReceipt, SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "MCP task completion admission is unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "MCP task completion admission is unsupported",
         ))
     }
 
@@ -2459,8 +2509,8 @@ pub trait SessionInboxPort: Send + Sync {
         _owner: &crate::RootActorRuntimeWrite,
         _activation: std::sync::Arc<dyn SessionActivationPort>,
     ) -> Result<SessionInboxReceipt, SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "run-bound paced Loop admission is unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "run-bound paced Loop admission is unsupported",
         ))
     }
 
@@ -3082,8 +3132,8 @@ pub trait SessionActivationPort: Send + Sync {
         _expected_link_revision: Option<u64>,
         _action: crate::LoopControlAction,
     ) -> Result<crate::ScopedLoopControlBinding, SessionInboxError> {
-        Err(SessionInboxError::InvalidClaim(
-            "live Supervisor Loop observation unsupported".into(),
+        Err(SessionInboxError::invalid_claim(
+            "live Supervisor Loop observation unsupported",
         ))
     }
 
@@ -4055,25 +4105,19 @@ mod tests {
 
     #[test]
     fn runtime_instruction_requires_name_and_semantic_optional_content() {
-        let mut envelope = SessionMessageEnvelope {
-            id: SessionMessageId::parse("runtime").unwrap(),
-            source: SessionMessageSource::Runtime {
-                subsystem: "scheduler".to_string(),
-            },
-            target_session_id: "target".to_string(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
+        let mut envelope = SessionMessageEnvelope::runtime_instruction(
+            SessionMessageId::parse("runtime").unwrap(),
+            "scheduler".to_string(),
+            "target".to_string(),
+            SessionRuntimeInstruction {
                 instruction: String::new(),
                 content: None,
                 data: Some(serde_json::json!({"wake": true})),
                 provider_message: None,
-            }),
-            created_at: Utc::now(),
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
-        };
+            },
+            Utc::now(),
+            None,
+        );
         assert_eq!(
             envelope.validate().unwrap_err(),
             SessionMessageValidationError::EmptyRuntimeInstruction

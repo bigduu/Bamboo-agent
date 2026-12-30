@@ -81,12 +81,10 @@ pub enum SessionLoc {
 
 /// Project index: all root sessions + an `child_id -> parent_id` lookup table (O(1) resolve).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProjectIndex {
-    #[serde(default)]
     pub version: u32,
-    #[serde(default)]
     pub roots: Vec<RootEntry>,
-    #[serde(default)]
     pub child_lookup: BTreeMap<String, String>,
 }
 
@@ -99,10 +97,9 @@ pub struct RootEntry {
 
 /// Per-parent index: a denormalized list of children for one-read listing.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ChildrenIndex {
-    #[serde(default)]
     pub version: u32,
-    #[serde(default)]
     pub children: Vec<ChildEntry>,
 }
 

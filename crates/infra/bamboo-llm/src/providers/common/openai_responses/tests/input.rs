@@ -1,20 +1,13 @@
 use super::super::messages_to_responses_input_json;
 use crate::models::{ContentPart, ImageUrl};
-use bamboo_domain::{FunctionCall, Message, MessagePhase, ToolCall};
+use bamboo_domain::{Message, MessagePhase, ToolCall};
 
 #[test]
 fn messages_to_responses_input_json_serializes_tool_calls_structurally() {
     let messages = vec![
         Message::assistant(
             "Calling a tool...",
-            Some(vec![ToolCall {
-                id: "call_1".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "search".to_string(),
-                    arguments: r#"{"q":"x"}"#.to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function("call_1", "search", r#"{"q":"x"}"#)]),
         ),
         Message::tool_result("call_1", "result payload"),
     ];
@@ -47,14 +40,11 @@ fn messages_to_responses_input_json_assistant_with_only_tool_calls_no_text() {
     let messages = vec![
         Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "call_1".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "read_file".to_string(),
-                    arguments: r#"{"path":"/tmp/test"}"#.to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "call_1",
+                "read_file",
+                r#"{"path":"/tmp/test"}"#,
+            )]),
         ),
         Message::tool_result("call_1", "file contents"),
     ];
@@ -79,22 +69,8 @@ fn messages_to_responses_input_json_multiple_tool_calls_in_one_round() {
         Message::assistant(
             "",
             Some(vec![
-                ToolCall {
-                    id: "call_1".to_string(),
-                    tool_type: "function".to_string(),
-                    function: FunctionCall {
-                        name: "search".to_string(),
-                        arguments: r#"{"q":"test"}"#.to_string(),
-                    },
-                },
-                ToolCall {
-                    id: "call_2".to_string(),
-                    tool_type: "function".to_string(),
-                    function: FunctionCall {
-                        name: "read_file".to_string(),
-                        arguments: r#"{"path":"/tmp"}"#.to_string(),
-                    },
-                },
+                ToolCall::function("call_1", "search", r#"{"q":"test"}"#),
+                ToolCall::function("call_2", "read_file", r#"{"path":"/tmp"}"#),
             ]),
         ),
         Message::tool_result("call_1", "search results"),

@@ -105,8 +105,7 @@ impl SessionStoreV2 {
         }
         let current = self.load_runtime_control_plane_unchecked(id).await?;
         if current.as_ref().is_some_and(|current| current.id != id) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(crate::invalid_data(
                 "Task snapshot does not match its Session ID",
             ));
         }

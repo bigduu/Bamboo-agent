@@ -91,11 +91,7 @@ fn parent_followup(child: &Session) -> bool {
     {
         return false;
     }
-    let Some(marker) = input
-        .metadata
-        .as_ref()
-        .and_then(|m| m.get("session_message"))
-    else {
+    let Some(marker) = input.metadata_value("session_message") else {
         return false;
     };
     let Ok(peer) = SessionMessageEnvelope::deserialize(marker) else {

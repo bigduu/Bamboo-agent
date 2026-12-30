@@ -310,11 +310,7 @@ impl ExecutingSupervisorObservation {
         {
             return Err("Supervisor authority is not accepted from a result payload");
         }
-        let Some(value) = message
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(SUPERVISOR_PERMISSION_REPLAY_METADATA_KEY))
-        else {
+        let Some(value) = message.metadata_value(SUPERVISOR_PERMISSION_REPLAY_METADATA_KEY) else {
             return Ok(None);
         };
         let record: SupervisorPermissionReplayRecord = serde_json::from_value(value.clone())
@@ -420,16 +416,8 @@ impl ToolExecutionSessionFlags {
         session: &Session,
         configured_mode: PermissionMode,
     ) -> Self {
-        let requested = session
-            .agent_runtime_state
-            .as_ref()
-            .map(|state| state.effective_permission_mode())
-            .unwrap_or_default();
-        let configured_mode = if session
-            .agent_runtime_state
-            .as_ref()
-            .is_some_and(|state| state.plan_mode.is_some())
-        {
+        let requested = session.runtime_permission_mode();
+        let configured_mode = if session.has_plan_overlay() {
             PermissionMode::Plan
         } else {
             configured_mode
@@ -534,6 +522,17 @@ impl std::fmt::Debug for ToolExecutionContext<'_> {
 }
 
 impl<'a> ToolExecutionContext<'a> {
+    /// Borrow the dispatcher's parsed input when available. Direct calls
+    /// without a parsed value use the same best-effort parser as dispatch.
+    pub fn arguments_for(&self, call: &ToolCall) -> std::borrow::Cow<'a, Value> {
+        match self.pre_parsed_args {
+            Some(args) => std::borrow::Cow::Borrowed(args),
+            None => std::borrow::Cow::Owned(
+                super::result_handler::parse_tool_args_best_effort(&call.function.arguments).0,
+            ),
+        }
+    }
+
     pub fn none(tool_call_id: &'a str) -> Self {
         Self {
             session_id: None,
@@ -947,14 +946,11 @@ mod session_flags_tests {
     #[test]
     fn for_dispatch_maps_flags_onto_context() {
         let (tx, _rx) = mpsc::channel(1);
-        let inventory: Arc<[ToolSchema]> = vec![ToolSchema {
-            schema_type: "function".into(),
-            function: crate::tools::FunctionSchema {
-                name: "Read".into(),
-                description: "Shared metadata".into(),
-                parameters: serde_json::json!({"type": "object"}),
-            },
-        }]
+        let inventory: Arc<[ToolSchema]> = vec![ToolSchema::function(
+            "Read",
+            "Shared metadata",
+            serde_json::json!({"type": "object"}),
+        )]
         .into();
         let ctx = ToolExecutionContext::for_dispatch(
             "s1",
@@ -1018,14 +1014,7 @@ mod tests {
 
     #[tokio::test]
     async fn checkpointed_batch_keeps_only_unambiguous_call_origins() {
-        let call = |id: &str, args: &str| ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: crate::tools::FunctionCall {
-                name: "Read".into(),
-                arguments: args.into(),
-            },
-        };
+        let call = |id: &str, args: &str| ToolCall::function(id, "Read", args);
         let usable = vec![call("shared", "{}"), call("unique", "{}")];
         let mut session = Session::new("checkpoint", "fixture");
         let message = crate::Message::assistant("", Some(usable.clone()));

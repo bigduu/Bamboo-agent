@@ -2,7 +2,7 @@ use super::{AnthropicProvider, BodhiProvider, GeminiProvider, OpenAIProvider};
 use crate::prompt_ir::{PromptIR, Segment, SegmentRole};
 use crate::provider::{LLMProvider, LLMRequestOptions};
 use crate::resolved_model::ResolvedModel;
-use bamboo_domain::{FunctionSchema, Message, ProviderModelRef, ReasoningEffort, ToolSchema};
+use bamboo_domain::{Message, ProviderModelRef, ReasoningEffort, ToolSchema};
 use futures::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -71,14 +71,11 @@ fn provider(
 }
 
 fn tools() -> Vec<ToolSchema> {
-    vec![ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: "load_skill".to_string(),
-            description: "Load one skill".to_string(),
-            parameters: json!({"type": "object"}),
-        },
-    }]
+    vec![ToolSchema::function(
+        "load_skill",
+        "Load one skill",
+        json!({"type": "object"}),
+    )]
 }
 
 fn assert_effort(body: &Value, pointer: &str, effort: Option<ReasoningEffort>) {

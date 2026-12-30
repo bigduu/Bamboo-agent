@@ -22,11 +22,7 @@ fn classify(
     if local {
         return Err(StartFailure::Local { error, panicked });
     }
-    if !host_bound
-        || error
-            .get_ref()
-            .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>())
-    {
+    if !host_bound || bamboo_domain::SessionAuthorityConflict::is_cause_of(&error) {
         return Err(StartFailure::Unbound(error));
     }
     if retired_pending {

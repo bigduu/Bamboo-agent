@@ -1,8 +1,6 @@
 //! Integration tests for the server-only `session_history` tool
 //! (legacy aliases: `recall`, `session_inspector`).
 
-use std::sync::Arc;
-
 use bamboo_agent::agent::{Message, Session};
 use bamboo_agent::server::tools::SessionInspectorTool;
 use bamboo_agent_core::storage::Storage;
@@ -14,18 +12,8 @@ mod common;
 
 fn ctx_for_session<'a>(session_id: &'a str) -> ToolExecutionContext<'a> {
     ToolExecutionContext {
-        executing_supervisor: None,
         session_id: Some(session_id),
-        root_session_id: None,
-        tool_call_id: "tool_call",
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
+        ..ToolExecutionContext::none("tool_call")
     }
 }
 
@@ -33,7 +21,7 @@ fn ctx_for_session<'a>(session_id: &'a str) -> ToolExecutionContext<'a> {
 async fn session_inspector_requires_session_id() {
     common::init_test_env();
     let dir = common::create_temp_dir();
-    let store = Arc::new(SessionStoreV2::new(dir.path().to_path_buf()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(dir.path()).await;
 
     let tool = SessionInspectorTool::new(store.clone(), store.clone());
     let err = tool
@@ -50,7 +38,7 @@ async fn session_inspector_requires_session_id() {
 async fn session_inspector_list_and_read_messages_from_end() {
     common::init_test_env();
     let dir = common::create_temp_dir();
-    let store = Arc::new(SessionStoreV2::new(dir.path().to_path_buf()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(dir.path()).await;
 
     // Caller session (just for context).
     let mut caller = Session::new("caller", "test-model");
@@ -113,7 +101,7 @@ async fn session_inspector_list_and_read_messages_from_end() {
 async fn session_inspector_search_tail_messages_finds_match() {
     common::init_test_env();
     let dir = common::create_temp_dir();
-    let store = Arc::new(SessionStoreV2::new(dir.path().to_path_buf()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(dir.path()).await;
 
     let mut caller = Session::new("caller", "test-model");
     caller.add_message(Message::user("hi".to_string()));
@@ -161,7 +149,7 @@ async fn session_inspector_search_tail_messages_finds_match() {
 async fn session_inspector_read_compressed_cache_reads_sqlite_cached_rows() {
     common::init_test_env();
     let dir = common::create_temp_dir();
-    let store = Arc::new(SessionStoreV2::new(dir.path().to_path_buf()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(dir.path()).await;
 
     let mut caller = Session::new("caller", "test-model");
     caller.add_message(Message::user("hi".to_string()));

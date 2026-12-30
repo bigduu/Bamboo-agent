@@ -236,7 +236,7 @@ fn spawn_platform_tasks(
 /// as-is (trailing slash trimmed). Anything else is invalid — the caller
 /// warns and skips the entry.
 fn resolve_feishu_base_url(domain: Option<&str>) -> Option<String> {
-    match domain.map(str::trim).filter(|d| !d.is_empty()) {
+    match domain.and_then(bamboo_domain::trim_nonempty) {
         None | Some("feishu") => Some("https://open.feishu.cn".to_string()),
         Some("lark") => Some("https://open.larksuite.com".to_string()),
         Some(custom) if custom.starts_with("https://") => {
@@ -367,21 +367,8 @@ mod tests {
 
     fn platform(platform_type: &str, token: Option<&str>) -> ConnectPlatformConfig {
         ConnectPlatformConfig {
-            id: None,
-            project_id: None,
-            platform_type: platform_type.to_string(),
             token: token.map(str::to_string),
-            token_encrypted: None,
-            token_credential_ref: None,
-            token_configured: false,
-            app_id: None,
-            app_secret: None,
-            app_secret_encrypted: None,
-            app_secret_credential_ref: None,
-            app_secret_configured: false,
-            domain: None,
-            allow_from: Vec::new(),
-            admin_from: Vec::new(),
+            ..ConnectPlatformConfig::for_test(platform_type.to_string())
         }
     }
 

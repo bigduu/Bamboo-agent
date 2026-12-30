@@ -139,36 +139,33 @@ pub struct ProvisionSpec {
 /// an older spec without these leaves the worker on builtin tools + isolated
 /// skills exactly as before.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Capabilities {
     /// Host-owned initial typed input cannot enter SDK before exact ACK/release.
-    #[serde(default)]
     pub initial_input_release_required: bool,
     /// Every logical Child Run must carry its authoritative host birth.
     /// Older workers must acknowledge this before receiving a provision.
-    #[serde(default)]
     pub child_creation_identity: bool,
     /// Host-authored immutable one-shot assignment. Requires an explicit probe;
     /// this content flag does not add tools or change permission authority.
-    #[serde(default)]
     pub required_child_context: bool,
     /// Strict fresh local route: a positive ceiling must accompany this bit.
-    #[serde(default)]
     pub native_tool_ceiling_required: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub native_tool_ceiling: Option<crate::proto::NativeToolCeiling>,
     /// Serialized MCP config — opaque to this leaf crate; the worker deserializes
     /// it into the domain `McpConfig`. Typically the portable (SSE /
     /// streamable-http) subset; host-bound stdio servers are excluded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp: Option<serde_json::Value>,
     /// Directory of user/project skills the worker should load, instead of an
     /// empty isolated dir.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub skills_dir: Option<String>,
     /// When set, the worker proxies its MCP tool calls to the orchestrator over
     /// the broker (host-bound servers like nova run only there). Mutually
     /// exclusive with `mcp` direct-sync — proxy covers all MCP.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_proxy: Option<McpProxyConfig>,
     /// When `true`, the worker builds its tool executor WITH a permission
     /// checker, so gated tools hit `ConfirmationRequired` and delegate the
@@ -180,36 +177,30 @@ pub struct Capabilities {
     /// while the broker-agent path leaves it `false` ON PURPOSE — that path has
     /// no approval delegation over the broker, so a gate would have nothing to
     /// delegate to. Only meaningful when the run has a host bridge to proxy to.
-    #[serde(default)]
     pub enforce_permissions: bool,
     /// When `true`, the worker builds its OWN external-child runner, scheduler,
     /// and adapter and runs the REAL `SubAgent` tool directly, so a nested worker
     /// can spawn grandchildren in-process (Phase 6: direct nested execution).
     /// Default `false` — the worker has no `SubAgent` tool (a leaf sub-agent).
-    #[serde(default)]
     pub nested_spawn: bool,
     /// Max nesting depth a self-orchestrating worker may spawn to (Phase 6:
     /// direct nested execution). A worker (or the root) refuses to spawn a child
     /// when its own `spawn_depth >= max_spawn_depth`. `None` ⇒ the default cap
     /// (4) applies. Carried down so every level enforces the same bound.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_spawn_depth: Option<u32>,
     /// Whether this actor runs in "bypass permissions" mode (propagated from the
     /// parent at spawn). Phase 6: when true, a self-orchestrating worker installs
     /// an OFF-LOOP model-reviewer so its CHILDREN's forced-ask (dangerous) gated
     /// actions — which still fire `ConfirmationRequired` even under bypass — get
     /// an LLM reasonableness check instead of a blind pass.
-    #[serde(default)]
     pub bypass: bool,
     /// Stronger zero-prompt permission posture. Kept separate from `bypass`
     /// because legacy bypass still routes forced confirmations to an approver.
-    #[serde(default)]
     pub auto_approve_permissions: bool,
     /// Exact requested/effective permission posture provisioned for audit and
     /// rolling warm-worker activation. Empty values denote a legacy spec.
-    #[serde(default)]
     pub permission_requested_mode: String,
-    #[serde(default)]
     pub permission_effective_mode: String,
     /// Whether this run has NO interactive human approver (headless `-p`,
     /// scheduled jobs, deployed broker-agents — propagated from the unattended
@@ -219,20 +210,17 @@ pub struct Capabilities {
     /// false (an interactive session) the approval escalates to the human as
     /// usual. Independent of `bypass` (an interactive bypass run still has a
     /// human; a headless default-mode run does not).
-    #[serde(default)]
     pub no_human_approver: bool,
     /// Runtime-enforced read-only authority for a child such as a planner or
     /// Guardian reviewer. The worker strips mutating tools, resolves the
     /// effective permission mode to Plan, and installs a shell-command
     /// allowlist so Auto/Bypass cannot turn an inspection child into a writer.
     /// External executors map the same bit to their native read-only posture.
-    #[serde(default)]
     pub read_only: bool,
     /// Compatibility bit understood by older workers for Guardian children.
     /// New workers read it as an alias of `read_only`; new hosts also emit it
     /// for every read-only child so a rolling-upgrade planner cannot regain an
     /// unrestricted shell on an older worker.
-    #[serde(default)]
     pub guardian_read_only: bool,
 }
 

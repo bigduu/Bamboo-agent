@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use bamboo_agent_core::{FunctionSchema, ToolSchema};
+use bamboo_agent_core::ToolSchema;
 
 use super::ServerRuntime;
 use crate::error::{McpError, Result, ToolRegistrationError};
@@ -202,14 +202,11 @@ impl ServerPublication {
                 .get(&alias.original_name)
                 .ok_or(ToolRegistrationError::ProviderSchemaUnavailable)?;
             tools.insert(alias.original_name.clone(), tool.clone());
-            schemas.push(ToolSchema {
-                schema_type: "function".to_string(),
-                function: FunctionSchema {
-                    name: alias.alias,
-                    description: tool.description.clone(),
-                    parameters: tool.parameters.clone(),
-                },
-            });
+            schemas.push(ToolSchema::function(
+                alias.alias,
+                tool.description.clone(),
+                tool.parameters.clone(),
+            ));
         }
 
         Ok(Arc::new(Self {

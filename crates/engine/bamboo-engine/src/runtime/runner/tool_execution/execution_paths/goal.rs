@@ -59,7 +59,7 @@ mod tests {
     use super::*;
     use crate::runtime::config::GoldConfig;
     use crate::runtime::goal_state::read_goal_state;
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolResult};
+    use bamboo_agent_core::tools::{ToolCall, ToolResult};
 
     fn goal_config() -> AgentLoopConfig {
         AgentLoopConfig {
@@ -74,14 +74,11 @@ mod tests {
     }
 
     fn update_goal_call(status: &str) -> ToolCall {
-        ToolCall {
-            id: "call-1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: UPDATE_GOAL_TOOL_NAME.to_string(),
-                arguments: format!(r#"{{"status":"{status}"}}"#),
-            },
-        }
+        ToolCall::function(
+            "call-1",
+            UPDATE_GOAL_TOOL_NAME.to_string(),
+            format!(r#"{{"status":"{status}"}}"#),
+        )
     }
 
     #[test]
@@ -121,14 +118,7 @@ mod tests {
     fn ignores_other_tools() {
         let mut session = Session::new("s", "m");
         let config = goal_config();
-        let other = ToolCall {
-            id: "c".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "Bash".to_string(),
-                arguments: "{}".to_string(),
-            },
-        };
+        let other = ToolCall::function("c", "Bash", "{}");
         maybe_apply_goal_update(
             &mut session,
             &other,

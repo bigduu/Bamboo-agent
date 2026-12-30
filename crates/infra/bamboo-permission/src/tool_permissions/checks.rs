@@ -35,8 +35,7 @@ pub(super) fn requested_access(args: &Value) -> CheckResult {
         let resource = permission
             .get("resource")
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|resource| !resource.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
             .ok_or_else(|| {
                 PermissionError::InvalidArguments(format!(
                     "permissions[{index}] is missing a non-empty resource"
@@ -45,8 +44,7 @@ pub(super) fn requested_access(args: &Value) -> CheckResult {
         let description = permission
             .get("description")
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|description| !description.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
             .unwrap_or_else(|| permission_type.description());
         contexts.push(PermissionContext::new(
             permission_type,

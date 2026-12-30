@@ -169,7 +169,8 @@ async fn duplicate_session(
 
 #[cfg(test)]
 mod tests {
-    use actix_web::{http::StatusCode, test, web, App};
+    use crate::test_http::TestApp as _;
+    use actix_web::{http::StatusCode, test, web};
     use bamboo_agent_core::{storage::Storage, AgentEvent, Message, Session};
     use bamboo_domain::SessionPermissionMode;
     use serde_json::Value;
@@ -180,7 +181,7 @@ mod tests {
     async fn new_state() -> web::Data<AppState> {
         let data_dir = tempfile::tempdir().expect("tempdir").keep();
         bamboo_config::paths::init_bamboo_dir(data_dir.clone());
-        web::Data::new(AppState::new(data_dir).await.expect("app state"))
+        AppState::test_data(data_dir).await
     }
 
     #[actix_web::test]
@@ -195,12 +196,7 @@ mod tests {
         let child = Session::new_child_of("synthetic-feed-child", &root, "test-model", "Task");
         state.session_store.save_session(&root).await.unwrap();
         state.session_store.save_session(&child).await.unwrap();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let mut feed = state.account_sink.subscribe();
         let filler = AgentEvent::SessionDeleted {
             session_id: "synthetic-held-slot".into(),
@@ -245,12 +241,7 @@ mod tests {
         ];
         let mut premature = Vec::new();
         for (operation, req, expected_status) in requests {
-            let before = state
-                .session_store
-                .load_session(&root.id)
-                .await
-                .unwrap()
-                .unwrap();
+            let before = state.session_store.expect_session(&root.id).await;
             let index_count = state.session_store.list_index_entries().await.len();
             let dropped_before = state.account_sink.dropped_count();
             let mut held = Vec::new();
@@ -276,12 +267,7 @@ mod tests {
                     state.account_sink.dropped_count() - dropped_before,
                 ));
             } else {
-                let current = state
-                    .session_store
-                    .load_session(&root.id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let current = state.session_store.expect_session(&root.id).await;
                 assert_eq!(current.metadata_version, before.metadata_version);
                 assert_eq!(current.title, before.title);
                 assert_eq!(current.pinned, before.pinned);
@@ -389,12 +375,7 @@ mod tests {
             .expect("save source");
 
         let mut feed = state.account_sink.subscribe();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let response = test::call_service(
             &app,
             test::TestRequest::post()
@@ -444,12 +425,7 @@ mod tests {
     #[actix_web::test]
     async fn copy_endpoint_returns_canonical_not_found_without_creating_a_session() {
         let state = new_state().await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let response = test::call_service(
             &app,
             test::TestRequest::post()
@@ -479,20 +455,13 @@ mod tests {
         state.session_store.save_session(&source).await.unwrap();
 
         let mut feed = state.account_sink.subscribe();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/sessions/fork-source/fork")
-                .set_json(serde_json::json!({"up_to_message_id": &selected.id}))
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
+        let response = app
+            .post_json(
+                "/api/v1/sessions/fork-source/fork",
+                serde_json::json!({"up_to_message_id": &selected.id}),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::CREATED);
         let body: Value = test::read_body_json(response).await;
         let fork_id = body["session"]["id"].as_str().unwrap();
@@ -505,18 +474,8 @@ mod tests {
         assert_eq!(body["session"]["is_running"], false);
         assert!(state.sessions.contains_key(fork_id));
 
-        let persisted = state
-            .session_store
-            .load_session(fork_id)
-            .await
-            .unwrap()
-            .unwrap();
-        let original = state
-            .session_store
-            .load_session(&source.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let persisted = state.session_store.expect_session(fork_id).await;
+        let original = state.session_store.expect_session(&source.id).await;
         assert_eq!(
             persisted
                 .messages
@@ -552,12 +511,7 @@ mod tests {
         source.add_message(system.clone());
         state.session_store.save_session(&source).await.unwrap();
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         for (source_id, message_id, status, code) in [
             (
                 "absent",
@@ -578,14 +532,12 @@ mod tests {
                 "session_fork_invalid_message",
             ),
         ] {
-            let response = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri(&format!("/api/v1/sessions/{source_id}/fork"))
-                    .set_json(serde_json::json!({"up_to_message_id": message_id}))
-                    .to_request(),
-            )
-            .await;
+            let response = app
+                .post_json(
+                    &format!("/api/v1/sessions/{source_id}/fork"),
+                    serde_json::json!({"up_to_message_id": message_id}),
+                )
+                .await;
             assert_eq!(response.status(), status);
             let body: Value = test::read_body_json(response).await;
             assert_eq!(body["error"]["code"], code);
@@ -619,12 +571,7 @@ mod tests {
             .await
             .expect("save source");
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let response = test::call_service(
             &app,
             test::TestRequest::post()
@@ -666,12 +613,7 @@ mod tests {
             .await
             .expect("save source");
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let copy_response = test::call_service(
             &app,
             test::TestRequest::post()
@@ -703,13 +645,9 @@ mod tests {
             bamboo_agent_core::Role::System
         ));
 
-        let history_response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/sessions/{copied_id}/history"))
-                .to_request(),
-        )
-        .await;
+        let history_response = app
+            .get(&format!("/api/v1/sessions/{copied_id}/history"))
+            .await;
         assert_eq!(history_response.status(), StatusCode::OK);
         let history: Value = test::read_body_json(history_response).await;
         assert_eq!(history["messages"].as_array().expect("messages").len(), 1);

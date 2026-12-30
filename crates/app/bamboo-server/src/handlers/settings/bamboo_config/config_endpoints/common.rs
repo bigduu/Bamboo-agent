@@ -94,11 +94,7 @@ pub(super) async fn write_model_limits(
             write_model_limits_file(&data_dir, value)
         })
         .await
-        .map_err(|error| {
-            AppError::InternalError(anyhow::anyhow!(
-                "model limits persistence task failed: {error}"
-            ))
-        })?;
+        .map_err(|error| anyhow::anyhow!("model limits persistence task failed: {error}"))?;
     }
     let limits: Vec<ModelLimit> = serde_json::from_value(value.clone())?;
     let rows = serde_json::to_value(limits)?
@@ -129,7 +125,7 @@ fn map_config_store_error(error: bamboo_config::ConfigStoreError) -> AppError {
         ),
         bamboo_config::ConfigStoreError::Io(error) => AppError::StorageError(error),
         bamboo_config::ConfigStoreError::Json(_) => {
-            AppError::BadRequest("configuration document is invalid".to_string())
+            AppError::bad_request("configuration document is invalid")
         }
         bamboo_config::ConfigStoreError::LegacyCredential(error) => error.into(),
         bamboo_config::ConfigStoreError::Watch(error) => {

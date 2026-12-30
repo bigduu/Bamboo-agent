@@ -422,9 +422,7 @@ impl AgenticTool for SmartCodeReviewTool {
             .params
             .get("content")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                ToolError::InvalidArguments("Missing 'content' parameter".to_string())
-            })?;
+            .ok_or_else(|| ToolError::invalid_arguments("Missing 'content' parameter"))?;
 
         // Record the start of execution
         context.record_interaction(

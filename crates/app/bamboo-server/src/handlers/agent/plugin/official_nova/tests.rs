@@ -1,5 +1,7 @@
 use super::*;
+use crate::test_http::TestApp as _;
 use actix_web::{test as http_test, App};
+use bamboo_infrastructure::test_support::within_secs;
 use bamboo_plugin::{Platform, RegisteredCapabilities};
 use chrono::Utc;
 use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
@@ -543,13 +545,7 @@ async fn http_is_passive_and_rejects_caller_commands_paths_urls_or_flags() {
             .service(web::scope("/api/v1").service(crate::routes::plugin_scope())),
     )
     .await;
-    let response = http_test::call_service(
-        &app,
-        http_test::TestRequest::get()
-            .uri("/api/v1/plugins/nova/app")
-            .to_request(),
-    )
-    .await;
+    let response = app.get("/api/v1/plugins/nova/app").await;
     assert_eq!(response.status(), actix_web::http::StatusCode::OK);
     let report: serde_json::Value = http_test::read_body_json(response).await;
     let expected_unavailable = report["install"]["reason"].clone();
@@ -566,14 +562,7 @@ async fn http_is_passive_and_rejects_caller_commands_paths_urls_or_flags() {
             409,
         ),
     ] {
-        let response = http_test::call_service(
-            &app,
-            http_test::TestRequest::post()
-                .uri("/api/v1/plugins/nova/app/update")
-                .set_json(body)
-                .to_request(),
-        )
-        .await;
+        let response = app.post_json("/api/v1/plugins/nova/app/update", body).await;
         assert_eq!(response.status().as_u16(), expected);
         if expected == 409 {
             let error: serde_json::Value = http_test::read_body_json(response).await;
@@ -591,24 +580,14 @@ async fn http_is_passive_and_rejects_caller_commands_paths_urls_or_flags() {
         serde_json::json!({"url":"https://example.invalid/app.zip"}),
         serde_json::json!({"insecure":true}),
     ] {
-        let response = http_test::call_service(
-            &app,
-            http_test::TestRequest::post()
-                .uri("/api/v1/plugins/nova/app/install")
-                .set_json(body)
-                .to_request(),
-        )
-        .await;
+        let response = app
+            .post_json("/api/v1/plugins/nova/app/install", body)
+            .await;
         assert_eq!(response.status(), actix_web::http::StatusCode::BAD_REQUEST);
     }
-    let response = http_test::call_service(
-        &app,
-        http_test::TestRequest::post()
-            .uri("/api/v1/plugins/nova/app/install")
-            .set_json(serde_json::json!({}))
-            .to_request(),
-    )
-    .await;
+    let response = app
+        .post_json("/api/v1/plugins/nova/app/install", serde_json::json!({}))
+        .await;
     assert_eq!(response.status(), actix_web::http::StatusCode::CONFLICT);
     let error: serde_json::Value = http_test::read_body_json(response).await;
     assert_eq!(error["error"]["reason"], expected_unavailable);
@@ -704,14 +683,12 @@ async fn started_operation_keeps_plugin_lock_after_request_cancellation() {
     drop(held);
     // A queued request must keep being polled until its operation starts;
     // waiting only on `start` would leave it suspended at lock acquisition.
-    tokio::time::timeout(Duration::from_secs(2), async {
+    within_secs(2, async {
         tokio::select! {
             started = start => started.unwrap(),
             result = request.as_mut() => panic!("operation completed before its start handshake: {result:?}"),
         }
-    })
-        .await
-        .unwrap();
+    }).await;
     drop(request);
     assert!(
         !finish.is_closed(),
@@ -1164,10 +1141,7 @@ async fn exit_observation_holds_the_leader_and_nonchild_is_an_error() {
         child: command.spawn().unwrap(),
         armed: true,
     };
-    tokio::time::timeout(Duration::from_secs(2), owned.wait_without_reaping())
-        .await
-        .unwrap()
-        .unwrap();
+    within_secs(2, owned.wait_without_reaping()).await.unwrap();
     assert!(observe_exit(owned.child.id().unwrap()).unwrap());
     owned.stop().unwrap();
     assert!(!owned.armed);
@@ -1221,7 +1195,7 @@ async fn cancellation_cleans_up_the_unreaped_leader_and_child() {
     )
     .await;
     let task = tokio::spawn(async move { run_fixture(&command, &[], STATUS_TIMEOUT, false).await });
-    tokio::time::timeout(Duration::from_secs(2), async {
+    within_secs(2, async {
         loop {
             let pid = tokio::fs::read_to_string(&started)
                 .await
@@ -1233,8 +1207,7 @@ async fn cancellation_cleans_up_the_unreaped_leader_and_child() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     tokio::time::sleep(Duration::from_millis(1100)).await;

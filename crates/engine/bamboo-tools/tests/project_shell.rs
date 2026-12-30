@@ -2,9 +2,7 @@
 //! framework dispatch sees exactly the operator environment a Host would see.
 use std::{fs, path::Path, process::Command, sync::Arc};
 
-use bamboo_agent_core::{
-    tools::FunctionCall, ToolCall, ToolError, ToolExecutionContext, ToolExecutor,
-};
+use bamboo_agent_core::{ToolCall, ToolError, ToolExecutionContext, ToolExecutor};
 use bamboo_tools::{
     permission::{ConfigPermissionChecker, PermissionConfig},
     BuiltinToolExecutor,
@@ -86,14 +84,7 @@ async fn call(
     name: &str,
     args: Value,
 ) -> Result<Value, ToolError> {
-    let call = ToolCall {
-        id: uuid::Uuid::new_v4().to_string(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: name.into(),
-            arguments: args.to_string(),
-        },
-    };
+    let call = ToolCall::function(uuid::Uuid::new_v4().to_string(), name, args.to_string());
     let ctx = ToolExecutionContext {
         session_id: Some(owner),
         bypass_permissions: true,
@@ -344,13 +335,12 @@ printf passed; printf stderr >&2; exit 7"#,
         .contains("Shell scratch cleanup failed"));
 
     async fn wait_for(mut check: impl FnMut() -> bool) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        bamboo_infrastructure::test_support::within_secs(10, async {
             while !check() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
     }
     // Check real process IDs on both sides of the ownership handoff. Sleep is
     // bounded even if this test terminates early.

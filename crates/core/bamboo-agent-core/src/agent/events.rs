@@ -917,9 +917,7 @@ impl AgentEvent {
     pub fn message_appended(session_id: &str, message: &bamboo_domain::Message) -> Self {
         let reference = |field: &str| {
             message
-                .metadata
-                .as_ref()
-                .and_then(|m| m.get("session_message"))
+                .metadata_value("session_message")
                 .and_then(|m| m.get(field))
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned)

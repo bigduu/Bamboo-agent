@@ -379,14 +379,7 @@ mod tests {
     use super::*;
 
     fn make_tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
-        ToolCall {
-            id: id.to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: arguments.to_string(),
-            },
-        }
+        ToolCall::function(id.to_string(), name.to_string(), arguments.to_string())
     }
 
     #[test]
@@ -437,14 +430,7 @@ mod tests {
         let mut parts = Vec::new();
         update_partial_tool_call(
             &mut parts,
-            ToolCall {
-                id: "call_1".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: String::new(),
-                    arguments: "{}".to_string(),
-                },
-            },
+            ToolCall::function("call_1", String::new(), "{}"),
         );
 
         let calls = finalize_tool_calls(parts);

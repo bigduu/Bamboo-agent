@@ -1096,20 +1096,13 @@ fn automatic_skill_tokens(normalized: &str) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_domain::FunctionSchema;
+
     use serde_json::json;
 
     use crate::{ShadowedWorkflowCandidate, WorkflowCatalogSnapshot};
 
     fn schema(name: &str, description: &str, parameters: serde_json::Value) -> ToolSchema {
-        ToolSchema {
-            schema_type: "function".to_string(),
-            function: FunctionSchema {
-                name: name.to_string(),
-                description: description.to_string(),
-                parameters,
-            },
-        }
+        ToolSchema::function(name.to_string(), description.to_string(), parameters)
     }
 
     fn catalog_entry(

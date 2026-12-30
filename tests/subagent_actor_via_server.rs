@@ -75,14 +75,7 @@ async fn subagent_create_runs_actor_process_through_the_server() {
         "wait": false,
         "auto_run": true
     });
-    let call = ToolCall {
-        id: "t1".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "SubAgent".into(),
-            arguments: args.to_string(),
-        },
-    };
+    let call = ToolCall::function("t1", "SubAgent", args.to_string());
     let mut ctx = ToolExecutionContext::none("t1");
     ctx.session_id = Some(parent_id);
     // `SubAgent create` is now permission-classified (spawns a child agent
@@ -269,18 +262,15 @@ async fn cancel_running_actor_child_through_the_server() {
     assert!(live, "actor child never self-registered in the fabric");
 
     // Cancel the RUNNING actor through the same tool surface.
-    let cancel = ToolCall {
-        id: "t2".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "SubAgent".into(),
-            arguments: serde_json::json!({
-                "action": "cancel",
-                "child_session_id": child_id
-            })
-            .to_string(),
-        },
-    };
+    let cancel = ToolCall::function(
+        "t2",
+        "SubAgent",
+        serde_json::json!({
+            "action": "cancel",
+            "child_session_id": child_id
+        })
+        .to_string(),
+    );
     let mut ctx = ToolExecutionContext::none("t2");
     ctx.session_id = Some(parent_id);
     let result = tools.execute_with_context(&cancel, ctx).await.unwrap();

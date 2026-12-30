@@ -72,7 +72,7 @@ impl PreparedRuntimeFacts {
 }
 
 fn denied() -> Error {
-    Error::ScopeDenied("canonical native patrol wait identity changed".into())
+    Error::denied("canonical native patrol wait identity changed")
 }
 
 fn millis(value: chrono::DateTime<chrono::Utc>) -> Result<u64> {

@@ -11,7 +11,7 @@
 //! (see `plugin_source.rs::stage_into`), so the checked-in fixture is never
 //! mutated — and a throwaway `tempfile::tempdir()` `AppState`, never
 //! `~/.bamboo`.
-
+use crate::test_http::TestApp as _;
 use std::path::{Path, PathBuf};
 
 use actix_web::http::StatusCode;
@@ -32,11 +32,7 @@ fn hello_plugin_example_dir() -> PathBuf {
 }
 
 async fn test_state(data_dir: &Path) -> web::Data<AppState> {
-    web::Data::new(
-        AppState::new(data_dir.to_path_buf())
-            .await
-            .expect("app state should initialize"),
-    )
+    AppState::test_data(data_dir.to_path_buf()).await
 }
 
 /// Mount the production plugin scope under its production `/api/v1` prefix.
@@ -193,10 +189,10 @@ async fn install_list_reinstall_conflict_then_delete() {
     let app = test::init_service(plugin_test_app!(state.clone())).await;
 
     // POST /install -> 201 with the InstalledPluginView.
-    let req = test::TestRequest::post()
-        .uri("/api/v1/plugins/install")
-        .set_json(local_dir_source(&hello_plugin_example_dir()))
-        .to_request();
+    let req = crate::test_http::post_json(
+        "/api/v1/plugins/install",
+        local_dir_source(&hello_plugin_example_dir()),
+    );
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
     let view = body_json(resp).await;
@@ -215,7 +211,7 @@ async fn install_list_reinstall_conflict_then_delete() {
     );
 
     // GET /plugins -> shows it.
-    let req = test::TestRequest::get().uri("/api/v1/plugins").to_request();
+    let req = crate::test_http::get("/api/v1/plugins");
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let listed = body_json(resp).await;
@@ -225,10 +221,10 @@ async fn install_list_reinstall_conflict_then_delete() {
     assert_eq!(plugins[0]["name"], "Hello Plugin");
 
     // POST /install again (same id) -> 409 AlreadyInstalled.
-    let req = test::TestRequest::post()
-        .uri("/api/v1/plugins/install")
-        .set_json(local_dir_source(&hello_plugin_example_dir()))
-        .to_request();
+    let req = crate::test_http::post_json(
+        "/api/v1/plugins/install",
+        local_dir_source(&hello_plugin_example_dir()),
+    );
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::CONFLICT);
     let error = body_json(resp).await;
@@ -247,7 +243,7 @@ async fn install_list_reinstall_conflict_then_delete() {
     assert_eq!(deleted["id"], "hello-plugin");
     assert_eq!(deleted["removed"], true);
 
-    let req = test::TestRequest::get().uri("/api/v1/plugins").to_request();
+    let req = crate::test_http::get("/api/v1/plugins");
     let resp = test::call_service(&app, req).await;
     let listed = body_json(resp).await;
     assert!(listed["plugins"].as_array().unwrap().is_empty());
@@ -278,10 +274,7 @@ async fn installed_event_sink_exposes_bounded_sanitized_status() {
 
     let state = test_state(data_dir.path()).await;
     let app = test::init_service(plugin_test_app!(state)).await;
-    let req = test::TestRequest::post()
-        .uri("/api/v1/plugins/install")
-        .set_json(local_dir_source(&source))
-        .to_request();
+    let req = crate::test_http::post_json("/api/v1/plugins/install", local_dir_source(&source));
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
     let view = body_json(resp).await;
@@ -314,14 +307,9 @@ async fn corrupt_persisted_grant_strings_are_not_reflected_by_plugin_status() {
 
     let state = test_state(data_dir.path()).await;
     let app = test::init_service(plugin_test_app!(state)).await;
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/api/v1/plugins/install")
-            .set_json(local_dir_source(&source))
-            .to_request(),
-    )
-    .await;
+    let response = app
+        .post_json("/api/v1/plugins/install", local_dir_source(&source))
+        .await;
     assert_eq!(response.status(), StatusCode::CREATED);
 
     let installed_json = data_dir.path().join("plugins").join("installed.json");
@@ -335,11 +323,7 @@ async fn corrupt_persisted_grant_strings_are_not_reflected_by_plugin_status() {
     );
     store.save(&installed_json).await.unwrap();
 
-    let response = test::call_service(
-        &app,
-        test::TestRequest::get().uri("/api/v1/plugins").to_request(),
-    )
-    .await;
+    let response = app.get("/api/v1/plugins").await;
     assert_eq!(response.status(), StatusCode::OK);
     let listed = body_json(response).await;
     assert!(
@@ -377,14 +361,7 @@ async fn install_and_update_surface_exact_requested_and_persisted_grants() {
         "sink_id": "shared-sink",
         "granted_permissions": ["content", "paths", "metadata", "tool_name"]
     }]);
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/api/v1/plugins/install")
-            .set_json(body)
-            .to_request(),
-    )
-    .await;
+    let response = app.post_json("/api/v1/plugins/install", body).await;
     assert_eq!(response.status(), StatusCode::CREATED);
     let installed = body_json(response).await;
     assert_eq!(
@@ -417,14 +394,12 @@ async fn install_and_update_surface_exact_requested_and_persisted_grants() {
         false,
     )
     .await;
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/api/v1/plugins/grant-plugin/update")
-            .set_json(local_dir_source(&update))
-            .to_request(),
-    )
-    .await;
+    let response = app
+        .post_json(
+            "/api/v1/plugins/grant-plugin/update",
+            local_dir_source(&update),
+        )
+        .await;
     assert_eq!(response.status(), StatusCode::OK);
     let updated = body_json(response).await;
     assert_eq!(
@@ -459,14 +434,7 @@ async fn duplicate_sink_grant_request_is_rejected_before_install_mutation() {
         {"sink_id": "shared-sink", "granted_permissions": ["metadata"]},
         {"sink_id": "shared-sink", "granted_permissions": ["metadata", "paths"]}
     ]);
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/api/v1/plugins/install")
-            .set_json(body)
-            .to_request(),
-    )
-    .await;
+    let response = app.post_json("/api/v1/plugins/install", body).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let error = body_json(response).await;
     assert!(error_message(&error).contains("repeats sink"), "{error}");
@@ -492,10 +460,10 @@ async fn install_with_invalid_manifest_returns_400() {
 
     let plugin_source_dir = write_bad_manifest_plugin_dir(data_dir.path()).await;
 
-    let req = test::TestRequest::post()
-        .uri("/api/v1/plugins/install")
-        .set_json(local_dir_source(&plugin_source_dir))
-        .to_request();
+    let req = crate::test_http::post_json(
+        "/api/v1/plugins/install",
+        local_dir_source(&plugin_source_dir),
+    );
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let error = body_json(resp).await;
@@ -510,12 +478,7 @@ async fn malformed_install_and_update_are_redacted_and_leave_live_bundles_intact
     let data = tempfile::tempdir().unwrap();
     let state = test_state(data.path()).await;
     let app = test::init_service(plugin_test_app!(state.clone())).await;
-    let post = |uri: &str, dir: &Path| {
-        test::TestRequest::post()
-            .uri(uri)
-            .set_json(local_dir_source(dir))
-            .to_request()
-    };
+    let post = |uri: &str, dir: &Path| crate::test_http::post_json(uri, local_dir_source(dir));
     let install = "/api/v1/plugins/install";
     let good = post(install, &hello_plugin_example_dir());
     assert_eq!(
@@ -624,10 +587,10 @@ async fn install_with_foreign_mcp_conflict_returns_409() {
     let plugin_source_dir =
         write_mcp_plugin_dir(data_dir.path(), "conflicting-plugin", "shared-tool").await;
 
-    let req = test::TestRequest::post()
-        .uri("/api/v1/plugins/install")
-        .set_json(local_dir_source(&plugin_source_dir))
-        .to_request();
+    let req = crate::test_http::post_json(
+        "/api/v1/plugins/install",
+        local_dir_source(&plugin_source_dir),
+    );
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::CONFLICT);
     let error = body_json(resp).await;
@@ -636,7 +599,7 @@ async fn install_with_foreign_mcp_conflict_returns_409() {
     assert!(message.contains("shared-tool"), "{message}");
 
     // Never installed (no provenance row).
-    let req = test::TestRequest::get().uri("/api/v1/plugins").to_request();
+    let req = crate::test_http::get("/api/v1/plugins");
     let resp = test::call_service(&app, req).await;
     let listed = body_json(resp).await;
     assert!(listed["plugins"].as_array().unwrap().is_empty());
@@ -663,17 +626,17 @@ async fn update_upgrades_an_installed_plugin() {
     let state = test_state(data_dir.path()).await;
     let app = test::init_service(plugin_test_app!(state.clone())).await;
 
-    let req = test::TestRequest::post()
-        .uri("/api/v1/plugins/install")
-        .set_json(local_dir_source(&hello_plugin_example_dir()))
-        .to_request();
+    let req = crate::test_http::post_json(
+        "/api/v1/plugins/install",
+        local_dir_source(&hello_plugin_example_dir()),
+    );
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
 
-    let req = test::TestRequest::post()
-        .uri("/api/v1/plugins/hello-plugin/update")
-        .set_json(local_dir_source(&hello_plugin_example_dir()))
-        .to_request();
+    let req = crate::test_http::post_json(
+        "/api/v1/plugins/hello-plugin/update",
+        local_dir_source(&hello_plugin_example_dir()),
+    );
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let view = body_json(resp).await;
@@ -696,10 +659,7 @@ async fn update_event_sink_conflict_is_rejected_before_service_stop_or_bundle_sw
         "old-bundle",
     )
     .await;
-    let req = test::TestRequest::post()
-        .uri("/api/v1/plugins/install")
-        .set_json(local_dir_source(&old_source))
-        .to_request();
+    let req = crate::test_http::post_json("/api/v1/plugins/install", local_dir_source(&old_source));
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
     assert!(state.service_manager.is_running("audit-service"));
@@ -733,10 +693,10 @@ async fn update_event_sink_conflict_is_rejected_before_service_stop_or_bundle_sw
         "new-bundle",
     )
     .await;
-    let req = test::TestRequest::post()
-        .uri("/api/v1/plugins/event-plugin/update")
-        .set_json(local_dir_source(&new_source))
-        .to_request();
+    let req = crate::test_http::post_json(
+        "/api/v1/plugins/event-plugin/update",
+        local_dir_source(&new_source),
+    );
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::CONFLICT);
     let error = body_json(resp).await;
@@ -794,10 +754,7 @@ async fn update_duplicate_plugin_rows_is_rejected_before_service_stop_or_bundle_
         "old-bundle",
     )
     .await;
-    let req = test::TestRequest::post()
-        .uri("/api/v1/plugins/install")
-        .set_json(local_dir_source(&old_source))
-        .to_request();
+    let req = crate::test_http::post_json("/api/v1/plugins/install", local_dir_source(&old_source));
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
     assert!(state.service_manager.is_running("audit-service"));
@@ -832,10 +789,10 @@ async fn update_duplicate_plugin_rows_is_rejected_before_service_stop_or_bundle_
         "new-bundle",
     )
     .await;
-    let req = test::TestRequest::post()
-        .uri("/api/v1/plugins/event-plugin/update")
-        .set_json(local_dir_source(&new_source))
-        .to_request();
+    let req = crate::test_http::post_json(
+        "/api/v1/plugins/event-plugin/update",
+        local_dir_source(&new_source),
+    );
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
@@ -883,10 +840,10 @@ async fn update_with_mismatched_path_id_returns_400_and_rolls_back() {
 
     // Nothing installed yet under "some-other-id" -- the source's manifest id
     // ("hello-plugin") will never match the URL's path id.
-    let req = test::TestRequest::post()
-        .uri("/api/v1/plugins/some-other-id/update")
-        .set_json(local_dir_source(&hello_plugin_example_dir()))
-        .to_request();
+    let req = crate::test_http::post_json(
+        "/api/v1/plugins/some-other-id/update",
+        local_dir_source(&hello_plugin_example_dir()),
+    );
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let error = body_json(resp).await;
@@ -895,7 +852,7 @@ async fn update_with_mismatched_path_id_returns_400_and_rolls_back() {
     assert!(message.contains("hello-plugin"), "{message}");
 
     // Nothing was left behind under either id.
-    let req = test::TestRequest::get().uri("/api/v1/plugins").to_request();
+    let req = crate::test_http::get("/api/v1/plugins");
     let resp = test::call_service(&app, req).await;
     let listed = body_json(resp).await;
     assert!(listed["plugins"].as_array().unwrap().is_empty());
@@ -998,10 +955,10 @@ async fn install_url_with_untrusted_host_returns_403_before_fetch() {
     let server = wiremock::MockServer::start().await;
     let url = format!("{}/plugin.json", server.uri());
 
-    let req = test::TestRequest::post()
-        .uri("/api/v1/plugins/install")
-        .set_json(url_source_full(&url, None, false, false, false))
-        .to_request();
+    let req = crate::test_http::post_json(
+        "/api/v1/plugins/install",
+        url_source_full(&url, None, false, false, false),
+    );
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     let error = body_json(resp).await;
@@ -1013,7 +970,7 @@ async fn install_url_with_untrusted_host_returns_403_before_fetch() {
     );
 
     // Nothing installed.
-    let req = test::TestRequest::get().uri("/api/v1/plugins").to_request();
+    let req = crate::test_http::get("/api/v1/plugins");
     let resp = test::call_service(&app, req).await;
     let listed = body_json(resp).await;
     assert!(listed["plugins"].as_array().unwrap().is_empty());
@@ -1047,10 +1004,7 @@ async fn install_url_with_no_checksum_or_allow_unverified_returns_400_after_host
         .await;
     let url = format!("{}/plugin.json", server.uri());
 
-    let req = test::TestRequest::post()
-        .uri("/api/v1/plugins/install")
-        .set_json(url_source(&url, None, false))
-        .to_request();
+    let req = crate::test_http::post_json("/api/v1/plugins/install", url_source(&url, None, false));
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let error = body_json(resp).await;
@@ -1059,7 +1013,7 @@ async fn install_url_with_no_checksum_or_allow_unverified_returns_400_after_host
     assert!(message.contains("allow_unverified"), "{message}");
 
     // Nothing installed.
-    let req = test::TestRequest::get().uri("/api/v1/plugins").to_request();
+    let req = crate::test_http::get("/api/v1/plugins");
     let resp = test::call_service(&app, req).await;
     let listed = body_json(resp).await;
     assert!(listed["plugins"].as_array().unwrap().is_empty());
@@ -1081,16 +1035,16 @@ async fn install_url_with_wrong_bundle_sha256_returns_400_and_installs_nothing()
     let url = format!("{}/plugin.json", server.uri());
     let wrong_sha256 = "b".repeat(64);
 
-    let req = test::TestRequest::post()
-        .uri("/api/v1/plugins/install")
-        .set_json(url_source(&url, Some(&wrong_sha256), false))
-        .to_request();
+    let req = crate::test_http::post_json(
+        "/api/v1/plugins/install",
+        url_source(&url, Some(&wrong_sha256), false),
+    );
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let error = body_json(resp).await;
     assert!(error_message(&error).contains("mismatch"), "{error}");
 
-    let req = test::TestRequest::get().uri("/api/v1/plugins").to_request();
+    let req = crate::test_http::get("/api/v1/plugins");
     let resp = test::call_service(&app, req).await;
     let listed = body_json(resp).await;
     assert!(listed["plugins"].as_array().unwrap().is_empty());
@@ -1112,10 +1066,10 @@ async fn install_url_with_correct_bundle_sha256_succeeds() {
         .await;
     let url = format!("{}/plugin.json", server.uri());
 
-    let req = test::TestRequest::post()
-        .uri("/api/v1/plugins/install")
-        .set_json(url_source(&url, Some(&bundle_sha256), false))
-        .to_request();
+    let req = crate::test_http::post_json(
+        "/api/v1/plugins/install",
+        url_source(&url, Some(&bundle_sha256), false),
+    );
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
     let view = body_json(resp).await;
@@ -1139,10 +1093,7 @@ async fn install_url_with_allow_unverified_and_no_sha256_succeeds() {
         .await;
     let url = format!("{}/plugin.json", server.uri());
 
-    let req = test::TestRequest::post()
-        .uri("/api/v1/plugins/install")
-        .set_json(url_source(&url, None, true))
-        .to_request();
+    let req = crate::test_http::post_json("/api/v1/plugins/install", url_source(&url, None, true));
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
     let view = body_json(resp).await;
@@ -1183,10 +1134,7 @@ async fn install_url_with_insecure_true_bypasses_all_three_layers() {
         .await;
     let url = format!("{}/plugin.json", server.uri());
 
-    let req = test::TestRequest::post()
-        .uri("/api/v1/plugins/install")
-        .set_json(url_source_insecure(&url))
-        .to_request();
+    let req = crate::test_http::post_json("/api/v1/plugins/install", url_source_insecure(&url));
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
     let view = body_json(resp).await;
@@ -1218,16 +1166,13 @@ async fn install_url_with_insecure_true_still_refuses_a_wrong_sha256() {
     let mut source = url_source_insecure(&url);
     source["source"]["sha256"] = serde_json::Value::String(wrong_sha256);
 
-    let req = test::TestRequest::post()
-        .uri("/api/v1/plugins/install")
-        .set_json(source)
-        .to_request();
+    let req = crate::test_http::post_json("/api/v1/plugins/install", source);
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let error = body_json(resp).await;
     assert!(error_message(&error).contains("mismatch"), "{error}");
 
-    let req = test::TestRequest::get().uri("/api/v1/plugins").to_request();
+    let req = crate::test_http::get("/api/v1/plugins");
     let resp = test::call_service(&app, req).await;
     let listed = body_json(resp).await;
     assert!(listed["plugins"].as_array().unwrap().is_empty());
@@ -1261,10 +1206,10 @@ async fn install_url_with_plugin_trust_enforcement_off_needs_no_per_request_flag
         .await;
     let url = format!("{}/plugin.json", server.uri());
 
-    let req = test::TestRequest::post()
-        .uri("/api/v1/plugins/install")
-        .set_json(serde_json::json!({ "source": { "type": "url", "url": url } }))
-        .to_request();
+    let req = crate::test_http::post_json(
+        "/api/v1/plugins/install",
+        serde_json::json!({ "source": { "type": "url", "url": url } }),
+    );
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
     let view = body_json(resp).await;
@@ -1306,10 +1251,7 @@ async fn install_and_list_surface_service_status() {
     let source_dir = data_dir.path().join("svc-plugin-source");
     write_service_plugin_dir(&source_dir, "svc-plugin").await;
 
-    let req = test::TestRequest::post()
-        .uri("/api/v1/plugins/install")
-        .set_json(local_dir_source(&source_dir))
-        .to_request();
+    let req = crate::test_http::post_json("/api/v1/plugins/install", local_dir_source(&source_dir));
     let resp = test::call_service(&app, req).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
     let view = body_json(resp).await;
@@ -1333,7 +1275,7 @@ async fn install_and_list_surface_service_status() {
     assert!(service_status[0]["state"].is_string());
 
     // GET /plugins reflects the same live status.
-    let req = test::TestRequest::get().uri("/api/v1/plugins").to_request();
+    let req = crate::test_http::get("/api/v1/plugins");
     let resp = test::call_service(&app, req).await;
     let listed = body_json(resp).await;
     let plugins = listed["plugins"].as_array().unwrap();
@@ -1352,56 +1294,31 @@ async fn portable_hook_review_requires_exact_explicit_consent_and_update_resets_
     let app = test::init_service(plugin_test_app!(state.clone())).await;
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../infra/bamboo-plugin/examples/portable-hooks");
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/api/v1/plugins/install")
-            .set_json(local_dir_source(&source))
-            .to_request(),
-    )
-    .await;
+    let response = app
+        .post_json("/api/v1/plugins/install", local_dir_source(&source))
+        .await;
     assert!(response.status().is_success(), "{:?}", response.status());
-    let response = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri("/api/v1/plugins/portable-hook-example/hooks")
-            .to_request(),
-    )
-    .await;
+    let response = app.get("/api/v1/plugins/portable-hook-example/hooks").await;
     let report: serde_json::Value = test::read_body_json(response).await;
     assert_eq!(report["hooks"][0]["state"], "needs-review");
     let digest = report["hooks"][0]["digest"].as_str().unwrap();
     for (digest, confirm) in [("stale", true), (digest, false)] {
-        let response=test::call_service(&app,test::TestRequest::post().uri("/api/v1/plugins/portable-hook-example/hooks/review").set_json(serde_json::json!({"config":"hooks/hooks.json","digest":digest,"enabled":true,"confirm_execution":confirm})).to_request()).await;
+        let response=app.post_json("/api/v1/plugins/portable-hook-example/hooks/review", serde_json::json!({"config":"hooks/hooks.json","digest":digest,"enabled":true,"confirm_execution":confirm})).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
-    let response=test::call_service(&app,test::TestRequest::post().uri("/api/v1/plugins/portable-hook-example/hooks/review").set_json(serde_json::json!({"config":"hooks/hooks.json","digest":digest,"enabled":true,"confirm_execution":true})).to_request()).await;
+    let response=app.post_json("/api/v1/plugins/portable-hook-example/hooks/review", serde_json::json!({"config":"hooks/hooks.json","digest":digest,"enabled":true,"confirm_execution":true})).await;
     assert_eq!(response.status(), StatusCode::OK);
-    let response = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri("/api/v1/plugins/portable-hook-example/hooks")
-            .to_request(),
-    )
-    .await;
+    let response = app.get("/api/v1/plugins/portable-hook-example/hooks").await;
     let report: serde_json::Value = test::read_body_json(response).await;
     assert_eq!(report["hooks"][0]["state"], "active");
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/api/v1/plugins/portable-hook-example/update")
-            .set_json(local_dir_source(&source))
-            .to_request(),
-    )
-    .await;
+    let response = app
+        .post_json(
+            "/api/v1/plugins/portable-hook-example/update",
+            local_dir_source(&source),
+        )
+        .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let response = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri("/api/v1/plugins/portable-hook-example/hooks")
-            .to_request(),
-    )
-    .await;
+    let response = app.get("/api/v1/plugins/portable-hook-example/hooks").await;
     let report: serde_json::Value = test::read_body_json(response).await;
     assert_eq!(report["hooks"][0]["state"], "needs-review");
     assert_eq!(
@@ -1417,14 +1334,9 @@ async fn portable_hook_review_rejects_invalid_manifest_and_platform_without_chan
     let app = test::init_service(plugin_test_app!(state.clone())).await;
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../infra/bamboo-plugin/examples/portable-hooks");
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/api/v1/plugins/install")
-            .set_json(local_dir_source(&source))
-            .to_request(),
-    )
-    .await;
+    let response = app
+        .post_json("/api/v1/plugins/install", local_dir_source(&source))
+        .await;
     assert_eq!(response.status(), StatusCode::CREATED);
     let registry = data.path().join("plugins/installed.json");
     let store = InstalledPlugins::load(&registry).await.unwrap();
@@ -1433,7 +1345,7 @@ async fn portable_hook_review_rejects_invalid_manifest_and_platform_without_chan
         serde_json::from_slice(&std::fs::read(entry.plugin_dir.join("plugin.json")).unwrap())
             .unwrap();
     let receipt = entry.registered.hooks[0].clone();
-    let response = test::call_service(&app, test::TestRequest::post().uri("/api/v1/plugins/portable-hook-example/hooks/review").set_json(serde_json::json!({"config":receipt.config,"digest":receipt.digest,"enabled":true,"confirm_execution":true})).to_request()).await;
+    let response = app.post_json("/api/v1/plugins/portable-hook-example/hooks/review", serde_json::json!({"config":receipt.config,"digest":receipt.digest,"enabled":true,"confirm_execution":true})).await;
     assert_eq!(response.status(), StatusCode::OK);
     let trusted = InstalledPlugins::load(&registry)
         .await
@@ -1463,15 +1375,9 @@ async fn portable_hook_review_rejects_invalid_manifest_and_platform_without_chan
         let digest = bamboo_plugin::hooks::registrations(&changed, &entry.plugin_dir).unwrap()[0]
             .digest
             .clone();
-        let response = test::call_service(&app, test::TestRequest::post().uri("/api/v1/plugins/portable-hook-example/hooks/review").set_json(serde_json::json!({"config":receipt.config,"digest":digest,"enabled":true,"confirm_execution":true})).to_request()).await;
+        let response = app.post_json("/api/v1/plugins/portable-hook-example/hooks/review", serde_json::json!({"config":receipt.config,"digest":digest,"enabled":true,"confirm_execution":true})).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/plugins/portable-hook-example/hooks")
-                .to_request(),
-        )
-        .await;
+        let response = app.get("/api/v1/plugins/portable-hook-example/hooks").await;
         let report: serde_json::Value = test::read_body_json(response).await;
         assert_eq!(report["state"], "unsupported");
         assert_eq!(
@@ -1495,14 +1401,9 @@ async fn portable_hook_data_survives_install_and_uninstall_of_plugin_named_data(
     let app = test::init_service(plugin_test_app!(state)).await;
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../infra/bamboo-plugin/examples/portable-hooks");
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/api/v1/plugins/install")
-            .set_json(local_dir_source(&source))
-            .to_request(),
-    )
-    .await;
+    let response = app
+        .post_json("/api/v1/plugins/install", local_dir_source(&source))
+        .await;
     assert_eq!(response.status(), StatusCode::CREATED);
     let persistent = data.path().join("plugins/.hook-data/portable-hook-example");
     std::fs::create_dir_all(&persistent).unwrap();
@@ -1521,14 +1422,12 @@ async fn portable_hook_data_survives_install_and_uninstall_of_plugin_named_data(
         serde_json::to_vec(&manifest).unwrap(),
     )
     .unwrap();
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/api/v1/plugins/install")
-            .set_json(local_dir_source(source_copy.path()))
-            .to_request(),
-    )
-    .await;
+    let response = app
+        .post_json(
+            "/api/v1/plugins/install",
+            local_dir_source(source_copy.path()),
+        )
+        .await;
     assert_eq!(response.status(), StatusCode::CREATED);
     let response = test::call_service(
         &app,
@@ -1554,17 +1453,8 @@ async fn portable_hook_endpoints_report_absent_plugins_as_not_found() {
     let data = tempfile::tempdir().unwrap();
     let state = test_state(data.path()).await;
     let app = test::init_service(plugin_test_app!(state)).await;
-    let response = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri("/api/v1/plugins/missing/hooks")
-            .to_request(),
-    )
-    .await;
+    let response = app.get("/api/v1/plugins/missing/hooks").await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    let response = test::call_service(&app, test::TestRequest::post()
-        .uri("/api/v1/plugins/missing/hooks/review")
-        .set_json(serde_json::json!({"config":"hooks.json","digest":"missing","enabled":true,"confirm_execution":true}))
-        .to_request()).await;
+    let response = app.post_json("/api/v1/plugins/missing/hooks/review", serde_json::json!({"config":"hooks.json","digest":"missing","enabled":true,"confirm_execution":true})).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }

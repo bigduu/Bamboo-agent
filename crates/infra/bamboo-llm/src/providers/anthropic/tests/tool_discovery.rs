@@ -1,7 +1,7 @@
 use super::fixtures::*;
 use crate::prompt_ir::PromptIR;
 use crate::provider::{LLMProvider, ProviderVisibleToolSegmentKind};
-use bamboo_domain::{FunctionCall, Message, ToolCall};
+use bamboo_domain::{Message, ToolCall};
 use serde_json::{json, Value};
 
 #[tokio::test]
@@ -357,14 +357,11 @@ fn custom_tool_reference_replays_at_tool_result_anchor_and_loads_exact_name() {
     session.add_message(Message::user("weather"));
     session.add_message(Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "toolu_search".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "custom_search".to_string(),
-                arguments: "{}".to_string(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "toolu_search",
+            "custom_search",
+            "{}",
+        )]),
     ));
     let normalized_result = Message::tool_result("toolu_search", "normalized search result");
     let anchor = normalized_result.id.clone();
@@ -407,14 +404,11 @@ fn missing_custom_reference_is_not_loaded_or_replayed() {
     let mut session = bamboo_domain::Session::new("missing-custom-search", "claude");
     session.add_message(Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "toolu_search".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "custom_search".to_string(),
-                arguments: "{}".to_string(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "toolu_search",
+            "custom_search",
+            "{}",
+        )]),
     ));
     let normalized_result = Message::tool_result("toolu_search", "normalized missing result");
     let anchor = normalized_result.id.clone();

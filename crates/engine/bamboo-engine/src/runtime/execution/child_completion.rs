@@ -135,10 +135,7 @@ impl ChildCompletionSource {
             let status = session.last_run_status()?;
             if session.kind != SessionKind::Child
                 || activation_run_id.is_empty()
-                || !matches!(
-                    status.as_str(),
-                    "completed" | "error" | "cancelled" | "timeout" | "skipped"
-                )
+                || !bamboo_domain::is_terminal_child_status(status.as_str())
             {
                 return None;
             }

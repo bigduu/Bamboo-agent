@@ -94,19 +94,16 @@ fn compact_file_change_receipt(content: &str, operation: &str) -> Option<String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_domain::{FunctionCall, ToolCall};
+    use bamboo_domain::ToolCall;
 
     fn call(name: &str, id: &str) -> Message {
         Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: id.to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: name.to_string(),
-                    arguments: "{}".to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                id.to_string(),
+                name.to_string(),
+                "{}",
+            )]),
         )
     }
 

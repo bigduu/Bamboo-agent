@@ -1,5 +1,6 @@
 //! The production Supervisor tool, Inbox/Actor and Root resource owner.
 use super::*;
+use bamboo_infrastructure::test_support::await_within;
 
 #[path = "ci_wait.rs"]
 mod ci_wait;
@@ -52,14 +53,7 @@ async fn invoke_dispatch(
     if let Some(requirements) = &preflight {
         args["preflight"] = requirements.clone();
     }
-    let call = ToolCall {
-        id: "managed-work-dispatch".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "work_dispatch".into(),
-            arguments: args.to_string(),
-        },
-    };
+    let call = ToolCall::function("managed-work-dispatch", "work_dispatch", args.to_string());
     let tools = state.tools_for(ToolSurface::Root);
     let schemas = std::sync::Arc::<[_]>::from(tools.list_tools());
     let (tx, _rx) = mpsc::channel(16);
@@ -114,13 +108,7 @@ fn prepare_start(
         .prepare_command(
             owner,
             &format!("{label}-create"),
-            vec![Operation::Create {
-                temp_id: "work".into(),
-                kind: TicketKind::Work,
-                parent: None,
-                contract,
-                depends_on: BTreeSet::new(),
-            }],
+            vec![Operation::create_work("work".into(), contract)],
         )
         .unwrap();
     let work = service.work_update(owner, &created).unwrap().ids["work"].clone();
@@ -277,11 +265,7 @@ async fn managed_work_root_submits_owned_result(ultra: bool) {
         .bind_workspace(
             &project.id,
             project.revision,
-            WorkspaceBinding {
-                path: workspace.worktree.clone(),
-                label: None,
-                git_common_dir: None,
-            },
+            WorkspaceBinding::path_only(workspace.worktree.clone()),
         )
         .unwrap();
     let (_, authority) = state
@@ -441,13 +425,8 @@ async fn managed_work_root_submits_owned_result(ultra: bool) {
     assert_eq!(busy["status_code"], 423, "{busy}");
     assert_eq!(service.published().unwrap().0, held);
 
-    let call = |id: &str, name: &str, arguments: Value| ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: name.into(),
-            arguments: arguments.to_string(),
-        },
+    let call = |id: &str, name: &str, arguments: Value| {
+        ToolCall::function(id, name, arguments.to_string())
     };
     request
         .reply
@@ -468,10 +447,7 @@ async fn managed_work_root_submits_owned_result(ultra: bool) {
             ),
         ]))
         .unwrap();
-    let second = tokio::time::timeout(WAIT, requests.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let second = await_within(WAIT, requests.recv()).await.unwrap();
     assert!(second.messages.iter().any(|message| {
         message.role == Role::Tool
             && message.tool_call_id.as_deref() == Some("managed-read")
@@ -632,10 +608,7 @@ async fn managed_work_root_submits_owned_result(ultra: bool) {
     );
     let dispatched = dispatch(&reopened, &supervisor, &cancel_start, true).await;
     let cancelled_id = dispatched["receipt"]["ids"]["assignment"].as_str().unwrap();
-    let held = tokio::time::timeout(WAIT, requests.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let held = await_within(WAIT, requests.recv()).await.unwrap();
     let cancel = service
         .prepare_command(
             &owner,
@@ -754,11 +727,7 @@ async fn supervisor_cancels_managed_root_before_work_admission_and_releases_its_
         .bind_workspace(
             &project.id,
             project.revision,
-            WorkspaceBinding {
-                path: workspace.worktree.clone(),
-                label: None,
-                git_common_dir: None,
-            },
+            WorkspaceBinding::path_only(workspace.worktree.clone()),
         )
         .unwrap();
     for (label, prepare_actor, abandon_prepared) in [
@@ -786,9 +755,7 @@ async fn supervisor_cancels_managed_root_before_work_admission_and_releases_its_
             Vec::new(),
         );
         let cancel_before_admission = async {
-            tokio::time::timeout(WAIT, gate.entered.notified())
-                .await
-                .unwrap();
+            await_within(WAIT, gate.entered.notified()).await;
             let (_, snapshot) = service.published().unwrap();
             let assignment_id = snapshot.tickets[&work].active_assignment.clone().unwrap();
             let assignment = &snapshot.assignments[&assignment_id];
@@ -897,14 +864,7 @@ async fn invoke_project_tool(
     name: &str,
     args: Value,
 ) -> Result<ToolOutcome, bamboo_agent_core::tools::ToolError> {
-    let call = ToolCall {
-        id: format!("fixture-{name}"),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: name.into(),
-            arguments: args.to_string(),
-        },
-    };
+    let call = ToolCall::function(format!("fixture-{name}"), name, args.to_string());
     let tools = state.tools_for(ToolSurface::Root);
     let schemas = std::sync::Arc::<[_]>::from(tools.list_tools());
     let (tx, _rx) = mpsc::channel(16);
@@ -992,14 +952,11 @@ fn model_tool(request: native_work::ModelRequest, id: &str, name: &str, argument
     );
     request
         .reply
-        .send(LLMChunk::ToolCalls(vec![ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: arguments.to_string(),
-            },
-        }]))
+        .send(LLMChunk::ToolCalls(vec![ToolCall::function(
+            id,
+            name,
+            arguments.to_string(),
+        )]))
         .unwrap();
 }
 
@@ -1055,10 +1012,8 @@ async fn supervisor_can_discover_projects_beyond_the_first_page() {
     }
     let supervisor = state
         .storage
-        .load_root_authority(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     let first = project_tool(
         &state,
         &supervisor,
@@ -1133,16 +1088,12 @@ async fn supervisor_prepares_top_level_work_for_a_project_worktree() {
     );
     let manager = state
         .storage
-        .load_session(opened["session_id"].as_str().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(opened["session_id"].as_str().unwrap())
+        .await;
     let supervisor = state
         .storage
-        .load_root_authority(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     let (service, authority) = state
         .tickets
         .authority(Principal::Supervisor {
@@ -1287,10 +1238,7 @@ async fn supervisor_prepares_top_level_work_for_a_project_worktree() {
     );
     let active = project_tool(&state, &supervisor, "work_project_manager", prepare, false).await;
     assert!(active.to_string().contains("unexecuted"), "{active}");
-    let request = tokio::time::timeout(WAIT, received.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let request = await_within(WAIT, received.recv()).await.unwrap();
     request
         .reply
         .send(LLMChunk::Token("Checked the fixture.".into()))
@@ -1339,10 +1287,8 @@ async fn project_manager_creates_a_worker_without_a_ticket_or_worktree() {
     );
     let manager = state
         .storage
-        .load_session(opened["session_id"].as_str().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(opened["session_id"].as_str().unwrap())
+        .await;
     let tool = "project_manager_work";
     let action = json!({
         "action": "create_session",
@@ -1361,7 +1307,7 @@ async fn project_manager_creates_a_worker_without_a_ticket_or_worktree() {
     assert_eq!(first["target_session_id"], next["target_session_id"]);
     assert_eq!(first["receipt_id"], next["receipt_id"]);
     let id = first["target_session_id"].as_str().unwrap();
-    let worker = state.storage.load_session(id).await.unwrap().unwrap();
+    let worker = state.storage.expect_session(id).await;
     assert_eq!(
         worker.project_id_meta().as_deref(),
         Some(project.id.as_str())
@@ -1369,10 +1315,7 @@ async fn project_manager_creates_a_worker_without_a_ticket_or_worktree() {
     assert_eq!(worker.root_session_id, id);
     assert!(worker.parent_session_id.is_none());
     assert!(worker.supervisor_management.is_none());
-    let model = tokio::time::timeout(WAIT, received.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let model = await_within(WAIT, received.recv()).await.unwrap();
     assert!(model.messages.iter().any(|message| message
         .content
         .contains("Inspect this project for the release-note checklist.")));
@@ -1500,10 +1443,7 @@ async fn ordinary_root_cannot_load_supervisor_control_through_discovery() {
         &json!({"session_id":root.id, "message":"Which control tools are available?", "model":native_work::MODEL}),
         StatusCode::ACCEPTED
     );
-    let first = tokio::time::timeout(WAIT, requests.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let first = await_within(WAIT, requests.recv()).await.unwrap();
     assert_eq!(capabilities(&first)["role"], "root");
     assert!(!first
         .tools
@@ -1515,10 +1455,7 @@ async fn ordinary_root_cannot_load_supervisor_control_through_discovery() {
         "discover_capabilities",
         json!({"query":"session_control","limit":1}),
     );
-    let after = tokio::time::timeout(WAIT, requests.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let after = await_within(WAIT, requests.recv()).await.unwrap();
     assert!(after
         .messages
         .iter()
@@ -1614,12 +1551,7 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
             StatusCode::OK
         );
         let manager_id = manager["session_id"].as_str().unwrap().to_owned();
-        let mut saved_manager = state
-            .storage
-            .load_session(&manager_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut saved_manager = state.storage.expect_session(&manager_id).await;
         saved_manager
             .metadata
             .insert("base_system_prompt".into(), PREVIOUS_MANAGER_PROMPT.into());
@@ -1642,12 +1574,7 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
             .configure(bamboo_server::configure_routes),
     )
     .await;
-    let manager = state
-        .storage
-        .load_session(&manager_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let manager = state.storage.expect_session(&manager_id).await;
     let tool = "project_manager_work";
     let board = project_tool(&state, &manager, tool, json!({"action":"list"}), true).await;
     assert_eq!(board["board"]["data"]["counts"]["total"], 0);
@@ -1678,12 +1605,7 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
     }),false).await;
     assert_eq!(denied["results"][0]["code"], "target_unavailable");
     assert_eq!(denied["results"][1]["code"], "not_project_worker");
-    let old = state
-        .storage
-        .load_session("old-project-chat")
-        .await
-        .unwrap()
-        .unwrap();
+    let old = state.storage.expect_session("old-project-chat").await;
     project_tool(&state, &old, tool, json!({"action":"list_sessions"}), false).await;
 
     owner_post!(
@@ -1696,10 +1618,7 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
         }),
         StatusCode::ACCEPTED
     );
-    let first = tokio::time::timeout(WAIT, requests.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let first = await_within(WAIT, requests.recv()).await.unwrap();
     assert!(first
         .messages
         .iter()
@@ -1735,10 +1654,7 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
         json!({"action":"list_sessions","limit":1}),
     );
 
-    let second = tokio::time::timeout(WAIT, requests.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let second = await_within(WAIT, requests.recv()).await.unwrap();
     let routes = capabilities(&second);
     assert_eq!(
         routes["actions"]["start"]["blocked"],
@@ -1797,10 +1713,7 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
         }),
     );
 
-    let third = tokio::time::timeout(WAIT, requests.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let third = await_within(WAIT, requests.recv()).await.unwrap();
     assert_eq!(capabilities(&third)["actions"]["start"], "callable");
     let page = model_tool_result(&third, "page-project-chats");
     assert_eq!(page["sessions"].as_array().unwrap().len(), 1);
@@ -1822,10 +1735,7 @@ async fn project_manager_reads_old_project_sessions_with_an_empty_work_board() {
         }),
     );
 
-    let fourth = tokio::time::timeout(WAIT, requests.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let fourth = await_within(WAIT, requests.recv()).await.unwrap();
     let read = model_tool_result(&fourth, "read-project-chat");
     assert_eq!(read["session"]["title"], "Release notes review");
     let dialogue = read["history"]["messages"].as_array().unwrap();
@@ -1906,11 +1816,7 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
     } else {
         workspace.repo.clone()
     };
-    let worktree_binding = WorkspaceBinding {
-        path: workspace.worktree.clone(),
-        label: None,
-        git_common_dir: None,
-    };
+    let worktree_binding = WorkspaceBinding::path_only(workspace.worktree.clone());
     let bindings = if discover_worktree {
         Vec::new()
     } else {
@@ -1990,11 +1896,9 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
                 &owner,
                 "manager-existing-work",
                 vec![
-                    Operation::Create {
-                        temp_id: "work".into(),
-                        kind: TicketKind::Work,
-                        parent: None,
-                        contract: Contract {
+                    Operation::create_work(
+                        "work".into(),
+                        Contract {
                             title: "Installation documentation".into(),
                             objective: "Prepare an installation acceptance checklist.".into(),
                             constraints: vec!["Cover a fresh installation on macOS ARM64.".into()],
@@ -2002,8 +1906,7 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
                             allowed_tools: BTreeSet::from(["Task".into()]),
                             user_acceptance_required: true,
                         },
-                        depends_on: BTreeSet::new(),
-                    },
+                    ),
                     Operation::AssociateProject {
                         ticket_id: "work".into(),
                         project_id: project.id.clone(),
@@ -2028,11 +1931,7 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
                             .workspace_bindings
                             .first()
                             .cloned()
-                            .unwrap_or_else(|| WorkspaceBinding {
-                                path: project_path.clone(),
-                                label: None,
-                                git_common_dir: None,
-                            }),
+                            .unwrap_or_else(|| WorkspaceBinding::path_only(project_path.clone())),
                         contract_revision: work.contract_revision,
                         contract: work.contract,
                         sources: source_pins.clone(),
@@ -2048,12 +1947,7 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
         let mut ordinary = Session::new("ordinary-project-session", native_work::MODEL);
         ordinary.set_project_id_meta(project.id.to_string());
         state.storage.save_session(&ordinary).await.unwrap();
-        let ordinary = state
-            .storage
-            .load_session(&ordinary.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let ordinary = state.storage.expect_session(&ordinary.id).await;
         assert!(!ordinary.allows_model_tool_execution("project_manager_work"));
         assert!(!ordinary.allows_model_tool_execution("work_project_manager"));
         project_tool(
@@ -2077,12 +1971,7 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
             StatusCode::OK
         );
         let manager_id = manager["session_id"].as_str().unwrap().to_owned();
-        let manager_session = state
-            .storage
-            .load_root_authority(&manager_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let manager_session = state.storage.expect_root_authority(&manager_id).await;
         for project_id in [Value::Null, json!(other.id)] {
             let response = test::call_service(
                 &app,
@@ -2131,12 +2020,7 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
         StatusCode::OK
     );
     assert_eq!(manager["session_id"], manager_id);
-    let manager = state
-        .storage
-        .load_session(&manager_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let manager = state.storage.expect_session(&manager_id).await;
     assert!(manager.messages.iter().any(|message| message
         .content
         .contains("You are this Project's Project Manager")));
@@ -2293,12 +2177,7 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
         .reply
         .send(LLMChunk::Token("The original Work is dispatched.".into()))
         .unwrap();
-    let manager = state
-        .storage
-        .load_session(&manager_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let manager = state.storage.expect_session(&manager_id).await;
     let replay = project_tool(
         &state,
         &manager,
@@ -2345,12 +2224,7 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
         .runtime
         .as_ref()
         .unwrap();
-    let session = state
-        .storage
-        .load_session(&receipt.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let session = state.storage.expect_session(&receipt.session_id).await;
     assert_eq!(session.kind, SessionKind::Root);
     assert_eq!(
         session.workspace_path_meta().as_deref(),
@@ -2385,18 +2259,8 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
         manifest.sidebar_section_bindings[&session.id].root_birth_token,
         session.root_mode_birth_token()
     );
-    worker.reply.send(LLMChunk::ToolCalls(vec![ToolCall {
-        id: "project-worker-task".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "Task".into(),
-            arguments: json!({"tasks":[{"id":"done","content":"Prepare installation checks","status":"completed"}]}).to_string(),
-        },
-    }])).unwrap();
-    let completion = tokio::time::timeout(WAIT, requests.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    worker.reply.send(LLMChunk::ToolCalls(vec![ToolCall::function("project-worker-task", "Task", json!({"tasks":[{"id":"done","content":"Prepare installation checks","status":"completed"}]}).to_string())])).unwrap();
+    let completion = await_within(WAIT, requests.recv()).await.unwrap();
     assert!(completion
         .messages
         .iter()
@@ -2455,13 +2319,7 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
                     let mut contract = base_contract.clone();
                     contract.title = format!("Paged Work {index}");
                     [
-                        Operation::Create {
-                            temp_id: temp.clone(),
-                            kind: TicketKind::Work,
-                            parent: None,
-                            contract,
-                            depends_on: BTreeSet::new(),
-                        },
+                        Operation::create_work(temp.clone(), contract),
                         Operation::AssociateProject {
                             ticket_id: temp,
                             project_id: project_id.clone(),
@@ -2488,10 +2346,8 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
     assert!(next["board"]["next_cursor"].is_null());
     let supervisor = state
         .storage
-        .load_root_authority(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     let inspected = project_tool(
         &state,
         &supervisor,
@@ -2512,10 +2368,8 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
         );
         let foreign = state
             .storage
-            .load_root_authority(foreign["session_id"].as_str().unwrap())
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_root_authority(foreign["session_id"].as_str().unwrap())
+            .await;
         let row = ticket_links::manager_read(&state, &foreign, &session.id).await;
         assert_eq!(row["available"], false);
         assert!(row["ticket_link"].is_null());
@@ -2576,10 +2430,8 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
         .is_none());
     let replacement = state
         .storage
-        .load_root_authority(left["session_id"].as_str().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(left["session_id"].as_str().unwrap())
+        .await;
     assert_eq!(
         replacement.project_id_meta().as_deref(),
         Some(project_id.as_str())
@@ -2619,11 +2471,7 @@ async fn ordinary_project_session_drafts_work_through_the_named_ticket_creator()
             "Project Manager acceptance",
             Some("Project description fixture for the installation project".into()),
             workspace.repo.clone(),
-            vec![WorkspaceBinding {
-                path: workspace.worktree.clone(),
-                label: None,
-                git_common_dir: None,
-            }],
+            vec![WorkspaceBinding::path_only(workspace.worktree.clone())],
         )
         .unwrap();
     let mut ordinary = Session::new("reporter", native_work::MODEL);
@@ -2636,12 +2484,7 @@ async fn ordinary_project_session_drafts_work_through_the_named_ticket_creator()
     ));
     ordinary.add_message(Message::assistant("I will use that scope.", None));
     state.storage.save_session(&ordinary).await.unwrap();
-    let ordinary = state
-        .storage
-        .load_session(&ordinary.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let ordinary = state.storage.expect_session(&ordinary.id).await;
     assert!(!ordinary
         .messages
         .iter()
@@ -2759,12 +2602,7 @@ async fn ordinary_project_session_drafts_work_through_the_named_ticket_creator()
         .reply
         .send(LLMChunk::Token("Draft recorded.".into()))
         .unwrap();
-    let ordinary = state
-        .storage
-        .load_session(&ordinary.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let ordinary = state.storage.expect_session(&ordinary.id).await;
     project_tool(
         &state,
         &ordinary,
@@ -2830,11 +2668,7 @@ async fn existing_session_work_runs_under_its_original_identity(
             "Existing Work execution Session",
             None,
             workspace.repo.clone(),
-            vec![WorkspaceBinding {
-                path: workspace.worktree.clone(),
-                label: None,
-                git_common_dir: None,
-            }],
+            vec![WorkspaceBinding::path_only(workspace.worktree.clone())],
         )
         .unwrap();
     let mut ordinary = Session::new("existing-project-conversation", native_work::MODEL);
@@ -2846,12 +2680,11 @@ async fn existing_session_work_runs_under_its_original_identity(
     ordinary.task_list = Some(bamboo_domain::TaskList {
         session_id: ordinary.id.clone(),
         title: "Previous ordinary Task plan".into(),
-        items: vec![bamboo_domain::TaskItem {
-            id: "previous".into(),
-            description: "An item from the ordinary Session".into(),
-            status: bamboo_domain::TaskItemStatus::Completed,
-            ..Default::default()
-        }],
+        items: vec![bamboo_domain::TaskItem::new(
+            "previous".into(),
+            "An item from the ordinary Session".into(),
+            bamboo_domain::TaskItemStatus::Completed,
+        )],
         created_at: ordinary.created_at,
         updated_at: ordinary.created_at,
     });
@@ -2863,12 +2696,7 @@ async fn existing_session_work_runs_under_its_original_identity(
         native_work::MODEL,
     ));
     state.storage.save_session(&ordinary).await.unwrap();
-    let ordinary = state
-        .storage
-        .load_session(&ordinary.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let ordinary = state.storage.expect_session(&ordinary.id).await;
     let app = test::init_service(
         App::new()
             .app_data(state.clone())
@@ -2887,11 +2715,9 @@ async fn existing_session_work_runs_under_its_original_identity(
             &owner,
             "existing-session-work",
             vec![
-                Operation::Create {
-                    temp_id: "work".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: Contract {
+                Operation::create_work(
+                    "work".into(),
+                    Contract {
                         title: "Verify the existing solution".into(),
                         objective: "Review the solution in the Project worktree".into(),
                         acceptance: vec!["Report the verification result".into()],
@@ -2899,8 +2725,7 @@ async fn existing_session_work_runs_under_its_original_identity(
                         allowed_tools: BTreeSet::from(["Task".into()]),
                         user_acceptance_required: true,
                     },
-                    depends_on: BTreeSet::new(),
-                },
+                ),
                 Operation::AssociateProject {
                     ticket_id: "work".into(),
                     project_id: project.id.clone(),
@@ -2925,10 +2750,7 @@ async fn existing_session_work_runs_under_its_original_identity(
         &json!({"session_id": ordinary.id, "message": "Keep the original planning detail", "model": native_work::MODEL}),
         StatusCode::ACCEPTED
     );
-    let prior_request = tokio::time::timeout(WAIT, requests.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let prior_request = await_within(WAIT, requests.recv()).await.unwrap();
     owner_post!(app, endpoint, &bind, StatusCode::LOCKED);
     assert!(service.published().unwrap().1.assignments.is_empty());
     prior_request
@@ -2942,12 +2764,7 @@ async fn existing_session_work_runs_under_its_original_identity(
                 .has_activation_owner_or_reservation(&ordinary.id)
                 .await
             {
-                let session = state
-                    .storage
-                    .load_session(&ordinary.id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let session = state.storage.expect_session(&ordinary.id).await;
                 if session.last_run_status().as_deref() == Some("completed") {
                     break session.agent_runtime_state.unwrap().run_id;
                 }
@@ -2978,9 +2795,7 @@ async fn existing_session_work_runs_under_its_original_identity(
         let worktree_git = std::path::Path::new(&workspace.worktree).join(".git");
         let moved_git = worktree_git.with_file_name("held-fixture-git");
         let invalidate_worktree = async {
-            tokio::time::timeout(WAIT, gate.entered.notified())
-                .await
-                .unwrap();
+            await_within(WAIT, gate.entered.notified()).await;
             std::fs::rename(&worktree_git, &moved_git).unwrap();
             gate.release.notify_one();
         };
@@ -2991,12 +2806,7 @@ async fn existing_session_work_runs_under_its_original_identity(
         let assignment_id = published["receipt"]["ids"]["assignment"].as_str().unwrap();
         let failed = tokio::time::timeout(WAIT, async {
             loop {
-                let session = state
-                    .storage
-                    .load_session(&ordinary.id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let session = state.storage.expect_session(&ordinary.id).await;
                 if session.last_run_status().as_deref() == Some("error") {
                     break session;
                 }
@@ -3036,12 +2846,7 @@ async fn existing_session_work_runs_under_its_original_identity(
     let request = match tokio::time::timeout(WAIT, requests.recv()).await {
         Ok(Some(request)) => request,
         _ => {
-            let session = state
-                .storage
-                .load_session(&ordinary.id)
-                .await
-                .unwrap()
-                .unwrap();
+            let session = state.storage.expect_session(&ordinary.id).await;
             panic!(
                 "Work did not reach original Session: {published}; {:?}",
                 session.last_run_error()
@@ -3083,10 +2888,7 @@ async fn existing_session_work_runs_under_its_original_identity(
         "Task",
         json!({"tasks":[{"id":"check","content":"Review the original result","status":"completed"}]}),
     );
-    let reply = tokio::time::timeout(WAIT, requests.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let reply = await_within(WAIT, requests.recv()).await.unwrap();
     let task = reply
         .messages
         .iter()
@@ -3118,12 +2920,7 @@ async fn existing_session_work_runs_under_its_original_identity(
         service.published().unwrap().1.tickets[&work_id].state,
         WorkState::Submitted
     );
-    let saved = state
-        .storage
-        .load_session(&ordinary.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = state.storage.expect_session(&ordinary.id).await;
     assert_eq!(saved.created_at, ordinary.created_at);
     assert_eq!(saved.title, ordinary.title);
     assert_eq!(saved.workspace_path_meta(), ordinary.workspace_path_meta());
@@ -3201,10 +2998,8 @@ async fn manager_replan_checks_scope_cycles_and_revision_without_changing_other_
     );
     let manager = state
         .storage
-        .load_session(opened["session_id"].as_str().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(opened["session_id"].as_str().unwrap())
+        .await;
 
     let (service, owner) = state
         .tickets
@@ -3439,11 +3234,7 @@ async fn native_board_run_is_revision_bound_and_returns_the_exact_submission_for
             "Native",
             None,
             workspace.repo.clone(),
-            vec![WorkspaceBinding {
-                path: workspace.worktree.clone(),
-                label: None,
-                git_common_dir: None,
-            }],
+            vec![WorkspaceBinding::path_only(workspace.worktree.clone())],
         )
         .unwrap();
     let (service, owner) = state
@@ -3524,10 +3315,7 @@ async fn native_board_run_is_revision_bound_and_returns_the_exact_submission_for
     let again = owner_post!(app, uri, &start, StatusCode::OK);
     assert_eq!(again["assignment_id"], first["assignment_id"]);
     assert_eq!(service.published().unwrap().1.assignments.len(), 1);
-    let req = tokio::time::timeout(WAIT, worker.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let req = await_within(WAIT, worker.recv()).await.unwrap();
     let opened = owner_post!(
         app,
         &format!("/api/v1/projects/{}/manager", project.id),
@@ -3536,10 +3324,8 @@ async fn native_board_run_is_revision_bound_and_returns_the_exact_submission_for
     );
     let manager = state
         .storage
-        .load_session(opened["session_id"].as_str().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(opened["session_id"].as_str().unwrap())
+        .await;
     use bamboo_domain::{ConditionWait, Observation};
     use bamboo_engine::session_app::child_completion_coordinator::HostConditions;
     let inspect = json!({"action":"inspect","work_id":id});
@@ -3576,14 +3362,13 @@ async fn native_board_run_is_revision_bound_and_returns_the_exact_submission_for
         "Task",
         json!({"tasks":[{"id":"review","content":"Verify result","status":"completed"}]}),
     );
-    tokio::time::timeout(WAIT, worker.recv())
+    await_within(WAIT, worker.recv())
         .await
-        .unwrap()
         .unwrap()
         .reply
         .send(LLMChunk::Token(RESULT.into()))
         .unwrap();
-    let ticket = tokio::time::timeout(WAIT, async {
+    let ticket = await_within(WAIT, async {
         loop {
             let card = service.published().unwrap().1.tickets[&id].clone();
             if card.current_submission.is_some() && card.active_assignment.is_none() {
@@ -3592,8 +3377,7 @@ async fn native_board_run_is_revision_bound_and_returns_the_exact_submission_for
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     state
         .tickets
         .observe(&manager, &plan, &mut status, &mut Default::default())

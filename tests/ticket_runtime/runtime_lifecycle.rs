@@ -241,13 +241,10 @@ impl Fixture {
     async fn canonical_child(&self, id: &str) -> Session {
         // Read-only canonical observation; never opens another Ticket writer or
         // supplies synthetic authority, result, process-stop or Actor metadata.
-        SessionStoreV2::new(self.data.clone())
+        SessionStoreV2::for_test(self.data.clone())
             .await
-            .unwrap()
-            .load_session(id)
+            .expect_session(id)
             .await
-            .unwrap()
-            .unwrap()
     }
 
     async fn view(&self, work: &str) -> Value {

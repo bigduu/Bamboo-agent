@@ -1,6 +1,7 @@
-use actix_web::{web, HttpResponse, Responder};
+use actix_web::{http::StatusCode, web, HttpResponse, Responder};
 
 use crate::app_state::AppState;
+use crate::error::json_error;
 
 use super::super::api_types::ServerRequest;
 use super::super::mutation_error_response;
@@ -37,10 +38,7 @@ async fn save_server(
         ServerRequest::Internal(config) => (config, None),
         ServerRequest::Mainstream(flat) => match flat.into_internal(id.clone()) {
             Ok(config) => (config, None),
-            Err(error) => {
-                return HttpResponse::BadRequest()
-                    .json(serde_json::json!({ "error": crate::error::error_value(error) }))
-            }
+            Err(error) => return json_error(StatusCode::BAD_REQUEST, error),
         },
     };
     let updating = id.is_some();

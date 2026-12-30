@@ -127,11 +127,7 @@ impl PendingToolOperation {
         {
             return Err("pending operation binding is not accepted from a result payload");
         }
-        let Some(value) = message
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(PENDING_TOOL_OPERATION_METADATA_KEY))
-        else {
+        let Some(value) = message.metadata_value(PENDING_TOOL_OPERATION_METADATA_KEY) else {
             return Ok(None);
         };
         let record: Self = serde_json::from_value(value.clone())
@@ -203,20 +199,15 @@ impl PendingToolOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_domain::{
-        FunctionCall, Message, SessionAuthorityIdentity, DEFAULT_SUPERVISOR_SESSION_ID,
-    };
+    use bamboo_domain::{Message, SessionAuthorityIdentity, DEFAULT_SUPERVISOR_SESSION_ID};
 
     fn parked(mut session: Session, version: Option<u32>) -> (Session, ToolCall) {
         session.session_version = version;
-        let call = ToolCall {
-            id: "one-operation".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "default::spawnSession".into(),
-                arguments: "{ \"prompt\": \"same bytes, including whitespace\" }".into(),
-            },
-        };
+        let call = ToolCall::function(
+            "one-operation",
+            "default::spawnSession",
+            "{ \"prompt\": \"same bytes, including whitespace\" }",
+        );
         let caller = SessionCallerReference::from(&session);
         session.add_message(Message::assistant("", Some(vec![call.clone()])));
         let mut result = Message::tool_result(&call.id, "awaiting approval");

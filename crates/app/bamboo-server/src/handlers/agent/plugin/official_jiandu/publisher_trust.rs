@@ -80,8 +80,8 @@ pub async fn change_publisher_policy(
     body: web::Json<PublisherPolicyRequest>,
 ) -> Result<HttpResponse, AppError> {
     if body.expected_publishers != catalog_identity() {
-        return Err(AppError::BadRequest(
-            "reviewed publisher catalog changed; refresh policy".into(),
+        return Err(AppError::bad_request(
+            "reviewed publisher catalog changed; refresh policy",
         ));
     }
     let candidate = {
@@ -114,8 +114,8 @@ pub async fn change_publisher_policy(
                             && policy.npm_routes(r.id(), r.minimum()).is_empty()
                     })
                 {
-                    return Err(AppError::BadRequest(
-                        "registry blocked by plugin host policy".into(),
+                    return Err(AppError::bad_request(
+                        "registry blocked by plugin host policy",
                     ));
                 }
                 true
@@ -132,7 +132,7 @@ pub async fn change_publisher_policy(
             }
         };
         if !valid {
-            return Err(AppError::BadRequest("unknown official publisher".into()));
+            return Err(AppError::bad_request("unknown official publisher"));
         }
         serde_json::to_value(candidate)?
     };
@@ -237,8 +237,8 @@ pub async fn trust_official_jiandu(
         .expected_public_key
         .eq_ignore_ascii_case(JIANDU_PLUGIN_PUBLIC_KEY)
     {
-        return Err(AppError::BadRequest(
-            "reviewed Jiandu publisher identity changed; refresh setup".into(),
+        return Err(AppError::bad_request(
+            "reviewed Jiandu publisher identity changed; refresh setup",
         ));
     }
     let report = match setup(&state, Host::detect(), &accepted_catalog()).await {

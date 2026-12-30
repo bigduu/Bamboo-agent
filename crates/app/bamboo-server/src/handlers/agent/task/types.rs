@@ -72,12 +72,11 @@ mod tests {
 
     #[test]
     fn test_task_item_response_serialization() {
-        let item = TaskItem {
-            id: "task-1".to_string(),
-            description: "Test task".to_string(),
-            status: TaskItemStatus::Pending,
-            ..TaskItem::default()
-        };
+        let item = TaskItem::new(
+            "task-1".to_string(),
+            "Test task".to_string(),
+            TaskItemStatus::Pending,
+        );
 
         let json = serde_json::to_string(&item).unwrap();
         assert!(json.contains("\"id\":\"task-1\""));
@@ -120,12 +119,11 @@ mod tests {
 
     #[test]
     fn test_task_item_response_skips_empty_fields() {
-        let item = TaskItem {
-            id: "task-4".to_string(),
-            description: "Clean task".to_string(),
-            status: TaskItemStatus::Completed,
-            ..TaskItem::default()
-        };
+        let item = TaskItem::new(
+            "task-4".to_string(),
+            "Clean task".to_string(),
+            TaskItemStatus::Completed,
+        );
 
         let json = serde_json::to_string(&item).unwrap();
         assert!(json.contains("\"status\":\"completed\""));
@@ -133,12 +131,11 @@ mod tests {
 
     #[test]
     fn test_task_list_response_serialization() {
-        let item = TaskItem {
-            id: "item-1".to_string(),
-            description: "Task 1".to_string(),
-            status: TaskItemStatus::Completed,
-            ..TaskItem::default()
-        };
+        let item = TaskItem::new(
+            "item-1".to_string(),
+            "Task 1".to_string(),
+            TaskItemStatus::Completed,
+        );
 
         let list = TaskList {
             session_id: "stored".into(),

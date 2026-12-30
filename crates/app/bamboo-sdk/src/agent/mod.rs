@@ -1638,8 +1638,7 @@ impl Agent {
             .model
             .as_deref()
             .or(self.session_model.as_deref())
-            .map(str::trim)
-            .filter(|model| !model.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
             .ok_or(SdkError::ModelNotConfigured)?;
         let mut session = Session::new(session_id.into(), model.to_string());
         if let Some(project_id) = self.project_id.as_ref() {
@@ -2115,7 +2114,7 @@ mod approval_and_session_tests {
 mod reexecute_and_child_approval_tests {
     use super::*;
     use bamboo_agent_core::tools::{
-        FunctionCall, Tool, ToolCall, ToolCtx, ToolError, ToolExecutionSessionFlags, ToolOutcome,
+        Tool, ToolCall, ToolCtx, ToolError, ToolExecutionSessionFlags, ToolOutcome,
     };
     use bamboo_domain::Storage as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2333,14 +2332,11 @@ mod reexecute_and_child_approval_tests {
         session.agent_runtime_state = Some(bamboo_domain::AgentRuntimeState::new("test-run"));
         session.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: tool_call_id.to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "real_output_tool".to_string(),
-                    arguments: "{}".to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                tool_call_id.to_string(),
+                "real_output_tool",
+                "{}",
+            )]),
         ));
         session.set_pending_question(
             tool_call_id.to_string(),
@@ -2704,9 +2700,7 @@ mod reexecute_and_child_approval_tests {
             "context-race-call".to_string(),
         );
         agent.storage().save_session(&session).await.unwrap();
-        let second = bamboo_storage::SessionStoreV2::new(data.path().to_path_buf())
-            .await
-            .unwrap();
+        let second = bamboo_storage::SessionStoreV2::for_test(data.path()).await;
         let before = serde_json::to_vec(&session).unwrap();
         let session_path = data
             .path()
@@ -2758,9 +2752,7 @@ mod reexecute_and_child_approval_tests {
         let data = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let (agent, _, _) = root_context_test_agent(data.path(), workspace.path()).await;
-        let second = bamboo_storage::SessionStoreV2::new(data.path().to_path_buf())
-            .await
-            .unwrap();
+        let second = bamboo_storage::SessionStoreV2::for_test(data.path()).await;
         let mut session = Session::new("sdk-root-context-stale-index", "claude-test");
         session.add_message(Message::user("continue"));
         second.save_session(&session).await.unwrap();
@@ -2827,12 +2819,7 @@ mod reexecute_and_child_approval_tests {
             matches!(error, AgentError::ProjectContext(ref message) if message.contains("revision cannot advance"))
         );
         assert_eq!(serde_json::to_vec(&session).unwrap(), before);
-        let persisted = agent
-            .storage()
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let persisted = agent.storage().expect_session(&session.id).await;
         assert_eq!(
             serde_json::to_value(&persisted).unwrap(),
             serde_json::from_slice::<serde_json::Value>(&before).unwrap()
@@ -2951,11 +2938,8 @@ mod reexecute_and_child_approval_tests {
         let data_dir = tempfile::tempdir().expect("manual SDK data dir");
         let legacy_workspace = tempfile::tempdir().expect("retryable legacy Workspace");
         let legacy_display = bamboo_config::paths::path_to_display_string(legacy_workspace.path());
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(data_dir.path().join("sessions"))
-                .await
-                .expect("session store"),
-        );
+        let store =
+            bamboo_storage::SessionStoreV2::shared_for_test(data_dir.path().join("sessions")).await;
         let persistence: Arc<dyn bamboo_domain::RuntimeSessionPersistence> =
             Arc::new(bamboo_storage::LockedSessionStore::new(store.clone()));
         let metrics = bamboo_metrics::MetricsCollector::spawn(
@@ -3334,12 +3318,7 @@ mod reexecute_and_child_approval_tests {
                 serde_json::to_value(&session.messages).unwrap(),
                 serde_json::to_value(&original_messages).unwrap()
             );
-            let durable = agent
-                .storage()
-                .load_session(&session.id)
-                .await
-                .unwrap()
-                .unwrap();
+            let durable = agent.storage().expect_session(&session.id).await;
             assert_eq!(
                 serde_json::to_value(&durable.messages).unwrap(),
                 serde_json::to_value(&original_messages).unwrap()
@@ -3496,7 +3475,7 @@ mod reexecute_and_child_approval_tests {
             vec![None],
             "answer/replay/resume is not a freshly appended User observation"
         );
-        let stored = agent.storage().load_session(id).await.unwrap().unwrap();
+        let stored = agent.storage().expect_session(id).await;
         let tool_result = stored
             .messages
             .iter()
@@ -3709,12 +3688,7 @@ mod constructor_parity_tests {
             visible_ids(0),
             [&replay, &first, &input, &second].map(|item| item.id.to_string())
         );
-        let snapshot = agent
-            .storage()
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let snapshot = agent.storage().expect_session(session_id).await;
         assert_eq!(
             snapshot
                 .session_inbox_admission()
@@ -3741,12 +3715,7 @@ mod constructor_parity_tests {
             .unwrap();
         assert_eq!(provider.0.lock().unwrap().len(), 2);
         assert_eq!(visible_ids(1), queued.map(|item| item.id.to_string()));
-        let snapshot = agent
-            .storage()
-            .load_session(session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let snapshot = agent.storage().expect_session(session_id).await;
         let backlog = inbox.inspect(session_id).await.unwrap();
         assert_eq!(backlog.pending + backlog.claimed, 0);
         for item in queued {
@@ -3993,12 +3962,7 @@ mod constructor_parity_tests {
             assert_original_user_once(&observed[0], &user_id);
             drop(observed);
 
-            let persisted = agent
-                .storage()
-                .load_session(&session_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let persisted = agent.storage().expect_session(&session_id).await;
             let users = persisted
                 .messages
                 .iter()
@@ -4118,10 +4082,8 @@ mod constructor_parity_tests {
             assert_eq!(converted.load(Ordering::SeqCst), 1);
             let persisted = agent
                 .storage()
-                .load_session(&format!("constructor-sdk-fresh-{mode}"))
-                .await
-                .unwrap()
-                .unwrap();
+                .expect_session(&format!("constructor-sdk-fresh-{mode}"))
+                .await;
             let users = persisted
                 .messages
                 .iter()
@@ -4284,7 +4246,7 @@ mod constructor_parity_tests {
                     drain.abort();
                 }
             }
-            let persisted = agent.storage().load_session(&id).await.unwrap().unwrap();
+            let persisted = agent.storage().expect_session(&id).await;
             let users = persisted
                 .messages
                 .iter()
@@ -4375,7 +4337,7 @@ mod constructor_parity_tests {
                     assert!(matches!(task.await.unwrap(), Err(AgentError::Cancelled)));
                 }
                 assert_eq!(converted.load(Ordering::SeqCst), 1);
-                let persisted = agent.storage().load_session(&id).await.unwrap().unwrap();
+                let persisted = agent.storage().expect_session(&id).await;
                 let users = persisted
                     .messages
                     .iter()

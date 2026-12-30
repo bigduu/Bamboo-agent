@@ -925,10 +925,7 @@ pub async fn interrupt_root_on_authority_loss(
     visible: &super::visible_messages::VisibleMessageStream,
     cancel_token: &CancellationToken,
 ) {
-    if !error
-        .get_ref()
-        .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>())
-    {
+    if !bamboo_domain::SessionAuthorityConflict::is_cause_of(error) {
         return;
     }
     let diagnostic_id = record_publication_rejection(
@@ -1055,9 +1052,7 @@ pub(crate) fn create_event_forwarder_for_account(
                     "root_started_feed_reservation",
                 );
                 if root_actor.is_some()
-                    && error
-                        .get_ref()
-                        .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>())
+                    && bamboo_domain::SessionAuthorityConflict::is_cause_of(&error)
                 {
                     RootInterruption {
                         session_id: &session_id,
@@ -1099,10 +1094,7 @@ pub(crate) fn create_event_forwarder_for_account(
                 root_actor.as_ref(),
                 "root_started_publication",
             );
-            if error
-                .get_ref()
-                .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>())
-            {
+            if bamboo_domain::SessionAuthorityConflict::is_cause_of(&error) {
                 RootInterruption {
                     session_id: &session_id,
                     run_id: &run_id,
@@ -1257,10 +1249,7 @@ pub(crate) fn create_event_forwarder_for_account(
                     root_actor.as_ref(),
                     "root_runtime_publication",
                 );
-                if error
-                    .get_ref()
-                    .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>())
-                {
+                if bamboo_domain::SessionAuthorityConflict::is_cause_of(&error) {
                     RootInterruption {
                         session_id: &session_id,
                         run_id: &run_id,

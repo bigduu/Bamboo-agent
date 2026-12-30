@@ -9,13 +9,10 @@ use super::*;
 use bamboo_domain::SessionAuthorityConflict;
 
 fn conflict(message: impl Into<String>) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::WouldBlock,
-        SessionAuthorityConflict(format!(
-            "Child Project or identity changed or unavailable: {}",
-            message.into()
-        )),
-    )
+    SessionAuthorityConflict::would_block(format!(
+        "Child Project or identity changed or unavailable: {}",
+        message.into()
+    ))
 }
 
 /// Exact bytes read through the canonical Child paths under the current
@@ -229,15 +226,13 @@ mod tests {
         let stale = SessionStoreV2::new(home.path().to_path_buf()).await?;
         let now = Utc::now();
         let activation = writer
-            .claim_activation(&ActorActivationClaim {
-                actor_id: child.id.clone(),
-                run_id: "run".into(),
-                lease_owner: "owner".into(),
-                lease_expires_at: now + Duration::minutes(5),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                child.id.clone(),
+                "run".into(),
+                "owner".into(),
                 now,
-            })
+                Duration::minutes(5),
+            ))
             .await?;
 
         let mut attempted = child.clone();
@@ -282,15 +277,13 @@ mod tests {
         first.save_session(&root_b).await?;
         let now = Utc::now();
         let activation = first
-            .claim_activation(&ActorActivationClaim {
-                actor_id: child_a.id.clone(),
-                run_id: "run".into(),
-                lease_owner: "owner".into(),
-                lease_expires_at: now + Duration::minutes(5),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                child_a.id.clone(),
+                "run".into(),
+                "owner".into(),
                 now,
-            })
+                Duration::minutes(5),
+            ))
             .await?;
 
         let mut moved = Session::new_child_of(&child_a.id, &root_b, "model", "Moved child");

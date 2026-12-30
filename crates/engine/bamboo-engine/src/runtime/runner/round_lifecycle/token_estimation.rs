@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
     use crate::runtime::token_estimation::{estimate_completion_tokens, estimate_prompt_tokens};
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use bamboo_agent_core::tools::ToolCall;
     use bamboo_agent_core::Message;
 
     #[test]
@@ -16,14 +16,7 @@ mod tests {
 
     #[test]
     fn estimate_completion_tokens_includes_tool_call_payload() {
-        let call = ToolCall {
-            id: "call-1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "Read".to_string(),
-                arguments: r#"{"file_path":"/tmp/a.rs"}"#.to_string(),
-            },
-        };
+        let call = ToolCall::function("call-1", "Read", r#"{"file_path":"/tmp/a.rs"}"#);
 
         let content_only = estimate_completion_tokens("done", &[]);
         let with_tool = estimate_completion_tokens("done", &[call]);

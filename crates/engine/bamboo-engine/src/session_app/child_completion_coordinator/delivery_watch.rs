@@ -2,8 +2,7 @@
 //! suspension slot. Only the owning runtime commits results through its Inbox.
 use super::*;
 use bamboo_domain::{
-    ConditionSuspension, SessionMessageBody, SessionMessageContent, SessionMessageEnvelope,
-    SessionMessageKind, SessionMessageSource, SessionRuntimeInstruction,
+    ConditionSuspension, SessionMessageContent, SessionMessageEnvelope, SessionRuntimeInstruction,
 };
 use bamboo_orchestration::{
     conditions::decision,
@@ -72,10 +71,7 @@ impl ChildCompletionCoordinator {
                     targets::progress(latest, lease, sample).ok_or(())
                 },
                 |saved| {
-                    self.sessions.insert(
-                        saved.id.clone(),
-                        Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                    );
+                    self.sessions.publish(saved.clone());
                 },
             )
             .await;
@@ -138,10 +134,7 @@ impl ChildCompletionCoordinator {
             if (result.is_some() && session.has_runtime_wait())
                 || progress::pending_input(&session).is_some()
                 || session.is_parked_for_planned_update()
-                || session
-                    .agent_runtime_state
-                    .as_ref()
-                    .is_some_and(|r| r.plan_mode.is_some())
+                || session.has_plan_overlay()
             {
                 tokio::time::sleep(Duration::from_secs(5).min(remaining)).await;
                 continue;
@@ -237,14 +230,10 @@ fn notice(
         .as_ref()
         .map(|s| s.id.as_str())
         .unwrap_or_default();
-    SessionMessageEnvelope{
-        id:key,source:SessionMessageSource::Runtime{subsystem:NOTICE.into()},
-        target_session_id:id.into(),kind:SessionMessageKind::RuntimeInstruction,
-        body:SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction{
-            instruction:NOTICE.into(),content:Some(SessionMessageContent::text(format!(
-                "Delivery requirement {slot} {result}. Inspect current evidence and continue independent work."))),
-            data:Some(serde_json::json!(receipt)),provider_message:None,
-        }),
-        created_at:receipt.observed_at.max(birth),thread_id:None,in_reply_to:None,attempt:None,correlation_id:None,
-    }
+    SessionMessageEnvelope::runtime_instruction(key, NOTICE.into(), id.into(), SessionRuntimeInstruction::with_content(
+NOTICE.into(),
+SessionMessageContent::text(format!(
+                "Delivery requirement {slot} {result}. Inspect current evidence and continue independent work.")),
+Some(serde_json::json!(receipt)),
+), receipt.observed_at.max(birth), None)
 }

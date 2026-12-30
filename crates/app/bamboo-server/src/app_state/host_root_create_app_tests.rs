@@ -59,10 +59,8 @@ async fn caller(f: &Fixture, role: &str) -> (Session, Vec<ActorAncestorObservati
         return (
             f.creator
                 .store
-                .load_session(&f.supervisor.session_id)
-                .await
-                .unwrap()
-                .unwrap(),
+                .expect_session(&f.supervisor.session_id)
+                .await,
             vec![],
         );
     }
@@ -182,7 +180,7 @@ async fn finite_host_path_creates_independent_roots_for_all_roles_without_manage
             }
         );
         let (digest, id) = host_session_create_identity(&original, request.operation_id).unwrap();
-        let target = f.creator.store.load_session(&id).await.unwrap().unwrap();
+        let target = f.creator.store.expect_session(&id).await;
         assert_eq!(target.kind, bamboo_domain::SessionKind::Root);
         assert!(target.parent_session_id.is_none());
         assert_eq!(target.root_session_id, id);
@@ -226,10 +224,8 @@ async fn finite_host_path_creates_independent_roots_for_all_roles_without_manage
         let supervisor = f
             .creator
             .store
-            .load_session(&f.supervisor.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(&f.supervisor.session_id)
+            .await;
         assert!(!supervisor
             .supervisor_management
             .unwrap()
@@ -421,7 +417,7 @@ async fn acknowledged_first_input_replay_does_not_activate_a_fresh_router() {
         assert_eq!(first["code"], "activation_pending");
         let id = first["target_session_id"].as_str().unwrap();
         let claim = f.inbox.claim(id, 1).await.unwrap().remove(0);
-        let mut checkpoint = f.creator.store.load_session(id).await.unwrap().unwrap();
+        let mut checkpoint = f.creator.store.expect_session(id).await;
         checkpoint.add_message(claim.envelope.to_provider_message().unwrap());
         checkpoint
             .session_inbox_admission_mut()
@@ -844,13 +840,7 @@ async fn supervisor_retry_keeps_its_reservation_and_raw_payload_across_legacy_ho
     let before_count = f.count().await;
     // The unchanged old request may contain a physical-path alias. Host grants
     // bind the resolver's canonical workspace rather than rewriting that request.
-    let source = f
-        .creator
-        .store
-        .load_session(&source.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let source = f.creator.store.expect_session(&source.id).await;
     let current = SessionCallerReference::from(&source);
     let granted_request = request(&f);
     let token = install(&f, &source, vec![], &granted_request, 1, BTreeSet::new()).await;
@@ -928,10 +918,8 @@ async fn observed_supervisor_replay_pins_the_legacy_terminal_receipt_without_red
     let source = f
         .creator
         .store
-        .load_session(&f.supervisor.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&f.supervisor.session_id)
+        .await;
     let current = SessionCallerReference::from(&source);
     install(&f, &source, vec![], &request(&f), 1, BTreeSet::new()).await;
     let mock = Arc::new(FirstInputMock::default());
@@ -1050,7 +1038,7 @@ async fn project_manager_creates_one_independent_root_and_input_across_restart()
     );
     let id = one["target_session_id"].as_str().unwrap();
     assert_eq!(id, reserved);
-    let root = after_busy.store.load_session(id).await.unwrap().unwrap();
+    let root = after_busy.store.expect_session(id).await;
     assert_eq!(root.root_session_id, id);
     assert_eq!(
         root.project_id_meta().as_deref(),

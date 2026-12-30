@@ -16,7 +16,7 @@ pub struct HistoryQuery {
 }
 
 fn invalid() -> AppError {
-    AppError::BadRequest("Invalid summary history page".into())
+    AppError::bad_request("Invalid summary history page")
 }
 
 impl HistoryQuery {

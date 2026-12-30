@@ -226,9 +226,7 @@ pub async fn put_notification_config(
         })
         .await?;
     let section = section.ok_or_else(|| {
-        AppError::InternalError(anyhow::anyhow!(
-            "notification mutation completed without a typed section envelope"
-        ))
+        anyhow::anyhow!("notification mutation completed without a typed section envelope")
     })?;
     Ok(HttpResponse::Ok().json(notification_response(
         section,
@@ -241,6 +239,7 @@ pub async fn put_notification_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::TestApp as _;
     use actix_web::{http::StatusCode, test, App};
 
     #[actix_web::test]
@@ -281,7 +280,7 @@ mod tests {
     async fn dedicated_mutation_returns_exact_section_and_explicit_secret_status() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0xc4; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let mut events = state.account_sink.subscribe();
         let app = test::init_service(
             App::new()
@@ -290,11 +289,10 @@ mod tests {
         )
         .await;
 
-        let replace = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/notifications")
-                .set_json(serde_json::json!({
+        let replace = app
+            .put_json(
+                "/notifications",
+                serde_json::json!({
                     "expected_revision": 0,
                     "data": {
                         "desktop": {"enabled": null},
@@ -312,10 +310,9 @@ mod tests {
                             "base_url": "https://api.day.app"
                         }
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(replace.status(), StatusCode::OK);
         let replace: serde_json::Value = test::read_body_json(replace).await;
         assert_eq!(replace["revision"], 1);
@@ -324,7 +321,7 @@ mod tests {
         assert_eq!(replace["data"]["ntfy"]["credential"]["state"], "configured");
         assert!(!replace.to_string().contains("notification-secret"));
         assert!(!replace.to_string().contains("********"));
-        let event = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let event = bamboo_infrastructure::test_support::within_secs(2, async {
             loop {
                 let event = events.recv().await.unwrap();
                 if matches!(
@@ -336,19 +333,17 @@ mod tests {
                 }
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert!(matches!(
             event.event,
             bamboo_agent_core::AgentEvent::ConfigChanged { ref section, revision: 1 }
                 if section == "notifications"
         ));
 
-        let stale = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/notifications")
-                .set_json(serde_json::json!({
+        let stale = app
+            .put_json(
+                "/notifications",
+                serde_json::json!({
                     "expected_revision": 0,
                     "data": {
                         "desktop": {"enabled": true},
@@ -366,20 +361,18 @@ mod tests {
                             "base_url": "https://api.day.app"
                         }
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(stale.status(), StatusCode::CONFLICT);
         assert!(!String::from_utf8(test::read_body(stale).await.to_vec())
             .unwrap()
             .contains("stale-notification-secret"));
 
-        let keep = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/notifications")
-                .set_json(serde_json::json!({
+        let keep = app
+            .put_json(
+                "/notifications",
+                serde_json::json!({
                     "expected_revision": 1,
                     "data": {
                         "desktop": {"enabled": true},
@@ -394,10 +387,9 @@ mod tests {
                             "base_url": "https://api.day.app"
                         }
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(keep.status(), StatusCode::OK);
         let keep: serde_json::Value = test::read_body_json(keep).await;
         assert_eq!(keep["section"]["revision"], 2);
@@ -414,11 +406,10 @@ mod tests {
             Some("notification-secret")
         );
 
-        let clear = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/notifications")
-                .set_json(serde_json::json!({
+        let clear = app
+            .put_json(
+                "/notifications",
+                serde_json::json!({
                     "expected_revision": 2,
                     "data": {
                         "desktop": {"enabled": true},
@@ -433,21 +424,19 @@ mod tests {
                             "base_url": "https://api.day.app"
                         }
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(clear.status(), StatusCode::OK);
         let clear: serde_json::Value = test::read_body_json(clear).await;
         assert_eq!(clear["section"]["revision"], 3);
         assert_eq!(clear["data"]["ntfy"]["credential"]["configured"], false);
         assert_eq!(clear["data"]["ntfy"]["credential"]["state"], "missing");
 
-        let masked = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/notifications")
-                .set_json(serde_json::json!({
+        let masked = app
+            .put_json(
+                "/notifications",
+                serde_json::json!({
                     "expected_revision": 3,
                     "data": {
                         "desktop": {"enabled": true},
@@ -465,10 +454,9 @@ mod tests {
                             "base_url": "https://api.day.app"
                         }
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(masked.status(), StatusCode::BAD_REQUEST);
 
         let notification_file =

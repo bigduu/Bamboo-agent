@@ -160,27 +160,20 @@ fn legacy_instruction(
             "legacy_broker_steer",
         ),
     };
-    SessionMessageEnvelope {
+    SessionMessageEnvelope::runtime_instruction(
         id,
-        source: SessionMessageSource::Runtime {
-            subsystem: subsystem.into(),
-        },
-        target_session_id: session_id.into(),
-        kind: SessionMessageKind::RuntimeInstruction,
-        body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-            instruction: "legacy_actor_steer".into(),
-            content: Some(SessionMessageContent::text(text)),
-            data: broker_id
+        subsystem.into(),
+        session_id.into(),
+        SessionRuntimeInstruction::with_content(
+            "legacy_actor_steer".into(),
+            SessionMessageContent::text(text),
+            broker_id
                 .as_ref()
                 .map(|id| serde_json::json!({"broker_message_id":id})),
-            provider_message: None,
-        }),
-        created_at: Utc::now(),
-        thread_id: None,
-        in_reply_to: None,
-        attempt: None,
-        correlation_id: broker_id,
-    }
+        ),
+        Utc::now(),
+        broker_id,
+    )
 }
 
 pub(super) async fn steer_messages(
@@ -312,6 +305,7 @@ pub(super) async fn steer_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bamboo_domain::SessionMessageBody;
 
     #[test]
     fn legacy_broker_text_replays_by_ingress_id_while_actor_text_stays_best_effort() {

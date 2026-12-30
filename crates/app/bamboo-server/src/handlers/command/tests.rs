@@ -1,4 +1,5 @@
-use actix_web::{http::StatusCode, web};
+use crate::test_http::TestApp as _;
+use actix_web::http::StatusCode;
 use bamboo_skills::{
     LegacyWorkflowMigrationStatus, WorkflowCatalogEntry, WorkflowKind, WorkflowSource,
     WorkflowStatus,
@@ -121,20 +122,9 @@ async fn prompt_preset_list_item_can_be_resolved_and_expanded() {
         r#"{"prompts":[{"id":"review","name":"Review","content":"Review $ARGUMENTS"}]}"#,
     )
     .expect("preset store");
-    let app_state = web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
-    let app = actix_web::test::init_service(
-        actix_web::App::new()
-            .app_data(app_state)
-            .configure(super::config),
-    )
-    .await;
-    let request = actix_web::test::TestRequest::get()
-        .uri("/commands/prompt/review?arguments=code")
-        .to_request();
+    let app_state = crate::app_state::AppState::test_data(data.path()).await;
+    let app = crate::test_http::app(app_state, super::config).await;
+    let request = crate::test_http::get("/commands/prompt/review?arguments=code");
     let body: serde_json::Value = actix_web::test::call_and_read_body_json(&app, request).await;
     assert_eq!(
         body,
@@ -175,25 +165,10 @@ async fn command_palette_keeps_skill_and_workflow_sources_separate() {
     )
     .expect("orchestration metadata");
 
-    let app_state = web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
-    let app = actix_web::test::init_service(
-        actix_web::App::new()
-            .app_data(app_state)
-            .configure(super::config),
-    )
-    .await;
+    let app_state = crate::app_state::AppState::test_data(data.path()).await;
+    let app = crate::test_http::app(app_state, super::config).await;
 
-    let list: serde_json::Value = actix_web::test::call_and_read_body_json(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri("/commands")
-            .to_request(),
-    )
-    .await;
+    let list: serde_json::Value = app.get_json("/commands").await;
     let commands = list["commands"].as_array().expect("commands");
     let review_types = commands
         .iter()
@@ -205,23 +180,11 @@ async fn command_palette_keeps_skill_and_workflow_sources_separate() {
         .iter()
         .all(|command| command["name"] != "orchestrate"));
 
-    let workflow: serde_json::Value = actix_web::test::call_and_read_body_json(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri("/commands/workflow/review")
-            .to_request(),
-    )
-    .await;
+    let workflow: serde_json::Value = app.get_json("/commands/workflow/review").await;
     assert_eq!(workflow["content"], workflow_body);
     assert!(!workflow["content"].as_str().unwrap().contains("SKILL BODY"));
 
-    let orchestration = actix_web::test::call_service(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri("/commands/workflow/orchestrate")
-            .to_request(),
-    )
-    .await;
+    let orchestration = app.get("/commands/workflow/orchestrate").await;
     assert_eq!(orchestration.status(), StatusCode::NOT_FOUND);
 }
 
@@ -284,23 +247,12 @@ async fn get_command_rejects_path_traversal_in_workflow_id() {
     std::fs::write(temp.path().join("secret.md"), "TOPSECRET")
         .expect("write secret file outside workflows dir");
 
-    let app_state = web::Data::new(
-        crate::app_state::AppState::new(temp.path().to_path_buf())
-            .await
-            .expect("app state should initialize"),
-    );
-    let app = actix_web::test::init_service(
-        actix_web::App::new()
-            .app_data(app_state)
-            .configure(super::config),
-    )
-    .await;
+    let app_state = crate::app_state::AppState::test_data(temp.path()).await;
+    let app = crate::test_http::app(app_state, super::config).await;
 
     // Percent-encoded `..` keeps the payload within a single path segment so it
     // binds to the `{id}` route param instead of adding extra segments.
-    let req = actix_web::test::TestRequest::get()
-        .uri("/commands/workflow/..%2Fsecret")
-        .to_request();
+    let req = crate::test_http::get("/commands/workflow/..%2Fsecret");
     let resp = actix_web::test::call_service(&app, req).await;
 
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -319,26 +271,12 @@ async fn project_command_is_listed_and_namespace_route_expands_arguments() {
     )
     .expect("command");
 
-    let app_state = web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let app_state = crate::app_state::AppState::test_data(data.path()).await;
     let mut session = bamboo_agent_core::Session::new("workspace-session", "test-model");
     session.set_workspace_path_meta(project.path().to_string_lossy().to_string());
-    app_state.sessions.insert(
-        session.id.clone(),
-        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session)),
-    );
-    let app = actix_web::test::init_service(
-        actix_web::App::new()
-            .app_data(app_state)
-            .configure(super::config),
-    )
-    .await;
-    let list = actix_web::test::TestRequest::get()
-        .uri("/commands?session_id=workspace-session")
-        .to_request();
+    app_state.sessions.publish(session);
+    let app = crate::test_http::app(app_state, super::config).await;
+    let list = crate::test_http::get("/commands?session_id=workspace-session");
     let list_body: serde_json::Value = actix_web::test::call_and_read_body_json(&app, list).await;
     assert!(list_body["commands"]
         .as_array()
@@ -346,9 +284,9 @@ async fn project_command_is_listed_and_namespace_route_expands_arguments() {
         .iter()
         .any(|command| command["name"] == "db/migrate"));
 
-    let get = actix_web::test::TestRequest::get()
-        .uri("/commands/prompt/db/migrate?session_id=workspace-session&arguments=production")
-        .to_request();
+    let get = crate::test_http::get(
+        "/commands/prompt/db/migrate?session_id=workspace-session&arguments=production",
+    );
     let get_body: serde_json::Value = actix_web::test::call_and_read_body_json(&app, get).await;
     assert_eq!(get_body["content"], "Migrate production safely");
 }
@@ -373,31 +311,15 @@ async fn assigned_project_commands_use_workspace_overlay_then_project_source() {
     std::fs::write(workspace_commands.join("review.md"), "WORKSPACE REVIEW")
         .expect("workspace review command");
 
-    let app_state = web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let app_state = crate::app_state::AppState::test_data(data.path()).await;
     let mut session = bamboo_agent_core::Session::new("assigned-command-session", "test-model");
     session.set_project_id_meta(project.id.to_string());
     session.set_workspace_path_meta(workspace.path().to_string_lossy().into_owned());
-    app_state.sessions.insert(
-        session.id.clone(),
-        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session)),
-    );
-    let app = actix_web::test::init_service(
-        actix_web::App::new()
-            .app_data(app_state)
-            .configure(super::config),
-    )
-    .await;
-    let list: serde_json::Value = actix_web::test::call_and_read_body_json(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri("/commands?session_id=assigned-command-session")
-            .to_request(),
-    )
-    .await;
+    app_state.sessions.publish(session);
+    let app = crate::test_http::app(app_state, super::config).await;
+    let list: serde_json::Value = app
+        .get_json("/commands?session_id=assigned-command-session")
+        .await;
     let entries = list["commands"].as_array().expect("commands");
     let review = entries
         .iter()
@@ -410,13 +332,9 @@ async fn assigned_project_commands_use_workspace_overlay_then_project_source() {
         .expect("Project-only command");
     assert_eq!(project_only["metadata"]["source"], "project");
 
-    let review: serde_json::Value = actix_web::test::call_and_read_body_json(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri("/commands/prompt/review?session_id=assigned-command-session")
-            .to_request(),
-    )
-    .await;
+    let review: serde_json::Value = app
+        .get_json("/commands/prompt/review?session_id=assigned-command-session")
+        .await;
     assert_eq!(review["content"], "WORKSPACE REVIEW");
     assert_eq!(review["metadata"]["source"], "workspace");
 }
@@ -425,17 +343,8 @@ async fn assigned_project_commands_use_workspace_overlay_then_project_source() {
 async fn arbitrary_workspace_path_is_rejected_for_list_and_get() {
     let data = tempfile::tempdir().expect("data dir");
     let outside = tempfile::tempdir().expect("outside");
-    let app_state = web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
-    let app = actix_web::test::init_service(
-        actix_web::App::new()
-            .app_data(app_state)
-            .configure(super::config),
-    )
-    .await;
+    let app_state = crate::app_state::AppState::test_data(data.path()).await;
+    let app = crate::test_http::app(app_state, super::config).await;
     for uri in [
         format!("/commands?workspace_path={}", outside.path().display()),
         format!(
@@ -443,11 +352,7 @@ async fn arbitrary_workspace_path_is_rejected_for_list_and_get() {
             outside.path().display()
         ),
     ] {
-        let response = actix_web::test::call_service(
-            &app,
-            actix_web::test::TestRequest::get().uri(&uri).to_request(),
-        )
-        .await;
+        let response = app.get(&uri).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 }
@@ -465,21 +370,15 @@ async fn production_command_routes_apply_workspace_over_project_over_global_prec
     )
     .expect("workspace command");
 
-    let app_state = web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let app_state = crate::app_state::AppState::test_data(data.path()).await;
     let project = app_state
         .project_store
         .create_with_bindings(
             "Commands",
             None,
-            vec![bamboo_domain::WorkspaceBinding {
-                path: workspace.path().to_string_lossy().to_string(),
-                label: None,
-                git_common_dir: None,
-            }],
+            vec![bamboo_domain::WorkspaceBinding::path_only(
+                workspace.path().to_string_lossy().to_string(),
+            )],
         )
         .expect("Project");
     let project_commands = app_state.project_store.paths().commands_dir(&project.id);
@@ -510,24 +409,12 @@ async fn production_command_routes_apply_workspace_over_project_over_global_prec
         .save_session(&session)
         .await
         .expect("persist session");
-    app_state.sessions.insert(
-        session.id.clone(),
-        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session)),
-    );
-    let app = actix_web::test::init_service(
-        actix_web::App::new()
-            .app_data(app_state)
-            .configure(super::config),
-    )
-    .await;
+    app_state.sessions.publish(session);
+    let app = crate::test_http::app(app_state, super::config).await;
 
-    let list: serde_json::Value = actix_web::test::call_and_read_body_json(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri("/commands?session_id=project-command-session")
-            .to_request(),
-    )
-    .await;
+    let list: serde_json::Value = app
+        .get_json("/commands?session_id=project-command-session")
+        .await;
     let commands = list["commands"].as_array().unwrap();
     assert_eq!(list["total"], commands.len());
     let mut reviews = commands
@@ -537,13 +424,9 @@ async fn production_command_routes_apply_workspace_over_project_over_global_prec
     assert!(reviews.next().is_none());
     assert_eq!(review["metadata"]["source"], "workspace");
 
-    let workspace_get: serde_json::Value = actix_web::test::call_and_read_body_json(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri("/commands/prompt/review?session_id=project-command-session&arguments=now")
-            .to_request(),
-    )
-    .await;
+    let workspace_get: serde_json::Value = app
+        .get_json("/commands/prompt/review?session_id=project-command-session&arguments=now")
+        .await;
     assert_eq!(workspace_get["content"], "Workspace review now");
     assert_eq!(workspace_get["metadata"], review["metadata"]);
     assert_eq!(
@@ -552,13 +435,9 @@ async fn production_command_routes_apply_workspace_over_project_over_global_prec
     );
 
     std::fs::remove_file(workspace_commands.join("review.md")).expect("remove overlay");
-    let project_get: serde_json::Value = actix_web::test::call_and_read_body_json(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri("/commands/prompt/review?session_id=project-command-session&arguments=now")
-            .to_request(),
-    )
-    .await;
+    let project_get: serde_json::Value = app
+        .get_json("/commands/prompt/review?session_id=project-command-session&arguments=now")
+        .await;
     assert_eq!(project_get["content"], "Project review now");
     assert_eq!(project_get["metadata"]["source"], "project");
 }
@@ -576,11 +455,7 @@ async fn assigned_project_cannot_read_another_projects_workspace_commands() {
     )
     .expect("workspace command");
 
-    let app_state = web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let app_state = crate::app_state::AppState::test_data(data.path()).await;
     let session_project = app_state
         .project_store
         .create("Session Project", None)
@@ -590,36 +465,22 @@ async fn assigned_project_cannot_read_another_projects_workspace_commands() {
         .create_with_bindings(
             "Workspace Owner",
             None,
-            vec![bamboo_domain::WorkspaceBinding {
-                path: workspace.path().to_string_lossy().into_owned(),
-                label: None,
-                git_common_dir: None,
-            }],
+            vec![bamboo_domain::WorkspaceBinding::path_only(
+                workspace.path().to_string_lossy().into_owned(),
+            )],
         )
         .expect("workspace owner");
     let mut session = bamboo_agent_core::Session::new("cross-project-command-session", "model");
     session.set_project_id_meta(session_project.id.to_string());
     session.set_workspace_path_meta(workspace.path().to_string_lossy().into_owned());
-    app_state.sessions.insert(
-        session.id.clone(),
-        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session)),
-    );
+    app_state.sessions.publish(session);
 
-    let app = actix_web::test::init_service(
-        actix_web::App::new()
-            .app_data(app_state)
-            .configure(super::config),
-    )
-    .await;
+    let app = crate::test_http::app(app_state, super::config).await;
     for uri in [
         "/commands?session_id=cross-project-command-session",
         "/commands/prompt/other-project-secret?session_id=cross-project-command-session",
     ] {
-        let response = actix_web::test::call_service(
-            &app,
-            actix_web::test::TestRequest::get().uri(uri).to_request(),
-        )
-        .await;
+        let response = app.get(uri).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = actix_web::test::read_body(response).await;
         assert!(

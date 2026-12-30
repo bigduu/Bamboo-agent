@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-pub(super) fn parse_parallel_tool_calls(parameters: &HashMap<String, Value>) -> Option<bool> {
+pub(crate) fn parse_parallel_tool_calls(parameters: &HashMap<String, Value>) -> Option<bool> {
     parameters
         .get("parallel_tool_calls")
         .and_then(|value| value.as_bool())

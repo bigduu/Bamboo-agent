@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use bamboo_agent_core::{
-    FunctionCall, Message, Session, Storage, Tool, ToolCall, ToolCtx, ToolError, ToolOutcome,
+    Message, Session, Storage, Tool, ToolCall, ToolCtx, ToolError, ToolOutcome,
 };
 use bamboo_server_tools::SessionInspectorTool;
 use bamboo_storage::SessionStoreV2;
@@ -14,14 +14,7 @@ fn context(session_id: &str, tool_call_id: &str) -> ToolCtx {
 }
 
 fn call(id: &str, name: &str, arguments: Value) -> ToolCall {
-    ToolCall {
-        id: id.to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: name.to_string(),
-            arguments: arguments.to_string(),
-        },
-    }
+    ToolCall::function(id.to_string(), name.to_string(), arguments.to_string())
 }
 
 fn history_call(id: &str, action: &str, message_id: Option<&str>) -> ToolCall {
@@ -66,11 +59,7 @@ async fn read_slice_reconstructs_large_multibyte_text_without_replaying_private_
     use sha2::{Digest, Sha256};
 
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let mut session = Session::new("slice-text-session", "test-model");
     let legacy = "Original heading 🪭";
     let multipart = "你好, é 🙂\n".repeat(4_000);
@@ -109,7 +98,7 @@ async fn read_slice_reconstructs_large_multibyte_text_without_replaying_private_
     }]);
     session.add_message(identified(multipart_only, "parts-only"));
     store.save_session(&session).await.unwrap();
-    let before = store.load_session(&session.id).await.unwrap().unwrap();
+    let before = store.expect_session(&session.id).await;
 
     let tool = SessionInspectorTool::current(store.clone(), store.clone());
     let expected = format!("{legacy}\n\n{multipart}\n\nFinal paragraph");
@@ -181,7 +170,7 @@ async fn read_slice_reconstructs_large_multibyte_text_without_replaying_private_
         )
         .await;
     assert!(matches!(too_far, Err(ToolError::InvalidArguments(_))));
-    let persisted = store.load_session(&session.id).await.unwrap().unwrap();
+    let persisted = store.expect_session(&session.id).await;
     assert_eq!(
         serde_json::to_value(persisted.messages).unwrap(),
         serde_json::to_value(before.messages).unwrap()
@@ -191,11 +180,7 @@ async fn read_slice_reconstructs_large_multibyte_text_without_replaying_private_
 #[tokio::test]
 async fn read_slice_recovers_only_ordinary_results_from_complete_mixed_batches() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let mut session = Session::new("mixed-slice", "test-model");
     session.add_message(identified(Message::user("current"), "request"));
     for batch in ["complete", "missing", "duplicate", "hidden", "interrupted"] {
@@ -291,11 +276,7 @@ async fn read_slice_recovers_only_ordinary_results_from_complete_mixed_batches()
 #[tokio::test]
 async fn read_slice_rejects_scope_overrides_and_excluded_history_records() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let mut foreign = Session::new("slice-foreign-session", "test-model");
     foreign.add_message(identified(Message::user("FOREIGN"), "foreign-message"));
     store.save_session(&foreign).await.unwrap();
@@ -392,11 +373,7 @@ async fn read_slice_rejects_scope_overrides_and_excluded_history_records() {
 #[tokio::test]
 async fn read_around_returns_complete_anchor_chain_and_chronological_neighbors_without_mutation() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let mut session = Session::new("around-exact-session", "test-model");
     session.add_message(identified(
         Message::system("host context"),
@@ -494,7 +471,7 @@ async fn read_around_returns_complete_anchor_chain_and_chronological_neighbors_w
         "current-around-message",
     ));
     store.save_session(&session).await.unwrap();
-    let before = serde_json::to_value(store.load_session(&session.id).await.unwrap().unwrap())
+    let before = serde_json::to_value(store.expect_session(&session.id).await)
         .expect("serialize before read");
 
     let self_tool = SessionInspectorTool::self_only(store.clone(), store.clone());
@@ -562,7 +539,7 @@ async fn read_around_returns_complete_anchor_chain_and_chronological_neighbors_w
     );
     assert_eq!(root_result, result);
 
-    let after = serde_json::to_value(store.load_session(&session.id).await.unwrap().unwrap())
+    let after = serde_json::to_value(store.expect_session(&session.id).await)
         .expect("serialize after read");
     assert_eq!(after, before, "read_around must not mutate Session state");
 }
@@ -570,11 +547,7 @@ async fn read_around_returns_complete_anchor_chain_and_chronological_neighbors_w
 #[tokio::test]
 async fn unavailable_anchors_share_one_non_distinguishing_result() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let mut session = Session::new("around-unavailable-session", "test-model");
     session.add_message(identified(Message::system("system"), "system-anchor"));
     session.add_message(identified(Message::user("valid"), "valid-user"));
@@ -693,11 +666,7 @@ async fn unavailable_anchors_share_one_non_distinguishing_result() {
 #[tokio::test]
 async fn read_around_enforces_defaults_limits_and_contiguous_character_budgets() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let mut session = Session::new("around-budget-session", "test-model");
     for (prefix, content) in [
         ("far-before", "a"),
@@ -867,11 +836,7 @@ async fn read_around_enforces_defaults_limits_and_contiguous_character_budgets()
 #[tokio::test]
 async fn read_around_never_splits_anchor_or_adjacent_turns_at_the_message_cap() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
 
     let mut oversized = Session::new("around-oversized-message-session", "test-model");
     oversized.add_message(identified(

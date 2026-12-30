@@ -1,19 +1,16 @@
 use crate::prompt_ir::{PromptIR, Segment, SegmentRole};
-use bamboo_domain::{FunctionSchema, Message, ToolSchema};
+use bamboo_domain::{Message, ToolSchema};
 use serde_json::{json, Value};
 
 pub(super) const TEST_PROVIDER_BOUNDARY: &str =
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 pub(super) fn tool_schema(name: &str) -> ToolSchema {
-    ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: name.to_string(),
-            description: format!("{name} description"),
-            parameters: json!({"type":"object"}),
-        },
-    }
+    ToolSchema::function(
+        name.to_string(),
+        format!("{name} description"),
+        json!({"type":"object"}),
+    )
 }
 
 pub(super) fn native_item(

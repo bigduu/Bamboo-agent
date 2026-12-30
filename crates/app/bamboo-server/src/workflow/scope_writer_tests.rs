@@ -1,8 +1,10 @@
 use super::*;
+use crate::test_http::TestApp as _;
 use actix_web::{http::StatusCode, test, web, App};
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolExecutionContext, ToolExecutor};
+use bamboo_agent_core::tools::{ToolCall, ToolExecutionContext, ToolExecutor};
 use bamboo_agent_core::Session;
 use bamboo_engine::WorkflowRunRepository;
+use bamboo_infrastructure::test_support::within_secs;
 use bamboo_server_tools::project_tools::WorkspaceScopeGuard;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
@@ -81,11 +83,9 @@ impl ScopeWriterFixture {
                 "Scope writer Project",
                 None,
                 workspace_path.to_string_lossy(),
-                vec![bamboo_domain::WorkspaceBinding {
-                    path: next_path.to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                }],
+                vec![bamboo_domain::WorkspaceBinding::path_only(
+                    next_path.to_string_lossy().into_owned(),
+                )],
             )
             .unwrap();
         let mut session = Session::new(
@@ -152,11 +152,7 @@ impl ScopeWriterFixture {
                 .start(&session.id, "scope-writer-fence", 1, json!({}), None)
                 .await
                 .unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(5), entered.acquire())
-                .await
-                .unwrap()
-                .unwrap()
-                .forget();
+            within_secs(5, entered.acquire()).await.unwrap().forget();
             assert!(state.workflow_runs.scope_change_is_blocked(&session.id));
             Some(started.run_id)
         } else {
@@ -178,12 +174,7 @@ impl ScopeWriterFixture {
     }
 
     async fn durable(&self) -> Session {
-        self.state
-            .storage
-            .load_session(&self.session.id)
-            .await
-            .unwrap()
-            .unwrap()
+        self.state.storage.expect_session(&self.session.id).await
     }
 
     async fn assert_scope_unchanged(&self, before: &Session) {
@@ -225,16 +216,12 @@ impl ScopeWriterFixture {
     }
 
     async fn workspace_call(&self, path: Option<&Path>) -> ToolResult {
-        let call = ToolCall {
-            id: format!("scope-workspace-{}", uuid::Uuid::new_v4()),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "Workspace".to_string(),
-                arguments: path
-                    .map_or_else(|| json!({}), |path| json!({"path":path}))
-                    .to_string(),
-            },
-        };
+        let call = ToolCall::function(
+            format!("scope-workspace-{}", uuid::Uuid::new_v4()),
+            "Workspace",
+            path.map_or_else(|| json!({}), |path| json!({"path":path}))
+                .to_string(),
+        );
         let mut context = ToolExecutionContext::none(&call.id);
         context.session_id = Some(&self.session.id);
         assert!(!context.bypass_permissions && !context.auto_approve_permissions);
@@ -248,12 +235,7 @@ impl ScopeWriterFixture {
 #[actix_web::test]
 async fn managed_update_waits_for_workflow_physical_drain() {
     let fixture = ScopeWriterFixture::new_with_update_support(true, true).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(fixture.state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(fixture.state.clone(), crate::routes::configure_routes).await;
     let collection = format!("/api/v1/sessions/{}/workflow-runs", fixture.session.id);
     let run_id = fixture.run_id.as_deref().unwrap();
     let run = format!("{collection}/{run_id}");
@@ -261,8 +243,7 @@ async fn managed_update_waits_for_workflow_physical_drain() {
     observe_workflow_update(&mut preparation, true).await;
 
     for uri in [&collection, &run] {
-        let blocked =
-            test::call_service(&app, test::TestRequest::get().uri(uri).to_request()).await;
+        let blocked = app.get(uri).await;
         assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
         let problem: Value = test::read_body_json(blocked).await;
         assert_eq!(problem["code"], "managed_update_in_progress");
@@ -273,32 +254,18 @@ async fn managed_update_waits_for_workflow_physical_drain() {
         format!("{run}/restart"),
         format!("{run}/continue"),
     ] {
-        let blocked = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&uri)
-                .set_json(&request)
-                .to_request(),
-        )
-        .await;
+        let blocked = app.post_json(&uri, &request).await;
         assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     fixture.finish_and_drain().await;
     observe_workflow_update(&mut preparation, false).await;
     drop(preparation);
-    let saved = test::call_service(&app, test::TestRequest::get().uri(&run).to_request()).await;
+    let saved = app.get(&run).await;
     assert_eq!(saved.status(), StatusCode::OK);
     let saved: Value = test::read_body_json(saved).await;
     assert_eq!(saved["status"], "succeeded");
-    let reopened = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&collection)
-            .set_json(&request)
-            .to_request(),
-    )
-    .await;
+    let reopened = app.post_json(&collection, &request).await;
     assert_eq!(reopened.status(), StatusCode::ACCEPTED);
     let next: Value = test::read_body_json(reopened).await;
     assert_ne!(next["run_id"].as_str().unwrap(), run_id);
@@ -352,12 +319,7 @@ async fn update_refused_by_schedule_leaves_workflow_observation_open() {
 #[actix_web::test]
 async fn immediate_managed_update_preserves_workflow_cancel_before_commit() {
     let fixture = ScopeWriterFixture::new_with_update_support(true, true).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(fixture.state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(fixture.state.clone(), crate::routes::configure_routes).await;
     let collection = format!("/api/v1/sessions/{}/workflow-runs", fixture.session.id);
     let run_id = fixture.run_id.as_deref().unwrap();
     let mut preparation = fixture.state.begin_update(true).await.unwrap();
@@ -409,14 +371,12 @@ async fn immediate_managed_update_preserves_workflow_cancel_before_commit() {
     .await
     .expect("committed managed update should finish");
     drop(preparation);
-    let blocked = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&collection)
-            .set_json(json!({"workflow_id": "scope-writer-fence", "revision": 1}))
-            .to_request(),
-    )
-    .await;
+    let blocked = app
+        .post_json(
+            &collection,
+            json!({"workflow_id": "scope-writer-fence", "revision": 1}),
+        )
+        .await;
     assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
 
     let repo = FileWorkflowRunRepository::new(fixture._home.path().join("workflow-runs")).unwrap();
@@ -477,13 +437,7 @@ async fn workflow_chat_rejects_scope_change_until_physical_drain() {
         .await
         .get(&fixture.session.id)
         .is_none());
-    let plain = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/__test/chat/admit")
-            .set_json(json!({"session_id":fixture.session.id,"model":"test-model","message":"Same-scope follow-up"}))
-            .to_request(),
-    )
+    let plain = app.post_json("/__test/chat/admit", json!({"session_id":fixture.session.id,"model":"test-model","message":"Same-scope follow-up"}))
     .await;
     let status = plain.status();
     let bytes = test::read_body(plain).await;
@@ -510,13 +464,7 @@ async fn workflow_chat_rejects_scope_change_until_physical_drain() {
             .workflow_runs
             .scope_change_is_blocked(&fixture.session.id));
         let before = fixture.durable().await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(json!({"session_id":fixture.session.id,"model":"test-model","message":"Change workspace","workspace_path":fixture.next_workspace}))
-                .to_request(),
-        )
+        let response = app.post_json("/api/v1/chat", json!({"session_id":fixture.session.id,"model":"test-model","message":"Change workspace","workspace_path":fixture.next_workspace}))
         .await;
         let status = response.status();
         let bytes = test::read_body(response).await;
@@ -534,13 +482,7 @@ async fn workflow_chat_rejects_scope_change_until_physical_drain() {
         fixture.assert_scope_unchanged(&before).await;
     }
     fixture.finish_and_drain().await;
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/__test/chat/admit")
-            .set_json(json!({"session_id":fixture.session.id,"model":"test-model","message":"Change after drain","workspace_path":fixture.next_workspace}))
-            .to_request(),
-    )
+    let response = app.post_json("/__test/chat/admit", json!({"session_id":fixture.session.id,"model":"test-model","message":"Change after drain","workspace_path":fixture.next_workspace}))
     .await;
     let status = response.status();
     let bytes = test::read_body(response).await;
@@ -636,11 +578,7 @@ async fn production_workspace_overlay_observes_owned_workflow_admission() {
             })
             .await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(5), entered.acquire())
-        .await
-        .unwrap()
-        .unwrap()
-        .forget();
+    within_secs(5, entered.acquire()).await.unwrap().forget();
     let before = fixture.durable().await;
     assert!(fixture
         .state

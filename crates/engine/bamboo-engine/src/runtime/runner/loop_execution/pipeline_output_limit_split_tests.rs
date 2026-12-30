@@ -30,12 +30,10 @@ impl SplitExecutor {
 impl ToolExecutor for SplitExecutor {
     async fn execute(&self, call: &ToolCall) -> Result<ToolResult, ToolError> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(ToolResult {
-            success: true,
-            result: format!("confirmed result for {}", call.id),
-            display_preference: None,
-            images: Vec::new(),
-        })
+        Ok(ToolResult::text(
+            true,
+            format!("confirmed result for {}", call.id),
+        ))
     }
 
     fn list_tools(&self) -> Vec<ToolSchema> {
@@ -260,14 +258,7 @@ async fn run_with_executor<T: ToolExecutor + 'static>(
     ));
     session.add_message(Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "call_prior".into(),
-            tool_type: "function".into(),
-            function: bamboo_domain::FunctionCall {
-                name: "Read".into(),
-                arguments: "{}".into(),
-            },
-        }]),
+        Some(vec![ToolCall::function("call_prior", "Read", "{}")]),
     ));
     session.add_message(Message::tool_result("call_prior", "Verified prerequisite."));
     let mut state = e2e_loop_state("task-split");
@@ -1646,7 +1637,7 @@ async fn output_limit_step_failure_ends_execution_and_next_turn_uses_saved_resul
     .await
     .expect("failed run event stream must close");
 
-    let mut saved = storage.load_session(&session.id).await.unwrap().unwrap();
+    let mut saved = storage.expect_session(&session.id).await;
     let failed_run = saved.agent_runtime_state.as_ref().unwrap();
     assert_eq!(failed_run.status, AgentStatusState::Failed);
     assert!(saved.messages.iter().any(|message| {
@@ -1665,7 +1656,7 @@ async fn output_limit_step_failure_ends_execution_and_next_turn_uses_saved_resul
     .await
     .expect("a new turn must be admitted")
     .unwrap();
-    let completed = storage.load_session(&session.id).await.unwrap().unwrap();
+    let completed = storage.expect_session(&session.id).await;
     let completed_run = completed.agent_runtime_state.as_ref().unwrap();
     assert_eq!(completed_run.status, AgentStatusState::Completed);
     assert_eq!(completed_run.round.total_completion_tokens, 7);

@@ -9,7 +9,7 @@ use bamboo_storage::{LockedSessionStore, SessionStoreV2};
 use chrono::Utc;
 use tokio::sync::oneshot;
 
-use crate::{read_cached_session, SessionRepository, SessionSnapshot};
+use crate::{read_cached_session, SessionRepository};
 
 #[path = "../tests/support/root_parent_outcome_fixture.rs"]
 mod fixture;

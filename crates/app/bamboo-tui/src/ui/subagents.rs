@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::api::types::SessionTreeKind;
@@ -46,12 +46,7 @@ pub fn render(f: &mut Frame, app: &App) {
 
     f.render_widget(Clear, area);
     f.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(colors::brand()))
-                .title(" Sub-agents "),
-        ),
+        Paragraph::new(lines).block(crate::theme::bordered(colors::brand()).title(" Sub-agents ")),
         area,
     );
 }
@@ -70,22 +65,17 @@ fn tree_lines<'a>(
         .unwrap_or_else(|| "loading".to_string());
     let active_path = tree.breadcrumb(&tree.active_session_id).join(" › ");
     let mut lines = vec![Line::from(vec![
-        Span::styled(
-            " Session graph ",
-            Style::default()
-                .fg(colors::brand())
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(" Session graph ", crate::theme::bold(colors::brand())),
         Span::styled(
             format!("{} nodes", tree.graph_node_count()),
-            Style::default().fg(colors::subtle()),
+            colors::subtle(),
         ),
     ])];
     lines.push(Line::from(vec![
-        Span::styled(" Active path: ", Style::default().fg(colors::subtle())),
+        Span::styled(" Active path: ", colors::subtle()),
         Span::styled(
             truncate(&active_path, width.saturating_sub(14)),
-            Style::default().fg(colors::inactive()),
+            colors::inactive(),
         ),
     ]));
 
@@ -111,7 +101,7 @@ fn tree_lines<'a>(
     if let Some(error) = &tree.error {
         lines.push(Line::from(Span::styled(
             format!(" ! {}", truncate(error, width.saturating_sub(3))),
-            Style::default().fg(colors::error()),
+            colors::error(),
         )));
     }
 
@@ -133,7 +123,7 @@ fn tree_lines<'a>(
     if start > 0 {
         lines.push(Line::from(Span::styled(
             format!(" ↑ {start} hidden"),
-            Style::default().fg(colors::subtle()),
+            colors::subtle(),
         )));
     }
     let mut session_rows = Vec::new();
@@ -162,7 +152,7 @@ fn tree_lines<'a>(
     if end < total {
         lines.push(Line::from(Span::styled(
             format!(" ↓ {} hidden", total - end),
-            Style::default().fg(colors::subtle()),
+            colors::subtle(),
         )));
     }
 
@@ -183,7 +173,7 @@ fn tree_lines<'a>(
     for footer in footer {
         lines.push(Line::from(Span::styled(
             format!(" {}", truncate(footer, width.saturating_sub(1))),
-            Style::default().fg(colors::subtle()),
+            colors::subtle(),
         )));
     }
     (lines, session_rows)
@@ -289,7 +279,7 @@ fn selected_details<'a>(
         ""
     };
     let mut lines = vec![Line::from(vec![
-        Span::styled(" Selected path: ", Style::default().fg(colors::subtle())),
+        Span::styled(" Selected path: ", colors::subtle()),
         Span::raw(truncate(selected_path, width.saturating_sub(16))),
     ])];
     if compact {
@@ -326,7 +316,7 @@ fn selected_details<'a>(
     if let Some(error) = node.error() {
         lines.push(Line::from(Span::styled(
             format!(" Error: {}", truncate(error, width.saturating_sub(8))),
-            Style::default().fg(colors::error()),
+            colors::error(),
         )));
     } else if compact {
         lines.push(Line::raw(""));
@@ -382,13 +372,9 @@ fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
     )
 }
 
-fn truncate(value: &str, width: usize) -> String {
-    crate::text::truncate_cells(value, width)
-}
+use crate::text::truncate_cells as truncate;
 
-fn display_width(value: &str) -> usize {
-    crate::text::display_width(value)
-}
+use crate::text::display_width;
 
 #[cfg(test)]
 mod tests {

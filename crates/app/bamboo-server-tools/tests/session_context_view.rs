@@ -56,11 +56,7 @@ impl Fixture {
 
     async fn new_with_projects(root_project: Option<&str>, child_project: Option<&str>) -> Self {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let mut root = Session::new("context-root", "test-model");
         let mut child =
             Session::new_child_of("context-child", &root, "test-model", "Child preview");
@@ -469,11 +465,7 @@ async fn snapshot_revision_survives_restart_and_source_updates_preserve_old_file
         contents(&first, "status"),
         contents(&first, "brief"),
     ];
-    let reopened = Arc::new(
-        SessionStoreV2::new(f.home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let reopened = SessionStoreV2::shared_for_test(f.home.path()).await;
     let restarted =
         SessionInspectorTool::new(reopened.clone(), Arc::new(ControlPlanePortOnly(reopened)));
     let same = export(&restarted, &f.root.id, &f.child.id).await;

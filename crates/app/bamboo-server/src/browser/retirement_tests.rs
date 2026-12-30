@@ -252,13 +252,12 @@ async fn cancelled_retirement_waiter_does_not_abandon_profile_deletion() {
         .await
         .insert("deleted".into(), session.clone());
     let waiter = tokio::spawn(async move { browser.retire("deleted").await });
-    tokio::time::timeout(Duration::from_secs(3), async {
+    bamboo_infrastructure::test_support::within_secs(3, async {
         while !marker.exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     waiter.abort();
     assert!(waiter.await.unwrap_err().is_cancelled());
     tokio::time::timeout(Duration::from_secs(3), async {

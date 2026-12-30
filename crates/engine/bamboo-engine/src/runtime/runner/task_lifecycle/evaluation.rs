@@ -266,10 +266,7 @@ pub(in crate::runtime::runner) fn apply_task_evaluation_result(
         };
 
         let mut changed = false;
-        if let Some(summary) = evidence
-            .map(str::trim)
-            .filter(|summary| !summary.is_empty())
-        {
+        if let Some(summary) = evidence.and_then(bamboo_domain::trim_nonempty) {
             let previous_len = item.evidence.len();
             item.push_evidence(TaskEvidence {
                 kind: TaskEvidenceKind::Observation,
@@ -282,7 +279,7 @@ pub(in crate::runtime::runner) fn apply_task_evaluation_result(
             });
             changed |= item.evidence.len() != previous_len;
         }
-        if let Some(summary) = blocker.map(str::trim).filter(|summary| !summary.is_empty()) {
+        if let Some(summary) = blocker.and_then(bamboo_domain::trim_nonempty) {
             let previous_len = item.blockers.len();
             item.add_blocker(TaskBlocker {
                 kind: TaskBlockerKind::Unknown,
@@ -442,10 +439,10 @@ mod tests {
 
     fn session_with_single_in_progress_task() -> (Session, TaskLoopContext) {
         let mut session = Session::new("task-eval-session", "model");
-        session.set_task_list(TaskList {
-            session_id: "task-eval-session".to_string(),
-            title: "Eval Tasks".to_string(),
-            items: vec![TaskItem {
+        session.set_task_list(TaskList::for_test(
+            "task-eval-session".to_string(),
+            "Eval Tasks".to_string(),
+            vec![TaskItem {
                 id: "task-1".to_string(),
                 description: "Implement async task evaluation".to_string(),
                 status: TaskItemStatus::InProgress,
@@ -453,9 +450,7 @@ mod tests {
                 priority: TaskPriority::High,
                 ..TaskItem::default()
             }],
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        });
+        ));
         session
             .metadata
             .insert("task_list_version".to_string(), "3".to_string());
@@ -512,18 +507,16 @@ mod tests {
             let session_id = format!("evaluation-session-{index}");
             let mut session = Session::new(&session_id, "main-model");
             let now = Utc::now();
-            session.set_task_list(TaskList {
-                session_id: session_id.clone(),
-                title: "Shared-budget task".to_string(),
-                items: vec![TaskItem {
-                    id: "task-1".to_string(),
-                    description: "evaluate me".to_string(),
-                    status: TaskItemStatus::InProgress,
-                    ..TaskItem::default()
-                }],
-                created_at: now,
-                updated_at: now,
-            });
+            session.set_task_list(TaskList::at(
+                session_id.clone(),
+                "Shared-budget task".to_string(),
+                vec![TaskItem::new(
+                    "task-1".to_string(),
+                    "evaluate me".to_string(),
+                    TaskItemStatus::InProgress,
+                )],
+                now,
+            ));
             session.set_task_list_version_meta("1");
             let context = TaskLoopContext::from_session(&session);
             let request = build_async_task_evaluation_request(

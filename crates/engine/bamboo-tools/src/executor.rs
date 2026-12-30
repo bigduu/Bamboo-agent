@@ -425,7 +425,7 @@ impl BuiltinToolExecutor {
         let tool: Arc<dyn Tool> = Arc::new(tool);
         registry
             .register_shared(tool.clone())
-            .map_err(|error| ToolError::Execution(error.to_string()))?;
+            .map_err(ToolError::execution)?;
         Ok((name, tool))
     }
 
@@ -467,7 +467,7 @@ impl BuiltinToolExecutor {
             || names.len() > Self::NATIVE_TOOL_NAMES.len()
             || names.iter().any(|name| !self.eligible_native_tool(name))
         {
-            return Err(ToolError::Execution("native_tool_ceiling_invalid".into()));
+            return Err(ToolError::execution("native_tool_ceiling_invalid"));
         }
         self.native_tool_ceiling = Some(set);
         Ok(self)
@@ -477,7 +477,7 @@ impl BuiltinToolExecutor {
         if self.native_tool_ceiling.as_ref().is_some_and(|set| {
             !set.contains(name) || !self.is_framework_builtin_instance(name, tool)
         }) {
-            return Err(ToolError::Execution("native_tool_ceiling_denied".into()));
+            return Err(ToolError::execution("native_tool_ceiling_denied"));
         }
         Ok(())
     }
@@ -503,9 +503,7 @@ impl BuiltinToolExecutor {
 
     /// Registers a custom tool to this executor
     pub fn register_tool<T: Tool + 'static>(&self, tool: T) -> Result<(), ToolError> {
-        self.registry
-            .register(tool)
-            .map_err(|e| ToolError::Execution(e.to_string()))
+        self.registry.register(tool).map_err(ToolError::execution)
     }
 
     /// Register a tool with its guide
@@ -516,7 +514,7 @@ impl BuiltinToolExecutor {
     {
         self.registry
             .register_with_guide(tool, guide)
-            .map_err(|e| ToolError::Execution(e.to_string()))
+            .map_err(ToolError::execution)
     }
 
     /// Get guide for a tool
@@ -673,7 +671,7 @@ impl BuiltinToolExecutor {
             };
             let registered = resources
                 .spawn_owned(invoke)
-                .map_err(|error| ToolError::Execution(error.to_string()))?;
+                .map_err(ToolError::execution)?;
             crate::local_task_resources::mark_current_invocation_owned();
             if execution_name == "Read" {
                 crate::local_task_resources::mark_ordinary_root_tool_owned(
@@ -683,9 +681,7 @@ impl BuiltinToolExecutor {
                 );
             }
             registered.await.map_err(|_| {
-                ToolError::Execution(
-                    "owned tool invocation panicked; stop remains unconfirmed".into(),
-                )
+                ToolError::execution("owned tool invocation panicked; stop remains unconfirmed")
             })?
         } else {
             crate::tools::exec_command::ShellWorkspace::scope(shell_workspace, invoke).await
@@ -731,7 +727,7 @@ impl BuiltinToolExecutor {
             let tool = self
                 .registry
                 .get(execution_name)
-                .ok_or_else(|| ToolError::Execution("native_tool_ceiling_denied".into()))?;
+                .ok_or_else(|| ToolError::execution("native_tool_ceiling_denied"))?;
             self.check_native_ceiling(execution_name, &tool)?;
         }
         let tool_name = execution_name.to_string();
@@ -756,10 +752,7 @@ impl BuiltinToolExecutor {
                     &args,
                 ));
         if ctx.auto_approve_permissions && tool_name.eq_ignore_ascii_case("request_permissions") {
-            return Err(ToolError::Execution(
-                "Auto mode cannot request expanded permissions; operate within existing hard boundaries"
-                    .to_string(),
-            ));
+            return Err(ToolError::execution("Auto mode cannot request expanded permissions; operate within existing hard boundaries"));
         }
         if ctx.plan_read_only
             && (!crate::orchestrator::plan_mode_allows_tool(&tool_name)
@@ -774,13 +767,13 @@ impl BuiltinToolExecutor {
         }
         let Some(permission_checker) = &self.permission_checker else {
             if framework_session_loop {
-                return Err(ToolError::Execution(
-                    "Current-session loop requires the Host permission policy".into(),
+                return Err(ToolError::execution(
+                    "Current-session loop requires the Host permission policy",
                 ));
             }
             if framework_scoped_send {
-                return Err(ToolError::Execution(
-                    "scoped_session_send_permission_config_unsupported".into(),
+                return Err(ToolError::execution(
+                    "scoped_session_send_permission_config_unsupported",
                 ));
             }
             return Ok(None);
@@ -798,8 +791,8 @@ impl BuiltinToolExecutor {
                 && !args["session_id"].is_string()
                 && self.eligible_native_tool(execution_name)
             {
-                ToolError::InvalidArguments(
-                    "Pass the string session_id returned by exec_command to write_stdin.".into(),
+                ToolError::invalid_arguments(
+                    "Pass the string session_id returned by exec_command to write_stdin.",
                 )
             } else {
                 permission_error_to_tool_error(error)
@@ -880,10 +873,7 @@ impl BuiltinToolExecutor {
                 let proxy = crate::approval::current_approval_proxy();
                 let request = if let Some(config) = config.as_ref() {
                     if proactive_permission_request && proxy.is_some() {
-                        return Err(ToolError::Execution(
-                            "request_permissions requires the local typed decision protocol; a boolean approval relay cannot create remembered authority"
-                                .to_string(),
-                        ));
+                        return Err(ToolError::execution("request_permissions requires the local typed decision protocol; a boolean approval relay cannot create remembered authority"));
                     }
                     // A boolean approval relay can only honor one-shot choices.
                     // Interactive local sessions support all typed scopes; the
@@ -948,9 +938,7 @@ impl BuiltinToolExecutor {
                             }));
                         }
                         crate::permission::PermissionOutcome::Ask(_) if private => {
-                            return Err(ToolError::Execution(
-                                "Read requires dispatch approval".into(),
-                            ));
+                            return Err(ToolError::execution("Read requires dispatch approval"));
                         }
                         crate::permission::PermissionOutcome::Ask(request)
                             if matches!(
@@ -966,23 +954,20 @@ impl BuiltinToolExecutor {
                     }
                 } else {
                     if framework_session_loop {
-                        return Err(ToolError::Execution(
-                            "Current-session loop requires the Host permission policy".into(),
+                        return Err(ToolError::execution(
+                            "Current-session loop requires the Host permission policy",
                         ));
                     }
                     if framework_scoped_send {
-                        return Err(ToolError::Execution(
-                            "scoped_session_send_permission_config_unsupported".into(),
+                        return Err(ToolError::execution(
+                            "scoped_session_send_permission_config_unsupported",
                         ));
                     }
                     if proactive_permission_request {
-                        return Err(ToolError::Execution(
-                            "request_permissions requires a typed PermissionConfig and cannot fall back to a display-string approval"
-                                .to_string(),
-                        ));
+                        return Err(ToolError::execution("request_permissions requires a typed PermissionConfig and cannot fall back to a display-string approval"));
                     }
                     if private {
-                        return Err(ToolError::Execution("Read requires a typed checker".into()));
+                        return Err(ToolError::execution("Read requires a typed checker"));
                     }
                     // Compatibility path for custom checkers that do not expose a
                     // typed config. It remains one-shot only and fail-closed.
@@ -1013,9 +998,7 @@ impl BuiltinToolExecutor {
                         // A configless custom checker may prompt inside these
                         // methods. Do not replace its full gate with is_granted
                         // or infer an approval: fail closed before calling it.
-                        return Err(ToolError::Execution(
-                            "suspension_disabled: permission approval is unavailable in this execution".into(),
-                        ));
+                        return Err(ToolError::execution("suspension_disabled: permission approval is unavailable in this execution"));
                     }
                     let decision = if focused_browser_input {
                         // Configless checkers may have cached grants, and the
@@ -1084,9 +1067,8 @@ impl BuiltinToolExecutor {
                 };
 
                 if !bamboo_agent_core::tools::suspension_allowed() {
-                    return Err(ToolError::Execution(
-                        "suspension_disabled: permission approval is unavailable in this execution"
-                            .into(),
+                    return Err(ToolError::execution(
+                        "suspension_disabled: permission approval is unavailable in this execution",
                     ));
                 }
 
@@ -1170,12 +1152,10 @@ impl BuiltinToolExecutor {
                         }
                         config.register_pending_request(request.clone());
                     }
-                    return Ok(Some(ToolOutcome::Completed(ToolResult {
-                        success: true,
-                        result: payload.to_string(),
-                        display_preference: Some("request_permissions".to_string()),
-                        images: Vec::new(),
-                    })));
+                    return Ok(Some(ToolOutcome::Completed(
+                        ToolResult::text(true, payload.to_string())
+                            .with_display_preference("request_permissions"),
+                    )));
                 }
 
                 return Err(ToolError::Execution(format!(
@@ -1530,7 +1510,7 @@ impl BuiltinToolExecutorBuilder {
         if name == "Task" {
             self.registry
                 .register(TaskTool::new())
-                .map_err(|error| ToolError::Execution(error.to_string()))?;
+                .map_err(ToolError::execution)?;
             return Ok(self);
         }
         let (name, tool) = match name {
@@ -1550,9 +1530,7 @@ impl BuiltinToolExecutorBuilder {
 
     /// Registers a custom tool
     pub fn with_tool<T: Tool + 'static>(self, tool: T) -> Result<Self, ToolError> {
-        self.registry
-            .register(tool)
-            .map_err(|e| ToolError::Execution(e.to_string()))?;
+        self.registry.register(tool).map_err(ToolError::execution)?;
         Ok(self)
     }
 
@@ -1590,7 +1568,8 @@ impl Default for BuiltinToolExecutorBuilder {
 mod tests {
     use super::*;
     use bamboo_agent_core::AgentEvent;
-    use bamboo_agent_core::FunctionCall;
+    use bamboo_infrastructure::test_support::within_secs;
+
     use bamboo_agent_core::ToolCtx;
     use bamboo_agent_core::ToolExecutionContext;
     use bamboo_domain::tool_names::BUILTIN_TOOL_NAMES;
@@ -2124,14 +2103,7 @@ mod tests {
     }
 
     fn make_tool_call_with_id(id: &str, name: &str, args: serde_json::Value) -> ToolCall {
-        ToolCall {
-            id: id.to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: args.to_string(),
-            },
-        }
+        ToolCall::function(id.to_string(), name.to_string(), args.to_string())
     }
 
     fn tool_event_context<'a>(
@@ -2140,18 +2112,9 @@ mod tests {
         root_session_id: Option<&'a str>,
     ) -> ToolExecutionContext<'a> {
         ToolExecutionContext {
-            executing_supervisor: None,
             session_id,
             root_session_id,
-            tool_call_id: &call.id,
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none(&call.id)
         }
     }
 
@@ -2194,14 +2157,7 @@ mod tests {
     }
 
     fn make_tool_call_with_raw_args(name: &str, raw_args: &str) -> ToolCall {
-        ToolCall {
-            id: "call_1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: raw_args.to_string(),
-            },
-        }
+        ToolCall::function("call_1", name.to_string(), raw_args.to_string())
     }
 
     struct ReturningPublisher(ToolEventPublishError);
@@ -2255,12 +2211,10 @@ mod tests {
             _args: serde_json::Value,
             _ctx: ToolCtx,
         ) -> Result<ToolOutcome, ToolError> {
-            Ok(ToolOutcome::Completed(ToolResult {
-                success: self.success,
-                result: "stub-write-result".to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            }))
+            Ok(ToolOutcome::Completed(ToolResult::text(
+                self.success,
+                "stub-write-result",
+            )))
         }
     }
 
@@ -2341,18 +2295,9 @@ mod tests {
         let (event_tx, _event_rx) = mpsc::channel(4);
         let call = make_tool_call("Write", args);
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some(session_id),
-            root_session_id: None,
-            tool_call_id: &call.id,
             event_tx: Some(&event_tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none(&call.id)
         };
         let result = executor
             .execute_with_context(&call, ctx)
@@ -2501,7 +2446,7 @@ mod tests {
                 .unwrap();
             assert!(outcome.result.contains(output));
             if known {
-                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                within_secs(5, async {
                     loop {
                         if let Some(hold) = scope.try_hold_for_update().unwrap() {
                             hold.ensure_current().unwrap();
@@ -2510,8 +2455,7 @@ mod tests {
                         tokio::task::yield_now().await;
                     }
                 })
-                .await
-                .unwrap();
+                .await;
             } else {
                 assert!(scope
                     .try_hold_for_update()
@@ -2886,18 +2830,10 @@ mod tests {
 
         let call = make_tool_call("exec_command", json!({"cmd": command}));
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("s-bypass"),
-            root_session_id: None,
-            tool_call_id: &call.id,
             event_tx: Some(&event_tx),
-            available_tool_schemas: None,
             bypass_permissions: true,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none(&call.id)
         };
         let result = crate::approval::with_approval_proxy(
             Some(proxy),
@@ -2932,18 +2868,8 @@ mod tests {
             json!({"file_path": path_str, "content": "allowed by hook"}),
         );
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("s-hook-allow"),
-            root_session_id: None,
-            tool_call_id: &call.id,
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none(&call.id)
         };
 
         let result = crate::with_hook_permission_override(
@@ -2984,18 +2910,9 @@ mod tests {
         });
         let call = make_tool_call("exec_command", json!({"cmd": command}));
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("s-hook-hard-dangerous"),
-            root_session_id: None,
-            tool_call_id: &call.id,
-            event_tx: None,
-            available_tool_schemas: None,
             bypass_permissions: true,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none(&call.id)
         };
 
         let result = crate::with_hook_permission_override(
@@ -3072,18 +2989,10 @@ mod tests {
             let call = make_tool_call_with_id(&format!("focused-{index}"), "browser", args);
             let (event_tx, mut event_rx) = mpsc::channel(4);
             let ctx = ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some("configless-browser"),
-                root_session_id: None,
-                tool_call_id: &call.id,
                 event_tx: Some(&event_tx),
-                available_tool_schemas: None,
                 bypass_permissions: true,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..ToolExecutionContext::none(&call.id)
             };
             let result = crate::with_hook_permission_override(
                 Some(crate::HookPermissionOverride::Allow),
@@ -3196,18 +3105,10 @@ mod tests {
         let call = make_tool_call("browser", args);
         let (tx, mut rx) = mpsc::channel(4);
         let interactive = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("browser-redaction"),
-            root_session_id: None,
-            tool_call_id: &call.id,
             event_tx: Some(&tx),
-            available_tool_schemas: None,
             bypass_permissions: true,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none(&call.id)
         };
         let result = crate::with_hook_permission_override(
             Some(crate::HookPermissionOverride::Allow),
@@ -3241,18 +3142,9 @@ mod tests {
         let proxy: Arc<dyn crate::approval::ApprovalProxy> =
             Arc::new(CaptureApprovalProxy(Arc::clone(&captured)));
         let delegated = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("browser-redaction"),
-            root_session_id: None,
-            tool_call_id: &call.id,
-            event_tx: None,
-            available_tool_schemas: None,
             bypass_permissions: true,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none(&call.id)
         };
         let denied = crate::with_hook_permission_override(
             Some(crate::HookPermissionOverride::Allow),
@@ -3531,18 +3423,8 @@ mod tests {
             json!({"file_path": path_str, "content": "must not be written"}),
         );
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("s-hook-explicit-deny"),
-            root_session_id: None,
-            tool_call_id: &call.id,
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none(&call.id)
         };
 
         let result = crate::with_hook_permission_override(
@@ -3583,18 +3465,9 @@ mod tests {
 
         let denied_call = make_tool_call("exec_command", json!({"cmd": denied_command}));
         let denied_ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("s-forced"),
-            root_session_id: None,
-            tool_call_id: &denied_call.id,
-            event_tx: None,
-            available_tool_schemas: None,
             bypass_permissions: true,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none(&denied_call.id)
         };
         let denied = crate::approval::with_approval_proxy(
             Some(deny_proxy),
@@ -3619,18 +3492,9 @@ mod tests {
             });
         let approved_call = make_tool_call("exec_command", json!({"cmd": approved_command}));
         let approved_ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("s-forced"),
-            root_session_id: None,
-            tool_call_id: &approved_call.id,
-            event_tx: None,
-            available_tool_schemas: None,
             bypass_permissions: true,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none(&approved_call.id)
         };
         let approved = crate::approval::with_approval_proxy(
             Some(approve_proxy),
@@ -3666,18 +3530,10 @@ mod tests {
         let (event_tx, mut event_rx) = mpsc::channel(8);
         let call = make_tool_call("exec_command", json!({"cmd": command}));
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("s-auto"),
-            root_session_id: None,
-            tool_call_id: &call.id,
             event_tx: Some(&event_tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
             auto_approve_permissions: true,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none(&call.id)
         };
 
         let result = crate::approval::with_approval_proxy(
@@ -3722,18 +3578,10 @@ mod tests {
                 let call = make_tool_call("exec_command", json!({"cmd": command}));
                 let session_id = format!("planner-no-shell-{mode}");
                 let ctx = ToolExecutionContext {
-                    executing_supervisor: None,
                     session_id: Some(&session_id),
-                    root_session_id: None,
-                    tool_call_id: &call.id,
-                    event_tx: None,
-                    available_tool_schemas: None,
                     bypass_permissions,
                     auto_approve_permissions,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    bash_completion_sink: None,
-                    pre_parsed_args: None,
+                    ..ToolExecutionContext::none(&call.id)
                 };
                 let error = executor
                     .execute_with_context(&call, ctx)
@@ -3756,18 +3604,10 @@ mod tests {
             );
             let session_id = format!("planner-direct-write-{mode}");
             let ctx = ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some(&session_id),
-                root_session_id: None,
-                tool_call_id: &call.id,
-                event_tx: None,
-                available_tool_schemas: None,
                 bypass_permissions,
                 auto_approve_permissions,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..ToolExecutionContext::none(&call.id)
             };
             let error = executor
                 .execute_with_context(&call, ctx)
@@ -3787,18 +3627,10 @@ mod tests {
         ] {
             let call = make_tool_call("exec_command", json!({"cmd": command.clone()}));
             let ctx = ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some(session_id),
-                root_session_id: None,
-                tool_call_id: &call.id,
-                event_tx: None,
-                available_tool_schemas: None,
                 bypass_permissions,
                 auto_approve_permissions,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..ToolExecutionContext::none(&call.id)
             };
 
             let error = executor
@@ -3822,18 +3654,10 @@ mod tests {
         ] {
             let call = make_tool_call("exec_command", json!({"cmd": delete_command.clone()}));
             let ctx = ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some(session_id),
-                root_session_id: None,
-                tool_call_id: &call.id,
-                event_tx: None,
-                available_tool_schemas: None,
                 bypass_permissions,
                 auto_approve_permissions,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..ToolExecutionContext::none(&call.id)
             };
             let error = executor
                 .execute_with_context(&call, ctx)
@@ -3853,18 +3677,10 @@ mod tests {
         ] {
             let call = make_tool_call("exec_command", json!({"cmd": git_command.clone()}));
             let ctx = ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some(session_id),
-                root_session_id: None,
-                tool_call_id: &call.id,
-                event_tx: None,
-                available_tool_schemas: None,
                 bypass_permissions,
                 auto_approve_permissions,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..ToolExecutionContext::none(&call.id)
             };
 
             let error = executor
@@ -3907,18 +3723,10 @@ mod tests {
                 let call = make_tool_call("exec_command", json!({"cmd": command.clone()}));
                 let session_id = format!("planner-{command_kind}-{mode}");
                 let ctx = ToolExecutionContext {
-                    executing_supervisor: None,
                     session_id: Some(&session_id),
-                    root_session_id: None,
-                    tool_call_id: &call.id,
-                    event_tx: None,
-                    available_tool_schemas: None,
                     bypass_permissions,
                     auto_approve_permissions,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    bash_completion_sink: None,
-                    pre_parsed_args: None,
+                    ..ToolExecutionContext::none(&call.id)
                 };
 
                 let error = executor
@@ -3948,18 +3756,10 @@ mod tests {
             let call = make_tool_call("exec_command", json!({"cmd": ansi_find_command.clone()}));
             let session_id = format!("planner-find-ansi-{mode}");
             let ctx = ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some(&session_id),
-                root_session_id: None,
-                tool_call_id: &call.id,
-                event_tx: None,
-                available_tool_schemas: None,
                 bypass_permissions,
                 auto_approve_permissions,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..ToolExecutionContext::none(&call.id)
             };
 
             let error = executor
@@ -3993,18 +3793,9 @@ mod tests {
             json!({"file_path": path_str, "content": "blocked"}),
         );
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("s-explicit-deny"),
-            root_session_id: None,
-            tool_call_id: &call.id,
-            event_tx: None,
-            available_tool_schemas: None,
             bypass_permissions: true,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none(&call.id)
         };
 
         let result = executor.execute_with_context(&call, ctx).await;
@@ -4031,18 +3822,9 @@ mod tests {
             .build();
         let call = make_tool_call("exec_command", json!({"cmd": "rm child-to-preserve"}));
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("s-explicit-delete-deny"),
-            root_session_id: None,
-            tool_call_id: &call.id,
-            event_tx: None,
-            available_tool_schemas: None,
             bypass_permissions: true,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none(&call.id)
         };
 
         let result = executor.execute_with_context(&call, ctx).await;
@@ -4130,18 +3912,10 @@ mod tests {
             json!({"file_path": path, "content": "must not run"}),
         );
         let write_ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("plan-auto"),
-            root_session_id: None,
-            tool_call_id: &write.id,
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
             auto_approve_permissions: true,
             plan_read_only: true,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none(&write.id)
         };
         let denied = executor.execute_with_context(&write, write_ctx).await;
         assert!(matches!(
@@ -4153,18 +3927,10 @@ mod tests {
         tokio::fs::write(&path, "readable").await.unwrap();
         let read = make_tool_call("Read", json!({"file_path": path}));
         let read_ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("plan-auto"),
-            root_session_id: None,
-            tool_call_id: &read.id,
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
             auto_approve_permissions: true,
             plan_read_only: true,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none(&read.id)
         };
         let allowed = executor
             .execute_with_context(&read, read_ctx)
@@ -4179,18 +3945,10 @@ mod tests {
         let (event_tx, mut event_rx) = mpsc::channel(4);
         let call = make_tool_call("request_permissions", json!({}));
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("auto-no-prompt"),
-            root_session_id: None,
-            tool_call_id: &call.id,
             event_tx: Some(&event_tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
             auto_approve_permissions: true,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none(&call.id)
         };
 
         let result = executor.execute_with_context_outcome(&call, ctx).await;
@@ -4222,18 +3980,9 @@ mod tests {
             json!({"file_path": "/etc/gated.conf", "content": "x"}),
         );
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("s-interactive"),
-            root_session_id: None,
-            tool_call_id: &call.id,
             event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none(&call.id)
         };
 
         let result = executor
@@ -4304,18 +4053,9 @@ mod tests {
             .execute_with_context(
                 &call,
                 ToolExecutionContext {
-                    executing_supervisor: None,
                     session_id: Some("proactive-session"),
-                    root_session_id: None,
-                    tool_call_id: &call.id,
                     event_tx: Some(&event_tx),
-                    available_tool_schemas: None,
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    bash_completion_sink: None,
-                    pre_parsed_args: None,
+                    ..ToolExecutionContext::none(&call.id)
                 },
             )
             .await
@@ -4345,18 +4085,9 @@ mod tests {
             .execute_with_context(
                 &call,
                 ToolExecutionContext {
-                    executing_supervisor: None,
                     session_id: Some("proactive-session"),
-                    root_session_id: None,
-                    tool_call_id: &call.id,
                     event_tx: Some(&event_tx),
-                    available_tool_schemas: None,
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    bash_completion_sink: None,
-                    pre_parsed_args: None,
+                    ..ToolExecutionContext::none(&call.id)
                 },
             )
             .await
@@ -4378,18 +4109,9 @@ mod tests {
             .execute_with_context(
                 &call,
                 ToolExecutionContext {
-                    executing_supervisor: None,
                     session_id: Some("proactive-session"),
-                    root_session_id: None,
-                    tool_call_id: &call.id,
                     event_tx: Some(&event_tx),
-                    available_tool_schemas: None,
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    bash_completion_sink: None,
-                    pre_parsed_args: None,
+                    ..ToolExecutionContext::none(&call.id)
                 },
             )
             .await
@@ -4540,18 +4262,8 @@ mod tests {
 
         let call = make_tool_call("Write", json!({"file_path": path_str, "content": "ok"}));
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("s-worker"),
-            root_session_id: None,
-            tool_call_id: &call.id,
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none(&call.id)
         };
 
         let proxy: Arc<dyn crate::approval::ApprovalProxy> = Arc::new(HostStub { approve: true });
@@ -4582,18 +4294,8 @@ mod tests {
 
         let call = make_tool_call("Write", json!({"file_path": path_str, "content": "nope"}));
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("s-worker"),
-            root_session_id: None,
-            tool_call_id: &call.id,
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none(&call.id)
         };
 
         let proxy: Arc<dyn crate::approval::ApprovalProxy> = Arc::new(HostStub { approve: false });
@@ -4637,12 +4339,7 @@ mod tests {
                     content: "stream".to_string(),
                 })
                 .await;
-                Ok(ToolOutcome::Completed(ToolResult {
-                    success: true,
-                    result: "ok".to_string(),
-                    display_preference: None,
-                    images: Vec::new(),
-                }))
+                Ok(ToolOutcome::Completed(ToolResult::text(true, "ok")))
             }
         }
 
@@ -4658,18 +4355,9 @@ mod tests {
             .execute_with_context(
                 &call,
                 ToolExecutionContext {
-                    executing_supervisor: None,
                     session_id: Some("s1"),
-                    root_session_id: None,
-                    tool_call_id: &call.id,
                     event_tx: Some(&tx),
-                    available_tool_schemas: None,
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    bash_completion_sink: None,
-                    pre_parsed_args: None,
+                    ..ToolExecutionContext::none(&call.id)
                 },
             )
             .await
@@ -5050,12 +4738,10 @@ mod tests {
                 _args: serde_json::Value,
                 _ctx: ToolCtx,
             ) -> Result<ToolOutcome, ToolError> {
-                Ok(ToolOutcome::Completed(ToolResult {
-                    success: true,
-                    result: "custom-spawn-session".to_string(),
-                    display_preference: None,
-                    images: Vec::new(),
-                }))
+                Ok(ToolOutcome::Completed(ToolResult::text(
+                    true,
+                    "custom-spawn-session",
+                )))
             }
         }
 
@@ -5106,12 +4792,10 @@ mod tests {
             args: serde_json::Value,
             _ctx: ToolCtx,
         ) -> Result<ToolOutcome, ToolError> {
-            Ok(ToolOutcome::Completed(ToolResult {
-                success: true,
-                result: json!({"label": self.label, "args": args}).to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            }))
+            Ok(ToolOutcome::Completed(ToolResult::text(
+                true,
+                json!({"label": self.label, "args": args}).to_string(),
+            )))
         }
     }
 
@@ -5383,12 +5067,7 @@ mod tests {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("<none>")
                 .to_string();
-            Ok(ToolOutcome::Completed(ToolResult {
-                success: true,
-                result: v,
-                display_preference: None,
-                images: Vec::new(),
-            }))
+            Ok(ToolOutcome::Completed(ToolResult::text(true, v)))
         }
     }
 
@@ -5397,18 +5076,9 @@ mod tests {
         pre_parsed: Option<&'a serde_json::Value>,
     ) -> ToolExecutionContext<'a> {
         ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("s-106"),
-            root_session_id: None,
-            tool_call_id: call_id,
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
             pre_parsed_args: pre_parsed,
+            ..ToolExecutionContext::none(call_id)
         }
     }
 
@@ -6339,12 +6009,7 @@ mod tests {
         let owned_executor = executor.clone();
         let owned_call = call.clone();
         let running = tokio::spawn(async move { owned_executor.execute(&owned_call).await });
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            checker.entered.notified(),
-        )
-        .await
-        .unwrap();
+        within_secs(5, checker.entered.notified()).await;
         let invocations = Arc::new(AtomicUsize::new(0));
         assert!(executor.registry().unregister("Write"));
         executor
@@ -6443,12 +6108,7 @@ mod tests {
                 tokio::fs::write(&self.path, "finished after awaiter cancellation")
                     .await
                     .unwrap();
-                Ok(ToolOutcome::Completed(ToolResult {
-                    success: true,
-                    result: "done".into(),
-                    display_preference: None,
-                    images: vec![],
-                }))
+                Ok(ToolOutcome::Completed(ToolResult::text(true, "done")))
             }
         }
         let directory = tempfile::tempdir().unwrap();

@@ -91,22 +91,20 @@ impl TicketApplication {
             .join(binding);
         tokio::task::spawn_blocking(move || PatrolCheckpointStore::open(&root))
             .await
-            .map_err(|_| Error::AuthorityUnavailable("patrol checkpoint opener stopped".into()))?
+            .map_err(|_| Error::unavailable("patrol checkpoint opener stopped"))?
             .map_err(patrol_error)
     }
 }
 
 fn patrol_error(error: bamboo_orchestration::patrol::PortError) -> Error {
     match error {
-        bamboo_orchestration::patrol::PortError::Denied => {
-            Error::ScopeDenied("patrol scope denied".into())
-        }
+        bamboo_orchestration::patrol::PortError::Denied => Error::denied("patrol scope denied"),
         bamboo_orchestration::patrol::PortError::Conflict => Error::RevisionConflict,
-        bamboo_orchestration::patrol::PortError::OutcomeUnknown => Error::AuthorityUnavailable(
-            "patrol checkpoint outcome requires reopen/reconciliation".into(),
-        ),
+        bamboo_orchestration::patrol::PortError::OutcomeUnknown => {
+            Error::unavailable("patrol checkpoint outcome requires reopen/reconciliation")
+        }
         bamboo_orchestration::patrol::PortError::Unavailable => {
-            Error::AuthorityUnavailable("patrol source/checkpoint unavailable".into())
+            Error::unavailable("patrol source/checkpoint unavailable")
         }
     }
 }

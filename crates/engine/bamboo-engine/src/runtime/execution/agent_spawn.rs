@@ -185,10 +185,7 @@ impl SessionExecutionReservation {
                 run_id: self.run_id.clone(),
                 publish: Arc::new(move |saved| {
                     publication.publish(|| {
-                        cache.insert(
-                            saved.id.clone(),
-                            Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                        );
+                        cache.publish(saved.clone());
                         if !sent.swap(true, std::sync::atomic::Ordering::AcqRel) {
                             if let Some(events) = &events {
                                 let _ = events.send(AgentEvent::Error {
@@ -2405,18 +2402,14 @@ fn publish_final_session_cache(
     root_actor_bound: bool,
     saved: &std::io::Result<()>,
 ) {
-    let authority_conflict = saved.as_ref().err().is_some_and(|error| {
-        error
-            .get_ref()
-            .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>())
-    });
+    let authority_conflict = saved
+        .as_ref()
+        .err()
+        .is_some_and(bamboo_domain::SessionAuthorityConflict::is_cause_of);
     // Preserve unrelated I/O failure behavior, but never publish a rejected
     // incarnation. Bound Root executions publish through their owned writer.
     if !authority_conflict && !root_actor_bound {
-        cache.insert(
-            session.id.clone(),
-            Arc::new(crate::SessionSnapshot::new(session)),
-        );
+        cache.publish(session);
     }
 }
 
@@ -2749,7 +2742,7 @@ mod reservation_tests {
                 .await
                 .unwrap();
             let id = std::env::var("BAMBOO_FINAL_WAIT_COMPLETION_ID").unwrap();
-            let mut latest = remote.load_session(&id).await.unwrap().unwrap();
+            let mut latest = remote.expect_session(&id).await;
             let runtime = latest.agent_runtime_state.as_mut().unwrap();
             runtime.waiting_for_children = None;
             runtime.status = AgentStatusState::Idle;
@@ -2759,11 +2752,7 @@ mod reservation_tests {
             return;
         }
         let temp = tempfile::tempdir().unwrap();
-        let local = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let local = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         // Independent Host persistence does not participate in the engine's
         // process-local resume mutex. Complete only when finalization arrives,
         // after the old helper's reload but before its final durable write.
@@ -2798,7 +2787,7 @@ mod reservation_tests {
         assert!(persistence
             .cleared
             .load(std::sync::atomic::Ordering::SeqCst));
-        let durable = local.load_session(&runner.id).await.unwrap().unwrap();
+        let durable = local.expect_session(&runner.id).await;
         for session in [&runner, &durable] {
             let runtime = session.agent_runtime_state.as_ref().unwrap();
             assert!(
@@ -2822,11 +2811,7 @@ mod reservation_tests {
 
         for missing in [false, true] {
             let temp = tempfile::tempdir().unwrap();
-            let storage = Arc::new(
-                SessionStoreV2::new(temp.path().to_path_buf())
-                    .await
-                    .unwrap(),
-            );
+            let storage = SessionStoreV2::shared_for_test(temp.path()).await;
             let persistence = LockedSessionStore::new(storage.clone());
             let cache: SessionCache = Arc::default();
             storage
@@ -2863,10 +2848,7 @@ mod reservation_tests {
                 storage.save_session(&replacement).await.unwrap();
             }
             if !missing {
-                cache.insert(
-                    replacement.id.clone(),
-                    Arc::new(crate::SessionSnapshot::new(replacement.clone())),
-                );
+                cache.publish(replacement.clone());
             }
 
             let saved = save_finalized_runtime_with_inherited_child_wait(

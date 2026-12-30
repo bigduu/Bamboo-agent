@@ -1,5 +1,5 @@
 use super::*;
-
+use crate::test_http::TestApp as _;
 use bamboo_agent_core::tools::ToolCall;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
@@ -111,14 +111,11 @@ impl LLMProvider for ToolProvider {
                 .iter()
                 .find(|schema| schema.function.description == "Controlled Host MCP lookup")
                 .expect("real Host must offer the configured MCP tool");
-            LLMChunk::ToolCalls(vec![ToolCall {
-                id: TASK_CALL.into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: schema.function.name.clone(),
-                    arguments: json!({"lookup_key": invocation}).to_string(),
-                },
-            }])
+            LLMChunk::ToolCalls(vec![ToolCall::function(
+                TASK_CALL,
+                schema.function.name.clone(),
+                json!({"lookup_key": invocation}).to_string(),
+            )])
         };
         Ok(Box::pin(futures::stream::iter([
             Ok(next),
@@ -270,19 +267,8 @@ async fn mcp_tool_lists_preserve_details_and_filter_by_server() {
         .reconcile_from_config_transactional(&config)
         .await
         .unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::configure_routes),
-    )
-    .await;
-    let all: Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get()
-            .uri("/api/v1/mcp/tools")
-            .to_request(),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::configure_routes).await;
+    let all: Value = app.get_json("/api/v1/mcp/tools").await;
     let tools = all["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 2);
     for id in ["alpha", "beta"] {
@@ -292,13 +278,9 @@ async fn mcp_tool_lists_preserve_details_and_filter_by_server() {
             "description": "Controlled Host MCP lookup", "parameters": {"type": "object"},
         });
         assert!(tools.contains(&expected), "{all}");
-        let scoped: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/mcp/servers/{id}/tools"))
-                .to_request(),
-        )
-        .await;
+        let scoped: Value = app
+            .get_json(&format!("/api/v1/mcp/servers/{id}/tools"))
+            .await;
         assert_eq!(scoped, json!({"tools": [expected]}));
     }
     state.mcp_manager.shutdown_all().await;

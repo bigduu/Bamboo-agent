@@ -4,12 +4,7 @@ use super::*;
 #[tokio::test]
 async fn compact_wait_terminal_child_is_immediate_and_preserves_parent() {
     let h = build_test_harness_with_storage(None, None, true).await;
-    let before = h
-        .storage
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let before = h.storage.expect_session(&h.parent_session_id).await;
     let result = invoke_completed(
         &h.tool,
         json!({"intent":"wait", "target":h.child_session_id}),
@@ -26,12 +21,7 @@ async fn compact_wait_terminal_child_is_immediate_and_preserves_parent() {
         result.display_preference.as_deref(),
         Some("runtime_control:waiting_for_children")
     );
-    let after = h
-        .storage
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let after = h.storage.expect_session(&h.parent_session_id).await;
     assert_eq!(
         serde_json::to_value(before).unwrap(),
         serde_json::to_value(after).unwrap()
@@ -114,12 +104,7 @@ async fn compact_wait_rejects_foreign_missing_and_suspension_disabled_without_pa
     let h = build_test_harness_with_storage(None, None, true).await;
     let foreign = Session::new_child("foreign-child", "other-root", "model", "foreign");
     h.storage.save_session(&foreign).await.unwrap();
-    let before = h
-        .storage
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let before = h.storage.expect_session(&h.parent_session_id).await;
     for target in ["foreign-child", "missing", h.parent_session_id.as_str()] {
         assert!(invoke_completed(
             &h.tool,
@@ -136,12 +121,7 @@ async fn compact_wait_rejects_foreign_missing_and_suspension_disabled_without_pa
     .await
     .unwrap_err();
     assert!(error.to_string().contains("suspension_disabled"));
-    let after = h
-        .storage
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let after = h.storage.expect_session(&h.parent_session_id).await;
     assert_eq!(
         serde_json::to_value(before).unwrap(),
         serde_json::to_value(after).unwrap()

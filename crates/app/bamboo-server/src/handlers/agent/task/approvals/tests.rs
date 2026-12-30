@@ -1,5 +1,5 @@
 use super::*;
-use actix_web::{test as http_test, App};
+use actix_web::test as http_test;
 use bamboo_domain::{TaskItem, TaskItemStatus, TaskList, TaskPriority};
 
 fn root() -> Session {
@@ -10,12 +10,11 @@ fn root() -> Session {
         created_at: session.created_at,
         updated_at: session.created_at,
         items: vec![
-            TaskItem {
-                id: "write".into(),
-                description: "Write report".into(),
-                status: TaskItemStatus::Blocked,
-                ..Default::default()
-            },
+            TaskItem::new(
+                "write".into(),
+                "Write report".into(),
+                TaskItemStatus::Blocked,
+            ),
             TaskItem {
                 id: "verify".into(),
                 description: "Read back".into(),
@@ -90,7 +89,7 @@ async fn owner_preview_and_once_decision_are_fenced() {
     const BASE: &str = "/api/v1/sessions/approval-root/task-requests";
     let home = tempfile::tempdir().unwrap();
     bamboo_config::paths::init_bamboo_dir(home.path().to_path_buf());
-    let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+    let state = AppState::test_data(home.path()).await;
     let session = root();
     state.storage.save_session(&session).await.unwrap();
     assert!(state
@@ -98,12 +97,7 @@ async fn owner_preview_and_once_decision_are_fenced() {
         .clear_session(&session.id)
         .await
         .unwrap());
-    let mut session = state
-        .storage
-        .load_session(&session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut session = state.storage.expect_session(&session.id).await;
     assert!(session
         .metadata
         .contains_key(bamboo_domain::SIDE_CHAT_CLEAR_EPOCH_KEY));
@@ -114,12 +108,7 @@ async fn owner_preview_and_once_decision_are_fenced() {
         .messages
         .push(bamboo_domain::Message::assistant("Here is the plan", None));
     state.storage.save_session(&session).await.unwrap();
-    let app = http_test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let post = |suffix: &str, body: Value| {
         http_test::TestRequest::post()
             .uri(&format!("{BASE}{suffix}"))
@@ -209,12 +198,7 @@ async fn owner_preview_and_once_decision_are_fenced() {
     );
     request!(submit(approved), StatusCode::CONFLICT);
     request!(post("", retry(&session)), StatusCode::CONFLICT);
-    let saved = state
-        .storage
-        .load_session(&session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = state.storage.expect_session(&session.id).await;
     assert_eq!(saved.task_list_version_meta().as_deref(), Some("8"));
     let plan = saved.task_list.as_ref().unwrap();
     assert_eq!(plan.items[0].priority, TaskPriority::High);

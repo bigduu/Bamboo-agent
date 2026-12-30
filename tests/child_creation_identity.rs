@@ -90,7 +90,7 @@ async fn host_run(
     epoch: u64,
     envelope: Option<&SessionMessageEnvelope>,
 ) -> RunSpec {
-    let canonical = host.load_session(id).await.unwrap().unwrap();
+    let canonical = host.expect_session(id).await;
     let run_id = format!("host-run-{epoch}");
     RunSpec {
         assignment: "bounded Child task".into(),
@@ -238,7 +238,7 @@ async fn run_fixture() {
     let server = server.run();
     let handle = server.handle();
     actix_web::rt::spawn(server);
-    let host = SessionStoreV2::new(path.join("host-store")).await.unwrap();
+    let host = SessionStoreV2::for_test(path.join("host-store")).await;
     let parent = Session::new("birth-parent", "birth-test");
     host.save_session(&parent).await.unwrap();
     for id in ["logical-a", "logical-b"] {
@@ -318,11 +318,11 @@ async fn run_fixture() {
         .await;
     }
     let namespace = path.join("fabric/bamboo-runtime-logical-v1");
-    let cache = std::sync::Arc::new(SessionStoreV2::new(namespace.clone()).await.unwrap());
+    let cache = SessionStoreV2::shared_for_test(namespace.clone()).await;
     let inbox = FileSessionInbox::new(cache.clone(), Default::default());
     assert!(inbox.was_admitted("logical-b", &envelope.id).await.unwrap());
-    let before = cache.load_session("logical-b").await.unwrap().unwrap();
-    let canonical = host.load_session("logical-b").await.unwrap().unwrap();
+    let before = cache.expect_session("logical-b").await;
+    let canonical = host.expect_session("logical-b").await;
     assert_eq!(before.created_at, canonical.created_at);
     assert_eq!(before.spawn_depth, canonical.spawn_depth);
     assert!(
@@ -392,13 +392,9 @@ async fn run_fixture() {
     }
     // New independent Store handle, proving the cold worker selected the same
     // namespace instead of hiding the receipt in a new physical-id directory.
-    let restarted_cache = std::sync::Arc::new(SessionStoreV2::new(namespace).await.unwrap());
+    let restarted_cache = SessionStoreV2::shared_for_test(namespace).await;
     let restarted_inbox = FileSessionInbox::new(restarted_cache.clone(), Default::default());
-    let saved = restarted_cache
-        .load_session("logical-b")
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = restarted_cache.expect_session("logical-b").await;
     assert_eq!(saved.created_at, canonical.created_at);
     assert_eq!(saved.parent_session_id, canonical.parent_session_id);
     assert_eq!(saved.root_session_id, canonical.root_session_id);
@@ -442,14 +438,7 @@ async fn run_fixture() {
             "wrong lifetime must not reach provider"
         );
         assert_eq!(
-            serde_json::to_value(
-                restarted_cache
-                    .load_session("logical-b")
-                    .await
-                    .unwrap()
-                    .unwrap()
-            )
-            .unwrap(),
+            serde_json::to_value(restarted_cache.expect_session("logical-b").await).unwrap(),
             snapshot
         );
         assert!(restarted_inbox

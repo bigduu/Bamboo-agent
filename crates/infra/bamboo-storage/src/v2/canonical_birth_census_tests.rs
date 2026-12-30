@@ -117,8 +117,8 @@ impl Fixture {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
         // Both Stores finish constructor recovery before test publications.
-        let store = Arc::new(SessionStoreV2::new(home.clone()).await.unwrap());
-        let other = Arc::new(SessionStoreV2::new(home.clone()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.clone()).await;
+        let other = SessionStoreV2::shared_for_test(home.clone()).await;
         let root = Session::new("census-root", "model");
         store.save_session(&root).await.unwrap();
         let child = Session::new_child_of("census-child", &root, "model", "Child");

@@ -1,8 +1,9 @@
 //! Real default Host/Store/Inbox path, with a private failure at actual ACK save.
 use super::*;
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolSchema};
+use bamboo_agent_core::tools::{ToolCall, ToolSchema};
 use bamboo_domain::{Message, ProjectId, SessionMessageEnvelope, WorkspaceBinding};
+use bamboo_infrastructure::test_support::await_within;
 use bamboo_llm::{Config, LLMChunk, LLMError, LLMProvider, LLMStream, ProviderRegistry};
 use bamboo_orchestration::patrol::Status;
 use bamboo_tickets::{Contract, Operation, ProjectContextSnapshot, WorkState};
@@ -57,21 +58,14 @@ impl LLMProvider for Provider {
         }
         assert!(tools.iter().any(|tool| tool.function.name == "Task"));
         let chunk = if call == 0 {
-            LLMChunk::ToolCalls(vec![ToolCall { id:"evidence-task".into(),tool_type:"function".into(),function:FunctionCall {
-            name:"Task".into(),arguments:json!({"tasks":[{"id":"bounded-result","content":"Produce one bounded result","status":"completed"}]}).to_string()
-        }}])
+            LLMChunk::ToolCalls(vec![ToolCall::function("evidence-task", "Task", json!({"tasks":[{"id":"bounded-result","content":"Produce one bounded result","status":"completed"}]}).to_string())])
         } else if let Some(write_path) = self.write_path.as_ref().filter(|_| call == 1) {
             assert!(tools.iter().any(|tool| tool.function.name == "Write"));
-            LLMChunk::ToolCalls(vec![ToolCall {
-                id: "evidence-write".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "Write".into(),
-                    arguments:
-                        json!({"file_path": write_path, "content": "verified native result"})
-                            .to_string(),
-                },
-            }])
+            LLMChunk::ToolCalls(vec![ToolCall::function(
+                "evidence-write",
+                "Write",
+                json!({"file_path": write_path, "content": "verified native result"}).to_string(),
+            )])
         } else {
             LLMChunk::Token("The bounded native result awaits owner review.".into())
         };
@@ -367,11 +361,7 @@ async fn start_work_with_sources(
         .bind_workspace(
             &project.id,
             project.revision,
-            WorkspaceBinding {
-                path: execution.repo.clone(),
-                label: None,
-                git_common_dir: None,
-            },
+            WorkspaceBinding::path_only(execution.repo.clone()),
         )
         .unwrap();
     let (service, authority) = state.tickets.authority(owner()).await.unwrap();
@@ -388,13 +378,7 @@ async fn start_work_with_sources(
             &authority,
             "create",
             vec![
-                Operation::Create {
-                    temp_id: "work".into(),
-                    kind: bamboo_tickets::TicketKind::Work,
-                    parent: None,
-                    contract: contract.clone(),
-                    depends_on: BTreeSet::new(),
-                },
+                Operation::create_work("work".into(), contract.clone()),
                 Operation::AssociateProject {
                     ticket_id: "work".into(),
                     project_id: project.id.clone(),
@@ -1194,13 +1178,12 @@ async fn live_start_disappearing_at_final_host_read_is_a_conflict_without_ticket
     let execution = workspace(&root);
     let (state, provider) = host_with_gate(&root, 1, Some(gate.clone()), None).await;
     let (work, project) = start_work(&state, execution, BTreeSet::from(["Task".into()])).await;
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, async {
         while provider.calls.load(Ordering::SeqCst) != 1 {
             tokio::task::yield_now().await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     let (service, authority) = state.tickets.authority(Principal::Runtime).await.unwrap();
     let before = service.published().unwrap();
     let assignment = before.1.tickets[&work].active_assignment.as_ref().unwrap();
@@ -1367,10 +1350,7 @@ async fn live_start_disappearing_at_final_host_read_is_a_conflict_without_ticket
         before.0
     );
     gate.add_permits(1);
-    tokio::time::timeout(WAIT, &mut shutdown)
-        .await
-        .unwrap()
-        .unwrap();
+    await_within(WAIT, &mut shutdown).await.unwrap();
     state.shutdown().await;
 }
 
@@ -1398,10 +1378,8 @@ async fn invoke_work_review(
 
     let supervisor = state
         .storage
-        .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     let mut arguments = json!({
         "project_id":project, "work_id":work, "assignment_id":assignment_id,
         "operation_id":operation_id
@@ -1409,14 +1387,11 @@ async fn invoke_work_review(
     if auto {
         arguments["mode"] = json!("auto");
     }
-    let call = ToolCall {
-        id: operation_id.to_string(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "work_review".into(),
-            arguments: arguments.to_string(),
-        },
-    };
+    let call = ToolCall::function(
+        operation_id.to_string(),
+        "work_review",
+        arguments.to_string(),
+    );
     let mut ctx = ToolExecutionContext::none(&call.id);
     ctx.session_id = Some(&supervisor.id);
     ctx.root_session_id = Some(&supervisor.id);
@@ -1506,13 +1481,12 @@ async fn work_review_fixture(reasoning_only: bool) {
         sources,
     ))
     .await;
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, async {
         while agent.calls.load(Ordering::SeqCst) != 3 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
 
     let (service, owner) = state.tickets.authority(owner()).await.unwrap();
     let (_, runtime) = state.tickets.authority(Principal::Runtime).await.unwrap();
@@ -1706,11 +1680,7 @@ async fn work_review_fixture(reasoning_only: bool) {
         &service,
         &runtime,
         &original,
-        WorkReviewUsage::Observed(TokenUsage {
-            prompt_tokens: 41,
-            completion_tokens: 4,
-            total_tokens: 45,
-        }),
+        WorkReviewUsage::Observed(TokenUsage::from_counts(41, 4)),
         None,
     )
     .unwrap();
@@ -1776,13 +1746,12 @@ async fn auto_work_review_defers_until_stopped_then_meters_one_review_per_submis
         BTreeSet::from(["Task".into()]),
     ))
     .await;
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, async {
         while agent.calls.load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     let (service, owner) = state.tickets.authority(owner()).await.unwrap();
     let running = service.published().unwrap().1;
     let assignment = running.tickets[&work].active_assignment.as_ref().unwrap();

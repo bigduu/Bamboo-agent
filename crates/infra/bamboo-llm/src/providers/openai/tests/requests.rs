@@ -3,19 +3,16 @@ use super::*;
 #[test]
 fn test_request_body_with_tools() {
     let messages = vec![Message::user("Search for weather")];
-    let tools = vec![ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: "search_weather".to_string(),
-            description: "Search for weather information".to_string(),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "location": { "type": "string" }
-                }
-            }),
-        },
-    }];
+    let tools = vec![ToolSchema::function(
+        "search_weather",
+        "Search for weather information",
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "location": { "type": "string" }
+            }
+        }),
+    )];
 
     let body = build_openai_compat_body("gpt-4o-mini", &messages, &tools, None, None, None, None);
 
@@ -165,21 +162,18 @@ async fn responses_sends_optional_subagent_schema_with_explicit_non_strict_mode(
         .mount(&server)
         .await;
     let provider = responses_provider(&server);
-    let tools = vec![ToolSchema {
-        schema_type: "function".into(),
-        function: FunctionSchema {
-            name: "SubAgent".into(),
-            description: "Delegate a bounded task; omit unused routing fields".into(),
-            parameters: serde_json::json!({
-                "type":"object", "additionalProperties":false,
-                "properties": {
-                    "intent":{"type":"string"}, "target":{"type":"string"},
-                    "role":{"type":"string"}, "message":{"type":"string"},
-                    "reply_to":{"type":"string"}
-                }
-            }),
-        },
-    }];
+    let tools = vec![ToolSchema::function(
+        "SubAgent",
+        "Delegate a bounded task; omit unused routing fields",
+        serde_json::json!({
+            "type":"object", "additionalProperties":false,
+            "properties": {
+                "intent":{"type":"string"}, "target":{"type":"string"},
+                "role":{"type":"string"}, "message":{"type":"string"},
+                "reply_to":{"type":"string"}
+            }
+        }),
+    )];
     let _stream = provider
         .chat_stream(&[Message::user("audit worktrees")], &tools, None, "gpt-5.2")
         .await

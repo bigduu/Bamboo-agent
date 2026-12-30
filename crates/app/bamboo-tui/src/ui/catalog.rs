@@ -2,7 +2,6 @@
 //! area, and any special rows (such as the selected session's loop status).
 use ratatui::{
     layout::Rect,
-    style::{Modifier, Style},
     text::{Line, Span},
     widgets::Paragraph,
     Frame,
@@ -24,9 +23,9 @@ pub(super) fn render_status(
     error: Option<&str>,
 ) -> bool {
     let status = if initial_load {
-        Paragraph::new(message).style(Style::default().fg(colors::inactive()))
+        Paragraph::new(message).style(colors::inactive())
     } else if let Some(error) = error {
-        Paragraph::new(format!("Error: {error}")).style(Style::default().fg(colors::error()))
+        Paragraph::new(format!("Error: {error}")).style(colors::error())
     } else {
         return false;
     };
@@ -40,17 +39,12 @@ pub(super) fn action_header(
     title: &'static str,
     actions: &[(ActionId, &str)],
 ) -> Line<'static> {
-    let mut spans = vec![Span::styled(
-        title,
-        Style::default()
-            .fg(colors::brand())
-            .add_modifier(Modifier::BOLD),
-    )];
+    let mut spans = vec![Span::styled(title, crate::theme::bold(colors::brand()))];
     for (index, &(action, label)) in actions.iter().enumerate() {
         spans.push(Span::raw(if index == 0 { "   " } else { "  " }));
         spans.push(Span::styled(
             format!("[{}] {label}", app.key_hint(context, action)),
-            Style::default().fg(colors::inactive()),
+            colors::inactive(),
         ));
     }
     Line::from(spans)
@@ -59,7 +53,7 @@ pub(super) fn action_header(
 pub(super) fn columns(area: Rect, text: &str) -> Line<'static> {
     Line::from(Span::styled(
         truncate_cells(text, usize::from(area.width)),
-        Style::default().fg(colors::subtle()),
+        colors::subtle(),
     ))
 }
 
@@ -103,10 +97,7 @@ pub(super) fn list<T>(
     }
     if items.is_empty() {
         if let Some(message) = empty {
-            lines.push(Line::from(Span::styled(
-                message,
-                Style::default().fg(colors::inactive()),
-            )));
+            lines.push(Line::from(Span::styled(message, colors::inactive())));
         }
     }
     Paragraph::new(lines)

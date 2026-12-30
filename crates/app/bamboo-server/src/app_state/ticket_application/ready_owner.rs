@@ -75,7 +75,7 @@ fn owner(principal: &Principal) -> Result<()> {
     if matches!(principal, Principal::User { user_id } if user_id == "host-owner") {
         Ok(())
     } else {
-        Err(Error::ScopeDenied("verified owner access required".into()))
+        Err(Error::denied("verified owner access required"))
     }
 }
 
@@ -106,9 +106,7 @@ impl TicketApplication {
             return Err(Error::RevisionConflict);
         }
         if request.operation_id.is_empty() || request.operation_id.len() > 128 {
-            return Err(Error::InvalidTransition(
-                "invalid policy operation id".into(),
-            ));
+            return Err(Error::invalid("invalid policy operation id"));
         }
         if let Some(cached) = control.receipts.get(&request.operation_id) {
             if serde_json::to_value(&cached.request)? != serde_json::to_value(&request)? {
@@ -129,8 +127,8 @@ impl TicketApplication {
             return Ok(control.receipts[&request.operation_id].receipt.clone());
         }
         if control.pending_revoke.is_some() {
-            return Err(Error::ResourceBlocked(
-                "retry the pending revoke operation to finish its admission drain".into(),
+            return Err(Error::blocked(
+                "retry the pending revoke operation to finish its admission drain",
             ));
         }
         if request.expected_revision != control.revision {
@@ -142,9 +140,7 @@ impl TicketApplication {
             || (matches!(request.action, ReadyPolicyAction::Install { .. })
                 && control.receipts.len() >= RECEIPT_LIMIT - 1)
         {
-            return Err(Error::ResourceBlocked(
-                "process policy receipt limit reached".into(),
-            ));
+            return Err(Error::blocked("process policy receipt limit reached"));
         }
         let revision = control
             .revision
@@ -155,9 +151,7 @@ impl TicketApplication {
                 if control.policy.is_some()
                     || self.ready_scheduler.policy_is_active() != Some(false)
                 {
-                    return Err(Error::ResourceBlocked(
-                        "revoke the previous Host policy first".into(),
-                    ));
+                    return Err(Error::blocked("revoke the previous Host policy first"));
                 }
                 self.validate_owner_ready_policy(policy).await?;
                 self.install_ready_work_policy(ReadyWorkPolicy {
@@ -230,18 +224,14 @@ impl TicketApplication {
                 .len()
                 != policy.grants.len()
         {
-            return Err(Error::InvalidTransition(
-                "invalid bounded Ready Work policy".into(),
-            ));
+            return Err(Error::invalid("invalid bounded Ready Work policy"));
         }
         if !self
             .adapter
             .get()
             .is_some_and(|adapter| adapter.supports_native_ticket_budget())
         {
-            return Err(Error::ScopeDenied(
-                "assembled native Tokio backend required".into(),
-            ));
+            return Err(Error::denied("assembled native Tokio backend required"));
         }
         self.check_budget(policy.max_rounds).await?;
         let (service, _) = self
@@ -251,9 +241,7 @@ impl TicketApplication {
             .await?;
         let (commit, snapshot) = service.published()?;
         if service.health() != Health::Writable {
-            return Err(Error::AuthorityUnavailable(
-                "writable Ticket scope required".into(),
-            ));
+            return Err(Error::unavailable("writable Ticket scope required"));
         }
         if policy.binding != snapshot.binding
             || policy.observed.commit != commit
@@ -265,9 +253,7 @@ impl TicketApplication {
         // Owner setup uses the existing host-only ledger configuration port.
         // Installation never creates limits, reserves money or resets spending.
         let budget = snapshot.execution_budget.as_ref().ok_or_else(|| {
-            Error::ResourceBlocked(
-                "configure canonical Work token accounting before installation".into(),
-            )
+            Error::blocked("configure canonical Work token accounting before installation")
         })?;
         let today = chrono::Utc::now().timestamp_millis().max(0) as u64 / 86_400_000;
         if budget.limits.as_ref().is_some_and(|limits| {
@@ -277,23 +263,19 @@ impl TicketApplication {
                     && budget.daily_charged >= limits.utc_day_tokens)
                 || limits.utc_day_tokens == 0
         }) {
-            return Err(Error::ResourceBlocked(
-                "canonical token budget exhausted".into(),
-            ));
+            return Err(Error::blocked("canonical token budget exhausted"));
         }
         let mut workspaces = Vec::new();
         for grant in &policy.grants {
             let work = snapshot
                 .tickets
                 .get(&grant.work_id)
-                .ok_or_else(|| Error::InvalidTransition("granted Work missing".into()))?;
+                .ok_or_else(|| Error::invalid("granted Work missing"))?;
             let context = snapshot
                 .project
                 .contexts
                 .get(&grant.context_hash)
-                .ok_or_else(|| {
-                    Error::InvalidTransition("granted Project context missing".into())
-                })?;
+                .ok_or_else(|| Error::invalid("granted Project context missing"))?;
             if work.kind != TicketKind::Work
                 || work.state != WorkState::Ready
                 || work.generation != 0
@@ -318,9 +300,7 @@ impl TicketApplication {
                         .copied()
                         .unwrap_or(0)
             }) {
-                return Err(Error::ResourceBlocked(
-                    "canonical Work token budget exhausted".into(),
-                ));
+                return Err(Error::blocked("canonical Work token budget exhausted"));
             }
             self.validate_project_execution_workspace(
                 &policy.project_id,

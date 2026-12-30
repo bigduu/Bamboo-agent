@@ -264,7 +264,7 @@ pub(super) async fn read(
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
-        return Err(ToolError::InvalidArguments("read_context requires an exact lowercase revision, status/brief, offset<=120 and limit1..40".into()));
+        return Err(ToolError::invalid_arguments("read_context requires an exact lowercase revision, status/brief, offset<=120 and limit1..40"));
     }
     let source = authorize(tool, ctx, target_id).await?;
     let bundle = read_session_context_snapshot(

@@ -517,8 +517,7 @@ pub(super) fn start_queued_gold_evaluation_if_idle(
     let current_model = config.post_round_gold_config().map(|gold| {
         gold.model_name
             .as_deref()
-            .or(state.auxiliary_models.fast_model_name.as_deref())
-            .unwrap_or(state.model_name.as_str())
+            .unwrap_or_else(|| state.evaluation_model())
     });
     let Some(_admitted) = current_model.and_then(|model| queued.current_provider(llm, model))
     else {
@@ -554,11 +553,7 @@ pub(super) fn spawn_gold_evaluation_if_needed(
         return Ok(());
     }
 
-    let eval_model = state
-        .auxiliary_models
-        .fast_model_name
-        .as_deref()
-        .or(Some(state.model_name.as_str()));
+    let eval_model = Some(state.evaluation_model());
     let request = build_async_gold_evaluation_request(
         &state.task_context,
         session,
@@ -581,18 +576,11 @@ pub(super) fn spawn_gold_evaluation_if_needed(
     if state.gold_evaluation.in_flight.is_some() {
         let model_name = request.model_name.clone();
         state.gold_evaluation.queued_request = QueuedEvaluation::new(request, llm, model_name);
-        if state.gold_evaluation.queued_request.is_some() {
-            tracing::debug!(
-                "[{}] Queued latest async Gold evaluation for round {}",
-                state.session_id,
-                turn + 1
-            );
-        } else {
-            tracing::warn!(
-                "[{}] Could not bind the queued Gold evaluation to a stable provider",
-                state.session_id
-            );
-        }
+        state.log_evaluation_queue(
+            "Gold",
+            turn + 1,
+            state.gold_evaluation.queued_request.is_some(),
+        );
         return Ok(());
     }
 
@@ -613,7 +601,7 @@ mod tests {
     use crate::runtime::config::GoldConfig;
     use crate::runtime::gold_evaluation::GoldEvaluationResult;
     use bamboo_agent_core::storage::Storage;
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use bamboo_agent_core::tools::ToolCall;
     use bamboo_agent_core::{GoldConfidence, Role, Session};
     use bamboo_llm::{LLMChunk, LLMError, LLMProvider, LLMStream};
     use futures::stream;
@@ -665,14 +653,7 @@ mod tests {
                 arguments["next_action"] = serde_json::json!("write the report");
             }
             let arguments = arguments.to_string();
-            let call = ToolCall {
-                id: "gold-call-1".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "report_gold_evaluation".to_string(),
-                    arguments,
-                },
-            };
+            let call = ToolCall::function("gold-call-1", "report_gold_evaluation", arguments);
             Ok(Box::pin(stream::iter(vec![
                 Ok(LLMChunk::ToolCalls(vec![call])),
                 Ok(LLMChunk::Done),
@@ -893,7 +874,7 @@ mod tests {
             state.gold_evaluation.in_flight.is_some(),
             "the valid route reaches the cancellable task"
         );
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        bamboo_infrastructure::test_support::within_secs(2, async {
             while !state
                 .gold_evaluation
                 .in_flight
@@ -905,8 +886,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         poll_completed_gold_evaluation(&mut state).await;
         assert!(state.gold_evaluation.completed.is_none());
         assert_eq!(
@@ -1203,14 +1183,11 @@ mod tests {
     fn record_tool(session: &mut Session, id: &str, name: &str, result: &str, success: bool) {
         session.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: id.to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: name.to_string(),
-                    arguments: r#"{"session_id":"h"}"#.to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                id.to_string(),
+                name.to_string(),
+                r#"{"session_id":"h"}"#,
+            )]),
         ));
         session.add_message(Message::tool_result_with_status(id, result, success));
     }
@@ -1271,18 +1248,15 @@ mod tests {
                 tools[0].function.parameters["properties"]["verification_id"]["type"],
                 "integer"
             );
-            let report = ToolCall {
-                id: "review".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "report_gold_evaluation".into(),
-                    arguments: serde_json::json!({
-                        "decision":"achieved", "confidence":"high", "reasoning":"verified",
-                        "verification_id":self.0
-                    })
-                    .to_string(),
-                },
-            };
+            let report = ToolCall::function(
+                "review",
+                "report_gold_evaluation",
+                serde_json::json!({
+                    "decision":"achieved", "confidence":"high", "reasoning":"verified",
+                    "verification_id":self.0
+                })
+                .to_string(),
+            );
             Ok(Box::pin(stream::iter(vec![
                 Ok(LLMChunk::ToolCalls(vec![report])),
                 Ok(LLMChunk::Done),

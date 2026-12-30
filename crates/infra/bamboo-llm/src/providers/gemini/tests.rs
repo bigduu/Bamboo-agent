@@ -67,13 +67,12 @@ async fn gemini_summary_reports_patched_and_omitted_output_limits() {
 async fn tool_footprint_reuses_grouped_gemini_function_declarations() {
     let tools = vec!["lookup", "summarize"]
         .into_iter()
-        .map(|name| ToolSchema {
-            schema_type: "function".to_string(),
-            function: bamboo_domain::FunctionSchema {
-                name: name.to_string(),
-                description: format!("Use {name}"),
-                parameters: json!({"type":"object"}),
-            },
+        .map(|name| {
+            ToolSchema::function(
+                name.to_string(),
+                format!("Use {name}"),
+                json!({"type":"object"}),
+            )
         })
         .collect::<Vec<_>>();
     let expected: Vec<crate::protocol::gemini::GeminiTool> = tools.clone().to_provider().unwrap();

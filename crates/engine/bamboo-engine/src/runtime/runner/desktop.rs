@@ -7,7 +7,7 @@ use super::{
 };
 use crate::runtime::task_context::TaskLoopContext;
 use bamboo_agent_core::{
-    tools::{FunctionCall, ToolCall, ToolCallAccumulator, ToolExecutor, ToolSchema},
+    tools::{ToolCall, ToolCallAccumulator, ToolExecutor, ToolSchema},
     AgentError, Message, Role, Session,
 };
 use bamboo_domain::{AgentRuntimeState, SessionKind};
@@ -434,14 +434,11 @@ impl EarlyDispatch for Dispatch<'_> {
         if cancel.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
-        let call = ToolCall {
-            id: format!("nova_launch_{}", uuid::Uuid::new_v4().simple()),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: launch.alias.clone(),
-                arguments: json!({"app":launch.app,"action":"launch","items":[]}).to_string(),
-            },
-        };
+        let call = ToolCall::function(
+            format!("nova_launch_{}", uuid::Uuid::new_v4().simple()),
+            launch.alias.clone(),
+            json!({"app":launch.app,"action":"launch","items":[]}).to_string(),
+        );
         session.add_message(Message::assistant_with_reasoning(
             String::new(),
             Some(vec![call.clone()]),
@@ -525,14 +522,7 @@ mod tests {
         s
     }
     fn call(name: &str, args: &str) -> ToolCall {
-        ToolCall {
-            id: "c".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: args.into(),
-            },
-        }
+        ToolCall::function("c", name, args)
     }
     #[test]
     fn preload_is_preset_and_catalog_scoped() {

@@ -8,7 +8,7 @@ use crate::runtime::loop_control::{LoopControlConfig, LoopControlReceipt};
 use crate::session_activation::{SessionActivationRouter, SessionRunRegistration};
 use async_trait::async_trait;
 use bamboo_agent_core::storage::Storage;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolExecutor, ToolSchema};
+use bamboo_agent_core::tools::{ToolCall, ToolExecutor, ToolSchema};
 use bamboo_agent_core::{AgentError, AgentEvent, Message, Role, Session};
 use bamboo_domain::RuntimeSessionPersistence;
 use bamboo_llm::{LLMChunk, LLMProvider, LLMStream};
@@ -167,12 +167,7 @@ impl LLMProvider for ScriptedProvider {
                 .any(|schema| schema.function.name == "loop_control"),
             self.expected_tool_visibility,
         );
-        let durable = self
-            .storage
-            .load_session(SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = self.storage.expect_session(SESSION_ID).await;
         let durable_loop = read_loop_state(&durable).unwrap();
         if matches!(self.script, Script::RetiredGeneration) {
             assert_eq!(durable_loop.as_ref().unwrap().status, LoopStatus::Failed);
@@ -217,14 +212,11 @@ impl LLMProvider for ScriptedProvider {
 }
 
 fn control_call(id: &str, args: Value) -> LLMChunk {
-    LLMChunk::ToolCalls(vec![ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "loop_control".into(),
-            arguments: args.to_string(),
-        },
-    }])
+    LLMChunk::ToolCalls(vec![ToolCall::function(
+        id,
+        "loop_control",
+        args.to_string(),
+    )])
 }
 
 fn start_call(iterations: u32, rounds: u32) -> LLMChunk {
@@ -274,13 +266,7 @@ fn managed_config(
         persistence: Some(Arc::new(bamboo_storage::LockedSessionStore::new(
             storage.clone(),
         ))),
-        prompt_memory_flags: PromptMemoryFlags {
-            project_prompt_injection: false,
-            relevant_recall: false,
-            relevant_recall_rerank: false,
-            project_first_dream: false,
-            ledger_agenda: false,
-        },
+        prompt_memory_flags: PromptMemoryFlags::default(),
         ..Default::default()
     }
 }
@@ -318,11 +304,8 @@ impl Fixture {
         let mut session = Session::new(SESSION_ID, "synthetic-only");
         session.add_message(Message::system(ORIGINAL_CONTEXT));
         session.add_message(Message::assistant(ORIGINAL_FACT, None));
-        let storage: Arc<dyn Storage> = Arc::new(
-            bamboo_storage::SessionStoreV2::new(dir.path().join("sessions"))
-                .await
-                .unwrap(),
-        );
+        let storage: Arc<dyn Storage> =
+            bamboo_storage::SessionStoreV2::shared_for_test(dir.path().join("sessions")).await;
         storage.save_session(&session).await.unwrap();
         let router = SessionActivationRouter::new();
         let registration = router
@@ -432,7 +415,7 @@ impl Fixture {
             if !result.success {
                 return;
             }
-            let stored = storage.load_session(SESSION_ID).await.unwrap().unwrap();
+            let stored = storage.expect_session(SESSION_ID).await;
             let paired = stored
                 .messages
                 .iter()
@@ -487,25 +470,15 @@ impl Storage for ObserverReadBarrierStorage {
 #[tokio::test]
 async fn observer_pending_read_keeps_runner_polled_and_drains_completed_events() {
     let dir = tempfile::tempdir().unwrap();
-    let inner: Arc<dyn Storage> = Arc::new(
-        bamboo_storage::SessionStoreV2::new(dir.path().join("sessions"))
-            .await
-            .unwrap(),
-    );
+    let inner: Arc<dyn Storage> =
+        bamboo_storage::SessionStoreV2::shared_for_test(dir.path().join("sessions")).await;
     let result = bamboo_agent_core::tools::ToolResult::text(
         true,
         json!({"loop": {"generation": null}}).to_string(),
     );
     let mut session = Session::new(SESSION_ID, "synthetic-only");
     let calls = ["blocked-observation", "terminal-observation"]
-        .map(|id| ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "loop_control".into(),
-                arguments: json!({"action": "status"}).to_string(),
-            },
-        })
+        .map(|id| ToolCall::function(id, "loop_control", json!({"action": "status"}).to_string()))
         .to_vec();
     session.add_message(Message::assistant("", Some(calls)));
     for id in ["blocked-observation", "terminal-observation"] {
@@ -733,12 +706,7 @@ async fn assert_self_control_start_admits_two_iterations(ultra: bool) {
             "the request round must not complete the model's objective"
         );
     }
-    let stored = fixture
-        .storage
-        .load_session(SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let stored = fixture.storage.expect_session(SESSION_ID).await;
     assert_eq!(read_loop_state(&stored).unwrap().unwrap(), state);
     assert_eq!(stored.root_orchestration_only_enabled(), ultra);
     fixture.close().await;
@@ -1084,12 +1052,7 @@ async fn self_control_real_runner_start_checkpoint_fault_matrix_is_conservative(
                 .save_runtime_session(&mut fixture.session)
                 .await
                 .unwrap();
-            let durable = fixture
-                .storage
-                .load_session(SESSION_ID)
-                .await
-                .unwrap()
-                .unwrap();
+            let durable = fixture.storage.expect_session(SESSION_ID).await;
             assert_eq!(assert_failed_start_snapshot(&durable), failed);
             assert_eq!(
                 durable.agent_runtime_state,
@@ -1245,12 +1208,7 @@ async fn self_control_real_runner_user_cancel_dominates_checkpoint_error_before_
             .save_runtime_session(&mut fixture.session)
             .await
             .unwrap();
-        let durable = fixture
-            .storage
-            .load_session(SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = fixture.storage.expect_session(SESSION_ID).await;
         assert_eq!(read_loop_state(&durable).unwrap(), Some(state));
         assert_eq!(
             durable.agent_runtime_state,
@@ -1364,11 +1322,8 @@ impl PublicEntryFixture {
         session.add_message(Message::system(ORIGINAL_CONTEXT));
         session.add_message(Message::assistant(ORIGINAL_FACT, None));
         session.set_workspace_path_meta(workspace.to_string_lossy().into_owned());
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(dir.path().join("sessions"))
-                .await
-                .unwrap(),
-        );
+        let store =
+            bamboo_storage::SessionStoreV2::shared_for_test(dir.path().join("sessions")).await;
         let storage: Arc<dyn Storage> = store.clone();
         storage.save_session(&session).await.unwrap();
         let persistence = Arc::new(PublicEntryPersistence {
@@ -1539,12 +1494,7 @@ async fn self_control_public_agent_direct_binds_lease_and_forwards_builder_and_b
         serde_json::from_value(paired_result(&fixture.session.messages, "start")).unwrap();
     assert_eq!(receipt.effective_iteration, Some(1));
     assert!(!receipt.applied);
-    let durable = fixture
-        .storage
-        .load_session(SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = fixture.storage.expect_session(SESSION_ID).await;
     assert_eq!(read_loop_state(&durable).unwrap(), Some(state));
     assert_eq!(
         paired_result(&durable.messages, "start"),
@@ -1585,15 +1535,8 @@ async fn self_control_public_agent_raw_execute_refuses_unbound_capability_before
         .await
         .unwrap();
     let before = serde_json::to_value(&fixture.session).unwrap();
-    let durable_before = serde_json::to_value(
-        fixture
-            .storage
-            .load_session(SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap();
+    let durable_before =
+        serde_json::to_value(fixture.storage.expect_session(SESSION_ID).await).unwrap();
     let (tx, mut rx) = mpsc::channel(512);
     let request = fixture.request(tx);
     let error = fixture
@@ -1613,15 +1556,7 @@ async fn self_control_public_agent_raw_execute_refuses_unbound_capability_before
         "raw refusal must precede prompt append and session mutation"
     );
     assert_eq!(
-        serde_json::to_value(
-            fixture
-                .storage
-                .load_session(SESSION_ID)
-                .await
-                .unwrap()
-                .unwrap()
-        )
-        .unwrap(),
+        serde_json::to_value(fixture.storage.expect_session(SESSION_ID).await).unwrap(),
         durable_before
     );
     assert_eq!(

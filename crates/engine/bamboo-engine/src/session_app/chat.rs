@@ -336,9 +336,7 @@ pub fn resolve_base_prompt(
                 .metadata
                 .get(BASE_SYSTEM_PROMPT_KEY)
                 .map(String::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToString::to_string)
+                .and_then(bamboo_domain::trim_nonempty_owned)
         })
         .or_else(|| {
             session
@@ -396,18 +394,10 @@ fn resolve_workspace_path_with_default(
     data_dir: Option<&Path>,
     allow_legacy_fallback: bool,
 ) -> Option<String> {
-    let explicit = workspace_path_from_request
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToString::to_string);
+    let explicit = workspace_path_from_request.and_then(bamboo_domain::trim_nonempty_owned);
     let persisted = session.workspace_path_meta();
     let configured_default = allow_legacy_fallback
-        .then(|| {
-            default_workspace_path
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToString::to_string)
-        })
+        .then(|| default_workspace_path.and_then(bamboo_domain::trim_nonempty_owned))
         .flatten();
     let fallback = (explicit.is_none() && persisted.is_none() && configured_default.is_none())
         .then(|| {
@@ -844,10 +834,7 @@ fn build_enhanced_system_prompt_with_profile(
 ) -> (String, PromptCompositionProfile) {
     let mut merged_prompt = base_prompt.to_string();
 
-    let enhancement = enhance_prompt
-        .map(str::trim)
-        .filter(|enhancement| !enhancement.is_empty())
-        .map(ToString::to_string);
+    let enhancement = enhance_prompt.and_then(bamboo_domain::trim_nonempty_owned);
     if let Some(enhancement) = enhancement.as_ref() {
         merged_prompt.push_str("\n\n");
         merged_prompt.push_str(enhancement.as_str());

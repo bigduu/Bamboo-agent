@@ -5,12 +5,9 @@ use bamboo_domain::{
 };
 
 fn conflict(reason: impl std::fmt::Display) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::WouldBlock,
-        bamboo_domain::SessionAuthorityConflict(format!(
-            "Parent question answer authority rejected: {reason}"
-        )),
-    )
+    bamboo_domain::SessionAuthorityConflict::would_block(format!(
+        "Parent question answer authority rejected: {reason}"
+    ))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -294,8 +291,8 @@ impl ParentQuestionAnswerProof {
 mod tests {
     use super::*;
     use bamboo_domain::{
-        ActorActivationClaim, ActorDirectoryPort, FunctionCall, PendingQuestionSource,
-        RootActorRuntimeWrite, ToolCall, PARENT_QUESTION_REQUEST_KEY,
+        ActorActivationClaim, ActorDirectoryPort, PendingQuestionSource, RootActorRuntimeWrite,
+        ToolCall, PARENT_QUESTION_REQUEST_KEY,
     };
 
     struct Fixture {
@@ -309,20 +306,17 @@ mod tests {
     impl Fixture {
         async fn new() -> Self {
             let home = tempfile::tempdir().unwrap();
-            let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+            let store = SessionStoreV2::shared_for_test(home.path()).await;
             let mut parent = Session::new("answer-parent", "model");
             store.save_session(&parent).await.unwrap();
             let mut child = Session::new_child_of("answer-child", &parent, "model", "Child");
             child.messages.push(Message::assistant(
                 "",
-                Some(vec![ToolCall {
-                    id: "question-call".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "AskUserQuestion".into(),
-                        arguments: "{}".into(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(
+                    "question-call",
+                    "AskUserQuestion",
+                    "{}",
+                )]),
             ));
             child.messages.push(Message::tool_result_with_status(
                 "question-call",
@@ -353,15 +347,13 @@ mod tests {
             for session in [&parent, &child] {
                 let now = Utc::now();
                 let activation = store
-                    .claim_activation(&ActorActivationClaim {
-                        actor_id: session.id.clone(),
-                        run_id: format!("{}-run", session.id),
-                        lease_owner: "answer-host".into(),
-                        lease_expires_at: now + chrono::Duration::minutes(1),
-                        inbox_generation: 0,
-                        placement_ref: None,
+                    .claim_activation(&ActorActivationClaim::local_for(
+                        session.id.clone(),
+                        format!("{}-run", session.id),
+                        "answer-host".into(),
                         now,
-                    })
+                        chrono::Duration::minutes(1),
+                    ))
                     .await
                     .unwrap();
                 store

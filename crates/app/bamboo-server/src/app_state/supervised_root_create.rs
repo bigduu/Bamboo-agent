@@ -56,8 +56,7 @@ fn managed_work_fingerprint(
     fingerprint: &str,
     dispatch: &TicketDispatchBinding,
 ) -> Result<String, ToolError> {
-    payload_fingerprint(&(fingerprint, dispatch))
-        .map_err(|error| ToolError::InvalidArguments(error.to_string()))
+    payload_fingerprint(&(fingerprint, dispatch)).map_err(ToolError::invalid_arguments)
 }
 
 fn restore_historical_managed_work_input(
@@ -182,7 +181,7 @@ impl SupervisedRootCreator {
             .store
             .inspect_supervisor_scope(supervisor)
             .await
-            .map_err(|error| ToolError::Execution(error.to_string()))?;
+            .map_err(ToolError::execution)?;
         let projects: Vec<_> = self.projects.list()
             .map_err(|error| ToolError::Execution(format!("Project catalog unavailable: {error}")))?
             .into_iter().map(|project| json!({
@@ -193,11 +192,11 @@ impl SupervisedRootCreator {
             .store
             .inspect_supervisor_current_user_scope(supervisor)
             .await
-            .map_err(|error| ToolError::Execution(error.to_string()))?
+            .map_err(ToolError::execution)?
             != scope
         {
-            return Err(ToolError::Execution(
-                "Supervisor scope changed during observation".into(),
+            return Err(ToolError::execution(
+                "Supervisor scope changed during observation",
             ));
         }
         Ok(ToolResult::text(true, json!({
@@ -227,18 +226,18 @@ impl SupervisedRootCreator {
         let target = spec
             .managed_root
             .as_ref()
-            .ok_or_else(|| ToolError::Execution("managed Work target missing".into()))?;
+            .ok_or_else(|| ToolError::execution("managed Work target missing"))?;
         request.thinking_mode = target.thinking_mode;
         request.validate()?;
         if request.project_id.is_none() {
-            return Err(ToolError::InvalidArguments(
-                "managed Work Root creation requires a Project and workspace".into(),
+            return Err(ToolError::invalid_arguments(
+                "managed Work Root creation requires a Project and workspace",
             ));
         }
         let authority = CreationAuthority::Supervisor {
             reference: target
                 .supervisor()
-                .ok_or_else(|| ToolError::Execution("managed Work Supervisor missing".into()))?,
+                .ok_or_else(|| ToolError::execution("managed Work Supervisor missing"))?,
             original_caller: Some(target.caller.clone()),
         };
         let creator = self.clone();
@@ -283,9 +282,7 @@ impl SupervisedRootCreator {
                 }
             )
         {
-            return Err(ToolError::InvalidArguments(
-                "Ultra creation requires an observed Supervisor creating an independent execution Session".into(),
-            ));
+            return Err(ToolError::invalid_arguments("Ultra creation requires an observed Supervisor creating an independent execution Session"));
         }
         let operation_id = request.operation_id;
         let (digest, reserved_id, mut fingerprint) = authority.operation_identity(&request)?;
@@ -309,7 +306,7 @@ impl SupervisedRootCreator {
         })?;
         if let Some(managed) = managed {
             ticket_runtime::require_dispatch_permission(&managed.service, &managed.dispatch)
-                .map_err(|error| ToolError::Execution(error.to_string()))?;
+                .map_err(ToolError::execution)?;
         }
         let mut existing = if authority.retains_operation() {
             // An observed caller's exact operation truth is never expired by a
@@ -469,8 +466,7 @@ impl SupervisedRootCreator {
         if let Some(managed) = managed {
             candidate.metadata.insert(
                 ticket_runtime::TICKET_DISPATCH_KEY.into(),
-                serde_json::to_string(&managed.dispatch)
-                    .map_err(|error| ToolError::Execution(error.to_string()))?,
+                serde_json::to_string(&managed.dispatch).map_err(ToolError::execution)?,
             );
         } else {
             if let Err(error) = self
@@ -552,7 +548,7 @@ impl SupervisedRootCreator {
                 .store
                 .load_runtime_control_plane(&id)
                 .await
-                .map_err(|error| ToolError::Execution(error.to_string()))?;
+                .map_err(ToolError::execution)?;
             let matches = canonical.as_ref().is_some_and(|session| {
                 session.created_at == operation.created_at
                     && spec.managed_root.as_ref().is_some_and(|target| {
@@ -650,7 +646,7 @@ impl SupervisedRootCreator {
         }
         if let Some(managed) = managed {
             ticket_runtime::require_dispatch_permission(&managed.service, &managed.dispatch)
-                .map_err(|error| ToolError::Execution(error.to_string()))?;
+                .map_err(ToolError::execution)?;
         }
         let result = authority.first_input(self, &request, &candidate).await;
         let (receipt, activation) = match result {
@@ -738,22 +734,16 @@ impl SupervisedRootCreator {
         });
         let mut candidate = build_new_session(
             &CreateSessionInput {
-                id: operation.session_id.clone(),
                 project_id: request.project_id.clone(),
-                category: None,
                 title: request.title.clone(),
-                title_generated: None,
-                system_prompt: None,
-                model: None,
                 model_ref: model.cloned(),
-                reasoning_effort: None,
-                gold_config_json: None,
                 workspace_path: Some(bamboo_config::paths::path_to_display_string(workspace)),
                 permission_mode: Some(
                     operation
                         .supervisor_execution_permission_mode
                         .unwrap_or_default(),
                 ),
+                ..CreateSessionInput::new(operation.session_id.clone())
             },
             &CreateSessionConfig {
                 default_model: config.get_model(),
@@ -766,7 +756,7 @@ impl SupervisedRootCreator {
         if let Some(mode) = request.thinking_mode {
             candidate
                 .set_root_orchestration_only(mode.enabled())
-                .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+                .map_err(ToolError::invalid_arguments)?;
         }
         if request.project_id.is_none() {
             candidate.metadata.insert(

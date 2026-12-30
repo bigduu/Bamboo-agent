@@ -270,28 +270,14 @@ impl ParentQuestion {
     }
 
     pub fn envelope(&self) -> SessionMessageEnvelope {
-        SessionMessageEnvelope {
-            id: self.id.clone(),
-            source: SessionMessageSource::Runtime {
-                subsystem: QUESTION_SUBSYSTEM.into(),
-            },
-            target_session_id: self.parent.session_id.clone(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-                instruction: QUESTION_INSTRUCTION.into(),
-                content: Some(SessionMessageContent::text(format!(
+        SessionMessageEnvelope::runtime_instruction(self.id.clone(), QUESTION_SUBSYSTEM.into(), self.parent.session_id.clone(), SessionRuntimeInstruction::with_content(
+QUESTION_INSTRUCTION.into(),
+SessionMessageContent::text(format!(
                     "Child {} asks its direct parent: {}\nReply with SubAgent(reply_to=\"{}\", message=<answer>).",
                     self.child.session_id, self.question, self.id
-                ))),
-                data: Some(serde_json::json!({"parent_request": self})),
-                provider_message: None,
-            }),
-            created_at: self.issued_at,
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
-        }
+                )),
+Some(serde_json::json!({"parent_request": self})),
+), self.issued_at, None)
     }
 
     pub fn from_envelope(envelope: &SessionMessageEnvelope) -> Option<Self> {
@@ -615,12 +601,12 @@ impl ParentQuestionResolution {
             },
             target_session_id: self.request.child.session_id.clone(),
             kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-                instruction: "direct_parent_clarification_answer_v1".into(),
-                content: Some(SessionMessageContent::text(
+            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction::with_content(
+"direct_parent_clarification_answer_v1".into(),
+SessionMessageContent::text(
                     "The direct parent answered the pending clarification. Continue from the answered tool result.",
-                )),
-                data: Some(serde_json::json!({
+                ),
+Some(serde_json::json!({
                     "request_id": self.request.id,
                     "resolved_at": self.resolved_at,
                     "answer_digest": SessionMessageId::stable(
@@ -628,8 +614,7 @@ impl ParentQuestionResolution {
                         &serde_json::json!(text),
                     ),
                 })),
-                provider_message: None,
-            }),
+)),
             created_at: self.resolved_at,
             thread_id: None,
             in_reply_to: Some(self.request.id.clone()),
@@ -656,17 +641,16 @@ impl ParentQuestionResolution {
             },
             target_session_id: self.request.parent.session_id.clone(),
             kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-                instruction: "direct_parent_clarification_expired_v1".into(),
-                content: Some(SessionMessageContent::text(
+            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction::with_content(
+                "direct_parent_clarification_expired_v1".into(),
+                SessionMessageContent::text(
                     "The Child clarification expired. The Child is blocked awaiting new input.",
-                )),
-                data: Some(serde_json::json!({
+                ),
+                Some(serde_json::json!({
                     "request_id": self.request.id,
                     "resolved_at": self.resolved_at,
                 })),
-                provider_message: None,
-            }),
+            )),
             created_at: self.resolved_at,
             thread_id: None,
             in_reply_to: Some(self.request.id.clone()),
@@ -680,21 +664,18 @@ impl ParentQuestionResolution {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{FunctionCall, Message, PendingQuestionSource, ToolCall};
+    use crate::session::{Message, PendingQuestionSource, ToolCall};
 
     fn fixture() -> (Session, Session, ParentQuestion) {
         let parent = Session::new("parent", "model");
         let mut child = Session::new_child_of("child", &parent, "model", "child");
         child.messages.push(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "tool-call".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "AskUserQuestion".into(),
-                    arguments: "{}".into(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "tool-call",
+                "AskUserQuestion",
+                "{}",
+            )]),
         ));
         child.messages.push(Message::tool_result_with_status(
             "tool-call",

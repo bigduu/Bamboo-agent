@@ -1,3 +1,4 @@
+use bamboo_infrastructure::test_support::within_secs;
 use std::{
     collections::HashMap,
     sync::{
@@ -10,9 +11,9 @@ use actix_web::{http::StatusCode, test, web, App};
 use bamboo_agent_core::{tools::ToolSchema, Message, Session};
 use bamboo_config::ContextManagementStrategy;
 use bamboo_domain::{
-    ActorActivationFinish, CompressionEventKind, CompressionTriggerType, FunctionCall,
-    ProviderFamily, ProviderModelRef, ProviderProtocol, ProviderTranscriptAuthor,
-    ProviderTranscriptItem, ProviderTranscriptOrigin, ProviderTranscriptResetReason, ToolCall,
+    ActorActivationFinish, CompressionEventKind, CompressionTriggerType, ProviderFamily,
+    ProviderModelRef, ProviderProtocol, ProviderTranscriptAuthor, ProviderTranscriptItem,
+    ProviderTranscriptOrigin, ProviderTranscriptResetReason, ToolCall,
 };
 use bamboo_engine::execution::reserve_session_preparation;
 use bamboo_engine::session_app::repository::SessionAccess;
@@ -377,27 +378,21 @@ async fn compact_session_dispatches_every_strategy_and_commits_without_a_chat_tu
         let unanswered_poll = (strategy == ContextManagementStrategy::MessageSummary).then(|| {
             let poll = Message::assistant(
                 "",
-                Some(vec![ToolCall {
-                    id: "previous-poll".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "write_stdin".into(),
-                        arguments: r#"{"session_id":"previous-shell","chars":""}"#.into(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(
+                    "previous-poll",
+                    "write_stdin",
+                    r#"{"session_id":"previous-shell","chars":""}"#,
+                )]),
             );
             let id = poll.id.clone();
             before.messages.insert(2, poll);
             let call = Message::assistant(
                 "",
-                Some(vec![ToolCall {
-                    id: "pinned-discovery".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "discover_capabilities".into(),
-                        arguments: "{}".into(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(
+                    "pinned-discovery",
+                    "discover_capabilities",
+                    "{}",
+                )]),
             );
             let mut result = Message::tool_result("pinned-discovery", "Discovery guidance");
             result.never_compress = true;
@@ -411,7 +406,7 @@ async fn compact_session_dispatches_every_strategy_and_commits_without_a_chat_tu
         }
         before.synchronize_terminal_runtime_status();
         state.storage.save_session(&before).await.unwrap();
-        let before = state.storage.load_session(ID).await.unwrap().unwrap();
+        let before = state.storage.expect_session(ID).await;
         let mut events = state.get_session_event_sender(ID).await.subscribe();
         let app =
             test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
@@ -426,7 +421,7 @@ async fn compact_session_dispatches_every_strategy_and_commits_without_a_chat_tu
         assert!(previous > 25.0 && previous < 80.0, "{strategy:?}: {body}");
         assert!(after > 0.0 && after <= 25.0, "{strategy:?}: {body}");
         assert_eq!(body["token_usage"]["max_context_tokens"], WINDOW);
-        let durable = state.storage.load_session(ID).await.unwrap().unwrap();
+        let durable = state.storage.expect_session(ID).await;
         if strategy == ContextManagementStrategy::StateFirst {
             use bamboo_agent_core::{Tool, ToolCtx, ToolOutcome};
             let source = durable
@@ -545,7 +540,7 @@ async fn compact_session_dispatches_every_strategy_and_commits_without_a_chat_tu
         .await;
         assert_eq!(response["status"], "unchanged", "{strategy:?}: {response}");
         assert_eq!(probe.summaries.load(Ordering::SeqCst), summary_calls);
-        let unchanged = state.storage.load_session(ID).await.unwrap().unwrap();
+        let unchanged = state.storage.expect_session(ID).await;
         assert_previous_run(&unchanged, &durable);
 
         if let Some(poll_id) = unanswered_poll {
@@ -647,7 +642,7 @@ async fn compact_session_dispatches_every_strategy_and_commits_without_a_chat_tu
                 let body: Value = test::read_body_json(retry).await;
                 assert_eq!(status, StatusCode::OK, "{body}");
                 assert_eq!(body["messages_removed"], removed, "{body}");
-                let retried = state.storage.load_session(ID).await.unwrap().unwrap();
+                let retried = state.storage.expect_session(ID).await;
                 let retained_poll = retried
                     .messages
                     .iter()
@@ -710,7 +705,7 @@ async fn compact_retrieval_window_archives_above_target_only_when_the_input_fits
         let status = response.status();
         let body: Value = test::read_body_json(response).await;
         assert_eq!(status, expected_status, "{body}");
-        let durable = state.storage.load_session(ID).await.unwrap().unwrap();
+        let durable = state.storage.expect_session(ID).await;
         assert_eq!(durable.last_run_status(), session.last_run_status());
         assert_eq!(durable.messages.len(), session.messages.len());
         for (actual, original) in durable.messages.iter().zip(&session.messages) {
@@ -749,7 +744,7 @@ async fn compact_retrieval_window_archives_above_target_only_when_the_input_fits
             assert_eq!(repeated.status(), StatusCode::OK);
             let body: Value = test::read_body_json(repeated).await;
             assert_eq!(body["status"], "unchanged");
-            let reloaded = state.storage.load_session(ID).await.unwrap().unwrap();
+            let reloaded = state.storage.expect_session(ID).await;
             assert_eq!(reloaded.compression_events.len(), 1);
             assert_eq!(reloaded.compression_events[0].id, event.id);
         } else {
@@ -772,7 +767,7 @@ async fn compact_session_refuses_pending_work_before_calling_a_model() {
     let response =
         test::call_service(&app, test::TestRequest::post().uri(ENDPOINT).to_request()).await;
     assert_eq!(response.status(), StatusCode::CONFLICT);
-    let stored = state.storage.load_session(ID).await.unwrap().unwrap();
+    let stored = state.storage.expect_session(ID).await;
     assert_eq!(stored.last_run_status().as_deref(), Some("pending"));
     assert!(stored.compression_events.is_empty());
     assert!(stored.messages.iter().all(|message| !message.compressed));
@@ -788,7 +783,7 @@ async fn compact_session_refuses_pending_work_before_calling_a_model() {
 #[actix_web::test]
 async fn compact_session_reports_rejected_reasoning_without_retry_or_publication() {
     let (_home, state, probe, _) = fixture(ContextManagementStrategy::Summary).await;
-    let before = state.storage.load_session(ID).await.unwrap().unwrap();
+    let before = state.storage.expect_session(ID).await;
     probe.reject_effort.store(true, Ordering::SeqCst);
     let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
     let post = || test::TestRequest::post().uri(ENDPOINT).to_request();
@@ -807,7 +802,7 @@ async fn compact_session_reports_rejected_reasoning_without_retry_or_publication
             .await;
     assert!(info["active"].is_null());
     assert_eq!(info["last_attempt"]["outcome"], "reasoning_unsupported");
-    let stored = state.storage.load_session(ID).await.unwrap().unwrap();
+    let stored = state.storage.expect_session(ID).await;
     assert_eq!(
         serde_json::to_value(stored).unwrap(),
         serde_json::to_value(before).unwrap()
@@ -822,7 +817,7 @@ async fn compact_session_reports_rejected_reasoning_without_retry_or_publication
 #[actix_web::test]
 async fn compact_session_reports_empty_summary_and_preserves_history() {
     let (_home, state, probe, _) = fixture(ContextManagementStrategy::Summary).await;
-    let before = state.storage.load_session(ID).await.unwrap().unwrap();
+    let before = state.storage.expect_session(ID).await;
     probe.return_empty_summary.store(true, Ordering::SeqCst);
     let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
     let response =
@@ -836,7 +831,7 @@ async fn compact_session_reports_empty_summary_and_preserves_history() {
     );
     assert_eq!(probe.summaries.load(Ordering::SeqCst), 1);
     assert_eq!(probe.chat_turns.load(Ordering::SeqCst), 0);
-    let stored = state.storage.load_session(ID).await.unwrap().unwrap();
+    let stored = state.storage.expect_session(ID).await;
     assert_eq!(
         serde_json::to_value(stored).unwrap(),
         serde_json::to_value(before).unwrap(),
@@ -846,7 +841,7 @@ async fn compact_session_reports_empty_summary_and_preserves_history() {
 #[actix_web::test]
 async fn compact_session_fences_duplicate_requests_and_leaves_failed_summary_unpublished() {
     let (_home, state, probe, _) = fixture(ContextManagementStrategy::Summary).await;
-    let before = state.storage.load_session(ID).await.unwrap().unwrap();
+    let before = state.storage.expect_session(ID).await;
     probe.fail_once.store(true, Ordering::SeqCst);
     let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
     let first = test::call_service(&app, test::TestRequest::post().uri(ENDPOINT).to_request());
@@ -866,7 +861,7 @@ async fn compact_session_fences_duplicate_requests_and_leaves_failed_summary_unp
     };
     let (failed, ()) = tokio::join!(first, during);
     assert_eq!(failed.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let stored = state.storage.load_session(ID).await.unwrap().unwrap();
+    let stored = state.storage.expect_session(ID).await;
     assert_previous_run(&stored, &before);
     assert_eq!(stored.agent_runtime_state, before.agent_runtime_state);
     assert!(stored.compression_events.is_empty());
@@ -908,7 +903,7 @@ fn assert_previous_run(current: &Session, before: &Session) {
 #[actix_web::test]
 async fn dropping_compaction_preserves_the_run_and_releases_its_writer() {
     let (_home, state, probe, _) = fixture(ContextManagementStrategy::Summary).await;
-    let before = state.storage.load_session(ID).await.unwrap().unwrap();
+    let before = state.storage.expect_session(ID).await;
     probe.fail_once.store(true, Ordering::SeqCst);
     let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
     let mut request = Box::pin(test::call_service(
@@ -947,7 +942,7 @@ async fn dropping_compaction_preserves_the_run_and_releases_its_writer() {
     })
     .await
     .expect("detached cleanup released the logical owner");
-    let after_drop = state.storage.load_session(ID).await.unwrap().unwrap();
+    let after_drop = state.storage.expect_session(ID).await;
     assert_previous_run(&after_drop, &before);
     assert_eq!(after_drop.agent_runtime_state, before.agent_runtime_state);
     assert!(after_drop.compression_events.is_empty());
@@ -973,7 +968,7 @@ async fn dropping_compaction_preserves_the_run_and_releases_its_writer() {
             .await;
     assert_eq!(retry["status"], "compacted", "{retry}");
     assert_ne!(retry["compaction_id"], interrupted_id);
-    let durable = state.storage.load_session(ID).await.unwrap().unwrap();
+    let durable = state.storage.expect_session(ID).await;
     assert_previous_run(&durable, &before);
     assert_eq!(probe.chat_turns.load(Ordering::SeqCst), 0);
 }
@@ -1031,7 +1026,7 @@ async fn compact_switch_on_the_same_persisted_chat() {
             let quiet_code = quiet.status().as_u16();
             let quiet_body: Value = test::read_body_json(quiet).await;
             assert_eq!(quiet_code, 200, "{from:?} -> {to:?}: {quiet_body}");
-            let current = state.storage.load_session(ID).await.unwrap().unwrap();
+            let current = state.storage.expect_session(ID).await;
             if from == to {
                 assert_eq!(quiet_body["status"], "unchanged");
                 assert_eq!(current.compression_events.len(), 1);
@@ -1056,7 +1051,7 @@ async fn compact_switch_on_the_same_persisted_chat() {
                 assert!(current.messages.iter().rev().take(4).all(|m| !m.compressed));
             }
             append_turns(&state, &current).await;
-            let before = state.storage.load_session(ID).await.unwrap().unwrap();
+            let before = state.storage.expect_session(ID).await;
             let second = test::call_service(&app, post()).await;
             let code = second.status().as_u16();
             let body: Value = test::read_body_json(second).await;
@@ -1065,7 +1060,7 @@ async fn compact_switch_on_the_same_persisted_chat() {
                 test::TestRequest::get().uri(ENDPOINT).to_request(),
             )
             .await;
-            let saved = state.storage.load_session(ID).await.unwrap().unwrap();
+            let saved = state.storage.expect_session(ID).await;
             assert_eq!(code, 200, "{from:?} -> {to:?} {body}");
             assert_eq!(obs["configured_strategy"], json!(to));
             assert!(obs["active"].is_null());
@@ -1090,14 +1085,12 @@ async fn compact_message_failure_retry_and_switch_while_running() {
     use ContextManagementStrategy::{MessageSummary, RetrievalWindow};
     let (_home, state, probe, _) = fixture(MessageSummary).await;
     let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
-    let before = state.storage.load_session(ID).await.unwrap().unwrap();
+    let before = state.storage.expect_session(ID).await;
     let post = || test::TestRequest::post().uri(ENDPOINT).to_request();
     probe.fail_once.store(true, Ordering::SeqCst);
     let pending = test::call_service(&app, post());
     let observe = async {
-        tokio::time::timeout(std::time::Duration::from_secs(15), probe.entered.notified())
-            .await
-            .unwrap();
+        within_secs(15, probe.entered.notified()).await;
         state.config.write().await.context_management.strategy = RetrievalWindow;
         let info: Value = test::call_and_read_body_json(
             &app,
@@ -1114,10 +1107,7 @@ async fn compact_message_failure_retry_and_switch_while_running() {
     let code = failed.status().as_u16();
     let failure: Value = test::read_body_json(failed).await;
     assert_eq!(code, 422);
-    assert_eq!(
-        json!(before),
-        json!(state.storage.load_session(ID).await.unwrap().unwrap())
-    );
+    assert_eq!(json!(before), json!(state.storage.expect_session(ID).await));
     let info: Value =
         test::call_and_read_body_json(&app, test::TestRequest::get().uri(ENDPOINT).to_request())
             .await;
@@ -1163,9 +1153,7 @@ async fn configured_strategy_switches_reuse_compatible_parts_and_rerun_reduction
         probe.pause_reduce.store(index >= 4, Ordering::SeqCst);
         let observe = async {
             if index >= 4 {
-                tokio::time::timeout(std::time::Duration::from_secs(15), probe.entered.notified())
-                    .await
-                    .unwrap();
+                within_secs(15, probe.entered.notified()).await;
                 let info: Value = test::call_and_read_body_json(
                     &app,
                     test::TestRequest::get().uri(ENDPOINT).to_request(),
@@ -1202,7 +1190,7 @@ async fn configured_strategy_switches_reuse_compatible_parts_and_rerun_reduction
                 assert!(!probe.oldest_prose.load(Ordering::SeqCst));
             }
         }
-        let saved = state.storage.load_session(ID).await.unwrap().unwrap();
+        let saved = state.storage.expect_session(ID).await;
         assert_eq!(saved.compression_events.len(), index + 1);
         assert_eq!(
             json!(saved.reopened_compaction_history().unwrap().messages),
@@ -1229,9 +1217,7 @@ async fn compact_oversize_final_result_is_not_no_work() {
         let calls = probe.summaries.load(Ordering::SeqCst);
         let observe = async {
             if !large {
-                tokio::time::timeout(std::time::Duration::from_secs(15), probe.entered.notified())
-                    .await
-                    .unwrap();
+                within_secs(15, probe.entered.notified()).await;
                 let info: Value = test::call_and_read_body_json(
                     &app,
                     test::TestRequest::get().uri(ENDPOINT).to_request(),
@@ -1247,7 +1233,7 @@ async fn compact_oversize_final_result_is_not_no_work() {
         );
         let code = response.status().as_u16();
         let body: Value = test::read_body_json(response).await;
-        let saved = state.storage.load_session(ID).await.unwrap().unwrap();
+        let saved = state.storage.expect_session(ID).await;
         assert!(
             probe.summaries.load(Ordering::SeqCst) > calls,
             "expected a summary request (large={large}), got HTTP {code}: {body}"
@@ -1277,9 +1263,7 @@ async fn cancel_only_the_matching_manual_preparation_and_release_the_writer() {
     let post = || test::TestRequest::post().uri(ENDPOINT).to_request();
     probe.fail_once.store(true, Ordering::SeqCst);
     let observe = async {
-        tokio::time::timeout(std::time::Duration::from_secs(15), probe.entered.notified())
-            .await
-            .unwrap();
+        within_secs(15, probe.entered.notified()).await;
         let info: Value = test::call_and_read_body_json(
             &app,
             test::TestRequest::get().uri(ENDPOINT).to_request(),
@@ -1302,7 +1286,7 @@ async fn cancel_only_the_matching_manual_preparation_and_release_the_writer() {
             .await;
     assert_eq!(status["last_attempt"]["outcome"], "cancelled");
     assert!(status["active"].is_null());
-    let saved = state.storage.load_session(ID).await.unwrap().unwrap();
+    let saved = state.storage.expect_session(ID).await;
     assert_eq!(json!(saved.messages), json!(original.messages));
     assert!(saved.compression_events.is_empty());
     state.config.write().await.context_management.strategy =
@@ -1334,7 +1318,7 @@ async fn alternating_strategies_rebuild_history_across_multiple_checkpoints() {
         )
         .await;
         assert_eq!(body["strategy"], json!(strategy), "{body}");
-        let saved = state.storage.load_session(ID).await.unwrap().unwrap();
+        let saved = state.storage.expect_session(ID).await;
         assert_eq!(saved.compression_events.len(), index + 1);
         let reopened = saved.reopened_compaction_history().unwrap();
         assert_eq!(json!(original.messages), json!(reopened.messages));
@@ -1426,7 +1410,7 @@ async fn history_edits_undo_and_reopen_are_fenced_and_preserve_new_turns() {
     assert!(!status.to_string().contains("Checked."));
     let restore =
         |v: &Value| post(json!({"action":"restore","revision":v["revision"],"version":0}));
-    let current = state.storage.load_session(ID).await.unwrap().unwrap();
+    let current = state.storage.expect_session(ID).await;
     append_turns(&state, &current).await;
     assert_eq!(
         test::call_service(&app, restore(&edited)).await.status(),
@@ -1471,7 +1455,7 @@ async fn history_edits_undo_and_reopen_are_fenced_and_preserve_new_turns() {
         .status(),
         200
     );
-    let reopened = state.storage.load_session(ID).await.unwrap().unwrap();
+    let reopened = state.storage.expect_session(ID).await;
     assert!(reopened.conversation_summary.is_none() && reopened.compression_events.is_empty());
     assert!(reopened.messages.iter().all(|m| !m.compressed));
     assert_eq!(reopened.messages.len(), original.messages.len() + 20);
@@ -1852,7 +1836,7 @@ async fn history_resolves_checked_identifiers_only_from_authentic_sources() {
     assert_eq!(quality["recovered"], 1, "{quality}");
     assert_eq!(quality["examples"][0]["code"], "PROOF-713");
     assert!(!quality.to_string().contains("fingerprint"));
-    let saved = state.storage.load_session(ID).await.unwrap().unwrap();
+    let saved = state.storage.expect_session(ID).await;
     assert!(!serde_json::to_string(&saved.compression_events)
         .unwrap()
         .contains("PROOF-713"));
@@ -1919,14 +1903,10 @@ async fn model_review_returns_early_rejects_duplicates_and_disappears_after_a_co
             .to_request()
     };
     probe.pause_review.store(true, Ordering::SeqCst);
-    let response = tokio::time::timeout(Duration::from_secs(5), test::call_service(&app, post()))
-        .await
-        .unwrap();
+    let response = within_secs(5, test::call_service(&app, post())).await;
     assert_eq!(response.status(), 202);
     let start: Value = test::read_body_json(response).await;
-    tokio::time::timeout(Duration::from_secs(5), probe.entered.notified())
-        .await
-        .unwrap();
+    within_secs(5, probe.entered.notified()).await;
     let status = || {
         test::TestRequest::get()
             .uri(&format!("{REVIEW}/{}", start["attempt"].as_str().unwrap()))
@@ -1949,7 +1929,7 @@ async fn model_review_returns_early_rejects_duplicates_and_disappears_after_a_co
         200
     );
     probe.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    within_secs(5, async {
         loop {
             let current: Value = test::call_and_read_body_json(&app, status()).await;
             if current["running"] == false {
@@ -1958,8 +1938,7 @@ async fn model_review_returns_early_rejects_duplicates_and_disappears_after_a_co
             tokio::task::yield_now().await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(test::call_service(&app, post()).await.status(), 409);
     let latest: Value = test::call_and_read_body_json(&app, get()).await;
     assert_eq!(latest["current"]["content"], "Wait for approval.");
@@ -1970,7 +1949,6 @@ async fn model_review_returns_early_rejects_duplicates_and_disappears_after_a_co
 
 #[actix_web::test]
 async fn model_review_supports_exact_cancellation_and_retry_without_publishing_malformed_text() {
-    use std::time::Duration;
     let (_home, state, probe, original) =
         history_fixture(ContextManagementStrategy::Summary, true).await;
     let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
@@ -1995,9 +1973,7 @@ async fn model_review_supports_exact_cancellation_and_retry_without_publishing_m
     assert_eq!(test::call_service(&app, start(&wrong)).await.status(), 409);
     probe.pause_review.store(true, Ordering::SeqCst);
     let first: Value = test::call_and_read_body_json(&app, start(&before)).await;
-    tokio::time::timeout(Duration::from_secs(5), probe.entered.notified())
-        .await
-        .unwrap();
+    within_secs(5, probe.entered.notified()).await;
     assert_eq!(
         test::call_service(&app, cancel("another")).await.status(),
         409
@@ -2019,7 +1995,7 @@ async fn model_review_supports_exact_cancellation_and_retry_without_publishing_m
             test::call_service(&app, cancel(attempt)).await.status(),
             409
         );
-        snapshot = tokio::time::timeout(Duration::from_secs(5), async {
+        snapshot = within_secs(5, async {
             loop {
                 let data: Value = test::call_and_read_body_json(&app, get()).await;
                 if data["model_review"]["status"] != "running" {
@@ -2028,8 +2004,7 @@ async fn model_review_supports_exact_cancellation_and_retry_without_publishing_m
                 tokio::task::yield_now().await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert_eq!(snapshot["model_review"]["status"], expected);
         assert!(!snapshot.to_string().contains("private"));
         assert_eq!(before["revision"], snapshot["revision"]);
@@ -2039,7 +2014,7 @@ async fn model_review_supports_exact_cancellation_and_retry_without_publishing_m
         snapshot["model_review"]["findings"][0]["source"],
         original.messages[0].id
     );
-    let continued = state.storage.load_session(ID).await.unwrap().unwrap();
+    let continued = state.storage.expect_session(ID).await;
     append_turns(&state, &continued).await;
     let after: Value = test::call_and_read_body_json(&app, get()).await;
     assert_ne!(after["revision"], snapshot["revision"]);
@@ -2117,7 +2092,7 @@ async fn supervisor_chat_rejected_summary_resumes_without_repeated_model_work() 
             .get_or_create_default_supervisor(CHAT)
             .await
             .unwrap();
-        let mut original = state.storage.load_session(SID).await.unwrap().unwrap();
+        let mut original = state.storage.expect_session(SID).await;
         original.model_ref = Some(ProviderModelRef::new(PROVIDER, CHAT));
         for turn in 0..24 {
             original.add_message(Message::user(format!("Turn {turn}")));
@@ -2197,7 +2172,7 @@ async fn supervisor_chat_rejected_summary_resumes_without_repeated_model_work() 
                 let watch = test::call_service(&app, send(id, "watch")).await;
                 assert_eq!(watch.status(), StatusCode::ACCEPTED);
                 probe.release.notify_one();
-                let offer = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                let offer = within_secs(15, async {
                     loop {
                         let current: Value = test::call_and_read_body_json(&app, read()).await;
                         assert_eq!(current["active"]["id"], id, "{current}");
@@ -2207,8 +2182,7 @@ async fn supervisor_chat_rejected_summary_resumes_without_repeated_model_work() 
                         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
                     }
                 })
-                .await
-                .unwrap();
+                .await;
                 let public: Value = test::call_and_read_body_json(&app, guest()).await;
                 assert!(public["active"]["recovery"].is_null());
                 let decision = &offer["active"]["recovery"];
@@ -2230,9 +2204,9 @@ async fn supervisor_chat_rejected_summary_resumes_without_repeated_model_work() 
                     StatusCode::CONFLICT
                 );
             }
-            let saved = tokio::time::timeout(std::time::Duration::from_secs(90), async {
+            let saved = within_secs(90, async {
                 loop {
-                    let saved = state.storage.load_session(SID).await.unwrap().unwrap();
+                    let saved = state.storage.expect_session(SID).await;
                     if saved.last_run_status().as_deref() == Some("error") {
                         panic!("{:?}", saved.last_run_error());
                     }
@@ -2244,8 +2218,7 @@ async fn supervisor_chat_rejected_summary_resumes_without_repeated_model_work() 
                     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                 }
             })
-            .await
-            .unwrap();
+            .await;
             while let Ok(event) = events.try_recv() {
                 if let AgentEvent::ContextCompressionStatus { status, .. } = event {
                     if status.starts_with("failed_postcondition:") {

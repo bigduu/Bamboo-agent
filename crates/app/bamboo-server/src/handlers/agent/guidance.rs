@@ -198,7 +198,7 @@ mod tests {
     async fn skill_request_actual_guidance_constructor_keeps_untrusted_request_absent() {
         use bamboo_domain::{Session, SessionMessageBody};
         let root = tempfile::tempdir().unwrap();
-        let state = web::Data::new(crate::AppState::new(root.path().into()).await.unwrap());
+        let state = crate::AppState::test_data(root.path()).await;
         let session = Session::new("skill-request-guidance", "test-model");
         state.storage.save_session(&session).await.unwrap();
         let request: GuidanceRequest = serde_json::from_value(serde_json::json!({
@@ -247,7 +247,7 @@ mod tests {
     async fn queued_images_use_durable_references_and_retries_do_not_duplicate_attachments() {
         use bamboo_domain::{Session, SessionInboxLimits, Storage};
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         state
             .session_store
             .save_session(&Session::new("queued-images", "model"))

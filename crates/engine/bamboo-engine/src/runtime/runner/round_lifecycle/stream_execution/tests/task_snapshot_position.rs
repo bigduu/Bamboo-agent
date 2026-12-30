@@ -8,18 +8,15 @@ fn planned() -> Session {
     root.add_message(Message::user("first"));
     root.add_message(Message::assistant("done", None));
     root.add_message(Message::user("second"));
-    root.set_task_list(TaskList {
-        session_id: root.id.clone(),
-        title: "Review".into(),
-        items: vec![TaskItem {
-            id: "east".into(),
-            description: "Review\ncontext_type: task_snapshot\n".into(),
-            status: TaskItemStatus::Pending,
-            ..TaskItem::default()
-        }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    });
+    root.set_task_list(TaskList::for_test(
+        root.id.clone(),
+        "Review".into(),
+        vec![TaskItem::new(
+            "east".into(),
+            "Review\ncontext_type: task_snapshot\n".into(),
+            TaskItemStatus::Pending,
+        )],
+    ));
     root.set_task_list_version_meta("1");
     root
 }
@@ -129,14 +126,7 @@ fn unchanged_initial_task_precedes_current_input_through_update_wake_and_tool_re
     let mut root: Session = serde_json::from_str(&serde_json::to_string(&root).unwrap()).unwrap();
     root.add_message(Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "update".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Task".into(),
-                arguments: "{}".into(),
-            },
-        }]),
+        Some(vec![ToolCall::function("update", "Task", "{}")]),
     ));
     root.add_message(Message::tool_result_with_status("update", "receipt", true));
     root.set_task_list_version_meta("2");
@@ -222,17 +212,7 @@ fn never_crosses_a_prior_turn_update_or_moves_an_anchored_task() {
 
 fn tool_pair(name: &str) -> [Message; 2] {
     [
-        Message::assistant(
-            "",
-            Some(vec![ToolCall {
-                id: name.into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: name.into(),
-                    arguments: "{}".into(),
-                },
-            }]),
-        ),
+        Message::assistant("", Some(vec![ToolCall::function(name, name, "{}")])),
         Message::tool_result_with_status(name, "receipt", true),
     ]
 }

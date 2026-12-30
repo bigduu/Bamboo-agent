@@ -104,9 +104,8 @@ impl ToolOrchestrator {
         emitter.begin();
 
         let mut attempts = 0;
-        let mut last_result: Result<ToolResult, ToolError> = Err(ToolError::Execution(
-            "No execution attempt made".to_string(),
-        ));
+        let mut last_result: Result<ToolResult, ToolError> =
+            Err(ToolError::execution("No execution attempt made"));
 
         for attempt in 0..=self.config.max_retries {
             attempts = attempt + 1;
@@ -166,19 +165,12 @@ mod tests {
     use crate::events::ToolEventPhase;
     use crate::BuiltinToolExecutor;
     use async_trait::async_trait;
-    use bamboo_agent_core::{FunctionCall, ToolSchema};
+    use bamboo_agent_core::ToolSchema;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn make_call(name: &str, args: serde_json::Value) -> ToolCall {
-        ToolCall {
-            id: "test_call".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: args.to_string(),
-            },
-        }
+        ToolCall::function("test_call", name.to_string(), args.to_string())
     }
 
     struct MockExecutor {
@@ -221,12 +213,7 @@ mod tests {
             if count < self.fail_first_n {
                 Err(ToolError::Execution(self.error_msg.clone()))
             } else {
-                Ok(ToolResult {
-                    success: true,
-                    result: "ok".to_string(),
-                    display_preference: None,
-                    images: Vec::new(),
-                })
+                Ok(ToolResult::text(true, "ok"))
             }
         }
 

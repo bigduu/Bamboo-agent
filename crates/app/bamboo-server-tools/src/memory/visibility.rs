@@ -16,7 +16,7 @@ impl ResolvedMemoryAccess {
             .model_suppressed_lessons(self.session.as_deref())
             .await
             .map(Visibility)
-            .map_err(|_| ToolError::Execution("Cannot verify memory visibility".into()))
+            .map_err(|_| ToolError::execution("Cannot verify memory visibility"))
     }
 }
 
@@ -138,5 +138,5 @@ impl Visibility {
 }
 
 fn unavailable() -> ToolError {
-    ToolError::Execution("memory not found".into())
+    ToolError::execution("memory not found")
 }

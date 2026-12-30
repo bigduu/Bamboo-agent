@@ -379,11 +379,7 @@ impl SessionStoreV2 {
         let current = self
             .peer_delivery_control_session(&source.actor_id, &source.root_actor_id)
             .await?;
-        if current
-            .agent_runtime_state
-            .as_ref()
-            .is_some_and(|state| state.plan_mode.is_some())
-        {
+        if current.has_plan_overlay() {
             return Err(denied("remote peer send is unavailable in Plan mode"));
         }
         let deadline = self

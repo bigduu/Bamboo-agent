@@ -16,7 +16,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::args::HistoryReadDirection;
-use super::helpers::role_to_str;
 use super::{invocation, SessionInspectorTool, SESSION_HISTORY_CURRENT_TOOL_NAME};
 
 mod relevance;
@@ -502,7 +501,7 @@ fn slice_result(
         "action": "read_slice",
         "available": true,
         "message_id": message_id,
-        "role": role_to_str(&message.role),
+        "role": message.role.as_str(),
         "archived": message.compressed,
         "offset": offset,
         "next_offset": (end_offset < total_chars).then_some(end_offset),
@@ -1077,7 +1076,7 @@ fn history_message_json(message: HistoryMessageRef<'_>) -> Value {
     json!({
         "index": message.index,
         "id": message.message.id,
-        "role": role_to_str(&message.message.role),
+        "role": message.message.role.as_str(),
         "created_at": message.message.created_at,
         "archived": message.message.compressed,
         "content_len": message.message.content.chars().count(),
@@ -1201,12 +1200,7 @@ fn invalid_cursor(reason: &str) -> ToolError {
 }
 
 fn history_result(result: Value) -> ToolResult {
-    ToolResult {
-        success: true,
-        result: result.to_string(),
-        display_preference: Some("Collapsible".to_string()),
-        images: Vec::new(),
-    }
+    ToolResult::text(true, result.to_string()).with_display_preference("Collapsible")
 }
 
 #[cfg(test)]

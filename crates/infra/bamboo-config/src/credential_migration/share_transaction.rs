@@ -8,6 +8,7 @@
 //! all four members have rolled forward and the manifest is complete.
 
 use super::*;
+use crate::config_store::invalid_config;
 use crate::config_store::LockedShareFileStore;
 use crate::{EnvSection, ProvidersSection};
 
@@ -41,9 +42,7 @@ pub(crate) fn ensure_no_pending_share_member(path: &Path) -> ConfigStoreResult<(
         return Ok(());
     }
     if manifest.state != MigrationState::Complete {
-        return Err(ConfigStoreError::Validation(
-            "configuration-share transaction is pending".into(),
-        ));
+        return Err(invalid_config("configuration-share transaction is pending"));
     }
     Ok(())
 }
@@ -377,8 +376,8 @@ pub fn read_share_operation(
             },
         );
     }
-    Err(ConfigStoreError::Validation(
-        "configuration-share status changed during read".into(),
+    Err(invalid_config(
+        "configuration-share status changed during read",
     ))
 }
 

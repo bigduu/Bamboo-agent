@@ -96,18 +96,17 @@ impl Tool for ScheduleLoopWakeupTool {
     }
 
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
-        let mut advice: WakeupAdvice = serde_json::from_value(args).map_err(|_| {
-            ToolError::InvalidArguments("Supply delay_seconds and a short reason".into())
-        })?;
+        let mut advice: WakeupAdvice = serde_json::from_value(args)
+            .map_err(|_| ToolError::invalid_arguments("Supply delay_seconds and a short reason"))?;
         advice.reason = advice.reason.trim().to_owned();
         if !advice.is_valid() {
-            return Err(ToolError::InvalidArguments(
-                "Delay must be 60–3600 seconds with a brief single-line reason".into(),
+            return Err(ToolError::invalid_arguments(
+                "Delay must be 60–3600 seconds with a brief single-line reason",
             ));
         }
         let unavailable = || {
-            ToolError::Execution(
-                "A wakeup suggestion requires this chat's live adaptive occurrence".into(),
+            ToolError::execution(
+                "A wakeup suggestion requires this chat's live adaptive occurrence",
             )
         };
         let owner = take_paced_loop_wakeup_writer(&ctx.tool_call_id)
@@ -119,7 +118,7 @@ impl Tool for ScheduleLoopWakeupTool {
         loops
             .propose_wakeup(&owner, &advice)
             .await
-            .map_err(|error| ToolError::Execution(error.to_string()))?;
+            .map_err(ToolError::execution)?;
         Ok(ToolOutcome::Completed(ToolResult::text(
             true,
             json!({"delay_seconds": advice.delay_seconds, "reason": advice.reason, "applies_on": "successful_completion"}).to_string(),

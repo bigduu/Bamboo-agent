@@ -1,6 +1,7 @@
+use crate::test_http::TestApp as _;
 use std::net::SocketAddr;
 
-use actix_web::{http::StatusCode, test, web, App, HttpMessage};
+use actix_web::{http::StatusCode, test, HttpMessage};
 use bamboo_domain::{Session, SessionAuthorityIdentity, DEFAULT_SUPERVISOR_SESSION_ID};
 use serde_json::Value;
 use tempfile::tempdir;
@@ -18,23 +19,12 @@ fn open_request() -> test::TestRequest {
 async fn default_supervisor_opens_once_without_tickets_and_survives_restart_with_history() {
     let directory = tempdir().unwrap();
     write_work_disabled_profile(directory.path());
-    let state = web::Data::new(AppState::new(directory.path().into()).await.unwrap());
+    let state = AppState::test_data(directory.path()).await;
     assert!(!state.config.read().await.features.ticket_mutation);
     assert!(!state.config.read().await.features.ticket_dispatch);
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-    let before: Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get()
-            .uri("/api/v1/sessions")
-            .to_request(),
-    )
-    .await;
+    let before: Value = app.get_json("/api/v1/sessions").await;
     assert!(before["sessions"].as_array().unwrap().is_empty());
 
     let mut receipts = Vec::new();
@@ -54,10 +44,8 @@ async fn default_supervisor_opens_once_without_tickets_and_survives_restart_with
     }
     let authority = state
         .storage
-        .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     assert!(matches!(
         authority.authority_identity,
         SessionAuthorityIdentity::Supervisor { .. }
@@ -77,13 +65,7 @@ async fn default_supervisor_opens_once_without_tickets_and_survives_restart_with
     assert_eq!(reopened["created"], false);
     assert_eq!(reopened["incarnation_id"], incarnation);
 
-    let list: Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get()
-            .uri("/api/v1/sessions?kind=root")
-            .to_request(),
-    )
-    .await;
+    let list: Value = app.get_json("/api/v1/sessions?kind=root").await;
     assert_eq!(list["total"], 1);
     assert_eq!(list["sessions"][0]["id"], DEFAULT_SUPERVISOR_SESSION_ID);
     assert_eq!(list["sessions"][0]["message_count"], 0);
@@ -93,42 +75,27 @@ async fn default_supervisor_opens_once_without_tickets_and_survives_restart_with
 
     let mut session = state
         .storage
-        .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     session.add_message(bamboo_domain::Message::user("persisted Supervisor history"));
     state.storage.save_session(&session).await.unwrap();
     drop(app);
     drop(state);
 
-    let recovered = web::Data::new(AppState::new(directory.path().into()).await.unwrap());
-    let app = test::init_service(
-        App::new()
-            .app_data(recovered.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let recovered = AppState::test_data(directory.path()).await;
+    let app = crate::test_http::app(recovered.clone(), configure_routes).await;
     let receipt: Value = test::call_and_read_body_json(&app, open_request().to_request()).await;
     assert_eq!(receipt["created"], false);
     assert_eq!(receipt["incarnation_id"], incarnation);
     let history = recovered
         .storage
-        .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     assert_eq!(history.created_at, birth);
     assert_eq!(history.model, initial_model);
     assert_eq!(history.messages.len(), 1);
     assert_eq!(history.messages[0].content, "persisted Supervisor history");
-    let list: Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get()
-            .uri("/api/v1/sessions?kind=root")
-            .to_request(),
-    )
-    .await;
+    let list: Value = app.get_json("/api/v1/sessions?kind=root").await;
     assert_eq!(list["total"], 1);
     assert_eq!(list["sessions"][0]["message_count"], 1);
 }
@@ -136,23 +103,16 @@ async fn default_supervisor_opens_once_without_tickets_and_survives_restart_with
 #[actix_web::test]
 async fn supervisor_open_rejects_ordinary_identity_without_promoting_or_replacing_it() {
     let directory = tempdir().unwrap();
-    let state = web::Data::new(AppState::new(directory.path().into()).await.unwrap());
+    let state = AppState::test_data(directory.path()).await;
     let ordinary = Session::new(DEFAULT_SUPERVISOR_SESSION_ID, "ordinary-model");
     state.storage.save_session(&ordinary).await.unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     let response = test::call_service(&app, open_request().to_request()).await;
     assert_eq!(response.status(), StatusCode::CONFLICT);
     let retained = state
         .storage
-        .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     assert_eq!(retained.created_at, ordinary.created_at);
     assert!(retained.authority_identity.is_ordinary());
 }
@@ -160,13 +120,8 @@ async fn supervisor_open_rejects_ordinary_identity_without_promoting_or_replacin
 #[actix_web::test]
 async fn supervisor_open_requires_verified_owner_access() {
     let directory = tempdir().unwrap();
-    let state = web::Data::new(AppState::new(directory.path().into()).await.unwrap());
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let state = AppState::test_data(directory.path()).await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     let response = test::call_service(
         &app,
         test::TestRequest::post()

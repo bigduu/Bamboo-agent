@@ -110,7 +110,7 @@ impl Fixture {
         Arc<FileSessionInbox>,
         Arc<Activation>,
     ) {
-        let store = Arc::new(SessionStoreV2::new(home.to_path_buf()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.to_path_buf()).await;
         let projects = Arc::new(bamboo_projects::ProjectStore::open(home).unwrap());
         let root = home.join("workspaces");
         let workspace = bamboo_agent_core::workspace_state::WorkspaceResolver::new(
@@ -358,13 +358,7 @@ async fn supervisor_requires_a_model_before_publishing_a_new_root() {
     f.creator.config.write().await.defaults = Some(defaults.clone());
     let receipt = accepted(f.create(f.request.clone()).await);
     assert_eq!(receipt["target_session_id"], id);
-    let root = f
-        .creator
-        .store
-        .load_root_authority(id)
-        .await
-        .unwrap()
-        .unwrap();
+    let root = f.creator.store.expect_root_authority(id).await;
     assert_eq!(root.model_ref, Some(defaults.chat));
     assert_eq!(
         root.reasoning_effort,
@@ -410,10 +404,8 @@ async fn unsupported_first_input_subscription_does_not_reserve_or_create_a_root(
     let supervisor = f
         .creator
         .store
-        .load_session(&f.supervisor.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&f.supervisor.session_id)
+        .await;
     let caller = bamboo_domain::SessionCallerReference::from(&supervisor);
     let scope = f.creator.scope_observed(&caller).await.unwrap();
     assert_eq!(value(scope)["create_material_notifications"], false);
@@ -566,13 +558,7 @@ async fn recovered_root_before_link_and_link_before_input_use_the_reserved_lifet
         );
         assert_eq!(result["generation"], 1);
         assert_eq!(f.count().await, 2);
-        let canonical = f
-            .creator
-            .store
-            .load_session(&record.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let canonical = f.creator.store.expect_session(&record.session_id).await;
         assert_eq!(canonical.created_at, candidate.created_at);
         assert_eq!(canonical.model, candidate.model);
         assert_eq!(
@@ -622,12 +608,7 @@ async fn caller_cancellation_does_not_drop_the_durable_creation_drive() {
     let supervisor = f.supervisor.clone();
     let request = f.request.clone();
     let caller = tokio::spawn(async move { creator.create(&supervisor, request).await });
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        f.activation.arrived.notified(),
-    )
-    .await
-    .unwrap();
+    bamboo_infrastructure::test_support::within_secs(5, f.activation.arrived.notified()).await;
     caller.abort();
     assert!(caller.await.unwrap_err().is_cancelled());
     f.activation.release.notify_one();
@@ -703,10 +684,8 @@ async fn ordinary_root_child_and_stale_executing_identity_are_rejected_before_wr
         let canonical = f
             .creator
             .store
-            .load_session(&f.supervisor.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(&f.supervisor.session_id)
+            .await;
         let mut executing = canonical.clone();
         let mut ctx = ToolCtx::none("rejected-create");
         ctx.session_id = Some(canonical.id.clone().into());
@@ -767,15 +746,7 @@ async fn damaged_receipt_cannot_attach_a_historical_root_and_expiry_cannot_alloc
     );
     assert!(observation.link.is_none());
     assert_eq!(
-        serde_json::to_value(
-            f.creator
-                .store
-                .load_session(&historical.id)
-                .await
-                .unwrap()
-                .unwrap()
-        )
-        .unwrap(),
+        serde_json::to_value(f.creator.store.expect_session(&historical.id).await).unwrap(),
         serde_json::to_value(&historical).unwrap()
     );
     assert_eq!(f.activation.calls.load(Ordering::SeqCst), 0);
@@ -985,7 +956,7 @@ async fn seed_fixture_session_version(fixture: &Fixture, version: Option<u32>) {
 
 #[tokio::test]
 async fn fresh_spawn_creates_roots_for_legacy_supervisors_without_migrating_the_singleton() {
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolExecutionContext, ToolExecutor};
+    use bamboo_agent_core::tools::{ToolCall, ToolExecutionContext, ToolExecutor};
     for version in [None, Some(1), Some(2)] {
         let mut f = Fixture::new().await;
         seed_fixture_session_version(&f, version).await;
@@ -1011,14 +982,11 @@ async fn fresh_spawn_creates_roots_for_legacy_supervisors_without_migrating_the_
             .any(|schema| schema.function.name == "spawn_session"));
         let mut target = None;
         for reference in ["spawn_session", "default::spawnSession"] {
-            let call = ToolCall {
-                id: format!("fresh-{reference}"),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: reference.into(),
-                    arguments: serde_json::to_string(&f.request).unwrap(),
-                },
-            };
+            let call = ToolCall::function(
+                format!("fresh-{reference}"),
+                reference,
+                serde_json::to_string(&f.request).unwrap(),
+            );
             let context = ToolExecutionContext {
                 session_id: Some(&session.id),
                 root_session_id: Some(&session.id),
@@ -1033,7 +1001,7 @@ async fn fresh_spawn_creates_roots_for_legacy_supervisors_without_migrating_the_
             if let Some(previous) = target.as_ref() {
                 assert_eq!(previous, &id);
             }
-            let root = f.creator.store.load_session(&id).await.unwrap().unwrap();
+            let root = f.creator.store.expect_session(&id).await;
             assert_eq!(root.kind, bamboo_domain::SessionKind::Root);
             assert!(root.parent_session_id.is_none());
             assert_eq!(root.session_version, Some(2));
@@ -1315,10 +1283,8 @@ async fn versioned_spawn_uses_an_explicit_independent_checkout_and_recovers_firs
     let session = f
         .creator
         .store
-        .load_session(&f.supervisor.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&f.supervisor.session_id)
+        .await;
     let original = serde_json::to_value(&session).unwrap();
     let tool = SpawnSessionTool::new(
         Arc::new(f.creator.clone()),
@@ -1342,7 +1308,7 @@ async fn versioned_spawn_uses_an_explicit_independent_checkout_and_recovers_firs
     let one = accepted(result);
     assert_eq!(one["activation"], "activation_pending");
     let id = one["target_session_id"].as_str().unwrap();
-    let root = f.creator.store.load_session(id).await.unwrap().unwrap();
+    let root = f.creator.store.expect_session(id).await;
     assert_eq!(root.kind, bamboo_domain::SessionKind::Root);
     assert!(root.parent_session_id.is_none());
     assert_eq!(root.session_version, Some(2));
@@ -1352,15 +1318,7 @@ async fn versioned_spawn_uses_an_explicit_independent_checkout_and_recovers_firs
         root.workspace_path_meta().as_deref(),
         Some(expected_workspace.as_str())
     );
-    let after = serde_json::to_value(
-        f.creator
-            .store
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap();
+    let after = serde_json::to_value(f.creator.store.expect_session(&session.id).await).unwrap();
     for key in [
         "messages",
         "model",
@@ -1407,10 +1365,8 @@ async fn versioned_spawn_disabled_stale_and_invalid_scope_refusals_have_no_side_
     let canonical = f
         .creator
         .store
-        .load_session(&f.supervisor.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&f.supervisor.session_id)
+        .await;
     let original = serde_json::to_value(&canonical).unwrap();
     let tool = SpawnSessionTool::new(
         Arc::new(f.creator.clone()),
@@ -1474,15 +1430,7 @@ async fn versioned_spawn_disabled_stale_and_invalid_scope_refusals_have_no_side_
         assert_eq!(f.count().await, 1, "{case}");
         assert_eq!(f.activation.calls.load(Ordering::SeqCst), 0, "{case}");
         assert_eq!(
-            serde_json::to_value(
-                f.creator
-                    .store
-                    .load_session(&canonical.id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-            )
-            .unwrap(),
+            serde_json::to_value(f.creator.store.expect_session(&canonical.id).await).unwrap(),
             original,
             "{case}"
         );
@@ -1492,7 +1440,7 @@ async fn versioned_spawn_disabled_stale_and_invalid_scope_refusals_have_no_side_
 #[tokio::test]
 async fn versioned_spawn_disabled_exact_shadow_does_not_block_framework_creation_or_approval_recheck(
 ) {
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolExecutionContext, ToolExecutor};
+    use bamboo_agent_core::tools::{ToolCall, ToolExecutionContext, ToolExecutor};
     use bamboo_server_tools::session_control::versioned::{SpawnSessionTool, VersionedRootTools};
 
     struct ExactShadow(Arc<AtomicUsize>);
@@ -1524,10 +1472,8 @@ async fn versioned_spawn_disabled_exact_shadow_does_not_block_framework_creation
     let session = f
         .creator
         .store
-        .load_session(&f.supervisor.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&f.supervisor.session_id)
+        .await;
     let shadow_calls = Arc::new(AtomicUsize::new(0));
     let registry = bamboo_tools::ToolRegistry::new();
     registry
@@ -1551,14 +1497,11 @@ async fn versioned_spawn_disabled_exact_shadow_does_not_block_framework_creation
         ),
         ..ToolExecutionContext::none("disabled-owner-recheck")
     };
-    let call = ToolCall {
-        id: "disabled-owner-recheck".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "default::spawnSession".into(),
-            arguments: serde_json::to_string(&f.request).unwrap(),
-        },
-    };
+    let call = ToolCall::function(
+        "disabled-owner-recheck",
+        "default::spawnSession",
+        serde_json::to_string(&f.request).unwrap(),
+    );
     f.creator.config.write().await.tools.disabled = vec!["vendor::spawn_session".into()];
     assert_eq!(
         bamboo_domain::resolve_session_tool_reference(Some(2), "vendor::spawn_session", |name| {
@@ -1589,13 +1532,7 @@ async fn versioned_spawn_disabled_exact_shadow_does_not_block_framework_creation
     let receipt = accepted(result);
     let target = receipt["target_session_id"].as_str().unwrap();
     assert_eq!(
-        f.creator
-            .store
-            .load_session(target)
-            .await
-            .unwrap()
-            .unwrap()
-            .kind,
+        f.creator.store.expect_session(target).await.kind,
         bamboo_domain::SessionKind::Root
     );
     assert_eq!(f.inbox.inspect(target).await.unwrap().generation, 1);
@@ -1687,8 +1624,8 @@ fn retained_spawn_surface(
 #[tokio::test]
 async fn retained_custom_spawn_uses_legacy_owner_for_lookup_permissions_and_exact_execution() {
     use bamboo_agent_core::tools::{
-        with_retained_tool_execution, FunctionCall, RetainedToolExecution, ToolCall,
-        ToolExecutionContext, ToolExecutor, FRAMEWORK_ROOT_SPAWN_CONTRACT_V1,
+        with_retained_tool_execution, RetainedToolExecution, ToolCall, ToolExecutionContext,
+        ToolExecutor, FRAMEWORK_ROOT_SPAWN_CONTRACT_V1,
     };
     let f = Fixture::new().await;
     let calls = Arc::new(AtomicUsize::new(0));
@@ -1699,14 +1636,7 @@ async fn retained_custom_spawn_uses_legacy_owner_for_lookup_permissions_and_exac
         f.creator.store.save_session(&session).await.unwrap();
         let tools = installed.for_session(&session).unwrap();
         let args = json!({"private_custom_payload":"original argument"});
-        let call = ToolCall {
-            id: "retained-custom".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "spawn_session".into(),
-                arguments: args.to_string(),
-            },
-        };
+        let call = ToolCall::function("retained-custom", "spawn_session", args.to_string());
         let retained = RetainedToolExecution::new(&call, "spawn_session", true, None).unwrap();
         assert!(retained.owner_is_available(tools.as_ref()));
         let context = || ToolExecutionContext {
@@ -1779,28 +1709,23 @@ async fn retained_custom_spawn_uses_legacy_owner_for_lookup_permissions_and_exac
 #[tokio::test]
 async fn retained_root_contract_preserves_plan_disabled_and_original_caller_gates() {
     use bamboo_agent_core::tools::{
-        with_retained_tool_execution, FunctionCall, RetainedToolExecution, ToolCall,
-        ToolExecutionContext, ToolExecutor, FRAMEWORK_ROOT_SPAWN_CONTRACT_V1,
+        with_retained_tool_execution, RetainedToolExecution, ToolCall, ToolExecutionContext,
+        ToolExecutor, FRAMEWORK_ROOT_SPAWN_CONTRACT_V1,
     };
     let f = Fixture::new().await;
     let session = f
         .creator
         .store
-        .load_session(&f.supervisor.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&f.supervisor.session_id)
+        .await;
     let calls = Arc::new(AtomicUsize::new(0));
     let installed = retained_spawn_surface(&f, calls.clone());
     let tools = installed.for_session(&session).unwrap();
-    let call = ToolCall {
-        id: "retained-Root".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "default::spawnSession".into(),
-            arguments: serde_json::to_string(&f.request).unwrap(),
-        },
-    };
+    let call = ToolCall::function(
+        "retained-Root",
+        "default::spawnSession",
+        serde_json::to_string(&f.request).unwrap(),
+    );
     for case in ["plan", "disabled", "missing_caller"] {
         f.creator.config.write().await.tools.disabled = if case == "disabled" {
             vec!["spawn_session".into()]
@@ -1879,8 +1804,8 @@ impl bamboo_tools::permission::PermissionChecker for RootOwnerPermissionProbe {
 #[tokio::test]
 async fn retained_legacy_custom_owner_keeps_arguments_and_permission_route_after_fresh_cutover() {
     use bamboo_agent_core::tools::{
-        with_retained_tool_execution, FunctionCall, RetainedToolExecution, ToolCall,
-        ToolExecutionContext, ToolExecutor,
+        with_retained_tool_execution, RetainedToolExecution, ToolCall, ToolExecutionContext,
+        ToolExecutor,
     };
     use bamboo_server_tools::session_control::versioned::{SpawnSessionTool, VersionedRootTools};
     let f = Fixture::new().await;
@@ -1929,14 +1854,11 @@ async fn retained_legacy_custom_owner_keeps_arguments_and_permission_route_after
                     json!({"payload":"custom"}),
                     serde_json::to_value(&f.request).unwrap(),
                 ] {
-                    let call = ToolCall {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        tool_type: "function".into(),
-                        function: FunctionCall {
-                            name: name.into(),
-                            arguments: args.to_string(),
-                        },
-                    };
+                    let call = ToolCall::function(
+                        uuid::Uuid::new_v4().to_string(),
+                        name,
+                        args.to_string(),
+                    );
                     let context = || ToolExecutionContext {
                         session_id: Some(&session.id),
                         root_session_id: Some(&session.id),
@@ -1980,15 +1902,7 @@ async fn retained_legacy_custom_owner_keeps_arguments_and_permission_route_after
         }
         assert_eq!(f.count().await, before_count);
         assert_eq!(
-            serde_json::to_value(
-                f.creator
-                    .store
-                    .load_session(&session.id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-            )
-            .unwrap(),
+            serde_json::to_value(f.creator.store.expect_session(&session.id).await).unwrap(),
             serde_json::to_value(&session).unwrap()
         );
         assert_eq!(f.inbox.inspect(&session.id).await.unwrap().generation, 0);
@@ -2000,16 +1914,14 @@ async fn retained_legacy_custom_owner_keeps_arguments_and_permission_route_after
 
 #[tokio::test]
 async fn versioned_spawn_framework_owner_keeps_typed_approval_and_deny_before_side_effects() {
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolExecutionContext, ToolExecutor};
+    use bamboo_agent_core::tools::{ToolCall, ToolExecutionContext, ToolExecutor};
     use bamboo_server_tools::session_control::versioned::{SpawnSessionTool, VersionedRootTools};
     let f = Fixture::new().await;
     let session = f
         .creator
         .store
-        .load_session(&f.supervisor.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&f.supervisor.session_id)
+        .await;
     let original = serde_json::to_value(&session).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let checks = Arc::new(AtomicUsize::new(0));
@@ -2040,14 +1952,11 @@ async fn versioned_spawn_framework_owner_keeps_typed_approval_and_deny_before_si
     let installed = VersionedRootTools::new(legacy, spawn, f.creator.store.clone(), builtin);
     let tools = installed.for_session(&session).unwrap();
     let args = serde_json::to_value(&f.request).unwrap();
-    let call = ToolCall {
-        id: "framework-Root-owner-approval".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "default::spawnSession".into(),
-            arguments: args.to_string(),
-        },
-    };
+    let call = ToolCall::function(
+        "framework-Root-owner-approval",
+        "default::spawnSession",
+        args.to_string(),
+    );
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(16);
     let context = || ToolExecutionContext {
         session_id: Some(&session.id),
@@ -2150,15 +2059,7 @@ async fn versioned_spawn_framework_owner_keeps_typed_approval_and_deny_before_si
     assert_eq!(f.activation.calls.load(Ordering::SeqCst), 0);
     assert_eq!(f.inbox.inspect(&session.id).await.unwrap().generation, 0);
     assert_eq!(
-        serde_json::to_value(
-            f.creator
-                .store
-                .load_session(&session.id)
-                .await
-                .unwrap()
-                .unwrap()
-        )
-        .unwrap(),
+        serde_json::to_value(f.creator.store.expect_session(&session.id).await).unwrap(),
         original
     );
 }

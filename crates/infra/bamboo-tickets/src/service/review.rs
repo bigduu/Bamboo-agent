@@ -13,7 +13,7 @@ impl Batch<'_> {
         let a = assignment(snapshot, assignment_id)?;
         self.authority.worker(a)?;
         if evidence.is_empty() || artifacts.is_empty() {
-            return Err(invalid("submission requires artifacts and evidence"));
+            return Err(Error::invalid("submission requires artifacts and evidence"));
         }
         for artifact in artifacts {
             validate_artifact(artifact)?;
@@ -75,7 +75,7 @@ impl Batch<'_> {
         let submission = snapshot
             .submissions
             .get(submission_id)
-            .ok_or_else(|| invalid("submission missing"))?;
+            .ok_or_else(|| Error::invalid("submission missing"))?;
         if work.state != WorkState::Submitted
             || work.current_submission.as_deref() != Some(submission_id)
             || submission.work_id != work_id
@@ -86,20 +86,18 @@ impl Batch<'_> {
             || dependencies(snapshot, work)? != submission.dependency_inputs
             || has_unresolved_effects(&submission.effects)
         {
-            return Err(invalid(
+            return Err(Error::invalid(
                 "acceptance requires current exact submission and evidence",
             ));
         }
         let source_assignment =
             crate::controls::matching_submission_assignment(snapshot, work, submission)
                 .ok_or_else(|| {
-                    Error::ScopeDenied(
-                        "acceptance Assignment differs from the exact Submission".into(),
-                    )
+                    Error::denied("acceptance Assignment differs from the exact Submission")
                 })?;
         if !source_assignment.process_stopped {
-            return Err(Error::ResourceBlocked(
-                "acceptance awaits host-confirmed process stop for the exact Assignment".into(),
+            return Err(Error::blocked(
+                "acceptance awaits host-confirmed process stop for the exact Assignment",
             ));
         }
         crate::submission_verification::check_acceptance(work, submission)?;
@@ -126,7 +124,7 @@ impl Batch<'_> {
                 .values()
                 .any(|t| t.parent.as_deref() == Some(goal_id) && !completed.contains(&t.id))
         {
-            return Err(invalid(
+            return Err(Error::invalid(
                 "Goal requires its own evidence and accepted children",
             ));
         }
@@ -148,12 +146,12 @@ impl Batch<'_> {
         let work = snapshot
             .tickets
             .get_mut(work_id)
-            .ok_or_else(|| invalid("work missing"))?;
+            .ok_or_else(|| Error::invalid("work missing"))?;
         if work.state != WorkState::Submitted
             || work.current_submission.as_deref() != Some(submission_id)
             || reason.is_empty()
         {
-            return Err(invalid("reject requires exact current submission"));
+            return Err(Error::invalid("reject requires exact current submission"));
         }
         work.state = WorkState::Ready;
         work.current_submission = None;

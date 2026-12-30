@@ -138,11 +138,9 @@ impl TicketApplication {
         let snapshot = service.published()?.1;
         let draft = "draft";
         let operations = vec![
-            Operation::Create {
-                temp_id: draft.into(),
-                kind: TicketKind::Work,
-                parent: None,
-                contract: Contract {
+            Operation::create_work(
+                draft.into(),
+                Contract {
                     title: request.title,
                     objective: request.objective,
                     constraints: vec![format!("Reported by Project Session {}", caller.session_id)],
@@ -150,8 +148,7 @@ impl TicketApplication {
                     user_acceptance_required: true,
                     allowed_tools: BTreeSet::from(["Task".into()]),
                 },
-                depends_on: BTreeSet::new(),
-            },
+            ),
             Operation::AssociateProject {
                 ticket_id: draft.into(),
                 project_id: project_id.clone(),
@@ -174,9 +171,10 @@ impl TicketApplication {
             command.expected_seq = original.expected_seq;
             command.expected_epoch = original.expected_epoch;
         }
-        let host = self.managed_work_host.get().ok_or_else(|| {
-            Error::AuthorityUnavailable("Project Work Host is unavailable".into())
-        })?;
+        let host = self
+            .managed_work_host
+            .get()
+            .ok_or_else(|| Error::unavailable("Project Work Host is unavailable"))?;
         // A Session move or permission change uses this same writer lock.
         // Keep the verified caller in scope until the draft is committed.
         let _guard = host.persistence.acquire_lock(&caller.session_id).await;
@@ -187,7 +185,7 @@ impl TicketApplication {
                 .as_ref()
                 .is_some_and(|state| state.read_only || state.plan_mode.is_some())
         {
-            return Err(Error::ScopeDenied("Session Project changed".into()));
+            return Err(Error::denied("Session Project changed"));
         }
         let receipt = self.update(authority.principal().clone(), &command).await?;
         Ok(json!({"project_id": project_id, "work_id": receipt.ids.get(draft), "receipt": receipt}))

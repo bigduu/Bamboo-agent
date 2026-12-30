@@ -4,6 +4,7 @@
 //! duplicating `ChildSessionPort` implementations.
 
 mod write_scope;
+use bamboo_domain::is_terminal_child_status;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
@@ -104,15 +105,6 @@ pub(crate) struct ParentWaitSlot {
 }
 
 const AGENT_RUNTIME_STATE_METADATA_KEY: &str = "agent.runtime.state";
-
-/// Terminal child run statuses, as mirrored into the session index. A child not
-/// in one of these states is considered active (still pending/running).
-fn is_terminal_child_status(status: &str) -> bool {
-    matches!(
-        status,
-        "completed" | "error" | "timeout" | "cancelled" | "skipped"
-    )
-}
 
 fn read_runtime_state(session: &Session) -> AgentRuntimeState {
     session
@@ -472,10 +464,7 @@ impl ChildSessionAdapter {
                     }
                 },
                 |child| {
-                    self.sessions_cache.insert(
-                        child.id.clone(),
-                        Arc::new(bamboo_engine::SessionSnapshot::new(child.clone())),
-                    );
+                    self.sessions_cache.publish(child.clone());
                 },
             )
             .await
@@ -543,10 +532,7 @@ impl ChildSessionAdapter {
         saved.map_err(|error| {
             ChildSessionError::Execution(format!("failed to save child session: {error}"))
         })?;
-        self.sessions_cache.insert(
-            child.id.clone(),
-            Arc::new(bamboo_engine::SessionSnapshot::new(child.clone())),
-        );
+        self.sessions_cache.publish(child.clone());
         Ok(())
     }
 
@@ -973,10 +959,7 @@ impl ChildSessionAdapter {
                     }
                 },
                 move |saved| {
-                    publish_cache.insert(
-                        saved.id.clone(),
-                        Arc::new(bamboo_engine::SessionSnapshot::new(saved.clone())),
-                    );
+                    publish_cache.publish(saved.clone());
                 },
             )
             .await;
@@ -1150,10 +1133,7 @@ impl ChildSessionAdapter {
                     .runtime_metadata
                     .as_ref()
                     .and_then(|metadata| metadata.session_inbox_admission.clone());
-                cache.insert(
-                    snapshot.id.clone(),
-                    Arc::new(bamboo_engine::SessionSnapshot::new(snapshot)),
-                );
+                cache.publish(snapshot);
             }
         })
     }
@@ -2073,10 +2053,7 @@ impl ChildSessionPort for ChildSessionAdapter {
                     Ok(())
                 },
                 |saved| {
-                    self.sessions_cache.insert(
-                        saved.id.clone(),
-                        Arc::new(bamboo_engine::SessionSnapshot::new(saved.clone())),
-                    );
+                    self.sessions_cache.publish(saved.clone());
                 },
             )
             .await
@@ -2263,10 +2240,7 @@ impl ChildSessionPort for ChildSessionAdapter {
                         .no_human_approver = no_human_approver;
                 },
                 |latest| {
-                    self.sessions_cache.insert(
-                        latest.id.clone(),
-                        Arc::new(bamboo_engine::SessionSnapshot::new(latest.clone())),
-                    );
+                    self.sessions_cache.publish(latest.clone());
                 },
             )
             .await

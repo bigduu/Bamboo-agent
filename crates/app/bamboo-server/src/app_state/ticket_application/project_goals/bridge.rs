@@ -6,12 +6,12 @@ use bamboo_tickets::Error as TicketError;
 
 fn tool_error(error: Error) -> TicketError {
     match error {
-        Error::Invalid => TicketError::InvalidTransition(
-            "Check the goal, acceptance criteria and Project Ticket IDs".into(),
-        ),
+        Error::Invalid => {
+            TicketError::invalid("Check the goal, acceptance criteria and Project Ticket IDs")
+        }
         Error::Conflict => TicketError::RevisionConflict,
-        Error::Forbidden => TicketError::ScopeDenied("Current Project access required".into()),
-        Error::Unavailable => TicketError::AuthorityUnavailable("Project goals unavailable".into()),
+        Error::Forbidden => TicketError::denied("Current Project access required"),
+        Error::Unavailable => TicketError::unavailable("Project goals unavailable"),
     }
 }
 
@@ -28,7 +28,7 @@ impl TicketApplication {
             .creator
             .check_original_caller(caller)
             .await
-            .map_err(|err| TicketError::ScopeDenied(err.to_string()))?;
+            .map_err(TicketError::denied)?;
         if project.is_some_and(|p| project_manager::manager_matches(p, &current))
             && current.is_project_manager_session()
         {

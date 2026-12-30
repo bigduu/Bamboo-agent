@@ -63,15 +63,15 @@ fn summary(record: &LedgerRecord, now: DateTime<Utc>) -> Value {
 }
 
 fn conflict() -> ToolError {
-    ToolError::Execution(
-        "Personal item missing or changed. Refresh the agenda before making changes.".into(),
+    ToolError::execution(
+        "Personal item missing or changed. Refresh the agenda before making changes.",
     )
 }
 
 fn validate_reminder(at: DateTime<Utc>) -> Result<(), ToolError> {
     if at <= Utc::now() {
-        return Err(ToolError::InvalidArguments(
-            "remind_at must be in the future".into(),
+        return Err(ToolError::invalid_arguments(
+            "remind_at must be in the future",
         ));
     }
     Ok(())
@@ -95,7 +95,7 @@ impl PersonalLedgerTool {
             .store
             .list_records(LedgerScope::Global, None, &RecordFilter::default())
             .await
-            .map_err(|_| ToolError::Execution("Personal agenda unavailable".into()))?;
+            .map_err(|_| ToolError::execution("Personal agenda unavailable"))?;
         docs.retain(|doc| {
             visible(&doc.record) && (!waiting_only || doc.record.relations.waiting_for.is_some())
         });
@@ -145,9 +145,7 @@ impl PersonalLedgerTool {
             .write_if_current(record, None, expected)
             .await
             .map_err(|_| {
-                ToolError::Execution(
-                    "Cannot verify personal ledger write. Refresh the agenda.".into(),
-                )
+                ToolError::execution("Cannot verify personal ledger write. Refresh the agenda.")
             })?
             .ok_or_else(conflict)?;
         let (doc, mut warnings) = self.0.sync_schedules(doc).await;
@@ -212,11 +210,11 @@ impl Tool for PersonalLedgerTool {
 
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
         self.authorize(&ctx).await?;
-        let command: Command = serde_json::from_value(args)
-            .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
+        let command: Command =
+            serde_json::from_value(args).map_err(ToolError::invalid_arguments)?;
         if ctx.plan_read_only && !matches!(command, Command::Agenda { .. }) {
-            return Err(ToolError::Execution(
-                "Plan mode only permits reading the personal agenda".into(),
+            return Err(ToolError::execution(
+                "Plan mode only permits reading the personal agenda",
             ));
         }
         let result = match command {
@@ -231,7 +229,7 @@ impl Tool for PersonalLedgerTool {
                 waiting_for,
             } => {
                 let title = bamboo_memory::ledger_store::validate_record_title(&title)
-                    .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
+                    .map_err(ToolError::invalid_arguments)?;
                 let id = format!("rec_{}", request_id(&ctx, self.name())?);
                 let mut record = LedgerRecord::new(id, RecordKind::Todo, title);
                 record.source.session_id = Some(DEFAULT_SUPERVISOR_SESSION_ID.to_owned());
@@ -247,8 +245,8 @@ impl Tool for PersonalLedgerTool {
                         || who.chars().count() > 120
                         || who.chars().any(char::is_control)
                     {
-                        return Err(ToolError::InvalidArguments(
-                            "waiting_for must be 1 to 120 characters on one line".into(),
+                        return Err(ToolError::invalid_arguments(
+                            "waiting_for must be 1 to 120 characters on one line",
                         ));
                     }
                     record.relations.waiting_for = Some(who.to_owned());

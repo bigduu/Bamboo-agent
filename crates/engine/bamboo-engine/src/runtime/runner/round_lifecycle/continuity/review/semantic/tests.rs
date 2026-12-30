@@ -37,17 +37,16 @@ fn fixture(input: &[&str], summary: &str) -> Session {
 
 fn task(s: &mut Session, status: TaskItemStatus) {
     let now = chrono::Utc::now();
-    s.set_task_list(TaskList {
-        session_id: s.id.clone(),
-        title: "test".into(),
-        created_at: now,
-        updated_at: now,
-        items: vec![TaskItem {
+    s.set_task_list(TaskList::at(
+        s.id.clone(),
+        "test".into(),
+        vec![TaskItem {
             id: "QA-7".into(),
             status,
             ..Default::default()
         }],
-    });
+        now,
+    ));
 }
 
 fn risks(session: &Session) -> Vec<Risk> {

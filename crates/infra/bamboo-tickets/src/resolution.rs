@@ -12,6 +12,21 @@ use std::collections::BTreeSet;
 pub(crate) use validation::validate_history;
 use validation::{group_operation_id, group_status, user, validate_group, validate_shape};
 
+impl MessageResolution {
+    fn verified_ingress(
+        &self,
+        authority: &Authority,
+        snapshot: &Snapshot,
+    ) -> Result<&HumanIngressRecord> {
+        let record = self
+            .ingress
+            .as_ref()
+            .ok_or_else(|| Error::denied("canonical Human provenance missing"))?;
+        user(authority, snapshot, record)?;
+        Ok(record)
+    }
+}
+
 impl TicketService {
     pub fn register_user_ingress(
         &self,
@@ -19,16 +34,14 @@ impl TicketService {
         ingress: &VerifiedUserIngress,
     ) -> Result<MessageResolution> {
         let mut store = self.inner.lock().expect("store mutex");
-        let (_, current) = store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?;
+        let (_, current) = store.require_published("no verified snapshot")?;
         user(authority, current, &ingress.record)?;
         let hash = content_hash(&canonical_bytes(&ingress.record)?);
         if let Some(saved) = current.resolutions.get(&ingress.message_id) {
-            let record = saved.ingress.as_ref().ok_or_else(|| {
-                Error::ScopeDenied("legacy resolution cannot assert Human provenance".into())
-            })?;
+            let record = saved
+                .ingress
+                .as_ref()
+                .ok_or_else(|| Error::denied("legacy resolution cannot assert Human provenance"))?;
             user(authority, current, record)?;
             return if saved.message_hash == hash {
                 Ok(saved.clone())
@@ -45,8 +58,8 @@ impl TicketService {
             .unwrap_or(0)
             >= ingress.record.source_ingress_seq
         {
-            return Err(Error::InvalidTransition(
-                "canonical ingress is out of durable sequence".into(),
+            return Err(Error::invalid(
+                "canonical ingress is out of durable sequence",
             ));
         }
         let record = MessageResolution {
@@ -83,23 +96,13 @@ impl TicketService {
         message_id: &str,
     ) -> Result<MessageResolution> {
         let mut store = self.inner.lock().expect("store mutex");
-        let (commit, current) = store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?;
+        let (commit, current) = store.require_published("no verified snapshot")?;
         let mut saved = current
             .resolutions
             .get(message_id)
             .cloned()
-            .ok_or_else(|| Error::InvalidTransition("message missing".into()))?;
-        user(
-            authority,
-            current,
-            saved
-                .ingress
-                .as_ref()
-                .ok_or_else(|| Error::ScopeDenied("canonical Human provenance missing".into()))?,
-        )?;
+            .ok_or_else(|| Error::invalid("message missing"))?;
+        saved.verified_ingress(authority, current)?;
         if saved.basis.is_some() {
             return Ok(saved);
         }
@@ -127,15 +130,8 @@ impl TicketService {
         let record = snapshot
             .resolutions
             .get(message_id)
-            .ok_or_else(|| Error::InvalidTransition("message resolution missing".into()))?;
-        user(
-            authority,
-            &snapshot,
-            record
-                .ingress
-                .as_ref()
-                .ok_or_else(|| Error::ScopeDenied("canonical Human provenance missing".into()))?,
-        )?;
+            .ok_or_else(|| Error::invalid("message resolution missing"))?;
+        record.verified_ingress(authority, &snapshot)?;
         Ok(record.clone())
     }
 
@@ -226,23 +222,13 @@ impl TicketService {
         validate_shape(proposal)?;
         self.pin_message_basis(authority, message_id)?;
         let mut store = self.inner.lock().expect("store mutex");
-        let current = &store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?
-            .1;
+        let current = &store.require_published("no verified snapshot")?.1;
         let mut saved = current
             .resolutions
             .get(message_id)
             .cloned()
-            .ok_or_else(|| {
-                Error::InvalidTransition("register canonical Human input first".into())
-            })?;
-        let human = saved
-            .ingress
-            .as_ref()
-            .ok_or_else(|| Error::ScopeDenied("canonical Human provenance missing".into()))?;
-        user(authority, current, human)?;
+            .ok_or_else(|| Error::invalid("register canonical Human input first"))?;
+        let human = saved.verified_ingress(authority, current)?;
         let hash = content_hash(&canonical_bytes(proposal)?);
         if let Some(old) = &saved.proposal_hash {
             return if old == &hash {
@@ -291,30 +277,22 @@ impl TicketService {
         group_id: &str,
     ) -> Result<MessageResolution> {
         let mut store = self.inner.lock().expect("store mutex");
-        let current = &store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?
-            .1;
+        let current = &store.require_published("no verified snapshot")?.1;
         let mut saved = current
             .resolutions
             .get(message_id)
             .cloned()
-            .ok_or_else(|| Error::InvalidTransition("message missing".into()))?;
-        let human = saved
-            .ingress
-            .as_ref()
-            .ok_or_else(|| Error::ScopeDenied("canonical Human provenance missing".into()))?;
-        user(authority, current, human)?;
+            .ok_or_else(|| Error::invalid("message missing"))?;
+        let human = saved.verified_ingress(authority, current)?;
         let proposal = saved
             .proposal
             .as_ref()
-            .ok_or_else(|| Error::InvalidTransition("persist proposal before effects".into()))?;
+            .ok_or_else(|| Error::invalid("persist proposal before effects"))?;
         let index = proposal
             .groups
             .iter()
             .position(|g| g.group_id == group_id)
-            .ok_or_else(|| Error::InvalidTransition("group missing".into()))?;
+            .ok_or_else(|| Error::invalid("group missing"))?;
         if saved.groups[index].status != ResolutionStatus::Proposed {
             return Ok(saved);
         }
@@ -398,7 +376,7 @@ impl TicketService {
         let saved = self.message_resolution(authority, message_id)?;
         let proposal = saved
             .proposal
-            .ok_or_else(|| Error::InvalidTransition("persist proposal before effects".into()))?;
+            .ok_or_else(|| Error::invalid("persist proposal before effects"))?;
         for group in proposal.groups {
             self.settle_message_group(authority, message_id, &group.group_id)?;
         }

@@ -1,3 +1,4 @@
+use bamboo_domain::is_lowercase_hex_64 as valid_hash;
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -22,9 +23,7 @@ fn managed_artifact_hash(artifact: &Artifact) -> Result<Option<&str>> {
         return Ok(None);
     };
     if !valid_hash(hash) || hash != artifact.sha256 {
-        return Err(Error::InvalidTransition(
-            "managed Artifact URI/hash mismatch".into(),
-        ));
+        return Err(Error::invalid("managed Artifact URI/hash mismatch"));
     }
     Ok(Some(hash))
 }
@@ -96,23 +95,42 @@ impl Drop for FileStore {
 
 fn checked_file(path: &Path) -> Result<File> {
     if fs::symlink_metadata(path)?.file_type().is_symlink() {
-        return Err(Error::AuthorityUnavailable("symlink in authority".into()));
+        return Err(Error::unavailable("symlink in authority"));
     }
     Ok(File::open(path)?)
 }
 
-fn valid_hash(hash: &str) -> bool {
-    hash.len() == 64
-        && hash
-            .bytes()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-}
-
 impl FileStore {
+    pub(crate) fn require_writable(&self) -> Result<()> {
+        if self.health != Health::Writable {
+            return Err(Error::AuthorityUnavailable(format!("{:?}", self.health)));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_write_revision(
+        &self,
+        snapshot: &Snapshot,
+        expected_seq: u64,
+        expected_epoch: u64,
+    ) -> Result<()> {
+        self.require_writable()?;
+        if expected_seq != snapshot.seq || expected_epoch != snapshot.authority_epoch {
+            return Err(Error::RevisionConflict);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_published(&self, reason: &str) -> Result<&(String, Snapshot)> {
+        self.published
+            .as_ref()
+            .ok_or_else(|| Error::AuthorityUnavailable(reason.into()))
+    }
+
     pub(crate) fn store_artifact(&self, bytes: &[u8]) -> Result<Artifact> {
         if self.health != Health::Writable {
-            return Err(Error::AuthorityUnavailable(
-                "Artifact write requires writable authority".into(),
+            return Err(Error::unavailable(
+                "Artifact write requires writable authority",
             ));
         }
         if bytes.is_empty() || bytes.len() > MAX_ARTIFACT_BYTES {
@@ -126,9 +144,8 @@ impl FileStore {
     }
 
     pub(crate) fn read_artifact(&self, artifact: &Artifact, budget: usize) -> Result<Vec<u8>> {
-        let hash = managed_artifact_hash(artifact)?.ok_or_else(|| {
-            Error::AuthorityUnavailable("external Artifact requires a trusted resolver".into())
-        })?;
+        let hash = managed_artifact_hash(artifact)?
+            .ok_or_else(|| Error::unavailable("external Artifact requires a trusted resolver"))?;
         let metadata = checked_file(&self.root.join("objects").join(hash))?.metadata()?;
         if metadata.len() > budget.min(MAX_ARTIFACT_BYTES) as u64 {
             return Err(Error::ContextBudgetExceeded);
@@ -164,9 +181,7 @@ impl FileStore {
         preserve_supervisor_revision: bool,
     ) -> Result<Self> {
         if !Self::is_platform_supported() {
-            return Err(Error::AuthorityUnavailable(
-                "filesystem platform not validated".into(),
-            ));
+            return Err(Error::unavailable("filesystem platform not validated"));
         }
         if empty_only {
             match fs::symlink_metadata(root) {
@@ -188,16 +203,12 @@ impl FileStore {
         }
         fs::create_dir_all(root)?;
         if fs::symlink_metadata(root)?.file_type().is_symlink() {
-            return Err(Error::AuthorityUnavailable(
-                "authority root is a symlink".into(),
-            ));
+            return Err(Error::unavailable("authority root is a symlink"));
         }
         let root = root.canonicalize()?;
         let lock_path = root.join("writer.lock");
         if lock_path.exists() && fs::symlink_metadata(&lock_path)?.file_type().is_symlink() {
-            return Err(Error::AuthorityUnavailable(
-                "writer lock is a symlink".into(),
-            ));
+            return Err(Error::unavailable("writer lock is a symlink"));
         }
         let writer_lock = OpenOptions::new()
             .read(true)
@@ -212,7 +223,7 @@ impl FileStore {
                     "another local writer holds the process lock",
                 ))
             } else {
-                Error::AuthorityUnavailable("another local writer holds the process lock".into())
+                Error::unavailable("another local writer holds the process lock")
             }
         })?;
         if empty_only {
@@ -345,16 +356,12 @@ impl FileStore {
         let hash = content_hash(bytes);
         let dir = self.root.join(category);
         if fs::symlink_metadata(&dir)?.file_type().is_symlink() {
-            return Err(Error::AuthorityUnavailable(
-                "authority directory is a symlink".into(),
-            ));
+            return Err(Error::unavailable("authority directory is a symlink"));
         }
         let final_path = dir.join(&hash);
         if final_path.exists() {
             if self.read_object(category, &hash)? != bytes {
-                return Err(Error::AuthorityUnavailable(
-                    "immutable object mismatch".into(),
-                ));
+                return Err(Error::unavailable("immutable object mismatch"));
             }
         } else {
             // Unpublished staging never carries authority. A failed partial write
@@ -374,18 +381,16 @@ impl FileStore {
 
     fn read_object(&self, category: &str, hash: &str) -> Result<Vec<u8>> {
         if !valid_hash(hash) {
-            return Err(Error::AuthorityUnavailable("invalid object hash".into()));
+            return Err(Error::unavailable("invalid object hash"));
         }
         let dir = self.root.join(category);
         if fs::symlink_metadata(&dir)?.file_type().is_symlink() {
-            return Err(Error::AuthorityUnavailable(
-                "authority directory is a symlink".into(),
-            ));
+            return Err(Error::unavailable("authority directory is a symlink"));
         }
         let mut bytes = Vec::new();
         checked_file(&dir.join(hash))?.read_to_end(&mut bytes)?;
         if content_hash(&bytes) != hash {
-            return Err(Error::AuthorityUnavailable("object hash mismatch".into()));
+            return Err(Error::unavailable("object hash mismatch"));
         }
         Ok(bytes)
     }
@@ -403,11 +408,7 @@ impl FileStore {
     /// a Work, authority, Project or Runtime change as token accounting.
     pub(crate) fn publish_accounting(&mut self, mut snapshot: Snapshot) -> Result<String> {
         let current = &self
-            .published
-            .as_ref()
-            .ok_or_else(|| {
-                Error::AuthorityUnavailable("accounting needs a published Ticket snapshot".into())
-            })?
+            .require_published("accounting needs a published Ticket snapshot")?
             .1;
         let mut unchanged = snapshot.clone();
         unchanged.seq = current.seq;
@@ -415,24 +416,20 @@ impl FileStore {
         unchanged.execution_budget = current.execution_budget.clone();
         unchanged.execution_facts_seq = current.execution_facts_seq;
         if canonical_bytes(&unchanged)? != canonical_bytes(current)? {
-            return Err(Error::ScopeDenied(
-                "accounting cannot change execution facts".into(),
-            ));
+            return Err(Error::denied("accounting cannot change execution facts"));
         }
         snapshot.execution_facts_seq = Some(current.execution_facts_revision());
         self.publish_snapshot(snapshot)
     }
 
     fn publish_snapshot(&mut self, snapshot: Snapshot) -> Result<String> {
-        if self.health != Health::Writable {
-            return Err(Error::AuthorityUnavailable(format!("{:?}", self.health)));
-        }
+        self.require_writable()?;
         let mut renamed = false;
         let result = (|| {
             let mut value = serde_json::to_value(&snapshot)?
                 .as_object()
                 .cloned()
-                .ok_or_else(|| Error::AuthorityUnavailable("snapshot is not an object".into()))?;
+                .ok_or_else(|| Error::unavailable("snapshot is not an object"))?;
             let mut objects = BTreeMap::new();
             // Blob references participate in the same full manifest and fixed
             // export as revisions. An orphan blob written before a failed
@@ -455,9 +452,7 @@ impl FileStore {
                 let items = value
                     .remove(category)
                     .and_then(|v| v.as_object().cloned())
-                    .ok_or_else(|| {
-                        Error::AuthorityUnavailable("missing snapshot section".into())
-                    })?;
+                    .ok_or_else(|| Error::unavailable("missing snapshot section"))?;
                 for (id, object) in items {
                     objects.insert(
                         format!("{category}:{id}"),
@@ -527,15 +522,13 @@ impl FileStore {
         let mut upper_seq = None;
         while let Some(commit_hash) = next {
             if !seen.insert(commit_hash.clone()) {
-                return Err(Error::AuthorityUnavailable("commit ancestry cycle".into()));
+                return Err(Error::unavailable("commit ancestry cycle"));
             }
             let ancestor = self.load_snapshot(&commit_hash)?;
             if ancestor.binding != snapshot.binding
                 || upper_seq.is_some_and(|seq| ancestor.seq >= seq)
             {
-                return Err(Error::AuthorityUnavailable(
-                    "invalid commit ancestry".into(),
-                ));
+                return Err(Error::unavailable("invalid commit ancestry"));
             }
             upper_seq = Some(ancestor.seq);
             let commit: Commit =
@@ -552,12 +545,12 @@ impl FileStore {
         if !(1..=crate::submission_verification::OUTPUT_SCHEMA).contains(&commit.schema)
             || manifest.schema != commit.schema
         {
-            return Err(Error::AuthorityUnavailable("unsupported schema".into()));
+            return Err(Error::unavailable("unsupported schema"));
         }
         let header = manifest
             .objects
             .get("header")
-            .ok_or_else(|| Error::AuthorityUnavailable("manifest has no header".into()))?;
+            .ok_or_else(|| Error::unavailable("manifest has no header"))?;
         let mut value: serde_json::Map<String, serde_json::Value> =
             serde_json::from_slice(&self.read_object("objects", header)?)?;
         for category in [
@@ -577,12 +570,10 @@ impl FileStore {
             }
             let (category, id) = key
                 .split_once(':')
-                .ok_or_else(|| Error::AuthorityUnavailable("malformed manifest key".into()))?;
+                .ok_or_else(|| Error::unavailable("malformed manifest key"))?;
             if category == "blob" {
                 if id != hash {
-                    return Err(Error::AuthorityUnavailable(
-                        "blob manifest hash mismatch".into(),
-                    ));
+                    return Err(Error::unavailable("blob manifest hash mismatch"));
                 }
                 self.read_artifact(
                     &Artifact {
@@ -596,7 +587,7 @@ impl FileStore {
             let section = value
                 .get_mut(category)
                 .and_then(|v| v.as_object_mut())
-                .ok_or_else(|| Error::AuthorityUnavailable("unknown manifest section".into()))?;
+                .ok_or_else(|| Error::unavailable("unknown manifest section"))?;
             section.insert(
                 id.into(),
                 serde_json::from_slice(&self.read_object("objects", hash)?)?,
@@ -604,9 +595,7 @@ impl FileStore {
         }
         let snapshot: Snapshot = serde_json::from_value(serde_json::Value::Object(value))?;
         if snapshot.schema != commit.schema || snapshot.seq != commit.seq {
-            return Err(Error::AuthorityUnavailable(
-                "snapshot header mismatch".into(),
-            ));
+            return Err(Error::unavailable("snapshot header mismatch"));
         }
         crate::migration::validate_migration(&snapshot)?;
         for artifact in snapshot_artifacts(&snapshot) {
@@ -617,8 +606,8 @@ impl FileStore {
                     .map(String::as_str)
                     != Some(hash)
                 {
-                    return Err(Error::AuthorityUnavailable(
-                        "full manifest omits referenced Artifact".into(),
+                    return Err(Error::unavailable(
+                        "full manifest omits referenced Artifact",
                     ));
                 }
             }
@@ -654,8 +643,8 @@ impl FileStore {
         let new_destination = !destination.exists();
         if !new_destination {
             if !resume || fs::symlink_metadata(destination)?.file_type().is_symlink() {
-                return Err(Error::InvalidTransition(
-                    "export destination exists or is not this migration".into(),
+                return Err(Error::invalid(
+                    "export destination exists or is not this migration",
                 ));
             }
         } else {
@@ -678,8 +667,8 @@ impl FileStore {
                     .starts_with(".backup-staging-")
                     || !entry.file_type()?.is_file()
                 {
-                    return Err(Error::AuthorityUnavailable(
-                        "unmarked export destination is not empty staging".into(),
+                    return Err(Error::unavailable(
+                        "unmarked export destination is not empty staging",
                     ));
                 }
             }
@@ -693,19 +682,12 @@ impl FileStore {
                 self.sync_dir(parent)?;
             }
         }
-        let head = self
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no published snapshot".into()))?
-            .0
-            .clone();
+        let head = self.require_published("no published snapshot")?.0.clone();
         for category in ["objects", "manifests", "commits"] {
             let dir = destination.join(category);
             if dir.exists() {
                 if !checked_file(&dir)?.metadata()?.is_dir() {
-                    return Err(Error::AuthorityUnavailable(
-                        "export category is not a directory".into(),
-                    ));
+                    return Err(Error::unavailable("export category is not a directory"));
                 }
             } else {
                 fs::create_dir(dir)?;
@@ -764,7 +746,7 @@ impl FileStore {
             return if read_checked(&path)? == bytes {
                 Ok(())
             } else {
-                Err(Error::AuthorityUnavailable("corrupt export object".into()))
+                Err(Error::unavailable("corrupt export object"))
             };
         }
         let staging = dir.join(format!(".staging-{}", uuid::Uuid::new_v4()));

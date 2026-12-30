@@ -612,13 +612,7 @@ impl Fixture {
             supervisor(),
             "create-work",
             vec![
-                Operation::Create {
-                    temp_id: "work".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract("Durable bounded retry"),
-                    depends_on: BTreeSet::new(),
-                },
+                Operation::create_work("work".into(), contract("Durable bounded retry")),
                 Operation::AssociateProject {
                     ticket_id: "work".into(),
                     project_id: project.clone(),
@@ -637,11 +631,7 @@ impl Fixture {
                         project_id: project.clone(),
                         project_revision: 1,
                         resource_revision: 1,
-                        workspace_binding: WorkspaceBinding {
-                            path: repo,
-                            label: None,
-                            git_common_dir: None,
-                        },
+                        workspace_binding: WorkspaceBinding::path_only(repo),
                         contract_revision: work.contract_revision,
                         contract: work.contract,
                         sources: BTreeMap::from([("spec".into(), "v1".into())]),
@@ -690,13 +680,7 @@ impl Fixture {
             supervisor(),
             "create-second-work",
             vec![
-                Operation::Create {
-                    temp_id: "work".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract("Healthy second Work"),
-                    depends_on: BTreeSet::new(),
-                },
+                Operation::create_work("work".into(), contract("Healthy second Work")),
                 Operation::AssociateProject {
                     ticket_id: "work".into(),
                     project_id: self.project.clone(),
@@ -715,11 +699,7 @@ impl Fixture {
                         project_id: self.project.clone(),
                         project_revision: 1,
                         resource_revision: 1,
-                        workspace_binding: WorkspaceBinding {
-                            path: workspace.repo.clone(),
-                            label: None,
-                            git_common_dir: None,
-                        },
+                        workspace_binding: WorkspaceBinding::path_only(workspace.repo.clone()),
                         contract_revision: work.contract_revision,
                         contract: work.contract,
                         sources: BTreeMap::from([("spec".into(), "v1".into())]),

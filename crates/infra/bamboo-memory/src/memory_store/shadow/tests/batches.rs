@@ -1,16 +1,15 @@
 use super::*;
-use bamboo_domain::{FunctionCall, ToolCall};
+use bamboo_domain::ToolCall;
 
 fn batch(ids: &[&str]) -> Vec<Message> {
     let calls = ids
         .iter()
-        .map(|id| ToolCall {
-            id: (*id).into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "exec_command".into(),
-                arguments: json!({"cmd":"go test -json -count=1 ."}).to_string(),
-            },
+        .map(|id| {
+            ToolCall::function(
+                *id,
+                "exec_command",
+                json!({"cmd":"go test -json -count=1 ."}).to_string(),
+            )
         })
         .collect();
     let mut rows = vec![Message::assistant("", Some(calls))];

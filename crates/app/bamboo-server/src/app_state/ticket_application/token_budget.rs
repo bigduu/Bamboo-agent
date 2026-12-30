@@ -27,7 +27,7 @@ fn owner(principal: &Principal) -> Result<()> {
     if matches!(principal, Principal::User { user_id } if user_id == "host-owner") {
         Ok(())
     } else {
-        Err(Error::ScopeDenied("verified owner access required".into()))
+        Err(Error::denied("verified owner access required"))
     }
 }
 
@@ -48,7 +48,7 @@ impl TicketApplication {
                 budget
                     .and_then(|budget| budget.configurations.get(&revision))
                     .cloned()
-                    .ok_or_else(|| Error::InvalidTransition("budget decision not found".into()))
+                    .ok_or_else(|| Error::invalid("budget decision not found"))
             })
             .transpose()?;
         let accounting = budget.map(|budget| {
@@ -99,14 +99,10 @@ impl TicketApplication {
         request: WorkTokenBudgetSetup,
     ) -> Result<WorkTokenConfiguration> {
         owner(&principal)?;
-        if !self.config.read().await.features.ticket_mutation {
-            return Err(Error::AuthorityUnavailable(
-                "Ticket mutation feature is disabled".into(),
-            ));
-        }
+        self.require_ticket_mutation().await?;
         let (service, authority) = self.authority(principal).await?;
         if service.published()?.1.binding != request.binding {
-            return Err(Error::ScopeDenied("scope binding changed".into()));
+            return Err(Error::denied("scope binding changed"));
         }
         let receipt = service.configure_work_token_accounting_at_epoch(
             &authority,

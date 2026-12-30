@@ -98,10 +98,7 @@ impl TerminalRecovery {
                                     cache, &selected, saved,
                                 );
                             } else {
-                                cache.insert(
-                                    saved.id.clone(),
-                                    Arc::new(bamboo_engine::SessionSnapshot::new(saved.clone())),
-                                );
+                                cache.publish(saved.clone());
                             }
                         }
                     }),
@@ -600,7 +597,7 @@ mod tests {
     }
 
     async fn seed(home: &std::path::Path) -> (Arc<SessionStoreV2>, Arc<FileSessionInbox>) {
-        let store = Arc::new(SessionStoreV2::new(home.to_path_buf()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.to_path_buf()).await;
         store
             .save_session(&bamboo_domain::Session::new("wake-target", "model"))
             .await
@@ -639,7 +636,7 @@ mod tests {
     #[actix_web::test]
     async fn host_startup_delivers_a_sealed_late_child_outcome_to_the_parent_provider() {
         use bamboo_agent_core::tools::{ToolExecutionContext, ToolOutcome};
-        use bamboo_agent_core::{FunctionCall, Message, ToolCall, ToolSchema};
+        use bamboo_agent_core::{Message, ToolCall, ToolSchema};
         use bamboo_domain::{ProviderModelRef, Session, SessionMessageBody};
         use bamboo_engine::execution::{
             ChildCompletion, ChildCompletionHandler, ChildCompletionSource,
@@ -688,7 +685,7 @@ mod tests {
         }
 
         async fn seal_child(state: &crate::AppState, id: &str, result: &str) -> ChildCompletion {
-            let mut child = state.storage.load_session(id).await.unwrap().unwrap();
+            let mut child = state.storage.expect_session(id).await;
             child.add_message(Message::assistant(result, None));
             child.set_last_run_status("completed");
             let source = ChildCompletionSource::prepare_terminal_source_for_test(
@@ -710,7 +707,7 @@ mod tests {
         async fn wait_for_outcome_ack(state: &crate::AppState, child_id: &str) {
             tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
-                    let parent = state.storage.load_session(PARENT).await.unwrap().unwrap();
+                    let parent = state.storage.expect_session(PARENT).await;
                     let outcomes: Vec<SessionMessageEnvelope> = parent
                         .messages
                         .iter()
@@ -788,17 +785,14 @@ mod tests {
             child.set_last_run_status("running");
             original.storage.save_session(&child).await.unwrap();
         }
-        let call = ToolCall {
-            id: "wait-for-first-child".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "SubAgent".into(),
-                arguments: serde_json::json!({
-                    "action": "wait", "wait_for": "any", "child_session_ids": [FIRST, CHILD]
-                })
-                .to_string(),
-            },
-        };
+        let call = ToolCall::function(
+            "wait-for-first-child",
+            "SubAgent",
+            serde_json::json!({
+                "action": "wait", "wait_for": "any", "child_session_ids": [FIRST, CHILD]
+            })
+            .to_string(),
+        );
         let assistant_call = Message::assistant("", Some(vec![call.clone()]));
         let mut context = ToolExecutionContext::none(&call.id);
         context.session_id = Some(PARENT);
@@ -816,12 +810,7 @@ mod tests {
             "SubAgent wait failed: {}",
             wait_result.result
         );
-        let mut parent = original
-            .storage
-            .load_session(PARENT)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut parent = original.storage.expect_session(PARENT).await;
         assert!(parent
             .agent_runtime_state
             .as_ref()
@@ -892,7 +881,7 @@ mod tests {
         );
 
         wait_for_outcome_ack(&state, CHILD).await;
-        let child = state.storage.load_session(CHILD).await.unwrap().unwrap();
+        let child = state.storage.expect_session(CHILD).await;
         assert!(state
             .child_completion_coordinator
             .replay_terminal_child_outcome(&child)
@@ -906,7 +895,7 @@ mod tests {
     async fn settled_history_is_skipped_and_a_later_inbox_still_wakes() {
         use bamboo_domain::{ActorActivationClaim, ActorActivationFinish, ActorDirectoryPort};
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(directory.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(directory.path()).await;
         let archive = bamboo_domain::Session::new("archived-root", "model");
         store.save_session(&archive).await.unwrap();
         let inbox = Arc::new(FileSessionInbox::new(
@@ -927,15 +916,13 @@ mod tests {
         assert!(!root.join("inbox").exists());
         let now = Utc::now();
         let activation = store
-            .claim_activation(&ActorActivationClaim {
-                actor_id: archive.id.clone(),
-                run_id: "historical-run".into(),
-                lease_owner: "historical-owner".into(),
-                lease_expires_at: now + chrono::Duration::minutes(1),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                archive.id.clone(),
+                "historical-run".into(),
+                "historical-owner".into(),
                 now,
-            })
+                chrono::Duration::minutes(1),
+            ))
             .await
             .unwrap();
         store
@@ -992,11 +979,7 @@ mod tests {
             .await
             .unwrap())
             .into();
-        let source = store
-            .load_session(&supervisor.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let source = store.expect_session(&supervisor.session_id).await;
         let target = store
             .inspect_supervisor_current_user_target(&supervisor, &root.id)
             .await
@@ -1026,15 +1009,13 @@ mod tests {
         let now = Utc::now();
         let live = store
             .claim_root_activation_observed(
-                &ActorActivationClaim {
-                    actor_id: root.id.clone(),
-                    run_id: "root-run-before-crash".into(),
-                    lease_owner: "crash-fixture-owner".into(),
-                    lease_expires_at: now + chrono::Duration::seconds(12),
-                    inbox_generation: 0,
-                    placement_ref: None,
+                &ActorActivationClaim::local_for(
+                    root.id.clone(),
+                    "root-run-before-crash".into(),
+                    "crash-fixture-owner".into(),
                     now,
-                },
+                    chrono::Duration::seconds(12),
+                ),
                 &root,
             )
             .await
@@ -1067,7 +1048,7 @@ mod tests {
             .save_root_actor_input(&owner, &root, owned, &claim, Arc::new(|_| {}))
             .await
             .unwrap();
-        let mut final_main = store.load_session(&root.id).await.unwrap().unwrap();
+        let mut final_main = store.expect_session(&root.id).await;
         final_main.set_last_run_status("completed");
         final_main.synchronize_terminal_runtime_status();
         store
@@ -1145,7 +1126,7 @@ mod tests {
         }
 
         for _ in 0..2 {
-            let store = Arc::new(SessionStoreV2::new(directory.path().into()).await.unwrap());
+            let store = SessionStoreV2::shared_for_test(directory.path()).await;
             let inbox = Arc::new(FileSessionInbox::new(
                 store.clone(),
                 SessionInboxLimits::default(),
@@ -1162,7 +1143,7 @@ mod tests {
             let repaired = actor.activation.unwrap();
             assert_eq!(repaired.status, ActorActivationStatus::Succeeded);
             assert_eq!(repaired.fence(), activation.fence());
-            let root = store.load_session(CRASH_ROOT_ID).await.unwrap().unwrap();
+            let root = store.expect_session(CRASH_ROOT_ID).await;
             assert_eq!(root.last_run_status().as_deref(), Some("completed"));
             assert_eq!(tokio::fs::read(&main_path).await.unwrap(), main_before);
         }
@@ -1214,7 +1195,7 @@ mod tests {
         let original =
             String::from_utf8(bamboo_storage::v2::read_session_main_snapshot(&path).unwrap())
                 .unwrap();
-        let session = store.load_session(CRASH_ROOT_ID).await.unwrap().unwrap();
+        let session = store.expect_session(CRASH_ROOT_ID).await;
         let message = session
             .messages
             .iter()
@@ -1235,7 +1216,7 @@ mod tests {
             .expect("one provider message with the original content");
         assert_eq!(damaged.len(), original.len());
         tokio::fs::write(&path, &damaged).await.unwrap();
-        let damaged_session = store.load_session(CRASH_ROOT_ID).await.unwrap().unwrap();
+        let damaged_session = store.expect_session(CRASH_ROOT_ID).await;
         let fact_failure = damaged_session
             .runtime_metadata
             .as_ref()
@@ -1333,7 +1314,7 @@ mod tests {
             );
         }
         let mut damaged: serde_json::Value = serde_json::from_slice(&original).unwrap();
-        let root = store.load_session(CRASH_ROOT_ID).await.unwrap().unwrap();
+        let root = store.expect_session(CRASH_ROOT_ID).await;
         damaged["base_metadata_version"] = root.metadata_version.into();
         damaged["metadata_version"] = (root.metadata_version + 2).into();
         tokio::fs::write(&presentation, serde_json::to_vec(&damaged).unwrap())
@@ -1368,7 +1349,7 @@ mod tests {
             pending.ready.as_ref().unwrap().generation,
             receipts[0].generation
         );
-        let observed = store.load_session(CRASH_ROOT_ID).await.unwrap().unwrap();
+        let observed = store.expect_session(CRASH_ROOT_ID).await;
         let claim = ActorActivationClaim {
             actor_id: CRASH_ROOT_ID.into(),
             run_id: "successor".into(),
@@ -1460,7 +1441,7 @@ mod tests {
 
         let home = tempfile::tempdir().unwrap();
         let (store, _) = write_root_main_before_actor_settlement(home.path()).await;
-        let root = store.load_session(CRASH_ROOT_ID).await.unwrap().unwrap();
+        let root = store.expect_session(CRASH_ROOT_ID).await;
         drop(store);
         let directory = home.path().join("sessions").join(CRASH_ROOT_ID);
         let actor = directory.join("actor-authority.json");
@@ -1487,7 +1468,7 @@ mod tests {
                 tokio::fs::write(&replacement, &damaged).await.unwrap();
                 tokio::fs::rename(replacement, &presentation).await.unwrap();
             }
-            let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+            let store = SessionStoreV2::shared_for_test(home.path()).await;
             let inbox = Arc::new(FileSessionInbox::new(
                 store.clone(),
                 SessionInboxLimits::default(),
@@ -1532,7 +1513,7 @@ mod tests {
         let original_actor = tokio::fs::read(&actor).await.unwrap();
         let original_presentation = tokio::fs::read(&presentation).await.unwrap();
 
-        let root = store.load_session(CRASH_ROOT_ID).await.unwrap().unwrap();
+        let root = store.expect_session(CRASH_ROOT_ID).await;
         let mut unfenced = root.clone();
         unfenced.add_message(Message::user("unfenced fixture input"));
         let rejection = store.save_session(&unfenced).await.unwrap_err();
@@ -1555,7 +1536,7 @@ mod tests {
         let damaged = serde_json::to_vec(&damaged).unwrap();
         tokio::fs::write(&presentation, &damaged).await.unwrap();
 
-        let damaged_root = store.load_session(CRASH_ROOT_ID).await.unwrap().unwrap();
+        let damaged_root = store.expect_session(CRASH_ROOT_ID).await;
         let mut recovery = TerminalRecovery {
             store: store.clone(),
             cutoff: Utc::now(),
@@ -1628,7 +1609,7 @@ mod tests {
             AgentStatusState, Session,
         };
         let home = tempfile::tempdir().unwrap();
-        let original = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let original = SessionStoreV2::shared_for_test(home.path()).await;
         let cache: bamboo_engine::SessionCache = Arc::default();
         let parent = Session::new("terminal-parent", "model");
         original.save_session(&parent).await.unwrap();
@@ -1664,15 +1645,13 @@ mod tests {
                 original.save_session(&session).await.unwrap();
                 let now = Utc::now();
                 let activation = original
-                    .claim_activation(&ActorActivationClaim {
-                        actor_id: session.id.clone(),
-                        run_id: format!("run-{index}"),
-                        lease_owner: format!("synthetic-owner-{index}"),
-                        lease_expires_at: now + chrono::Duration::minutes(5),
-                        inbox_generation: 0,
-                        placement_ref: None,
+                    .claim_activation(&ActorActivationClaim::local_for(
+                        session.id.clone(),
+                        format!("run-{index}"),
+                        format!("synthetic-owner-{index}"),
                         now,
-                    })
+                        chrono::Duration::minutes(5),
+                    ))
                     .await
                     .unwrap();
                 original
@@ -1683,7 +1662,7 @@ mod tests {
                     .finish_activation(&activation.fence(), now, outcome)
                     .await
                     .unwrap();
-                let mut zombie = original.load_session(&session.id).await.unwrap().unwrap();
+                let mut zombie = original.expect_session(&session.id).await;
                 zombie.agent_runtime_state.as_mut().unwrap().status =
                     AgentStatusState::Initializing;
                 zombie.metadata.insert(
@@ -1711,10 +1690,7 @@ mod tests {
                 let main = tokio::fs::read(directory.join("session.json"))
                     .await
                     .unwrap();
-                cache.insert(
-                    zombie.id.clone(),
-                    Arc::new(bamboo_engine::SessionSnapshot::new(zombie)),
-                );
+                cache.publish(zombie);
                 evidence.push((session.id, typed, main, directory));
             }
         }
@@ -1726,7 +1702,7 @@ mod tests {
         original.flush_search_index().await;
         drop(original);
 
-        let reopened = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let reopened = SessionStoreV2::shared_for_test(home.path()).await;
         let inbox = Arc::new(FileSessionInbox::new(
             reopened.clone(),
             SessionInboxLimits::default(),
@@ -1754,7 +1730,7 @@ mod tests {
             settled: HashMap::new(),
         };
         for (id, typed, main, directory) in evidence {
-            let repaired = reopened.load_session(&id).await.unwrap().unwrap();
+            let repaired = reopened.expect_session(&id).await;
             assert_eq!(repaired.session_version, None);
             assert_eq!(repaired.agent_runtime_state.as_ref().unwrap().status, typed);
             assert_eq!(
@@ -1787,10 +1763,8 @@ mod tests {
         }
         assert_eq!(
             reopened
-                .load_session(&unknown.id)
+                .expect_session(&unknown.id)
                 .await
-                .unwrap()
-                .unwrap()
                 .agent_runtime_state
                 .unwrap()
                 .status,
@@ -1806,7 +1780,7 @@ mod tests {
         let (original_store, original_inbox) = seed(home.path()).await;
         drop(original_inbox);
         drop(original_store);
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let inbox = Arc::new(FileSessionInbox::new(
             store.clone(),
             SessionInboxLimits::default(),
@@ -1874,7 +1848,7 @@ mod tests {
             .remove(0);
         drop(original_inbox);
         drop(original_store);
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let inbox = Arc::new(FileSessionInbox::new(
             store.clone(),
             SessionInboxLimits::default(),
@@ -1902,7 +1876,7 @@ mod tests {
     #[tokio::test]
     async fn startup_wake_sweep_is_paced_and_completes_queued_targets() {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let inbox = Arc::new(FileSessionInbox::new(
             store.clone(),
             SessionInboxLimits::default(),

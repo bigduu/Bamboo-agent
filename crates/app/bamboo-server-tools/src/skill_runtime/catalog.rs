@@ -97,7 +97,7 @@ impl SkillInputFactory {
             .storage()
             .load_session(&caller.session_id)
             .await
-            .map_err(|error| ToolError::Execution(error.to_string()))?;
+            .map_err(ToolError::execution)?;
         let (session, is_new) = match (host, first) {
             (SkillInputSession::New(session), None)
                 if session.id == caller.session_id
@@ -111,15 +111,13 @@ impl SkillInputFactory {
                     .session_repo
                     .try_load(&session.id)
                     .await
-                    .map_err(|error| ToolError::Execution(error.to_string()))?
-                    .ok_or_else(|| {
-                        ToolError::Execution("Skill existing Session is unavailable".into())
-                    })?;
+                    .map_err(ToolError::execution)?
+                    .ok_or_else(|| ToolError::execution("Skill existing Session is unavailable"))?;
                 (session, false)
             }
             _ => {
-                return Err(ToolError::Execution(
-                    "Skill host New/existing Session provenance does not match storage".into(),
+                return Err(ToolError::execution(
+                    "Skill host New/existing Session provenance does not match storage",
                 ))
             }
         };
@@ -158,12 +156,12 @@ impl SkillInputFactory {
             .session_repo
             .persistence()
             .validate_lock(owner, &candidate.id)
-            .map_err(|error| ToolError::Execution(error.to_string()))?;
+            .map_err(ToolError::execution)?;
         let caller = self.resolver.resolve_preappend(ctx)?;
         let requested = validate_input_caller(ctx, user, &caller, selections)?;
         if candidate.id != caller.session_id {
-            return Err(ToolError::Execution(
-                "Skill candidate Session identity does not match caller".into(),
+            return Err(ToolError::execution(
+                "Skill candidate Session identity does not match caller",
             ));
         }
         let (expected, is_new) = match (host, durable_checkpoint) {
@@ -179,8 +177,8 @@ impl SkillInputFactory {
                 (serde_json::to_value(checkpoint).map_err(json_error)?, false)
             }
             _ => {
-                return Err(ToolError::Execution(
-                    "Skill candidate/checkpoint provenance does not match".into(),
+                return Err(ToolError::execution(
+                    "Skill candidate/checkpoint provenance does not match",
                 ))
             }
         };
@@ -191,7 +189,7 @@ impl SkillInputFactory {
             .storage()
             .load_session(&caller.session_id)
             .await
-            .map_err(|error| ToolError::Execution(error.to_string()))?;
+            .map_err(ToolError::execution)?;
         if !current_input_session_matches(
             &self.access.session_repo,
             &caller.session_id,
@@ -199,8 +197,8 @@ impl SkillInputFactory {
             &expected,
             is_new,
         ) {
-            return Err(ToolError::Execution(
-                "Skill durable checkpoint changed before preparation".into(),
+            return Err(ToolError::execution(
+                "Skill durable checkpoint changed before preparation",
             ));
         }
         self.prepare_from_session(InputPreparation {
@@ -236,16 +234,14 @@ impl SkillInputFactory {
             owner,
         } = input;
         if session.messages.iter().any(|message| message.id == user.id) {
-            return Err(ToolError::Execution(
-                "Skill input is already appended or its ID collides".into(),
+            return Err(ToolError::execution(
+                "Skill input is already appended or its ID collides",
             ));
         }
         if session.model_orchestration_only_enabled()
             && (caller.invocation.is_some() || !selections.is_empty())
         {
-            return Err(ToolError::Execution(
-                "Skill input is unavailable in orchestration-only sessions; delegate execution to an authorized worker".into(),
-            ));
+            return Err(ToolError::execution("Skill input is unavailable in orchestration-only sessions; delegate execution to an authorized worker"));
         }
         let access = SkillCatalogEligibility {
             ceiling: caller.ceiling.clone(),
@@ -277,13 +273,13 @@ impl SkillInputFactory {
             let prepared = store
                 .prepare_current_input_store(caller.mode.as_deref())
                 .await
-                .map_err(|error| ToolError::Execution(error.to_string()))?;
+                .map_err(ToolError::execution)?;
             prepared
                 .validate_scope(
                     expected_scope.1.as_ref().map(|(_, home)| home.as_path()),
                     expected_scope.0.as_deref(),
                 )
-                .map_err(|error| ToolError::Execution(error.to_string()))?;
+                .map_err(ToolError::execution)?;
             Some((prepared, expected_scope))
         };
         let fresh = if owner.is_some() {
@@ -308,8 +304,8 @@ impl SkillInputFactory {
         if fingerprint(&caller)? != fingerprint(&fresh)?
             || access.disabled != config.disabled_skill_ids().into_iter().collect()
         {
-            return Err(ToolError::Execution(
-                "Skill host caller/config changed during preparation".into(),
+            return Err(ToolError::execution(
+                "Skill host caller/config changed during preparation",
             ));
         }
         let sessions = self.access.session_repo.clone();
@@ -371,13 +367,13 @@ impl SkillInputFactory {
                     })
                 })
                 .await
-                .map_err(|error| ToolError::Execution(error.to_string()))?
+                .map_err(ToolError::execution)?
         } else {
             let current = sessions
                 .storage()
                 .load_session(&caller.session_id)
                 .await
-                .map_err(|error| ToolError::Execution(error.to_string()))?;
+                .map_err(ToolError::execution)?;
             if !current_input_session_matches(
                 &sessions,
                 &caller.session_id,
@@ -385,8 +381,8 @@ impl SkillInputFactory {
                 &expected,
                 is_new,
             ) {
-                return Err(ToolError::Execution(
-                    "Skill Session changed during preparation".into(),
+                return Err(ToolError::execution(
+                    "Skill Session changed during preparation",
                 ));
             }
             prepare_current_skill_input(&user, Err("ordinary input has no Skill invocation"), None)
@@ -419,8 +415,7 @@ fn validate_input_caller(
     selections: &[bamboo_skills::WorkflowSelection],
 ) -> Result<std::collections::BTreeSet<String>, ToolError> {
     use bamboo_engine::session_app::skill_input::MAX_EXPLICIT_SKILLS;
-    let invalid =
-        || ToolError::Execution("Skill preappend caller/input is stale or invalid".into());
+    let invalid = || ToolError::execution("Skill preappend caller/input is stale or invalid");
     if ctx.session_id() != Some(caller.session_id.as_str())
         || user.role != bamboo_agent_core::Role::User
         || user.id != caller.input_id
@@ -579,7 +574,7 @@ impl SkillScopeLease {
     fn retain(&self, store: Arc<SkillStore>) -> Result<(), ToolError> {
         let mut state = self.state.lock().expect("Skill scope lease lock");
         if state.closed {
-            return Err(ToolError::Execution("Skill scope lease has ended".into()));
+            return Err(ToolError::execution("Skill scope lease has ended"));
         }
         state.store = Some(store);
         Ok(())
@@ -587,7 +582,7 @@ impl SkillScopeLease {
 
     fn check_open(&self) -> Result<(), ToolError> {
         if self.state.lock().expect("Skill scope lease lock").closed {
-            return Err(ToolError::Execution("Skill scope lease has ended".into()));
+            return Err(ToolError::execution("Skill scope lease has ended"));
         }
         Ok(())
     }
@@ -709,20 +704,19 @@ impl SkillsListTool {
                 .as_ref()
                 .is_some_and(|intent| intent.input_id != caller.input_id)
         {
-            return Err(ToolError::Execution(
-                "Skill caller/input binding is stale or invalid".into(),
-            )
-            .into());
+            return Err(
+                ToolError::execution("Skill caller/input binding is stale or invalid").into(),
+            );
         }
         let session = self
             .access
             .session_for_context(ctx.session_id())
             .await
-            .ok_or_else(|| ToolError::Execution("Skill caller session is unavailable".into()))?;
+            .ok_or_else(|| ToolError::execution("Skill caller session is unavailable"))?;
         let Some(input) = session.messages.iter().find(|message| {
             message.id == caller.input_id && message.role == bamboo_agent_core::Role::User
         }) else {
-            return Err(ToolError::Execution("Accepted Skill input is unavailable".into()).into());
+            return Err(ToolError::execution("Accepted Skill input is unavailable").into());
         };
         let access = SkillCatalogEligibility {
             ceiling: caller.ceiling.clone(),
@@ -776,7 +770,7 @@ impl SkillsListTool {
                 if let Some(lease) = &self.scope_lease {
                     lease
                         .upgrade()
-                        .ok_or_else(|| ToolError::Execution("Skill scope lease has ended".into()))?
+                        .ok_or_else(|| ToolError::execution("Skill scope lease has ended"))?
                         .check_open()?;
                 }
                 return Err(MetadataError::OptionalCapacity(error));
@@ -804,7 +798,7 @@ impl SkillsListTool {
         if let Some(lease) = &self.scope_lease {
             lease
                 .upgrade()
-                .ok_or_else(|| ToolError::Execution("Skill scope lease has ended".into()))?
+                .ok_or_else(|| ToolError::execution("Skill scope lease has ended"))?
                 .retain(prepared.store.clone())?;
         }
         Ok(prepared)
@@ -835,7 +829,7 @@ impl SkillsListTool {
             .access
             .session_for_context(ctx.session_id())
             .await
-            .ok_or_else(|| ToolError::Execution("Skill caller session is unavailable".into()))?;
+            .ok_or_else(|| ToolError::execution("Skill caller session is unavailable"))?;
         if scope != &scope_identity(&current)
             || !current.messages.iter().any(|message| {
                 message.id == caller.input_id && message.role == bamboo_agent_core::Role::User
@@ -843,8 +837,8 @@ impl SkillsListTool {
             || fingerprint(&caller)? != fingerprint(expected)?
             || access.disabled != config.disabled_skill_ids().into_iter().collect()
         {
-            return Err(ToolError::Execution(
-                "Skill host scope/caller changed during projection".into(),
+            return Err(ToolError::execution(
+                "Skill host scope/caller changed during projection",
             ));
         }
         Ok(())
@@ -880,7 +874,7 @@ impl SkillsListTool {
                 resource,
             )
             .await
-            .map_err(|error| ToolError::Execution(error.to_string()))?;
+            .map_err(ToolError::execution)?;
         self.recheck(ctx, prepared).await?;
         let identity = fingerprint(&(&prepared.identity, &snapshot.identity))?;
         Ok(SelectedSkillSource { snapshot, identity })
@@ -913,13 +907,10 @@ impl SkillsListTool {
                 &selected.snapshot.resource,
             )
             .await
-            .map_err(|error| ToolError::Execution(error.to_string()))?;
+            .map_err(ToolError::execution)?;
         self.recheck(ctx, prepared).await?;
         if fingerprint(&(&prepared.identity, identity))? != selected.identity {
-            return Err(ToolError::Execution(
-                "selected Skill caller/source changed. Run skills_list again to select an eligible package, then start skills_read without a cursor."
-                    .into(),
-            ));
+            return Err(ToolError::execution("selected Skill caller/source changed. Run skills_list again to select an eligible package, then start skills_read without a cursor."));
         }
         Ok(())
     }
@@ -940,12 +931,11 @@ impl Tool for SkillsListTool {
         ToolClass::READONLY_PARALLEL
     }
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
-        let args: ListArgs = serde_json::from_value(args)
-            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+        let args: ListArgs = serde_json::from_value(args).map_err(ToolError::invalid_arguments)?;
         let limit = args.limit.unwrap_or(20);
         if !(1..=20).contains(&limit) {
-            return Err(ToolError::InvalidArguments(
-                "skills_list limit must be 1..20".into(),
+            return Err(ToolError::invalid_arguments(
+                "skills_list limit must be 1..20",
             ));
         }
         let prepared = self.metadata(&ctx, false).await?;
@@ -983,9 +973,8 @@ impl Tool for SkillsListTool {
             if end > start.saturating_add(1) {
                 end -= 1;
             } else {
-                return Err(ToolError::Execution(
-                    "skills_list response budget cannot fit one complete metadata entry/envelope"
-                        .into(),
+                return Err(ToolError::execution(
+                    "skills_list response budget cannot fit one complete metadata entry/envelope",
                 ));
             }
         }
@@ -1012,7 +1001,7 @@ fn parse_cursor(cursor: Option<&str>, identity: &str, count: usize) -> Result<us
     let Some(cursor) = cursor else {
         return Ok(0);
     };
-    let invalid = || ToolError::InvalidArguments("skills_list cursor is stale or invalid".into());
+    let invalid = || ToolError::invalid_arguments("skills_list cursor is stale or invalid");
     if cursor.len() > MAX_HANDLE_BYTES {
         return Err(invalid());
     }
@@ -1229,8 +1218,8 @@ impl SkillsReadTool {
     fn validate_handle(value: &str) -> Result<(), ToolError> {
         if value.is_empty() || value.len() > MAX_HANDLE_BYTES || value.chars().any(char::is_control)
         {
-            return Err(ToolError::InvalidArguments(
-                "skills_read handle is empty, oversized or contains controls".into(),
+            return Err(ToolError::invalid_arguments(
+                "skills_read handle is empty, oversized or contains controls",
             ));
         }
         Ok(())
@@ -1263,8 +1252,7 @@ impl Tool for SkillsReadTool {
         ToolClass::READONLY_PARALLEL
     }
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
-        let args: ReadArgs = serde_json::from_value(args)
-            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
+        let args: ReadArgs = serde_json::from_value(args).map_err(ToolError::invalid_arguments)?;
         Self::validate_handle(&args.package)?;
         let resource = args.resource.as_deref().unwrap_or("SKILL.md");
         Self::validate_handle(resource)?;
@@ -1280,10 +1268,7 @@ impl Tool for SkillsReadTool {
             .iter()
             .any(|entry| entry.package == args.package)
         {
-            return Err(ToolError::Execution(
-                "selected Skill is not currently eligible. Use a package identifier returned by skills_list for the current session."
-                    .into(),
-            ));
+            return Err(ToolError::execution("selected Skill is not currently eligible. Use a package identifier returned by skills_list for the current session."));
         }
         let _first_page;
         let (entry, start) = if let Some(cursor) = &args.cursor {
@@ -1293,8 +1278,8 @@ impl Tool for SkillsReadTool {
                 ))
             })?;
             if entry.snapshot.package != args.package || entry.snapshot.resource != resource {
-                return Err(ToolError::InvalidArguments(
-                    "skills_read cursor resource changed".into(),
+                return Err(ToolError::invalid_arguments(
+                    "skills_read cursor resource changed",
                 ));
             }
             (entry, offset)
@@ -1333,8 +1318,8 @@ impl Tool for SkillsReadTool {
             .probe_prepared(&ctx, &prepared, &selected)
             .await?;
         if !self.cache.contains(&entry) {
-            return Err(ToolError::Execution(
-                "skills_read cursor was evicted during read".into(),
+            return Err(ToolError::execution(
+                "skills_read cursor was evicted during read",
             ));
         }
         Ok(ToolOutcome::Completed(ToolResult::text(

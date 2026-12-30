@@ -48,24 +48,13 @@ impl FromProvider<OpenAIChatMessage> for Message {
             _ => None,
         };
 
+        // The message ID is generated later if needed.
         Ok(Message {
-            id: String::new(), // Will be generated if needed
-            role,
-            content,
-            reasoning: None,
-            reasoning_signature: None,
             content_parts,
-            image_ocr: None,
             phase,
             tool_calls,
             tool_call_id: msg.tool_call_id,
-            tool_success: None,
-            compressed: false,
-            compressed_by_event_id: None,
-            never_compress: false,
-            compression_level: 0,
-            created_at: chrono::Utc::now(),
-            metadata: None,
+            ..Message::plain(String::new(), role, content, chrono::Utc::now())
         })
     }
 }
@@ -179,7 +168,7 @@ fn convert_internal_role_to_openai(role: &Role) -> OpenAIRole {
 mod tests {
     use super::*;
     use crate::api::models::{FunctionCall as OpenAIFunctionCall, Role as OpenAIRole};
-    use bamboo_domain::FunctionCall;
+
     use bamboo_domain::Role;
 
     #[test]
@@ -239,14 +228,7 @@ mod tests {
 
     #[test]
     fn test_internal_to_openai_with_tool_call() {
-        let tool_call = ToolCall {
-            id: "call_1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "search".to_string(),
-                arguments: r#"{"q":"test"}"#.to_string(),
-            },
-        };
+        let tool_call = ToolCall::function("call_1", "search", r#"{"q":"test"}"#);
 
         let internal_msg = Message::assistant("", Some(vec![tool_call]));
 

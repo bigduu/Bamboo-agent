@@ -39,8 +39,8 @@ struct Membership {
 fn workspace_error(error: crate::project_context::ProjectWorkspaceValidationError) -> HttpResponse {
     crate::project_context::project_workspace_error_response(error).unwrap_or_else(|error| {
         tracing::error!(%error, "failed to validate workspace Project ownership");
-        crate::error::json_error(
-            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+        json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to validate workspace Project ownership",
         )
     })
@@ -54,8 +54,8 @@ impl Chat<'_> {
         if req.expected_root_mode.is_some()
             && (matches!(loop_command, Some(LoopChatInput::Control(_))) || goal_command.is_some())
         {
-            return Err(Box::new(crate::error::json_error(
-                actix_web::http::StatusCode::BAD_REQUEST,
+            return Err(Box::new(json_error(
+                StatusCode::BAD_REQUEST,
                 "Expected Root mode requires a chat message",
             )));
         }
@@ -75,8 +75,8 @@ impl Chat<'_> {
                             return Err(Box::new(delegation_control_conflict()));
                         }
                         Err(error) => {
-                            return Err(Box::new(crate::error::json_error(
-                                actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+                            return Err(Box::new(json_error(
+                                StatusCode::SERVICE_UNAVAILABLE,
                                 format!("Cannot verify Root delegation guidance: {error}"),
                             )))
                         }
@@ -89,9 +89,7 @@ impl Chat<'_> {
             }
             Some(LoopChatInput::Natural) => {
                 if let Err(message) = paced_loop::validate_chat_request(req) {
-                    return Err(Box::new(HttpResponse::BadRequest().json(
-                        serde_json::json!({"error": crate::error::error_value(message)}),
-                    )));
+                    return Err(Box::new(json_error(StatusCode::BAD_REQUEST, message)));
                 }
                 true
             }
@@ -110,8 +108,8 @@ impl Chat<'_> {
             Ok(None) => return Ok(None),
             Err(error) => {
                 tracing::error!(%error, "failed to load chat session for Project validation");
-                return Err(Box::new(crate::error::json_error(
-                    actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+                return Err(Box::new(json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
                     "Failed to validate session Project membership",
                 )));
             }
@@ -157,15 +155,15 @@ impl Chat<'_> {
                     }))));
                 }
                 Err(bamboo_projects::ProjectStoreError::NotFound(_)) => {
-                    return Err(Box::new(crate::error::json_error(
-                        actix_web::http::StatusCode::NOT_FOUND,
+                    return Err(Box::new(json_error(
+                        StatusCode::NOT_FOUND,
                         "target Project not found",
                     )));
                 }
                 Err(error) => {
                     tracing::error!(%error, "failed to validate chat Project");
-                    return Err(Box::new(crate::error::json_error(
-                        actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    return Err(Box::new(json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
                         "Failed to validate target Project",
                     )));
                 }

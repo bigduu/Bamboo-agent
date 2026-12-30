@@ -1,6 +1,6 @@
 use super::fixtures::*;
 use crate::models::{ContentPart, ImageUrl};
-use bamboo_domain::{FunctionCall, Message, ReasoningEffort, ToolCall};
+use bamboo_domain::{Message, ReasoningEffort, ToolCall};
 use serde_json::{json, Value};
 
 #[test]
@@ -424,14 +424,7 @@ fn history_warning_capture() -> (tracing::subscriber::DefaultGuard, EventCapture
 }
 
 fn warning_test_call(id: String, arguments: &str) -> ToolCall {
-    ToolCall {
-        id,
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "fixture_tool".into(),
-            arguments: arguments.into(),
-        },
-    }
+    ToolCall::function(id, "fixture_tool", arguments)
 }
 
 #[test]
@@ -670,14 +663,7 @@ fn messages_to_anthropic_json_skips_system_between_tool_use_and_result() {
     // A stray System message wedged between an assistant tool_use and its
     // tool_result must be routed to `system` and NOT break the pairing:
     // tool_use and tool_result stay adjacent in the messages array.
-    let tool_call = ToolCall {
-        id: "call_1".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "search".to_string(),
-            arguments: r#"{"q":"rust"}"#.to_string(),
-        },
-    };
+    let tool_call = ToolCall::function("call_1", "search", r#"{"q":"rust"}"#);
     let messages = [
         Message::assistant("", Some(vec![tool_call])),
         Message::system("mid-conversation system"),
@@ -798,14 +784,7 @@ fn tool_messages_become_tool_result_blocks() {
 
 #[test]
 fn assistant_tool_calls_become_tool_use_blocks_with_parsed_json_input() {
-    let tool_call = ToolCall {
-        id: "call_1".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "search".to_string(),
-            arguments: r#"{"q":"test"}"#.to_string(),
-        },
-    };
+    let tool_call = ToolCall::function("call_1", "search", r#"{"q":"test"}"#);
 
     let messages = vec![Message::assistant("", Some(vec![tool_call]))];
 

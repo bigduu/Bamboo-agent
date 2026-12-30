@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_http::TestApp as _;
 use actix_web::{test, App};
 use bamboo_plugin::RegisteredCapabilities;
 use chrono::Utc;
@@ -144,13 +145,7 @@ async fn passive_http_metadata_and_official_action_reject_caller_sources() {
             .service(web::scope("/api/v1").service(crate::routes::plugin_scope())),
     )
     .await;
-    let response = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri("/api/v1/plugins/jiandu/setup")
-            .to_request(),
-    )
-    .await;
+    let response = app.get("/api/v1/plugins/jiandu/setup").await;
     assert!(response.status().is_success());
     let report: serde_json::Value = test::read_body_json(response).await;
     assert_eq!(report["plugin_id"], "jiandu");
@@ -172,14 +167,9 @@ async fn passive_http_metadata_and_official_action_reject_caller_sources() {
             serde_json::json!({"artifact_id":"jiandu", "app_version":"0.10.1", "path":"/tmp/test.app"}),
         ),
     ] {
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!("/api/v1/plugins/jiandu/app/{route}"))
-                .set_json(body)
-                .to_request(),
-        )
-        .await;
+        let response = app
+            .post_json(&format!("/api/v1/plugins/jiandu/app/{route}"), body)
+            .await;
         assert_eq!(response.status(), actix_web::http::StatusCode::BAD_REQUEST);
     }
     assert_eq!(report["host"]["os"], std::env::consts::OS);
@@ -202,14 +192,9 @@ async fn passive_http_metadata_and_official_action_reject_caller_sources() {
         serde_json::json!({"insecure":true}),
         serde_json::json!({"command":"/tmp/jiandu"}),
     ] {
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/plugins/official/jiandu/install")
-                .set_json(body)
-                .to_request(),
-        )
-        .await;
+        let response = app
+            .post_json("/api/v1/plugins/official/jiandu/install", body)
+            .await;
         assert_eq!(response.status(), actix_web::http::StatusCode::BAD_REQUEST);
     }
     assert_eq!(
@@ -231,14 +216,9 @@ async fn passive_http_metadata_and_official_action_reject_caller_sources() {
             serde_json::json!({"artifact_id":"jiandu", "app_version":"0.10.1"}),
         ),
     ] {
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!("/api/v1/plugins/jiandu/app/{route}"))
-                .set_json(body)
-                .to_request(),
-        )
-        .await;
+        let response = app
+            .post_json(&format!("/api/v1/plugins/jiandu/app/{route}"), body)
+            .await;
         assert_eq!(response.status(), actix_web::http::StatusCode::CONFLICT);
         let error: serde_json::Value = test::read_body_json(response).await;
         assert_eq!(
@@ -250,14 +230,12 @@ async fn passive_http_metadata_and_official_action_reject_caller_sources() {
             }
         );
     }
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/api/v1/plugins/official/jiandu/install")
-            .set_json(serde_json::json!({}))
-            .to_request(),
-    )
-    .await;
+    let response = app
+        .post_json(
+            "/api/v1/plugins/official/jiandu/install",
+            serde_json::json!({}),
+        )
+        .await;
     assert_eq!(response.status(), actix_web::http::StatusCode::CONFLICT);
     let body: serde_json::Value = test::read_body_json(response).await;
     assert_eq!(
@@ -492,13 +470,7 @@ async fn equal_or_nested_memory_root_blocks_setup_and_official_install_without_m
                 .service(web::scope("/api/v1").service(crate::routes::plugin_scope())),
         )
         .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/plugins/jiandu/setup")
-                .to_request(),
-        )
-        .await;
+        let response = app.get("/api/v1/plugins/jiandu/setup").await;
         assert_eq!(response.status(), actix_web::http::StatusCode::OK);
         let report: serde_json::Value = test::read_body_json(response).await;
         assert_eq!(report["host"]["supported"], host.supported);
@@ -506,14 +478,12 @@ async fn equal_or_nested_memory_root_blocks_setup_and_official_install_without_m
         assert_eq!(report["install"]["reason"], install_reason);
         assert_eq!(report["installed"]["reason"], "memory_root_overlaps_plugin");
         assert!(report["external_client"].is_null());
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/plugins/official/jiandu/install")
-                .set_json(serde_json::json!({}))
-                .to_request(),
-        )
-        .await;
+        let response = app
+            .post_json(
+                "/api/v1/plugins/official/jiandu/install",
+                serde_json::json!({}),
+            )
+            .await;
         assert_eq!(response.status(), actix_web::http::StatusCode::CONFLICT);
         let body: serde_json::Value = test::read_body_json(response).await;
         assert_eq!(body["error"]["reason"], install_reason);

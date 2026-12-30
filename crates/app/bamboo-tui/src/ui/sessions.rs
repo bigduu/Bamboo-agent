@@ -1,6 +1,6 @@
 use super::catalog;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
@@ -28,7 +28,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
             "No sessions found.\n\nPress {} to refresh.",
             app.key_hint(ActionContext::Sessions, ActionId::Refresh)
         ))
-        .style(Style::default().fg(colors::inactive()));
+        .style(colors::inactive());
         f.render_widget(empty, area);
         return;
     }
@@ -55,20 +55,13 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
             usize::from(area.width).saturating_sub(text::display_width(title)),
         );
         Line::from(vec![
-            Span::styled(
-                title,
-                Style::default()
-                    .fg(colors::brand())
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(detail, Style::default().fg(color)),
+            Span::styled(title, crate::theme::bold(colors::brand())),
+            Span::styled(detail, color),
         ])
     } else if area.width < 80 {
         Line::from(Span::styled(
             format!(" Sessions · {} total", app.sessions.total),
-            Style::default()
-                .fg(colors::brand())
-                .add_modifier(Modifier::BOLD),
+            crate::theme::bold(colors::brand()),
         ))
     } else {
         catalog::action_header(
@@ -86,7 +79,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
     if let Some(metadata) = loop_metadata {
         header.push(Line::styled(
             text::clip_cells(&format!(" {metadata}"), area.width.into()),
-            Style::default().fg(colors::subtle()),
+            colors::subtle(),
         ));
     }
     f.render_widget(Paragraph::new(header), chunks[0]);
@@ -121,7 +114,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
         app.key_hint(ActionContext::Sessions, ActionId::PreviousPage),
         app.key_hint(ActionContext::Sessions, ActionId::NextPage),
     ))
-    .style(Style::default().fg(colors::subtle()));
+    .style(colors::subtle());
     f.render_widget(page_info, chunks[2]);
 
     // Footer
@@ -135,7 +128,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
             ActionId::InspectSelectedSessionLoop
         ),
     );
-    let footer = Paragraph::new(footer_text).style(Style::default().fg(colors::inactive()));
+    let footer = Paragraph::new(footer_text).style(colors::inactive());
     f.render_widget(footer, chunks[3]);
 }
 
@@ -235,10 +228,7 @@ fn session_header(width: u16) -> Line<'static> {
     } else {
         "   Session"
     };
-    Line::from(Span::styled(
-        label.to_string(),
-        Style::default().fg(colors::subtle()),
-    ))
+    Line::from(Span::styled(label.to_string(), colors::subtle()))
 }
 
 /// Adaptive row shared by the full Sessions tab and the contextual overlay.
@@ -260,9 +250,7 @@ pub(crate) fn session_row_line_with_activity(
     activity: Option<SessionActivity>,
 ) -> Line<'static> {
     let row_style = if selected {
-        Style::default()
-            .fg(colors::brand())
-            .add_modifier(Modifier::BOLD)
+        crate::theme::bold(colors::brand())
     } else {
         Style::default().fg(colors::inactive())
     };
@@ -353,7 +341,7 @@ pub(crate) fn session_row_line_with_activity(
         (width as usize).saturating_sub(text::display_width(&prefix)),
     );
     Line::from(vec![
-        Span::styled(prefix, Style::default().fg(glyph_color)),
+        Span::styled(prefix, glyph_color),
         Span::styled(body, row_style),
     ])
 }

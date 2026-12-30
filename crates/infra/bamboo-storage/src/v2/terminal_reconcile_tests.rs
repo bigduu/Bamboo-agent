@@ -26,7 +26,7 @@ async fn terminal_repair_terminal_matrix_ignores_boot_age_and_reconfirms_actor()
             .finish_activation(&activation.fence(), Utc::now(), finish)
             .await
             .unwrap();
-        let mut zombie = store.load_session("terminal-child").await.unwrap().unwrap();
+        let mut zombie = store.expect_session("terminal-child").await;
         zombie.agent_runtime_state.as_mut().unwrap().status = AgentStatusState::Initializing;
         zombie.updated_at = Utc::now() + chrono::Duration::seconds(1);
         zombie.metadata.insert(
@@ -55,7 +55,7 @@ async fn terminal_repair_terminal_matrix_ignores_boot_age_and_reconfirms_actor()
             assert_eq!(saved.agent_runtime_state.as_ref().unwrap().status, typed);
             count.fetch_add(1, Ordering::SeqCst);
         });
-        let expected = store.load_session(&zombie.id).await.unwrap().unwrap();
+        let expected = store.expect_session(&zombie.id).await;
         let repaired = store
             .reconcile_session_runtime(
                 &expected,
@@ -85,7 +85,7 @@ async fn terminal_repair_terminal_matrix_ignores_boot_age_and_reconfirms_actor()
         assert_eq!(fs::read(runtime_path(home.path())).await.unwrap(), bytes);
         assert_eq!(fs::read(main_path(home.path())).await.unwrap(), main);
         store.flush_search_index().await;
-        let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let reopened = SessionStoreV2::for_test(home.path()).await;
         assert_terminal(&reopened, typed, status).await;
     }
 }
@@ -98,7 +98,7 @@ async fn terminal_repair_unactivated_host_requires_real_main_and_confirms_uncert
         DurableWritePhase::AfterReplace,
     ] {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let parent = Session::new("terminal-parent", "model");
         store.save_session(&parent).await.unwrap();
         let mut child = Session::new_child_of("terminal-child", &parent, "model", "Child");
@@ -107,7 +107,7 @@ async fn terminal_repair_unactivated_host_requires_real_main_and_confirms_uncert
         child.set_last_run_status("running");
         store.save_session(&child).await.unwrap();
         store.begin_host_run(&child, "host-A").await.unwrap();
-        let mut terminal = store.load_session(&child.id).await.unwrap().unwrap();
+        let mut terminal = store.expect_session(&child.id).await;
         terminal.set_last_run_status("cancelled");
         // Actual legacy Host final-save split, not an enum mapping fixture.
         let fault = DefaultWriteHook::install(&store, "session.json", phase, true);
@@ -126,7 +126,7 @@ async fn terminal_repair_unactivated_host_requires_real_main_and_confirms_uncert
         let publish: bamboo_domain::storage::RootActorRuntimePublisher = Arc::new(move |_| {
             count.fetch_add(1, Ordering::SeqCst);
         });
-        let current = store.load_session(&child.id).await.unwrap().unwrap();
+        let current = store.expect_session(&child.id).await;
         let observed = store
             .reconcile_session_runtime(
                 &current,
@@ -143,7 +143,7 @@ async fn terminal_repair_unactivated_host_requires_real_main_and_confirms_uncert
             );
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             store.save_session(&current).await.unwrap();
-            let current = store.load_session(&child.id).await.unwrap().unwrap();
+            let current = store.expect_session(&child.id).await;
             store
                 .reconcile_session_runtime(
                     &current,
@@ -159,13 +159,11 @@ async fn terminal_repair_unactivated_host_requires_real_main_and_confirms_uncert
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(sync.reconfirmed() > 0);
-        let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let reopened = SessionStoreV2::for_test(home.path()).await;
         assert_eq!(
             reopened
-                .load_session(&child.id)
+                .expect_session(&child.id)
                 .await
-                .unwrap()
-                .unwrap()
                 .agent_runtime_state
                 .unwrap()
                 .status,
@@ -174,7 +172,7 @@ async fn terminal_repair_unactivated_host_requires_real_main_and_confirms_uncert
         assert!(!runtime_path(home.path())
             .with_file_name(ACTOR_AUTHORITY_FILE)
             .exists());
-        let mut repaired = reopened.load_session(&child.id).await.unwrap().unwrap();
+        let mut repaired = reopened.expect_session(&child.id).await;
         assert_eq!(
             repaired
                 .metadata
@@ -186,7 +184,7 @@ async fn terminal_repair_unactivated_host_requires_real_main_and_confirms_uncert
             .metadata
             .remove("runtime.reconciled_terminal_generation");
         reopened.save_runtime_state(&repaired).await.unwrap();
-        let repaired = reopened.load_session(&child.id).await.unwrap().unwrap();
+        let repaired = reopened.expect_session(&child.id).await;
         assert!(repaired
             .metadata
             .contains_key("runtime.reconciled_terminal_generation"));
@@ -199,7 +197,7 @@ async fn terminal_repair_unactivated_host_requires_real_main_and_confirms_uncert
             .metadata
             .contains_key("runtime.reconciled_terminal_generation"));
         reopened.begin_host_run(&repaired, "host-B").await.unwrap();
-        let b = reopened.load_session(&child.id).await.unwrap().unwrap();
+        let b = reopened.expect_session(&child.id).await;
         assert!(!b
             .metadata
             .contains_key("runtime.reconciled_terminal_generation"));
@@ -227,7 +225,7 @@ async fn terminal_repair_callback_holds_actual_guards_and_stale_a_cannot_replace
         )
         .await
         .unwrap();
-    let expected = store.load_session("terminal-child").await.unwrap().unwrap();
+    let expected = store.expect_session("terminal-child").await;
     let (entered, receive) = std::sync::mpsc::sync_channel(1);
     let (release, wait_release) = std::sync::mpsc::sync_channel::<()>(1);
     let wait_release = std::sync::Mutex::new(wait_release);
@@ -274,7 +272,7 @@ async fn terminal_repair_callback_holds_actual_guards_and_stale_a_cannot_replace
         .await
         .unwrap();
     store.start_activation(&b.fence(), now).await.unwrap();
-    let current = store.load_session(&expected.id).await.unwrap().unwrap();
+    let current = store.expect_session(&expected.id).await;
     assert_eq!(current.host_run_id(), Some("host-B"));
     assert!(store
         .reconcile_session_runtime(
@@ -295,7 +293,7 @@ async fn terminal_repair_callback_holds_actual_guards_and_stale_a_cannot_replace
         .await
         .is_err());
     assert_eq!(
-        serde_json::to_value(store.load_session(&expected.id).await.unwrap().unwrap()).unwrap(),
+        serde_json::to_value(store.expect_session(&expected.id).await).unwrap(),
         serde_json::to_value(current).unwrap()
     );
 }
@@ -312,7 +310,7 @@ async fn terminal_repair_cannot_close_marked_host_before_its_real_wait_handoff()
         )
         .await
         .unwrap();
-    let mut in_flight = store.load_session(&child.id).await.unwrap().unwrap();
+    let mut in_flight = store.expect_session(&child.id).await;
     assert_eq!(in_flight.last_run_status().as_deref(), Some("running"));
     assert!(store
         .reconcile_session_runtime(
@@ -334,7 +332,7 @@ async fn terminal_repair_cannot_close_marked_host_before_its_real_wait_handoff()
     });
     in_flight.set_last_run_status("suspended");
     store.save_session(&in_flight).await.unwrap();
-    let waiting = store.load_session(&child.id).await.unwrap().unwrap();
+    let waiting = store.expect_session(&child.id).await;
     assert!(waiting.has_runtime_wait());
     assert_eq!(
         waiting.agent_runtime_state.as_ref().unwrap().status,
@@ -381,14 +379,14 @@ async fn terminal_repair_runtime_faults_do_not_publish_before_real_retry() {
         let publish: bamboo_domain::storage::RootActorRuntimePublisher = Arc::new(move |_| {
             count.fetch_add(1, Ordering::SeqCst);
         });
-        let expected = store.load_session("terminal-child").await.unwrap().unwrap();
+        let expected = store.expect_session("terminal-child").await;
         assert!(store
             .reconcile_session_runtime(&expected, Utc::now(), None, publish.clone())
             .await
             .is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         let bytes = fs::read(runtime_path(home.path())).await.unwrap();
-        let expected = store.load_session("terminal-child").await.unwrap().unwrap();
+        let expected = store.expect_session("terminal-child").await;
         let repaired = store
             .reconcile_session_runtime(&expected, Utc::now(), None, publish.clone())
             .await
@@ -415,7 +413,7 @@ async fn terminal_repair_runtime_faults_do_not_publish_before_real_retry() {
             fs::read(runtime_path(home.path())).await.unwrap(),
             confirmed
         );
-        let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let reopened = SessionStoreV2::for_test(home.path()).await;
         assert_terminal(&reopened, AgentStatusState::Failed, "error").await;
     }
 }

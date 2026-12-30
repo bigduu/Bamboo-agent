@@ -1,8 +1,9 @@
+use crate::test_http::TestApp as _;
 use std::{path::Path, sync::Arc, time::Duration};
 
 use actix_web::{
     http::{header, StatusCode},
-    test, web, App,
+    test, web,
 };
 use bamboo_agent_core::{AgentEvent, Message, Session};
 use bamboo_domain::{ProjectId, WorkspaceBinding, SESSION_CATEGORY_METADATA_KEY};
@@ -63,11 +64,9 @@ async fn category_http_edits_converge_through_runtime_saves_project_moves_and_re
             "Left Project",
             None,
             left_workspace.path().to_string_lossy(),
-            vec![WorkspaceBinding {
-                path: left_worktree.path().to_string_lossy().into_owned(),
-                label: None,
-                git_common_dir: None,
-            }],
+            vec![WorkspaceBinding::path_only(
+                left_worktree.path().to_string_lossy().into_owned(),
+            )],
         )
         .unwrap()
         .id;
@@ -89,12 +88,7 @@ async fn category_http_edits_converge_through_runtime_saves_project_moves_and_re
     let mut child = Session::new_child_of("category-child", &root, "test-model", "Child");
     child.set_project_id_meta(left.to_string());
     state.storage.save_session(&child).await.unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     let cursor = state.account_sink.latest_seq();
     let mut feed = state.account_sink.subscribe();
 
@@ -166,15 +160,13 @@ async fn category_http_edits_converge_through_runtime_saves_project_moves_and_re
     assert_eq!(
         state
             .storage
-            .load_session(&root.id)
+            .expect_session(&root.id)
             .await
-            .unwrap()
-            .unwrap()
             .metadata_version,
         0
     );
 
-    let mut stale = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    let mut stale = state.storage.expect_session(&root.id).await;
     let mut runner = AgentRunner::new();
     runner.status = AgentStatus::Running;
     state
@@ -194,13 +186,7 @@ async fn category_http_edits_converge_through_runtime_saves_project_moves_and_re
     assert_eq!(saved["session"]["is_running"], true);
     let set = category_event(&mut feed).await;
 
-    let listed: Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get()
-            .uri("/api/v1/sessions?kind=root")
-            .to_request(),
-    )
-    .await;
+    let listed: Value = app.get_json("/api/v1/sessions?kind=root").await;
     assert!(listed["sessions"]
         .as_array()
         .unwrap()
@@ -295,27 +281,11 @@ async fn category_http_edits_converge_through_runtime_saves_project_moves_and_re
     drop(state);
 
     let reopened = new_state(home.path()).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(reopened.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(reopened.clone(), configure_routes).await;
     let mut feed = reopened.account_sink.subscribe();
-    let mut before_clear = reopened
-        .storage
-        .load_session(&root.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut before_clear = reopened.storage.expect_session(&root.id).await;
     assert_eq!(before_clear.category(), Some("調査"));
-    let listed: Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get()
-            .uri("/api/v1/sessions?kind=root")
-            .to_request(),
-    )
-    .await;
+    let listed: Value = app.get_json("/api/v1/sessions?kind=root").await;
     assert!(listed["sessions"]
         .as_array()
         .unwrap()
@@ -450,19 +420,8 @@ async fn category_counts_use_the_full_root_index_for_the_exact_project() {
         .insert(SESSION_CATEGORY_METADATA_KEY.into(), "Support".into());
     state.storage.save_session(&unrelated).await.unwrap();
 
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
-    let first_page: Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get()
-            .uri("/api/v1/sessions?kind=root")
-            .to_request(),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
+    let first_page: Value = app.get_json("/api/v1/sessions?kind=root").await;
     assert_eq!(first_page["sessions"].as_array().unwrap().len(), 200);
     assert!(first_page["sessions"]
         .as_array()

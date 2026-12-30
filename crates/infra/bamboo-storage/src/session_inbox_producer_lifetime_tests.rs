@@ -520,7 +520,7 @@ fn assert_supervisor_followup_lifetime(current_user: bool) {
                 .await
                 .unwrap())
                 .into();
-            let mut target = f.store.load_session("target").await.unwrap().unwrap();
+            let mut target = f.store.expect_session("target").await;
             target.set_project_id_meta("project-a");
             target.metadata_version += 1;
             f.store.save_session(&target).await.unwrap();

@@ -354,12 +354,7 @@ async fn run_drop(native: bool, terminal_first: bool) {
             .execute_direct_registered(&mut session, request, lease)
             .await
     });
-    tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        provider.entered.notified(),
-    )
-    .await
-    .unwrap();
+    bamboo_infrastructure::test_support::within_secs(20, provider.entered.notified()).await;
     let command = LoopControlRequest::Start {
         operation_id: uuid::Uuid::new_v4().to_string(),
         expected_generation: None,

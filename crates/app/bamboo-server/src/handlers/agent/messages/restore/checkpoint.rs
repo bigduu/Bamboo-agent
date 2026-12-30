@@ -243,10 +243,7 @@ async fn run(
         .map_err(|_| UNKNOWN)??;
     let cache = state.sessions.clone();
     let publish = Arc::new(move |saved: &Session| {
-        cache.insert(
-            saved.id.clone(),
-            Arc::new(bamboo_engine::SessionSnapshot::new(saved.clone())),
-        );
+        cache.publish(saved.clone());
     });
     match prepared.commit(publish).await {
         Ok(RestorePublication::Committed) => {}
@@ -278,7 +275,7 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use bamboo_agent_core::tools::ToolCall;
     use bamboo_agent_core::Message;
     use bamboo_tools::tools::file_change::receipt::Receipt;
 
@@ -292,7 +289,7 @@ mod tests {
             return;
         }
         let home = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let state = AppState::test_data(home.path()).await;
         let id = "workspace-checkpoint-failure";
         let mut session = Session::new(id, "model");
         let user = Message::user("selected");
@@ -304,14 +301,11 @@ mod tests {
         session.add_message(user);
         session.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "w".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "Write".into(),
-                    arguments: json!({"file_path":file}).to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "w",
+                "Write",
+                json!({"file_path":file}).to_string(),
+            )]),
         ));
         let receipt = Receipt {
             caller: bamboo_domain::SessionCallerReference::from(&session),
@@ -361,7 +355,7 @@ mod tests {
             "summary", 1, 10,
         ));
         state.storage.save_session(&session).await.unwrap();
-        let before = state.storage.load_session(id).await.unwrap().unwrap();
+        let before = state.storage.expect_session(id).await;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -413,22 +407,12 @@ mod tests {
         })
         .await
         .expect("checkpoint preparation must release its Root writer");
-        let after = state.storage.load_session(id).await.unwrap().unwrap();
+        let after = state.storage.expect_session(id).await;
         assert_eq!(
             serde_json::to_value(&after).unwrap(),
             serde_json::to_value(&before).unwrap()
         );
-        assert_eq!(
-            state
-                .storage
-                .load_session(id)
-                .await
-                .unwrap()
-                .unwrap()
-                .messages
-                .len(),
-            3
-        );
+        assert_eq!(state.storage.expect_session(id).await.messages.len(), 3);
 
         // A real metadata writer can commit after rollback. A retry with
         // the stale preview must leave its full session intact.
@@ -441,13 +425,13 @@ mod tests {
         .await
         .unwrap()
         .expect("title change applied");
-        let current = state.storage.load_session(id).await.unwrap().unwrap();
+        let current = state.storage.expect_session(id).await;
         assert_eq!(current.title, "Renamed after preview");
         assert_eq!(
             run(state.clone(), id.into(), target, Some(token)).await,
             Err(CHANGED)
         );
-        let retained = state.storage.load_session(id).await.unwrap().unwrap();
+        let retained = state.storage.expect_session(id).await;
         assert_eq!(
             serde_json::to_value(retained).unwrap(),
             serde_json::to_value(current).unwrap()

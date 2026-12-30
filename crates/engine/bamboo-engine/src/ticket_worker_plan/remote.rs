@@ -43,29 +43,23 @@ impl RemoteWorkerPlan {
             return Ok(None);
         };
         if packets.next().is_some() {
-            return Err(Error::ScopeDenied("multiple LocalPlan packets".into()));
+            return Err(Error::denied("multiple LocalPlan packets"));
         }
         let packet: WorkContextPacket = serde_json::from_value(raw.clone())?;
         let identity = run
             .logical_session
             .as_ref()
             .filter(|i| i.creation.is_some())
-            .ok_or_else(|| {
-                Error::ScopeDenied("native LocalPlan needs exact Child creation".into())
-            })?;
+            .ok_or_else(|| Error::denied("native LocalPlan needs exact Child creation"))?;
         if identity.parent_session_id.as_deref() != Some(&packet.binding.supervisor_session_id) {
-            return Err(Error::ScopeDenied(
-                "native LocalPlan Supervisor differs".into(),
-            ));
+            return Err(Error::denied("native LocalPlan Supervisor differs"));
         }
         let run_id = run
             .activation_run_id
             .clone()
             .filter(|id| !id.is_empty())
-            .ok_or_else(|| Error::ScopeDenied("native LocalPlan needs Host Run".into()))?;
-        let host = host.ok_or_else(|| {
-            Error::AuthorityUnavailable("native LocalPlan HostBridge missing".into())
-        })?;
+            .ok_or_else(|| Error::denied("native LocalPlan needs Host Run"))?;
+        let host = host.ok_or_else(|| Error::unavailable("native LocalPlan HostBridge missing"))?;
         Self::from_host_packet(host, packet, identity.session_id.clone(), run_id)
             .await
             .map(Some)
@@ -78,9 +72,7 @@ impl RemoteWorkerPlan {
         run_id: String,
     ) -> Result<Self> {
         if session_id.is_empty() || run_id.is_empty() {
-            return Err(Error::ScopeDenied(
-                "invalid native LocalPlan binding".into(),
-            ));
+            return Err(Error::denied("invalid native LocalPlan binding"));
         }
         bamboo_tickets::validate_native_tool_ceiling(
             packet.contract.allowed_tools.iter().map(String::as_str),
@@ -110,8 +102,8 @@ impl RemoteWorkerPlan {
             || initial.binding != packet.binding
             || initial.packet_hash != packet_fingerprint(&packet)?
         {
-            return Err(Error::ScopeDenied(
-                "LocalPlan packet differs from Host capability".into(),
+            return Err(Error::denied(
+                "LocalPlan packet differs from Host capability",
             ));
         }
         if initial
@@ -119,7 +111,7 @@ impl RemoteWorkerPlan {
             .as_ref()
             .is_some_and(|plan| plan.session_id != session_id)
         {
-            return Err(Error::ScopeDenied("Host returned another plan".into()));
+            return Err(Error::denied("Host returned another plan"));
         }
         Ok(Self {
             host,
@@ -140,9 +132,7 @@ impl RemoteWorkerPlan {
                 .as_ref()
                 .is_none_or(|s| s.run_id != self.run_id)
         {
-            return Err(Error::ScopeDenied(
-                "native LocalPlan identity changed".into(),
-            ));
+            return Err(Error::denied("native LocalPlan identity changed"));
         }
         Ok(())
     }
@@ -171,9 +161,7 @@ impl WorkerLocalPlan for RemoteWorkerPlan {
     ) -> Result<TaskList> {
         self.validate(session)?;
         if session.metadata.get(TICKET_LOCAL_PLAN_KEY) != Some(&self.packet.assignment_id) {
-            return Err(Error::ScopeDenied(
-                "native LocalPlan capability missing".into(),
-            ));
+            return Err(Error::denied("native LocalPlan capability missing"));
         }
         let data = self
             .host
@@ -190,14 +178,12 @@ impl WorkerLocalPlan for RemoteWorkerPlan {
             || projection.binding != self.packet.binding
             || projection.packet_hash != packet_fingerprint(&self.packet)?
         {
-            return Err(Error::ScopeDenied(
-                "Host LocalPlan capability changed".into(),
-            ));
+            return Err(Error::denied("Host LocalPlan capability changed"));
         }
         let plan = projection
             .task_list
             .filter(|p| p.session_id == self.session_id)
-            .ok_or_else(|| Error::ScopeDenied("Host omitted the exact plan".into()))?;
+            .ok_or_else(|| Error::denied("Host omitted the exact plan"))?;
         if projection.plan_revision
             < session
                 .task_list_version_meta()
@@ -216,7 +202,7 @@ impl WorkerLocalPlan for RemoteWorkerPlan {
                 || q.contract_revision != self.packet.contract_revision
                 || q.worker_packet_hash.as_deref() != Some(projection.packet_hash.as_str())
             {
-                return Err(Error::ScopeDenied("Host question binding changed".into()));
+                return Err(Error::denied("Host question binding changed"));
             }
             session
                 .metadata
@@ -241,16 +227,14 @@ pub fn apply_host_plan_request(
         .and_then(|o| o.get(TICKET_PLAN_ACTION))
         .and_then(|v| v.as_object())
         .filter(|o| o.len() == 1)
-        .ok_or_else(|| Error::InvalidTransition("invalid private Task request".into()))?;
+        .ok_or_else(|| Error::invalid("invalid private Task request"))?;
     let assignment = caller
         .metadata
         .get(TICKET_LOCAL_PLAN_KEY)
-        .ok_or_else(|| Error::ScopeDenied("Child has no LocalPlan capability".into()))?;
+        .ok_or_else(|| Error::denied("Child has no LocalPlan capability"))?;
     let plan = TicketWorkerPlan::from_receipt_identity(Arc::new(service.clone()), assignment)?;
     if plan.run_id() != run_id || plan.session_id != caller.id {
-        return Err(Error::ScopeDenied(
-            "Host Run differs from admission receipt".into(),
-        ));
+        return Err(Error::denied("Host Run differs from admission receipt"));
     }
     let mut projection = caller.clone();
     projection
@@ -265,21 +249,21 @@ pub fn apply_host_plan_request(
         service.published()?.1.requests[&request]
             .worker_packet_hash
             .clone()
-            .ok_or_else(|| Error::AuthorityUnavailable("question packet hash missing".into()))?
+            .ok_or_else(|| Error::unavailable("question packet hash missing"))?
     } else {
         packet_fingerprint(&service.child_context_packet(&plan.authority, assignment, 65536)?)?
     };
     if body.get("read") != Some(&serde_json::Value::Bool(true)) {
         let task = body
             .get("task")
-            .ok_or_else(|| Error::InvalidTransition("Task payload missing".into()))?;
+            .ok_or_else(|| Error::invalid("Task payload missing"))?;
         let prompt = question_prompt(task)?;
         // Refuse a plan that cannot fit the existing bounded callback reply
         // before committing it. A transport budget must not become a partial
         // success in which the Host writes but the Worker cannot read its plan.
         let mut candidate =
             TaskTool::task_list_from_work_args(task, &caller.id, projection.task_list.as_ref())
-                .map_err(|e| Error::InvalidTransition(e.to_string()))?;
+                .map_err(Error::invalid)?;
         let snapshot = service.published()?.1;
         let a = &snapshot.assignments[assignment];
         candidate.title = format!(
@@ -304,8 +288,8 @@ pub fn apply_host_plan_request(
             .saturating_add(question_budget)
             > 16 * 1024 - 256
         {
-            return Err(Error::InvalidTransition(
-                "native LocalPlan exceeds HostBridge reply budget".into(),
+            return Err(Error::invalid(
+                "native LocalPlan exceeds HostBridge reply budget",
             ));
         }
         plan.apply_task(&mut projection, call_id, task)?;

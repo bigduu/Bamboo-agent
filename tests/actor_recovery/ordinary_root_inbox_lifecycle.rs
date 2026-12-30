@@ -634,13 +634,10 @@ impl Fixture {
     }
 
     async fn canonical(&self) -> Session {
-        SessionStoreV2::new(self.data.clone())
+        SessionStoreV2::for_test(self.data.clone())
             .await
-            .unwrap()
-            .load_session(ROOT_ID)
+            .expect_session(ROOT_ID)
             .await
-            .unwrap()
-            .unwrap()
     }
 
     /// Recovery can only proceed once the stopped Host's real Root lease lapses.
@@ -702,7 +699,7 @@ impl Fixture {
             Ok(session) => session,
             Err(_) => {
                 let session = self.canonical().await;
-                let store = Arc::new(SessionStoreV2::new(self.data.clone()).await.unwrap());
+                let store = SessionStoreV2::shared_for_test(self.data.clone()).await;
                 let inbox = FileSessionInbox::new(store, Default::default());
                 let backlog = match inbox.inspect(ROOT_ID).await {
                     Ok(backlog) => {
@@ -797,8 +794,8 @@ impl Fixture {
     }
 
     async fn admitted_once(&self, id: &str, text: &str) {
-        let store = Arc::new(SessionStoreV2::new(self.data.clone()).await.unwrap());
-        let session = store.load_session(ROOT_ID).await.unwrap().unwrap();
+        let store = SessionStoreV2::shared_for_test(self.data.clone()).await;
+        let session = store.expect_session(ROOT_ID).await;
         let matches: Vec<_> = session
             .messages
             .iter()
@@ -947,8 +944,8 @@ async fn child_lost_in_host_restart_resumes_the_ordinary_root_once() {
         .unwrap()
         .waiting_for_children
         .unwrap();
-    let store = SessionStoreV2::new(fixture.data.clone()).await.unwrap();
-    let child = store.load_session(&child_id).await.unwrap().unwrap();
+    let store = SessionStoreV2::for_test(fixture.data.clone()).await;
+    let child = store.expect_session(&child_id).await;
     let activation = store
         .inspect_actor(&child_id)
         .await
@@ -1207,7 +1204,7 @@ async fn pending_root_input_survives_host_restart_and_same_id_retry_admits_once(
     fixture.guidance_mode(INPUT_ID, INPUT, "after_run").await;
     let before = fixture.canonical().await;
     assert!(!before.messages.iter().any(|message| message.id == INPUT_ID));
-    let store = Arc::new(SessionStoreV2::new(fixture.data.clone()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(fixture.data.clone()).await;
     let inbox = FileSessionInbox::new(store, Default::default());
     let backlog = inbox.inspect(ROOT_ID).await.unwrap();
     assert_eq!((backlog.pending, backlog.claimed), (1, 0));

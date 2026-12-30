@@ -1,3 +1,4 @@
+use bamboo_infrastructure::test_support::within_secs;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -8,25 +9,22 @@ use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 use crate::runtime::config::AgentLoopConfig;
-use bamboo_agent_core::tools::{FunctionCall, Tool, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::tools::{Tool, ToolCtx, ToolError, ToolOutcome, ToolResult};
 use bamboo_agent_core::{Message, Session};
 use bamboo_llm::{LLMChunk, LLMError, LLMProvider, LLMStream};
 use bamboo_metrics::storage::MetricsStorage;
 use bamboo_tools::BuiltinToolExecutorBuilder;
 
 fn task_list_with_in_progress_item(session_id: &str, description: &str) -> TaskList {
-    TaskList {
-        session_id: session_id.to_string(),
-        title: "Agent Tasks".to_string(),
-        items: vec![TaskItem {
-            id: "task-1".to_string(),
-            description: description.to_string(),
-            status: TaskItemStatus::InProgress,
-            ..TaskItem::default()
-        }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    }
+    TaskList::for_test(
+        session_id.to_string(),
+        "Agent Tasks".to_string(),
+        vec![TaskItem::new(
+            "task-1".to_string(),
+            description.to_string(),
+            TaskItemStatus::InProgress,
+        )],
+    )
 }
 
 /// Regression test: tool calls executed inside the agent loop MUST receive a ToolExecutionContext
@@ -94,12 +92,7 @@ async fn agent_loop_passes_session_id_into_tool_execution_context() {
 
             *self.seen_session_id.lock().await = Some(session_id.to_string());
 
-            Ok(ToolOutcome::Completed(ToolResult {
-                success: true,
-                result: "ok".to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            }))
+            Ok(ToolOutcome::Completed(ToolResult::text(true, "ok")))
         }
     }
 
@@ -111,14 +104,11 @@ async fn agent_loop_passes_session_id_into_tool_execution_context() {
         .expect("register test tool")
         .build();
 
-    let tool_call = bamboo_agent_core::tools::ToolCall {
-        id: "call_context_probe".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "session_context_probe".to_string(),
-            arguments: r#"{"goal":"do it"}"#.to_string(),
-        },
-    };
+    let tool_call = bamboo_agent_core::tools::ToolCall::function(
+        "call_context_probe",
+        "session_context_probe",
+        r#"{"goal":"do it"}"#,
+    );
 
     let provider = Arc::new(QueueProvider {
         queue: Mutex::new(vec![
@@ -402,13 +392,7 @@ async fn agent_loop_explicit_gold_requires_managed_account_admission() {
                 model_name: Some("explicit-gold".into()),
                 ..Default::default()
             }),
-            prompt_memory_flags: PromptMemoryFlags {
-                project_prompt_injection: false,
-                relevant_recall: false,
-                relevant_recall_rerank: false,
-                project_first_dream: false,
-                ledger_agenda: false,
-            },
+            prompt_memory_flags: PromptMemoryFlags::default(),
             auxiliary_model_resolver: Some(resolver.clone()),
             gold_target_resolver: Some(gold_resolver.clone()),
             run_budget: bamboo_config::RunBudgetConfig {
@@ -526,18 +510,15 @@ async fn agent_loop_gold_checkpoints_keep_provider_and_model_paired() {
                     model.into(),
                     checkpoint.into(),
                 ));
-                let call = bamboo_agent_core::tools::ToolCall {
-                    id: "synthetic-gold".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "report_gold_evaluation".into(),
-                        arguments: serde_json::json!({
-                            "decision": "achieved", "confidence": "high",
-                            "reasoning": "synthetic goal verified", "missing_information": []
-                        })
-                        .to_string(),
-                    },
-                };
+                let call = bamboo_agent_core::tools::ToolCall::function(
+                    "synthetic-gold",
+                    "report_gold_evaluation",
+                    serde_json::json!({
+                        "decision": "achieved", "confidence": "high",
+                        "reasoning": "synthetic goal verified", "missing_information": []
+                    })
+                    .to_string(),
+                );
                 return Ok(Box::pin(stream::iter([
                     Ok(LLMChunk::ToolCalls(vec![call])),
                     Ok(LLMChunk::Done),
@@ -549,14 +530,11 @@ async fn agent_loop_gold_checkpoints_keep_provider_and_model_paired() {
             );
             assert_eq!(model, "main-a");
             if self.main_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                let call = bamboo_agent_core::tools::ToolCall {
-                    id: "synthetic-goal".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "update_goal".into(),
-                        arguments: r#"{"status":"complete"}"#.into(),
-                    },
-                };
+                let call = bamboo_agent_core::tools::ToolCall::function(
+                    "synthetic-goal",
+                    "update_goal",
+                    r#"{"status":"complete"}"#,
+                );
                 return Ok(Box::pin(stream::iter([
                     Ok(LLMChunk::ToolCalls(vec![call])),
                     Ok(LLMChunk::Done),
@@ -649,13 +627,7 @@ async fn agent_loop_gold_checkpoints_keep_provider_and_model_paired() {
                 model_name: explicit_gold.then(|| "explicit-gold".into()),
                 ..Default::default()
             }),
-            prompt_memory_flags: PromptMemoryFlags {
-                project_prompt_injection: false,
-                relevant_recall: false,
-                relevant_recall_rerank: false,
-                project_first_dream: false,
-                ledger_agenda: false,
-            },
+            prompt_memory_flags: PromptMemoryFlags::default(),
             auxiliary_model_resolver: Some(resolver),
             run_budget: bamboo_config::RunBudgetConfig {
                 max_rounds: Some(4),
@@ -750,18 +722,15 @@ async fn agent_loop_rejects_explicit_invalid_fast_for_task_and_gold_evaluations(
                 return Err(LLMError::Api("synthetic evaluation refusal".into()));
             }
             if self.main_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                let call = bamboo_agent_core::tools::ToolCall {
-                    id: "task-write".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "Task".into(),
-                        arguments: serde_json::json!({
-                            "tasks": [{"content": "Synthetic work", "status": "in_progress",
-                                "activeForm": "Doing synthetic work"}]
-                        })
-                        .to_string(),
-                    },
-                };
+                let call = bamboo_agent_core::tools::ToolCall::function(
+                    "task-write",
+                    "Task",
+                    serde_json::json!({
+                        "tasks": [{"content": "Synthetic work", "status": "in_progress",
+                            "activeForm": "Doing synthetic work"}]
+                    })
+                    .to_string(),
+                );
                 return Ok(Box::pin(stream::iter([
                     Ok(LLMChunk::ToolCalls(vec![call])),
                     Ok(LLMChunk::Done),
@@ -1080,12 +1049,7 @@ async fn agent_loop_uses_refreshed_fast_model_for_between_round_task_evaluation(
             _args: serde_json::Value,
             _ctx: ToolCtx,
         ) -> Result<ToolOutcome, ToolError> {
-            Ok(ToolOutcome::Completed(ToolResult {
-                success: true,
-                result: "ok".to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            }))
+            Ok(ToolOutcome::Completed(ToolResult::text(true, "ok")))
         }
     }
 
@@ -1099,12 +1063,11 @@ async fn agent_loop_uses_refreshed_fast_model_for_between_round_task_evaluation(
     // Task evaluation fires only on Task-tool writes. Two writes also exercise
     // coalescing while the first auxiliary request is in flight; normal
     // finalization intentionally cancels the queued final-round snapshot (#593).
-    let tool_call = |id: &str| bamboo_agent_core::tools::ToolCall {
-        id: id.to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "Task".to_string(),
-            arguments: serde_json::json!({
+    let tool_call = |id: &str| {
+        bamboo_agent_core::tools::ToolCall::function(
+            id.to_string(),
+            "Task",
+            serde_json::json!({
                 "tasks": [{
                     "content": "Verify auxiliary refresh",
                     "status": "in_progress",
@@ -1112,7 +1075,7 @@ async fn agent_loop_uses_refreshed_fast_model_for_between_round_task_evaluation(
                 }]
             })
             .to_string(),
-        },
+        )
     };
 
     let provider = Arc::new(RecordingRoundProvider {
@@ -1218,10 +1181,7 @@ async fn cancelled_pipeline_releases_activation_without_false_completion() {
     .await
     .expect("skill");
     let manager = Arc::new(bamboo_skills::SkillManager::with_config(
-        bamboo_skills::SkillStoreConfig {
-            skills_dir: directory.path().join("skills"),
-            ..Default::default()
-        },
+        bamboo_skills::SkillStoreConfig::for_directory(directory.path().join("skills")),
     ));
     manager.initialize().await.expect("initialize");
     manager
@@ -1325,10 +1285,7 @@ async fn suspended_restart_without_retained_snapshot_continues_degraded() {
     .await
     .expect("skill");
     let manager = Arc::new(bamboo_skills::SkillManager::with_config(
-        bamboo_skills::SkillStoreConfig {
-            skills_dir: directory.path().join("skills"),
-            ..Default::default()
-        },
+        bamboo_skills::SkillStoreConfig::for_directory(directory.path().join("skills")),
     ));
     manager.initialize().await.expect("initialize");
 
@@ -1431,10 +1388,7 @@ async fn suspended_restart_with_empty_selection_does_not_require_snapshot() {
 
     let directory = tempfile::tempdir().expect("tempdir");
     let manager = Arc::new(bamboo_skills::SkillManager::with_config(
-        bamboo_skills::SkillStoreConfig {
-            skills_dir: directory.path().join("skills"),
-            ..Default::default()
-        },
+        bamboo_skills::SkillStoreConfig::for_directory(directory.path().join("skills")),
     ));
     manager.initialize().await.expect("initialize");
     let mut session = Session::new("restart-empty-selection", "model");
@@ -1499,10 +1453,7 @@ async fn activation_metadata_persistence_failure_releases_pin_before_provider_ca
 
     let directory = tempfile::tempdir().expect("tempdir");
     let manager = Arc::new(bamboo_skills::SkillManager::with_config(
-        bamboo_skills::SkillStoreConfig {
-            skills_dir: directory.path().join("skills"),
-            ..Default::default()
-        },
+        bamboo_skills::SkillStoreConfig::for_directory(directory.path().join("skills")),
     ));
     manager.initialize().await.expect("initialize");
     let mut session = Session::new("persistence-failure", "model");
@@ -1570,14 +1521,11 @@ async fn activation_tool_call_checkpoint_failure_stops_before_tool_and_releases_
             panic!("assistant tool-call checkpoint must persist before load_skill executes")
         }
         fn list_tools(&self) -> Vec<bamboo_agent_core::tools::ToolSchema> {
-            vec![bamboo_agent_core::tools::ToolSchema {
-                schema_type: "function".to_string(),
-                function: bamboo_agent_core::tools::FunctionSchema {
-                    name: "load_skill".to_string(),
-                    description: "load".to_string(),
-                    parameters: serde_json::json!({"type":"object"}),
-                },
-            }]
+            vec![bamboo_agent_core::tools::ToolSchema::function(
+                "load_skill",
+                "load",
+                serde_json::json!({"type":"object"}),
+            )]
         }
     }
     struct ActivationProvider;
@@ -1590,14 +1538,11 @@ async fn activation_tool_call_checkpoint_failure_stops_before_tool_and_releases_
             _max_output_tokens: Option<u32>,
             _model: &str,
         ) -> bamboo_llm::provider::Result<LLMStream> {
-            let call = bamboo_agent_core::tools::ToolCall {
-                id: "load-review".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "load_skill".to_string(),
-                    arguments: r#"{"skill_id":"review"}"#.to_string(),
-                },
-            };
+            let call = bamboo_agent_core::tools::ToolCall::function(
+                "load-review",
+                "load_skill",
+                r#"{"skill_id":"review"}"#,
+            );
             Ok(Box::pin(stream::iter(vec![
                 Ok(LLMChunk::ToolCalls(vec![call])),
                 Ok(LLMChunk::Done),
@@ -1606,10 +1551,7 @@ async fn activation_tool_call_checkpoint_failure_stops_before_tool_and_releases_
     }
     let directory = tempfile::tempdir().expect("tempdir");
     let manager = Arc::new(bamboo_skills::SkillManager::with_config(
-        bamboo_skills::SkillStoreConfig {
-            skills_dir: directory.path().join("skills"),
-            ..Default::default()
-        },
+        bamboo_skills::SkillStoreConfig::for_directory(directory.path().join("skills")),
     ));
     manager.initialize().await.expect("initialize");
     let mut session = Session::new("activation-checkpoint-failure", "model");
@@ -1658,22 +1600,14 @@ async fn unsuccessful_model_issued_explicit_activation_stops_before_answer_and_r
             &self,
             _call: &bamboo_agent_core::tools::ToolCall,
         ) -> bamboo_agent_core::tools::executor::Result<ToolResult> {
-            Ok(ToolResult {
-                success: false,
-                result: "injected activation failure".to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            })
+            Ok(ToolResult::text(false, "injected activation failure"))
         }
         fn list_tools(&self) -> Vec<bamboo_agent_core::tools::ToolSchema> {
-            vec![bamboo_agent_core::tools::ToolSchema {
-                schema_type: "function".to_string(),
-                function: bamboo_agent_core::tools::FunctionSchema {
-                    name: "load_skill".to_string(),
-                    description: "load".to_string(),
-                    parameters: serde_json::json!({"type":"object"}),
-                },
-            }]
+            vec![bamboo_agent_core::tools::ToolSchema::function(
+                "load_skill",
+                "load",
+                serde_json::json!({"type":"object"}),
+            )]
         }
     }
     struct ActivationProvider;
@@ -1686,14 +1620,11 @@ async fn unsuccessful_model_issued_explicit_activation_stops_before_answer_and_r
             _max_output_tokens: Option<u32>,
             _model: &str,
         ) -> bamboo_llm::provider::Result<LLMStream> {
-            let call = bamboo_agent_core::tools::ToolCall {
-                id: "load-review".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "load_skill".to_string(),
-                    arguments: r#"{"skill_id":"review"}"#.to_string(),
-                },
-            };
+            let call = bamboo_agent_core::tools::ToolCall::function(
+                "load-review",
+                "load_skill",
+                r#"{"skill_id":"review"}"#,
+            );
             Ok(Box::pin(stream::iter(vec![
                 Ok(LLMChunk::ToolCalls(vec![call])),
                 Ok(LLMChunk::Done),
@@ -1702,10 +1633,7 @@ async fn unsuccessful_model_issued_explicit_activation_stops_before_answer_and_r
     }
     let directory = tempfile::tempdir().expect("tempdir");
     let manager = Arc::new(bamboo_skills::SkillManager::with_config(
-        bamboo_skills::SkillStoreConfig {
-            skills_dir: directory.path().join("skills"),
-            ..Default::default()
-        },
+        bamboo_skills::SkillStoreConfig::for_directory(directory.path().join("skills")),
     ));
     manager.initialize().await.expect("initialize");
     let mut session = Session::new("unsuccessful-model-activation", "model");
@@ -1799,13 +1727,7 @@ fn runner_metrics_config(collector: &bamboo_metrics::MetricsCollector) -> AgentL
         system_prompt: Some("metrics regression test".to_string()),
         model_name: Some("test-model".to_string()),
         metrics_collector: Some(collector.clone()),
-        prompt_memory_flags: crate::runtime::config::PromptMemoryFlags {
-            project_prompt_injection: false,
-            relevant_recall: false,
-            relevant_recall_rerank: false,
-            project_first_dream: false,
-            ledger_agenda: false,
-        },
+        prompt_memory_flags: crate::runtime::config::PromptMemoryFlags::default(),
         ..AgentLoopConfig::default()
     }
 }
@@ -1887,11 +1809,7 @@ async fn session_prefix_cache_counts_complete_provider_reports_across_executions
         storage.as_ref(),
         session_id,
         3,
-        bamboo_metrics::types::TokenUsage {
-            prompt_tokens: 1500,
-            completion_tokens: 3,
-            total_tokens: 1503,
-        },
+        bamboo_metrics::types::TokenUsage::from_counts(1500, 3),
     )
     .await;
     assert_eq!(
@@ -1946,11 +1864,7 @@ async fn repeated_execution_of_one_session_keeps_both_metric_rounds() {
         storage.as_ref(),
         session_id,
         1,
-        bamboo_metrics::types::TokenUsage {
-            prompt_tokens: 10,
-            completion_tokens: 2,
-            total_tokens: 12,
-        },
+        bamboo_metrics::types::TokenUsage::from_counts(10, 2),
     )
     .await;
     let first_round_id = first_detail.rounds[0].round_id.clone();
@@ -1977,11 +1891,7 @@ async fn repeated_execution_of_one_session_keeps_both_metric_rounds() {
         storage.as_ref(),
         session_id,
         2,
-        bamboo_metrics::types::TokenUsage {
-            prompt_tokens: 30,
-            completion_tokens: 5,
-            total_tokens: 35,
-        },
+        bamboo_metrics::types::TokenUsage::from_counts(30, 5),
     )
     .await;
     let first = detail
@@ -1991,11 +1901,7 @@ async fn repeated_execution_of_one_session_keeps_both_metric_rounds() {
         .expect("first execution round remains present");
     assert_eq!(
         first.token_usage,
-        bamboo_metrics::types::TokenUsage {
-            prompt_tokens: 10,
-            completion_tokens: 2,
-            total_tokens: 12,
-        }
+        bamboo_metrics::types::TokenUsage::from_counts(10, 2)
     );
 
     let second = detail
@@ -2008,11 +1914,7 @@ async fn repeated_execution_of_one_session_keeps_both_metric_rounds() {
     assert!(second.round_id.starts_with(&format!("{session_id}-run-")));
     assert_eq!(
         second.token_usage,
-        bamboo_metrics::types::TokenUsage {
-            prompt_tokens: 20,
-            completion_tokens: 3,
-            total_tokens: 23,
-        }
+        bamboo_metrics::types::TokenUsage::from_counts(20, 3)
     );
     assert!(storage
         .prompt_memory_exposure(&first.round_id)
@@ -2155,14 +2057,11 @@ async fn provider_gets_jiandu_text_only_after_explicit_memory_call() {
             store,
         ))
         .unwrap();
-    let memory_call = ToolCall {
-        id: "explicit-note-read".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "memory".into(),
-            arguments: r#"{"action":"session_read"}"#.into(),
-        },
-    };
+    let memory_call = ToolCall::function(
+        "explicit-note-read",
+        "memory",
+        r#"{"action":"session_read"}"#,
+    );
     let provider = Arc::new(MetricsQueueProvider {
         queue: Mutex::new(vec![
             vec![
@@ -2234,11 +2133,7 @@ async fn provider_gets_jiandu_text_only_after_explicit_memory_call() {
         metrics.as_ref(),
         session_id,
         2,
-        TokenUsage {
-            prompt_tokens: 22,
-            completion_tokens: 4,
-            total_tokens: 26,
-        },
+        TokenUsage::from_counts(22, 4),
     )
     .await;
     for round in detail.rounds {
@@ -2334,22 +2229,10 @@ impl Tool for ResumeCompleteTool {
 async fn suspended_session_resume_uses_a_new_metric_round_and_preserves_tool_link() {
     let session_id = "metrics-suspend-resume";
     let (_directory, collector, storage) = create_runner_metrics().await;
-    let pause_call = bamboo_agent_core::tools::ToolCall {
-        id: "pause-call".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "pause_for_human".to_string(),
-            arguments: "{}".to_string(),
-        },
-    };
-    let resume_call = bamboo_agent_core::tools::ToolCall {
-        id: "resume-call".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "complete_after_resume".to_string(),
-            arguments: "{}".to_string(),
-        },
-    };
+    let pause_call =
+        bamboo_agent_core::tools::ToolCall::function("pause-call", "pause_for_human", "{}");
+    let resume_call =
+        bamboo_agent_core::tools::ToolCall::function("resume-call", "complete_after_resume", "{}");
     let provider = Arc::new(MetricsQueueProvider {
         queue: Mutex::new(vec![
             vec![
@@ -2408,11 +2291,7 @@ async fn suspended_session_resume_uses_a_new_metric_round_and_preserves_tool_lin
         storage.as_ref(),
         session_id,
         1,
-        bamboo_metrics::types::TokenUsage {
-            prompt_tokens: 7,
-            completion_tokens: 2,
-            total_tokens: 9,
-        },
+        bamboo_metrics::types::TokenUsage::from_counts(7, 2),
     )
     .await;
     let first_round_id = first_detail.rounds[0].round_id.clone();
@@ -2445,11 +2324,7 @@ async fn suspended_session_resume_uses_a_new_metric_round_and_preserves_tool_lin
         storage.as_ref(),
         session_id,
         3,
-        bamboo_metrics::types::TokenUsage {
-            prompt_tokens: 25,
-            completion_tokens: 7,
-            total_tokens: 32,
-        },
+        bamboo_metrics::types::TokenUsage::from_counts(25, 7),
     )
     .await;
     let first = detail
@@ -2461,11 +2336,7 @@ async fn suspended_session_resume_uses_a_new_metric_round_and_preserves_tool_lin
     assert_eq!(first.tool_calls[0].tool_call_id, "pause-call");
     assert_eq!(
         first.token_usage,
-        bamboo_metrics::types::TokenUsage {
-            prompt_tokens: 7,
-            completion_tokens: 2,
-            total_tokens: 9,
-        }
+        bamboo_metrics::types::TokenUsage::from_counts(7, 2)
     );
 
     let resumed_tool_round = detail
@@ -2481,11 +2352,7 @@ async fn suspended_session_resume_uses_a_new_metric_round_and_preserves_tool_lin
     assert_ne!(first.round_id, resumed_tool_round.round_id);
     assert_eq!(
         resumed_tool_round.token_usage,
-        bamboo_metrics::types::TokenUsage {
-            prompt_tokens: 13,
-            completion_tokens: 4,
-            total_tokens: 17,
-        }
+        bamboo_metrics::types::TokenUsage::from_counts(13, 4)
     );
     assert_eq!(resumed_tool_round.tool_calls.len(), 1);
     assert_eq!(resumed_tool_round.tool_calls[0].tool_call_id, "resume-call");
@@ -2502,11 +2369,7 @@ async fn suspended_session_resume_uses_a_new_metric_round_and_preserves_tool_lin
         .expect("resumed final round remains present");
     assert_eq!(
         final_round.token_usage,
-        bamboo_metrics::types::TokenUsage {
-            prompt_tokens: 5,
-            completion_tokens: 1,
-            total_tokens: 6,
-        }
+        bamboo_metrics::types::TokenUsage::from_counts(5, 1)
     );
     assert!(final_round.tool_calls.is_empty());
 
@@ -2541,7 +2404,7 @@ impl PersistedUsageRoot {
         use bamboo_storage::{LockedSessionStore, SessionStoreV2};
 
         let data = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(data.path().to_owned()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(data.path()).await;
         store.save_session(session).await.unwrap();
         let repository = crate::SessionRepository::new(
             Arc::default(),
@@ -2683,10 +2546,7 @@ async fn synthetic_provider_usage_reaches_read_only_hook_and_same_local_span() {
             ))
             .await
             .expect("observer abort cannot reject the model call");
-        let event = tokio::time::timeout(std::time::Duration::from_secs(2), observed_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let event = within_secs(2, observed_rx.recv()).await.unwrap();
         assert_eq!(event.status, ModelCallStatus::Success);
         let usage = event.usage.as_ref().unwrap();
         assert_eq!(usage.cache_read_input_tokens, Some(0));
@@ -2847,10 +2707,7 @@ async fn unsafe_session_id_keeps_usage_hook_and_local_span_correlated() {
         ))
         .await
         .unwrap();
-    let event = tokio::time::timeout(std::time::Duration::from_secs(2), observed_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let event = within_secs(2, observed_rx.recv()).await.unwrap();
     assert_eq!(event.status, ModelCallStatus::Success);
     assert_eq!(
         event.session_id,
@@ -2952,10 +2809,7 @@ async fn partial_provider_failure_reports_one_usage_event_and_matching_error_spa
         ))
         .await;
     assert!(result.is_err(), "partial stream failure must be surfaced");
-    let event = tokio::time::timeout(std::time::Duration::from_secs(2), observed_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let event = within_secs(2, observed_rx.recv()).await.unwrap();
     assert_eq!(event.status, ModelCallStatus::Error);
     let receipt = root.receipt(&event).await;
     let usage = event.usage.expect("observed partial provider usage");
@@ -3228,20 +3082,13 @@ async fn root_receipt_preserves_buffered_usage_on_watchdog_and_stop() {
             socket
         };
         let (result, _open_response) =
-            tokio::time::timeout(std::time::Duration::from_secs(20), async {
-                tokio::join!(run, interrupted_stream)
-            })
-            .await
-            .unwrap();
+            within_secs(20, async { tokio::join!(run, interrupted_stream) }).await;
         let expected_status = match result {
             Err(AgentError::Cancelled) if stop => ModelCallStatus::Cancelled,
             Err(AgentError::StreamTimeout(_)) if !stop => ModelCallStatus::Error,
             other => panic!("unexpected terminal result for {provider_type}: {other:?}"),
         };
-        let event = tokio::time::timeout(std::time::Duration::from_secs(2), observations.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let event = within_secs(2, observations.recv()).await.unwrap();
         assert_eq!(event.status, expected_status);
         assert_eq!(
             event.usage, observed,
@@ -3299,7 +3146,7 @@ async fn child_terminal_receipt_is_visible_to_the_usage_observer() {
     }
 
     let data = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(data.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(data.path()).await;
     let root = Session::new("terminal-usage-root", "synthetic-model");
     store.save_session(&root).await.unwrap();
 
@@ -3313,15 +3160,13 @@ async fn child_terminal_receipt_is_visible_to_the_usage_observer() {
         store.save_session(&child).await.unwrap();
         let now = Utc::now();
         let activation = store
-            .claim_activation(&ActorActivationClaim {
-                actor_id: child.id.clone(),
-                run_id: format!("{case}-run"),
-                lease_owner: "usage-fixture".into(),
-                lease_expires_at: now + chrono::TimeDelta::minutes(1),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                child.id.clone(),
+                format!("{case}-run"),
+                "usage-fixture".into(),
                 now,
-            })
+                chrono::TimeDelta::minutes(1),
+            ))
             .await
             .unwrap();
         let owner = ChildActorRuntimeWrite::from_session(activation.fence(), &child).unwrap();
@@ -3387,20 +3232,13 @@ async fn child_terminal_receipt_is_visible_to_the_usage_observer() {
             }
             socket
         };
-        let (result, _response) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            tokio::join!(run, hold)
-        })
-        .await
-        .unwrap();
+        let (result, _response) = within_secs(20, async { tokio::join!(run, hold) }).await;
         let status = match result {
             Err(AgentError::Cancelled) if stop => ModelCallStatus::Cancelled,
             Err(AgentError::StreamTimeout(_)) if !stop => ModelCallStatus::Error,
             other => panic!("unexpected terminal result for {case}: {other:?}"),
         };
-        let receipt = tokio::time::timeout(std::time::Duration::from_secs(2), observed.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let receipt = within_secs(2, observed.recv()).await.unwrap();
         let expected = if reported {
             // Messages reports uncached input. The total needs both cache
             // components, and this frame supplies only cache reads.
@@ -3502,19 +3340,12 @@ async fn cancellation_of_open_messages_stream_keeps_observed_usage_in_hook_and_s
             socket
         };
         let (result, _open_response) =
-            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                tokio::join!(run, cancel_after_text)
-            })
-            .await
-            .unwrap();
+            within_secs(10, async { tokio::join!(run, cancel_after_text) }).await;
         assert!(matches!(
             result,
             Err(bamboo_agent_core::AgentError::Cancelled)
         ));
-        let event = tokio::time::timeout(std::time::Duration::from_secs(2), observations.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let event = within_secs(2, observations.recv()).await.unwrap();
         assert_eq!(event.status, ModelCallStatus::Cancelled);
         assert_eq!(event.usage, expected, "{family} usage at cancellation");
         let receipt = root.receipt(&event).await;
@@ -3631,10 +3462,7 @@ async fn anthropic_sse_error_preserves_reported_partial_usage() {
             Err(bamboo_agent_core::AgentError::LLMNonRetryable(message))
                 if message.contains("synthetic_error")
         ));
-        let event = tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let event = within_secs(2, receiver.recv()).await.unwrap();
         assert_eq!(event.status, ModelCallStatus::Error);
         let usage = event.usage.as_ref().expect("reported partial usage");
         assert_eq!(usage.input_tokens, expected_input);
@@ -3763,10 +3591,7 @@ async fn gemini_usage_after_frames_inner(
         ))
         .await
         .expect("synthetic Gemini call");
-    let event = tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let event = within_secs(2, receiver.recv()).await.unwrap();
     assert_eq!(event.status, ModelCallStatus::Success);
     let usage = event.usage.expect("other provider counters remain known");
     let detail = trace
@@ -3974,10 +3799,7 @@ async fn synthetic_anthropic_and_gemini_streams_reach_usage_hook_and_local_span(
             ))
             .await
             .expect("synthetic provider call");
-        let event = tokio::time::timeout(std::time::Duration::from_secs(2), observed_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let event = within_secs(2, observed_rx.recv()).await.unwrap();
         let usage = event.usage.expect("provider snapshot");
         assert_eq!(usage.input_tokens, Some(expected_input));
         assert_eq!(usage.output_tokens, Some(expected_output));
@@ -4044,14 +3866,11 @@ async fn observation_receipt_can_overlap_read_but_failure_blocks_the_next_reques
         inner: root.binding.persistence.clone(),
         release: Default::default(),
     });
-    let call = bamboo_agent_core::tools::ToolCall {
-        id: "held-read".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "Read".into(),
-            arguments: serde_json::json!({"file_path":input}).to_string(),
-        },
-    };
+    let call = bamboo_agent_core::tools::ToolCall::function(
+        "held-read",
+        "Read",
+        serde_json::json!({"file_path":input}).to_string(),
+    );
     let provider = Arc::new(MetricsQueueProvider {
         queue: Mutex::new(vec![vec![
             Ok(LLMChunk::ToolCalls(vec![call])),
@@ -4172,13 +3991,8 @@ async fn run_team_read_checkpoint(cancel_during_save: bool) {
     session.set_workspace_path_meta(path.to_string_lossy().into_owned());
     let input = path.join("file");
     std::fs::write(&input, "file content").unwrap();
-    let call = |id: &str, name: &str, args: serde_json::Value| bamboo_agent_core::tools::ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: name.into(),
-            arguments: args.to_string(),
-        },
+    let call = |id: &str, name: &str, args: serde_json::Value| {
+        bamboo_agent_core::tools::ToolCall::function(id, name, args.to_string())
     };
     session.add_message(Message::user("start a team"));
     session.add_message(Message::assistant(

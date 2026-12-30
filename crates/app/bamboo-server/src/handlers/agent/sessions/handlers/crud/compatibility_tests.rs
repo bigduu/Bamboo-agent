@@ -1,4 +1,5 @@
 //! Existing HTTP and storage APIs; the provider is an in-process counter only.
+use crate::test_http::TestApp as _;
 use actix_web::{http::StatusCode, test, web, App};
 use async_trait::async_trait;
 use bamboo_domain::{Message, Session};
@@ -89,12 +90,7 @@ async fn discoverable_tools_changes_update_the_response_storage_and_cache() {
         .save_session(&Session::new(id, "test-model"))
         .await
         .unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::configure_routes).await;
 
     for (method, tools, expected) in [
         (
@@ -118,7 +114,7 @@ async fn discoverable_tools_changes_update_the_response_storage_and_cache() {
         let body: Value = test::read_body_json(response).await;
         assert_eq!(body, json!({"session_id": id, "activated": expected}));
 
-        let saved = state.storage.load_session(id).await.unwrap().unwrap();
+        let saved = state.storage.expect_session(id).await;
         let cached = state.sessions.get(id).unwrap().read();
         assert!(saved.updated_at >= before);
         assert_eq!(cached.updated_at, saved.updated_at);
@@ -165,18 +161,8 @@ async fn session_activity_http_projects_persisted_waits_without_runtime_details(
         }
         state.storage.save_session(&session).await.unwrap();
 
-        let detail: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/sessions/{id}"))
-                .to_request(),
-        )
-        .await;
-        let listing: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get().uri("/sessions").to_request(),
-        )
-        .await;
+        let detail: Value = app.get_json(&format!("/sessions/{id}")).await;
+        let listing: Value = app.get_json("/sessions").await;
         let row = listing["sessions"]
             .as_array()
             .unwrap()
@@ -220,16 +206,11 @@ async fn session_version_http_future_is_readable_but_chat_and_execute_refuse_wit
         )
         .await;
         for request in [
-            test::TestRequest::post()
-                .uri("/chat")
-                .set_json(
-                    json!({"session_id":id,"message":"must not enter Inbox","model":"test-model"}),
-                )
-                .to_request(),
-            test::TestRequest::post()
-                .uri("/chat")
-                .set_json(json!({"action":"resume","session_id":id}))
-                .to_request(),
+            crate::test_http::post_json(
+                "/chat",
+                json!({"session_id":id,"message":"must not enter Inbox","model":"test-model"}),
+            ),
+            crate::test_http::post_json("/chat", json!({"action":"resume","session_id":id})),
         ] {
             let response = test::call_service(&app, request).await;
             assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -238,13 +219,7 @@ async fn session_version_http_future_is_readable_but_chat_and_execute_refuse_wit
             assert_eq!(body["compatibility"]["history_readable"], true);
             assert_eq!(body["compatibility"]["execution_allowed"], false);
         }
-        let detail = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/sessions/{id}"))
-                .to_request(),
-        )
-        .await;
+        let detail = app.get(&format!("/sessions/{id}")).await;
         assert_eq!(detail.status(), StatusCode::OK);
         let detail: Value = test::read_body_json(detail).await;
         assert_eq!(
@@ -255,13 +230,7 @@ async fn session_version_http_future_is_readable_but_chat_and_execute_refuse_wit
             detail["session"]["execution_compatibility"]["session_version"],
             99
         );
-        let history = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/history/{id}"))
-                .to_request(),
-        )
-        .await;
+        let history = app.get(&format!("/history/{id}")).await;
         assert_eq!(history.status(), StatusCode::OK);
         let history: Value = test::read_body_json(history).await;
         assert!(history["messages"]
@@ -293,13 +262,7 @@ async fn session_version_http_legacy_detail_is_compatible_and_does_not_stamp_dat
             .route("/sessions/{id}", web::get().to(super::super::get_session)),
     )
     .await;
-    let detail = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri(&format!("/sessions/{id}"))
-            .to_request(),
-    )
-    .await;
+    let detail = app.get(&format!("/sessions/{id}")).await;
     assert_eq!(detail.status(), StatusCode::OK);
     let detail: Value = test::read_body_json(detail).await;
     let report = &detail["session"]["execution_compatibility"];
@@ -315,9 +278,7 @@ async fn session_version_http_legacy_detail_is_compatible_and_does_not_stamp_dat
 async fn session_version_future_storage_reads_survive_reopen_without_rewriting() {
     use bamboo_agent_core::storage::Storage;
     let home = tempfile::tempdir().unwrap();
-    let store = bamboo_storage::SessionStoreV2::new(home.path().into())
-        .await
-        .unwrap();
+    let store = bamboo_storage::SessionStoreV2::for_test(home.path()).await;
     let id = "future-storage";
     let mut session = Session::new(id, "model");
     session.add_message(Message::user("future history"));
@@ -325,10 +286,8 @@ async fn session_version_future_storage_reads_survive_reopen_without_rewriting()
     stamp(home.path(), id, Some(99)).await;
     let before = pair(home.path(), id).await;
     drop(store);
-    let store = bamboo_storage::SessionStoreV2::new(home.path().into())
-        .await
-        .unwrap();
-    let loaded = store.load_session(id).await.unwrap().unwrap();
+    let store = bamboo_storage::SessionStoreV2::for_test(home.path()).await;
+    let loaded = store.expect_session(id).await;
     assert_eq!(
         serde_json::to_value(&loaded).unwrap()["session_version"],
         99
@@ -358,13 +317,7 @@ async fn session_version_http_future_workflow_stays_opaque_on_detail_read() {
             .route("/sessions/{id}", web::get().to(super::super::get_session)),
     )
     .await;
-    let response = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri(&format!("/sessions/{id}"))
-            .to_request(),
-    )
-    .await;
+    let response = app.get(&format!("/sessions/{id}")).await;
     assert_eq!(response.status(), StatusCode::OK);
     let detail: Value = test::read_body_json(response).await;
     assert_eq!(
@@ -500,7 +453,7 @@ async fn session_version_writer_http_clear_compatible_legacy_keeps_existing_succ
         session.add_message(Message::user("clear compatible history"));
         state.storage.save_session(&session).await.unwrap();
         stamp(home.path(), id, stamp_value).await;
-        let session = state.storage.load_session(id).await.unwrap().unwrap();
+        let session = state.storage.expect_session(id).await;
         let warm = Arc::new(bamboo_engine::SessionSnapshot::new(session));
         state.sessions.insert(id.into(), warm.clone());
         let feed_before = clear_feed_barrier(&state).await;
@@ -518,7 +471,7 @@ async fn session_version_writer_http_clear_compatible_legacy_keeps_existing_succ
         .await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(!Arc::ptr_eq(&state.sessions.get(id).unwrap(), &warm));
-        let cleared = state.storage.load_session(id).await.unwrap().unwrap();
+        let cleared = state.storage.expect_session(id).await;
         assert!(cleared.messages.is_empty());
         assert_eq!(cleared.session_version, stamp_value);
         assert_eq!(clear_feed_barrier(&state).await, feed_before + 2);

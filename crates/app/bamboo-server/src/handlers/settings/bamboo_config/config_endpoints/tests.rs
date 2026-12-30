@@ -1,3 +1,7 @@
+use crate::app_state::AppState;
+use crate::test_http::TestApp as _;
+use actix_web::{http::StatusCode, test as http_test, web, App};
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 use tempfile::tempdir;
@@ -143,17 +147,7 @@ async fn redacted_config_json_masks_provider_api_key_and_hides_encrypted_proxy_a
     let mut config = Config::default();
     config.providers_mut().openai = Some(OpenAIConfig {
         api_key: "sk-secret".to_string(),
-        api_key_from_env: false,
-        api_key_encrypted: None,
-        credential_ref: None,
-        base_url: None,
-        model: None,
-        fast_model: None,
-        vision_model: None,
-        reasoning_effort: None,
-        responses_only_models: vec![],
-        request_overrides: None,
-        extra: BTreeMap::new(),
+        ..Default::default()
     });
     config.proxy_auth_encrypted = Some("enc:deadbeef".to_string());
 
@@ -166,13 +160,8 @@ async fn redacted_config_json_masks_provider_api_key_and_hides_encrypted_proxy_a
 
 #[actix_web::test]
 async fn compatibility_config_get_hides_all_access_control_verifiers() {
-    use crate::app_state::AppState;
-    use actix_web::{test, web, App};
-
     let temp_dir = tempdir().expect("temp dir should be created");
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let app_state = web::Data::new(state);
     {
         let mut config = app_state.config.write().await;
@@ -185,17 +174,13 @@ async fn compatibility_config_get_hides_all_access_control_verifiers() {
         .await
         .expect("config marker should be written");
 
-    let app = test::init_service(
+    let app = http_test::init_service(
         App::new()
             .app_data(app_state)
             .route("/bamboo/config", web::get().to(super::get_bamboo_config)),
     )
     .await;
-    let response: serde_json::Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get().uri("/bamboo/config").to_request(),
-    )
-    .await;
+    let response: serde_json::Value = app.get_json("/bamboo/config").await;
 
     let access = response["access_control"]
         .as_object()
@@ -218,45 +203,42 @@ async fn compatibility_config_get_hides_all_access_control_verifiers() {
     assert_eq!(devices[1]["revoked"], true);
 }
 
+fn config_routes(cfg: &mut actix_web::web::ServiceConfig) {
+    cfg.route("/bamboo/config", web::get().to(super::get_bamboo_config))
+        .route("/bamboo/config", web::post().to(super::set_bamboo_config));
+}
+
+fn config_write_route(cfg: &mut actix_web::web::ServiceConfig) {
+    cfg.route("/bamboo/config", web::post().to(super::set_bamboo_config));
+}
+
 #[actix_web::test]
 async fn subagent_time_limits_are_saved_and_published_without_restart() {
-    use crate::app_state::AppState;
-    use actix_web::{http::StatusCode, test, web, App};
-    use serde_json::{json, Value};
-
     let dir = tempdir().unwrap();
-    let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .route("/bamboo/config", web::get().to(super::get_bamboo_config))
-            .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
-    )
-    .await;
-    let saved: Value = test::call_and_read_body_json(
+    let state = AppState::test_data(dir.path()).await;
+    let app = crate::test_http::app(state.clone(), config_routes).await;
+    let saved: Value = http_test::call_and_read_body_json(
         &app,
-        test::TestRequest::post()
-            .uri("/bamboo/config")
-            .set_json(json!({"subagents": {"max_total_secs": 10800, "max_idle_secs": 1800}}))
-            .to_request(),
+        crate::test_http::post_json(
+            "/bamboo/config",
+            json!({"subagents": {"max_total_secs": 10800, "max_idle_secs": 1800}}),
+        ),
     )
     .await;
     assert_eq!(saved["subagents"]["max_total_secs"], 10800);
     assert_eq!(saved["subagents"]["max_idle_secs"], 1800);
-    let invalid = test::TestRequest::post()
-        .uri("/bamboo/config")
-        .set_json(json!({"subagents": {"max_idle_secs": 0}}))
-        .to_request();
+    let invalid =
+        crate::test_http::post_json("/bamboo/config", json!({"subagents": {"max_idle_secs": 0}}));
     assert_eq!(
-        test::call_service(&app, invalid).await.status(),
+        http_test::call_service(&app, invalid).await.status(),
         StatusCode::BAD_REQUEST
     );
-    let cleared: Value = test::call_and_read_body_json(
+    let cleared: Value = http_test::call_and_read_body_json(
         &app,
-        test::TestRequest::post()
-            .uri("/bamboo/config")
-            .set_json(json!({"subagents": {"max_total_secs": null}}))
-            .to_request(),
+        crate::test_http::post_json(
+            "/bamboo/config",
+            json!({"subagents": {"max_total_secs": null}}),
+        ),
     )
     .await;
     assert!(cleared["subagents"].get("max_total_secs").is_none());
@@ -272,21 +254,10 @@ async fn subagent_time_limits_are_saved_and_published_without_restart() {
 
 #[actix_web::test]
 async fn context_management_patch_is_published_without_restart() {
-    use crate::app_state::AppState;
-    use actix_web::{test, web, App};
-
     let temp_dir = tempdir().expect("temp dir should be created");
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let app_state = web::Data::new(state);
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .route("/bamboo/config", web::get().to(super::get_bamboo_config))
-            .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), config_routes).await;
     assert_eq!(
         app_state.config.read().await.context_management.strategy,
         bamboo_config::ContextManagementStrategy::RetrievalWindow
@@ -316,12 +287,9 @@ async fn context_management_patch_is_published_without_restart() {
             }
         });
 
-        let saved: serde_json::Value = test::call_and_read_body_json(
+        let saved: serde_json::Value = http_test::call_and_read_body_json(
             &app,
-            test::TestRequest::post()
-                .uri("/bamboo/config")
-                .set_json(patch)
-                .to_request(),
+            crate::test_http::post_json("/bamboo/config", patch),
         )
         .await;
         assert_eq!(
@@ -334,46 +302,28 @@ async fn context_management_patch_is_published_without_restart() {
             "the committed strategy must become live without a restart"
         );
 
-        let reloaded: serde_json::Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get().uri("/bamboo/config").to_request(),
-        )
-        .await;
+        let reloaded: serde_json::Value = app.get_json("/bamboo/config").await;
         assert_eq!(reloaded["context_management"]["strategy"], strategy_name);
     }
 }
 
 #[actix_web::test]
 async fn async_message_summary_flag_defaults_off_and_round_trips() {
-    use crate::app_state::AppState;
-    use actix_web::{test, web, App};
-    use serde_json::{json, Value};
-
     let directory = tempdir().unwrap();
-    let state = web::Data::new(AppState::new(directory.path().to_path_buf()).await.unwrap());
+    let state = AppState::test_data(directory.path()).await;
     assert!(state.config_facade.is_some());
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .route("/bamboo/config", web::get().to(super::get_bamboo_config))
-            .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
-    )
-    .await;
-    let initial: Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get().uri("/bamboo/config").to_request(),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), config_routes).await;
+    let initial: Value = app.get_json("/bamboo/config").await;
     assert_eq!(initial["features"]["async_message_summary"], false);
     assert_eq!(initial["features"]["background_summary_segments"], false);
     assert!(!state.config.read().await.features.async_message_summary);
 
-    let strategy: Value = test::call_and_read_body_json(
+    let strategy: Value = http_test::call_and_read_body_json(
         &app,
-        test::TestRequest::post()
-            .uri("/bamboo/config")
-            .set_json(json!({"context_management": {"strategy": "message_summary"}}))
-            .to_request(),
+        crate::test_http::post_json(
+            "/bamboo/config",
+            json!({"context_management": {"strategy": "message_summary"}}),
+        ),
     )
     .await;
     assert_eq!(
@@ -382,12 +332,9 @@ async fn async_message_summary_flag_defaults_off_and_round_trips() {
     );
 
     for (enabled, segments) in [(true, false), (false, true), (false, false)] {
-        let saved: Value = test::call_and_read_body_json(
+        let saved: Value = http_test::call_and_read_body_json(
             &app,
-            test::TestRequest::post()
-                .uri("/bamboo/config")
-                .set_json(json!({"features": {"async_message_summary": enabled, "background_summary_segments": segments}}))
-                .to_request(),
+            crate::test_http::post_json("/bamboo/config", json!({"features": {"async_message_summary": enabled, "background_summary_segments": segments}})),
         )
         .await;
         let mut expected_features = initial["features"].clone();
@@ -407,13 +354,8 @@ async fn async_message_summary_flag_defaults_off_and_round_trips() {
 
 #[actix_web::test]
 async fn redacted_full_payload_update_preserves_access_control_and_rejects_mutation() {
-    use crate::app_state::AppState;
-    use actix_web::{http::StatusCode, test, web, App};
-
     let temp_dir = tempdir().expect("temp dir should be created");
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let data_dir = state.app_data_dir.clone();
     let app_state = web::Data::new(state);
     let fixture = access_control_fixture();
@@ -441,19 +383,9 @@ async fn redacted_full_payload_update_preserves_access_control_and_rejects_mutat
     let access_path = data_dir.join("access-control.json");
     let persisted_before = std::fs::read(&access_path).expect("section should be readable");
 
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .route("/bamboo/config", web::get().to(super::get_bamboo_config))
-            .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), config_routes).await;
 
-    let mut full_payload: serde_json::Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get().uri("/bamboo/config").to_request(),
-    )
-    .await;
+    let mut full_payload: serde_json::Value = app.get_json("/bamboo/config").await;
     assert!(full_payload["access_control"]
         .get("password_hash")
         .is_none());
@@ -462,16 +394,9 @@ async fn redacted_full_payload_update_preserves_access_control_and_rejects_mutat
         .is_none());
     full_payload["model"] = serde_json::json!("unrelated-model-update");
 
-    let update = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/bamboo/config")
-            .set_json(full_payload)
-            .to_request(),
-    )
-    .await;
+    let update = app.post_json("/bamboo/config", full_payload).await;
     let status = update.status();
-    let body = String::from_utf8(test::read_body(update).await.to_vec()).unwrap();
+    let body = String::from_utf8(http_test::read_body(update).await.to_vec()).unwrap();
     assert!(
         status.is_success(),
         "full update failed with {status}: {body}"
@@ -502,21 +427,10 @@ async fn redacted_full_payload_update_preserves_access_control_and_rejects_mutat
         .await
         .to_compatibility_value()
         .expect("live config should serialize");
-    let mut malicious: serde_json::Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get().uri("/bamboo/config").to_request(),
-    )
-    .await;
+    let mut malicious: serde_json::Value = app.get_json("/bamboo/config").await;
     malicious["model"] = serde_json::json!("must-not-be-applied");
     malicious["access_control"]["devices"][0]["revoked"] = serde_json::json!(true);
-    let rejected = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/bamboo/config")
-            .set_json(malicious)
-            .to_request(),
-    )
-    .await;
+    let rejected = app.post_json("/bamboo/config", malicious).await;
     assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
     assert_eq!(transaction_file_snapshot(&data_dir), baseline_files);
     assert_eq!(
@@ -533,13 +447,8 @@ async fn redacted_full_payload_update_preserves_access_control_and_rejects_mutat
 
 #[actix_web::test]
 async fn generic_config_patch_rejects_access_control_without_partial_mutation() {
-    use crate::app_state::AppState;
-    use actix_web::{http::StatusCode, test, web, App};
-
     let temp_dir = tempdir().expect("temp dir should be created");
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let data_dir = state.app_data_dir.clone();
     let app_state = web::Data::new(state);
     let baseline_files = transaction_file_snapshot(&data_dir);
@@ -549,18 +458,12 @@ async fn generic_config_patch_rejects_access_control_without_partial_mutation() 
         .await
         .to_compatibility_value()
         .expect("baseline config should serialize");
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), config_write_route).await;
 
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/bamboo/config")
-            .set_json(serde_json::json!({
+    let response = app
+        .post_json(
+            "/bamboo/config",
+            serde_json::json!({
                 "model": "must-not-be-applied",
                 "access_control": {
                     "password_enabled": true,
@@ -577,10 +480,9 @@ async fn generic_config_patch_rejects_access_control_without_partial_mutation() 
                         }
                     ]
                 }
-            }))
-            .to_request(),
-    )
-    .await;
+            }),
+        )
+        .await;
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(transaction_file_snapshot(&data_dir), baseline_files);
@@ -715,46 +617,35 @@ async fn write_model_limits_file_keeps_custom_safety_margin() {
 /// - GET re-injects `model_limits` from the dedicated file.
 #[actix_web::test]
 async fn set_then_get_bamboo_config_round_trips_all_overrides() {
-    use crate::app_state::AppState;
-    use actix_web::{test, web, App};
-
     let temp_dir = tempdir().expect("temp dir should be created");
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let data_dir = state.app_data_dir.clone();
     let app_state = web::Data::new(state);
 
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .route("/bamboo/config", web::get().to(super::get_bamboo_config))
-            .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), config_routes).await;
 
-    let config_post = test::TestRequest::post()
-        .uri("/bamboo/config")
-        .set_json(serde_json::json!({
+    let config_post = crate::test_http::post_json(
+        "/bamboo/config",
+        serde_json::json!({
             "model": "gpt-4o"
-        }))
-        .to_request();
-    let config_post_resp = test::call_service(&app, config_post).await;
+        }),
+    );
+    let config_post_resp = http_test::call_service(&app, config_post).await;
     assert!(
         config_post_resp.status().is_success(),
         "set config should succeed"
     );
 
-    let limits_post = test::TestRequest::post()
-        .uri("/bamboo/config")
-        .set_json(serde_json::json!({
+    let limits_post = crate::test_http::post_json(
+        "/bamboo/config",
+        serde_json::json!({
             "model_limits": [
                 { "model_pattern": "gpt-4o", "max_context_tokens": 128000, "max_output_tokens": 16384 },
                 { "model_pattern": "noop", "max_context_tokens": 200000, "max_output_tokens": 64000 }
             ]
-        }))
-        .to_request();
-    let limits_post_resp = test::call_service(&app, limits_post).await;
+        }),
+    );
+    let limits_post_resp = http_test::call_service(&app, limits_post).await;
     assert!(
         limits_post_resp.status().is_success(),
         "set model limits should succeed"
@@ -784,8 +675,8 @@ async fn set_then_get_bamboo_config_round_trips_all_overrides() {
     );
 
     // GET re-injects model_limits from the dedicated file.
-    let get = test::TestRequest::get().uri("/bamboo/config").to_request();
-    let body: serde_json::Value = test::call_and_read_body_json(&app, get).await;
+    let get = crate::test_http::get("/bamboo/config");
+    let body: serde_json::Value = http_test::call_and_read_body_json(&app, get).await;
     let limits = body["model_limits"]
         .as_array()
         .expect("model_limits should be present in GET response");
@@ -796,16 +687,12 @@ async fn set_then_get_bamboo_config_round_trips_all_overrides() {
 
 #[actix_web::test]
 async fn defaults_patch_repairs_unknown_refs_without_persisting_live_core_drift() {
-    use crate::app_state::AppState;
     use crate::handlers::settings::provider_instances::{
         create_provider_instance, CreateInstanceRequest,
     };
-    use actix_web::{http::StatusCode, test, web, App};
 
     let temp_dir = tempdir().expect("temp dir should be created");
-    let mut state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let mut state = AppState::for_test(temp_dir.path()).await;
     state.stop_config_watcher_for_test();
     let data_dir = state.app_data_dir.clone();
     let app_state = web::Data::new(state);
@@ -894,12 +781,7 @@ async fn defaults_patch_repairs_unknown_refs_without_persisting_live_core_drift(
     let core_path = data_dir.join("core.json");
     let core_before = std::fs::read(&core_path).expect("core section exists");
     let event_baseline = app_state.account_sink.latest_seq();
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), config_write_route).await;
 
     // The existing Lotus editor omits work_review when repairing other roles.
     // Its patch must preserve the already configured role and model limits.
@@ -917,19 +799,17 @@ async fn defaults_patch_repairs_unknown_refs_without_persisting_live_core_drift(
             "researcher": {"provider": instance_id, "model": "gpt-repaired-research"}
         }
     });
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/bamboo/config")
-            .set_json(serde_json::json!({
+    let response = app
+        .post_json(
+            "/bamboo/config",
+            serde_json::json!({
                 "defaults": repaired_defaults,
                 "model_limits": model_limits
-            }))
-            .to_request(),
-    )
-    .await;
+            }),
+        )
+        .await;
     let status = response.status();
-    let response_body = test::read_body(response).await;
+    let response_body = http_test::read_body(response).await;
     let response_text = String::from_utf8(response_body.to_vec()).expect("UTF-8 response");
     assert_eq!(
         status,
@@ -1042,22 +922,20 @@ async fn defaults_patch_repairs_unknown_refs_without_persisting_live_core_drift(
         .await
         .to_compatibility_value()
         .expect("live config should serialize");
-    let mixed = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/bamboo/config")
-            .set_json(serde_json::json!({
+    let mixed = app
+        .post_json(
+            "/bamboo/config",
+            serde_json::json!({
                 "defaults": {
                     "chat": {"provider": instance_id, "model": "must-not-commit"},
                     "subagent_models": {}
                 },
                 "headless_auth": !app_state.config.read().await.headless_auth
-            }))
-            .to_request(),
-    )
-    .await;
+            }),
+        )
+        .await;
     assert_eq!(mixed.status(), StatusCode::BAD_REQUEST);
-    let mixed_body = String::from_utf8(test::read_body(mixed).await.to_vec()).unwrap();
+    let mixed_body = String::from_utf8(http_test::read_body(mixed).await.to_vec()).unwrap();
     assert!(mixed_body.contains("split the request"), "{mixed_body}");
     for (name, before) in mixed_files_before {
         assert_eq!(
@@ -1116,13 +994,8 @@ async fn defaults_patch_repairs_unknown_refs_without_persisting_live_core_drift(
 
 #[actix_web::test]
 async fn omitted_model_limits_preserves_modular_section_data_and_revision() {
-    use crate::app_state::AppState;
-    use actix_web::{test, web, App};
-
     let temp_dir = tempdir().expect("temp dir should be created");
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     assert!(
         state.config_facade.is_some(),
         "AppState must use the modular section layout for this regression"
@@ -1135,28 +1008,21 @@ async fn omitted_model_limits_preserves_modular_section_data_and_revision() {
         .registry()
         .model_limits
         .clone();
-    let app = test::init_service(
-        App::new()
-            .app_data(web::Data::new(state))
-            .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
-    )
-    .await;
+    let app = crate::test_http::app(web::Data::new(state), config_write_route).await;
 
-    let seed = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/bamboo/config")
-            .set_json(serde_json::json!({
+    let seed = app
+        .post_json(
+            "/bamboo/config",
+            serde_json::json!({
                 "model_limits": [{
                     "model_pattern": "preserved-model",
                     "max_context_tokens": 128000,
                     "max_output_tokens": 16000,
                     "safety_margin": 1000
                 }]
-            }))
-            .to_request(),
-    )
-    .await;
+            }),
+        )
+        .await;
     assert!(
         seed.status().is_success(),
         "seeding model limits should succeed"
@@ -1172,14 +1038,9 @@ async fn omitted_model_limits_preserves_modular_section_data_and_revision() {
     assert_eq!(before[0]["model_pattern"], "preserved-model");
     let before_revision = limits.snapshot().revision;
 
-    let unrelated = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/bamboo/config")
-            .set_json(serde_json::json!({"headless_auth": true}))
-            .to_request(),
-    )
-    .await;
+    let unrelated = app
+        .post_json("/bamboo/config", serde_json::json!({"headless_auth": true}))
+        .await;
     assert!(
         unrelated.status().is_success(),
         "unrelated config patch should succeed"
@@ -1204,13 +1065,8 @@ async fn omitted_model_limits_preserves_modular_section_data_and_revision() {
 
 #[actix_web::test]
 async fn explicit_empty_model_limits_clears_modular_section() {
-    use crate::app_state::AppState;
-    use actix_web::{test, web, App};
-
     let temp_dir = tempdir().expect("temp dir should be created");
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let data_dir = state.app_data_dir.clone();
     let limits = state
         .config_facade
@@ -1219,12 +1075,7 @@ async fn explicit_empty_model_limits_clears_modular_section() {
         .registry()
         .model_limits
         .clone();
-    let app = test::init_service(
-        App::new()
-            .app_data(web::Data::new(state))
-            .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
-    )
-    .await;
+    let app = crate::test_http::app(web::Data::new(state), config_write_route).await;
 
     for model_limits in [
         serde_json::json!([{
@@ -1234,14 +1085,12 @@ async fn explicit_empty_model_limits_clears_modular_section() {
         }]),
         serde_json::json!([]),
     ] {
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/bamboo/config")
-                .set_json(serde_json::json!({"model_limits": model_limits}))
-                .to_request(),
-        )
-        .await;
+        let response = app
+            .post_json(
+                "/bamboo/config",
+                serde_json::json!({"model_limits": model_limits}),
+            )
+            .await;
         assert!(response.status().is_success());
     }
 
@@ -1276,13 +1125,8 @@ fn transaction_file_snapshot(data_dir: &std::path::Path) -> BTreeMap<String, Opt
 
 #[actix_web::test]
 async fn provider_credential_patch_rejects_changed_sidecars_and_model_limits_without_mutation() {
-    use crate::app_state::AppState;
-    use actix_web::{http::StatusCode, test, web, App};
-
     let temp_dir = tempdir().expect("temp dir should be created");
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let data_dir = state.app_data_dir.clone();
     let app_state = web::Data::new(state);
     let baseline_files = transaction_file_snapshot(&data_dir);
@@ -1292,12 +1136,7 @@ async fn provider_credential_patch_rejects_changed_sidecars_and_model_limits_wit
         .await
         .to_compatibility_value()
         .unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), config_write_route).await;
 
     for (section, extra) in [
         (
@@ -1334,11 +1173,8 @@ async fn provider_credential_patch_rejects_changed_sidecars_and_model_limits_wit
             .as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        let request = test::TestRequest::post()
-            .uri("/bamboo/config")
-            .set_json(payload)
-            .to_request();
-        let response = test::call_service(&app, request).await;
+        let request = crate::test_http::post_json("/bamboo/config", payload);
+        let response = http_test::call_service(&app, request).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{section}");
         assert_eq!(
             transaction_file_snapshot(&data_dir),
@@ -1360,13 +1196,8 @@ async fn provider_credential_patch_rejects_changed_sidecars_and_model_limits_wit
 
 #[actix_web::test]
 async fn provider_instance_credential_patch_rejects_model_limits_without_partial_commit() {
-    use crate::app_state::AppState;
-    use actix_web::{http::StatusCode, test, web, App};
-
     let temp_dir = tempdir().expect("temp dir should be created");
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let data_dir = state.app_data_dir.clone();
     let app_state = web::Data::new(state);
     let baseline_files = transaction_file_snapshot(&data_dir);
@@ -1376,18 +1207,12 @@ async fn provider_instance_credential_patch_rejects_model_limits_without_partial
         .await
         .to_compatibility_value()
         .unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), config_write_route).await;
 
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/bamboo/config")
-            .set_json(serde_json::json!({
+    let response = app
+        .post_json(
+            "/bamboo/config",
+            serde_json::json!({
                 "provider_instances": {
                     "work": {"provider_type": "openai", "api_key": "sk-instance-mixed"}
                 },
@@ -1395,10 +1220,9 @@ async fn provider_instance_credential_patch_rejects_model_limits_without_partial
                     "model_pattern": "gpt-*", "max_context_tokens": 1000,
                     "max_output_tokens": 100
                 }]
-            }))
-            .to_request(),
-    )
-    .await;
+            }),
+        )
+        .await;
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(transaction_file_snapshot(&data_dir), baseline_files);
@@ -1415,9 +1239,6 @@ async fn provider_instance_credential_patch_rejects_model_limits_without_partial
 
 #[actix_web::test]
 async fn whole_provider_instance_null_clears_credential_and_metadata_transactionally() {
-    use crate::app_state::AppState;
-    use actix_web::{http::StatusCode, test, web, App};
-
     let temp_dir = tempdir().expect("temp dir should be created");
     let mut config = Config::default();
     let instance: bamboo_config::ProviderInstanceConfig = serde_json::from_value(
@@ -1439,25 +1260,16 @@ async fn whole_provider_instance_null_clears_credential_and_metadata_transaction
         .clone()
         .unwrap();
 
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let legacy_root_before = std::fs::read(temp_dir.path().join("config.json")).ok();
     let app_state = web::Data::new(state);
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
-    )
-    .await;
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/bamboo/config")
-            .set_json(serde_json::json!({"provider_instances": {"work": null}}))
-            .to_request(),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), config_write_route).await;
+    let response = app
+        .post_json(
+            "/bamboo/config",
+            serde_json::json!({"provider_instances": {"work": null}}),
+        )
+        .await;
 
     assert_eq!(response.status(), StatusCode::OK);
     assert!(!app_state
@@ -1483,26 +1295,15 @@ async fn whole_provider_instance_null_clears_credential_and_metadata_transaction
 
 #[actix_web::test]
 async fn provider_credential_full_payload_allows_unchanged_sidecars() {
-    use crate::app_state::AppState;
-    use actix_web::{test, web, App};
-
     let temp_dir = tempdir().expect("temp dir should be created");
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let data_dir = state.app_data_dir.clone();
     let app_state = web::Data::new(state);
     // Round-trip the public settings document that full-payload clients receive.
     // The internal compatibility value also contains owner-only masking terms.
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .route("/bamboo/config", web::get().to(super::get_bamboo_config))
-            .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
-    )
-    .await;
-    let request = test::TestRequest::get().uri("/bamboo/config").to_request();
-    let mut payload: serde_json::Value = test::call_and_read_body_json(&app, request).await;
+    let app = crate::test_http::app(app_state.clone(), config_routes).await;
+    let request = crate::test_http::get("/bamboo/config");
+    let mut payload: serde_json::Value = http_test::call_and_read_body_json(&app, request).await;
     assert!(payload.get("keyword_masking").is_none());
     assert!(payload.get("model_limits").is_some());
     let object = payload.as_object_mut().unwrap();
@@ -1514,13 +1315,10 @@ async fn provider_credential_full_payload_allows_unchanged_sidecars() {
         }}),
     );
 
-    let request = test::TestRequest::post()
-        .uri("/bamboo/config")
-        .set_json(payload)
-        .to_request();
-    let response = test::call_service(&app, request).await;
+    let request = crate::test_http::post_json("/bamboo/config", payload);
+    let response = http_test::call_service(&app, request).await;
     let status = response.status();
-    let response_body = String::from_utf8(test::read_body(response).await.to_vec()).unwrap();
+    let response_body = String::from_utf8(http_test::read_body(response).await.to_vec()).unwrap();
     assert!(
         status.is_success(),
         "provider update failed with {status}: {response_body}"
@@ -1558,25 +1356,14 @@ async fn provider_credential_full_payload_allows_unchanged_sidecars() {
 /// replacing, clearing, or exposing the provider-instance key.
 #[actix_web::test]
 async fn codex_provider_reference_round_trip_preserves_masked_provider_secret() {
-    use crate::app_state::AppState;
-    use actix_web::{test, web, App};
-
     let temp_dir = tempdir().expect("temp dir should be created");
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let app_state = web::Data::new(state);
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .route("/bamboo/config", web::get().to(super::get_bamboo_config))
-            .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), config_routes).await;
 
-    let provider = test::TestRequest::post()
-        .uri("/bamboo/config")
-        .set_json(serde_json::json!({
+    let provider = crate::test_http::post_json(
+        "/bamboo/config",
+        serde_json::json!({
             "provider_instances": {
                 "codex-work": {
                     "provider_type": "openai",
@@ -1584,9 +1371,9 @@ async fn codex_provider_reference_round_trip_preserves_masked_provider_secret() 
                     "api_key": "sk-codex-provider-secret"
                 }
             }
-        }))
-        .to_request();
-    assert!(test::call_service(&app, provider)
+        }),
+    );
+    assert!(http_test::call_service(&app, provider)
         .await
         .status()
         .is_success());
@@ -1595,9 +1382,9 @@ async fn codex_provider_reference_round_trip_preserves_masked_provider_secret() 
         .credential_ref
         .clone()
         .expect("provider instance has a stable credential reference");
-    let codex = test::TestRequest::post()
-        .uri("/bamboo/config")
-        .set_json(serde_json::json!({
+    let codex = crate::test_http::post_json(
+        "/bamboo/config",
+        serde_json::json!({
             "subagents": {
                 "executor": "codex",
                 "codex_auth_mode": "custom",
@@ -1607,15 +1394,14 @@ async fn codex_provider_reference_round_trip_preserves_masked_provider_secret() 
                 "codex_sandbox": "workspace-write",
                 "codex_approval_policy": "never"
             }
-        }))
-        .to_request();
-    assert!(test::call_service(&app, codex).await.status().is_success());
+        }),
+    );
+    assert!(http_test::call_service(&app, codex)
+        .await
+        .status()
+        .is_success());
 
-    let body: serde_json::Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get().uri("/bamboo/config").to_request(),
-    )
-    .await;
+    let body: serde_json::Value = app.get_json("/bamboo/config").await;
     assert_eq!(
         body["provider_instances"]["codex-work"]["api_key_configured"],
         true
@@ -1626,13 +1412,16 @@ async fn codex_provider_reference_round_trip_preserves_masked_provider_secret() 
         "the non-secret reference remains visible and editable"
     );
 
-    let update = test::TestRequest::post()
-        .uri("/bamboo/config")
-        .set_json(serde_json::json!({
+    let update = crate::test_http::post_json(
+        "/bamboo/config",
+        serde_json::json!({
             "subagents": {"codex_model": "gpt-5.4-mini"}
-        }))
-        .to_request();
-    assert!(test::call_service(&app, update).await.status().is_success());
+        }),
+    );
+    assert!(http_test::call_service(&app, update)
+        .await
+        .status()
+        .is_success());
 
     assert_eq!(
         app_state
@@ -1651,25 +1440,14 @@ async fn codex_provider_reference_round_trip_preserves_masked_provider_secret() 
 
 #[actix_web::test]
 async fn secret_omitting_full_payload_provider_update_preserves_notification_credential() {
-    use crate::app_state::AppState;
-    use actix_web::{test, web, App};
-
     let temp_dir = tempdir().expect("temp dir should be created");
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let app_state = web::Data::new(state);
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .route("/bamboo/config", web::get().to(super::get_bamboo_config))
-            .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), config_routes).await;
 
-    let set_notification = test::TestRequest::post()
-        .uri("/bamboo/config")
-        .set_json(serde_json::json!({
+    let set_notification = crate::test_http::post_json(
+        "/bamboo/config",
+        serde_json::json!({
             "expected_revision": 0,
             "notifications": {
                 "ntfy": {
@@ -1678,9 +1456,9 @@ async fn secret_omitting_full_payload_provider_update_preserves_notification_cre
                     "token": "full-payload-notification-secret"
                 }
             }
-        }))
-        .to_request();
-    assert!(test::call_service(&app, set_notification)
+        }),
+    );
+    assert!(http_test::call_service(&app, set_notification)
         .await
         .status()
         .is_success());
@@ -1688,11 +1466,7 @@ async fn secret_omitting_full_payload_provider_update_preserves_notification_cre
     let reference = bamboo_config::credential_ref("notification", "ntfy", "token").unwrap();
     let before = app_state.config.read().await.notifications.ntfy.clone();
     assert_eq!(before.credential_ref.as_ref(), Some(&reference));
-    let mut full_payload: serde_json::Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get().uri("/bamboo/config").to_request(),
-    )
-    .await;
+    let mut full_payload: serde_json::Value = app.get_json("/bamboo/config").await;
     assert_eq!(
         full_payload["notifications"]["ntfy"]["token_configured"],
         true
@@ -1706,13 +1480,10 @@ async fn secret_omitting_full_payload_provider_update_preserves_notification_cre
         "openai": {"api_key": "sk-provider-from-full-payload", "model": "gpt-test"}
     });
 
-    let update = test::TestRequest::post()
-        .uri("/bamboo/config")
-        .set_json(full_payload)
-        .to_request();
-    let update = test::call_service(&app, update).await;
+    let update = crate::test_http::post_json("/bamboo/config", full_payload);
+    let update = http_test::call_service(&app, update).await;
     let status = update.status();
-    let body = String::from_utf8(test::read_body(update).await.to_vec()).unwrap();
+    let body = String::from_utf8(http_test::read_body(update).await.to_vec()).unwrap();
     assert!(
         status.is_success(),
         "full update failed with {status}: {body}"
@@ -1748,28 +1519,17 @@ async fn secret_omitting_full_payload_provider_update_preserves_notification_cre
 /// omitted explicitly.
 #[actix_web::test]
 async fn notification_compatibility_write_rejects_masks_and_keeps_omitted_secret() {
-    use crate::app_state::AppState;
-    use actix_web::{test, web, App};
-
     let temp_dir = tempdir().expect("temp dir should be created");
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let data_dir = state.app_data_dir.clone();
     let app_state = web::Data::new(state);
 
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .route("/bamboo/config", web::get().to(super::get_bamboo_config))
-            .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), config_routes).await;
 
     // 1) Set a real ntfy token.
-    let post = test::TestRequest::post()
-        .uri("/bamboo/config")
-        .set_json(serde_json::json!({
+    let post = crate::test_http::post_json(
+        "/bamboo/config",
+        serde_json::json!({
             "expected_revision": 0,
             "notifications": {
                 "ntfy": {
@@ -1779,9 +1539,9 @@ async fn notification_compatibility_write_rejects_masks_and_keeps_omitted_secret
                     "token": "tk-real-secret"
                 }
             }
-        }))
-        .to_request();
-    let post_resp = test::call_service(&app, post).await;
+        }),
+    );
+    let post_resp = http_test::call_service(&app, post).await;
     assert!(post_resp.status().is_success(), "set config should succeed");
 
     // The stored notifications section holds only isolated-store metadata, never the
@@ -1801,15 +1561,15 @@ async fn notification_compatibility_write_rejects_masks_and_keeps_omitted_secret
     );
 
     // 2) GET masks the token as configured.
-    let get = test::TestRequest::get().uri("/bamboo/config").to_request();
-    let body: serde_json::Value = test::call_and_read_body_json(&app, get).await;
+    let get = crate::test_http::get("/bamboo/config");
+    let body: serde_json::Value = http_test::call_and_read_body_json(&app, get).await;
     assert_eq!(body["notifications"]["ntfy"]["token_configured"], true);
     assert_eq!(body["notifications"]["ntfy"]["topic"], "bamboo-alerts");
 
     // 3) A masked placeholder is never accepted as data.
-    let post2 = test::TestRequest::post()
-        .uri("/bamboo/config")
-        .set_json(serde_json::json!({
+    let post2 = crate::test_http::post_json(
+        "/bamboo/config",
+        serde_json::json!({
             "expected_revision": 1,
             "notifications": {
                 "ntfy": {
@@ -1819,18 +1579,18 @@ async fn notification_compatibility_write_rejects_masks_and_keeps_omitted_secret
                     "token": "****...****"
                 }
             }
-        }))
-        .to_request();
-    let post2_resp = test::call_service(&app, post2).await;
+        }),
+    );
+    let post2_resp = http_test::call_service(&app, post2).await;
     assert_eq!(
         post2_resp.status(),
         actix_web::http::StatusCode::BAD_REQUEST
     );
 
     // 4) Omission is the bounded compatibility form of `keep`.
-    let post3 = test::TestRequest::post()
-        .uri("/bamboo/config")
-        .set_json(serde_json::json!({
+    let post3 = crate::test_http::post_json(
+        "/bamboo/config",
+        serde_json::json!({
             "expected_revision": 1,
             "notifications": {
                 "ntfy": {
@@ -1839,16 +1599,16 @@ async fn notification_compatibility_write_rejects_masks_and_keeps_omitted_secret
                     "topic": "renamed-topic"
                 }
             }
-        }))
-        .to_request();
-    let post3_resp = test::call_service(&app, post3).await;
+        }),
+    );
+    let post3_resp = http_test::call_service(&app, post3).await;
     assert!(
         post3_resp.status().is_success(),
         "secret-omitting update should succeed"
     );
 
-    let get2 = test::TestRequest::get().uri("/bamboo/config").to_request();
-    let body2: serde_json::Value = test::call_and_read_body_json(&app, get2).await;
+    let get2 = crate::test_http::get("/bamboo/config");
+    let body2: serde_json::Value = http_test::call_and_read_body_json(&app, get2).await;
     assert_eq!(
         body2["notifications"]["ntfy"]["token_configured"], true,
         "token must still read as configured"
@@ -1864,9 +1624,6 @@ async fn notification_compatibility_write_rejects_masks_and_keeps_omitted_secret
 /// and treats omission as the bounded `keep` form.
 #[actix_web::test]
 async fn connect_compatibility_write_is_revisioned_and_keeps_omitted_token() {
-    use crate::app_state::AppState;
-    use actix_web::{test, web, App};
-
     // NOTE: deliberately NOT using `encryption::set_test_encryption_key` here —
     // the actual save happens inside `AppState::persist_config_snapshot`'s
     // `tokio::task::spawn_blocking`, a different OS thread than this test body,
@@ -1878,35 +1635,27 @@ async fn connect_compatibility_write_is_revisioned_and_keeps_omitted_token() {
     // stays stable. After init_bamboo_dir, bamboo_dir returns that process-wide
     // path. Before initialization it resolves the environment on each call.
     let temp_dir = tempdir().expect("temp dir should be created");
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let data_dir = state.app_data_dir.clone();
     let app_state = web::Data::new(state);
 
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .route("/bamboo/config", web::get().to(super::get_bamboo_config))
-            .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), config_routes).await;
 
     // 1) Set a real Telegram bot token via the settings PATCH surface.
-    let post = test::TestRequest::post()
-        .uri("/bamboo/config")
-        .set_json(serde_json::json!({
+    let post = crate::test_http::post_json(
+        "/bamboo/config",
+        serde_json::json!({
             "expected_revision": 0,
             "connect": {
                 "platforms": [
                     { "type": "telegram", "token": "tg-real-secret", "allow_from": ["u1"] }
                 ]
             }
-        }))
-        .to_request();
-    let post_resp = test::call_service(&app, post).await;
+        }),
+    );
+    let post_resp = http_test::call_service(&app, post).await;
     let post_status = post_resp.status();
-    let post_body = test::read_body(post_resp).await;
+    let post_body = http_test::read_body(post_resp).await;
     assert!(
         post_status.is_success(),
         "set config should succeed: {}",
@@ -1944,49 +1693,49 @@ async fn connect_compatibility_write_is_revisioned_and_keeps_omitted_token() {
 
     // 2) GET masks the token exactly as before the split (settings API surface
     // is unchanged; it reads the in-memory Config, unaware of the file split).
-    let get = test::TestRequest::get().uri("/bamboo/config").to_request();
-    let body: serde_json::Value = test::call_and_read_body_json(&app, get).await;
+    let get = crate::test_http::get("/bamboo/config");
+    let body: serde_json::Value = http_test::call_and_read_body_json(&app, get).await;
     assert_eq!(body["connect"]["platforms"][0]["token_configured"], true);
     assert_eq!(body["connect"]["platforms"][0]["type"], "telegram");
 
     // 3) A masked placeholder is never accepted as data.
-    let post2 = test::TestRequest::post()
-        .uri("/bamboo/config")
-        .set_json(serde_json::json!({
+    let post2 = crate::test_http::post_json(
+        "/bamboo/config",
+        serde_json::json!({
             "expected_revision": 1,
             "connect": {
                 "platforms": [
                     { "type": "telegram", "token": "****...****", "allow_from": ["u1", "u2"] }
                 ]
             }
-        }))
-        .to_request();
-    let post2_resp = test::call_service(&app, post2).await;
+        }),
+    );
+    let post2_resp = http_test::call_service(&app, post2).await;
     assert_eq!(
         post2_resp.status(),
         actix_web::http::StatusCode::BAD_REQUEST
     );
 
     // 4) Omission is the bounded compatibility form of `keep`.
-    let post3 = test::TestRequest::post()
-        .uri("/bamboo/config")
-        .set_json(serde_json::json!({
+    let post3 = crate::test_http::post_json(
+        "/bamboo/config",
+        serde_json::json!({
             "expected_revision": 1,
             "connect": {
                 "platforms": [
                     { "type": "telegram", "allow_from": ["u1", "u2"] }
                 ]
             }
-        }))
-        .to_request();
-    let post3_resp = test::call_service(&app, post3).await;
+        }),
+    );
+    let post3_resp = http_test::call_service(&app, post3).await;
     assert!(
         post3_resp.status().is_success(),
         "secret-omitting update should succeed"
     );
 
-    let get2 = test::TestRequest::get().uri("/bamboo/config").to_request();
-    let body2: serde_json::Value = test::call_and_read_body_json(&app, get2).await;
+    let get2 = crate::test_http::get("/bamboo/config");
+    let body2: serde_json::Value = http_test::call_and_read_body_json(&app, get2).await;
     assert_eq!(
         body2["connect"]["platforms"][0]["token_configured"], true,
         "token must still read as configured"
@@ -2023,31 +1772,20 @@ async fn connect_compatibility_write_is_revisioned_and_keeps_omitted_token() {
 /// write, and omission preserves the credential.
 #[actix_web::test]
 async fn feishu_compatibility_write_rejects_mask_and_keeps_omitted_app_secret() {
-    use crate::app_state::AppState;
-    use actix_web::{test, web, App};
-
     // See the long NOTE on the Telegram equivalent above for why the
     // process-global (not thread-local) encryption key is relied on here.
     let temp_dir = tempdir().expect("temp dir should be created");
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let data_dir = state.app_data_dir.clone();
     let app_state = web::Data::new(state);
 
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .route("/bamboo/config", web::get().to(super::get_bamboo_config))
-            .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), config_routes).await;
 
     // 1) Set a Feishu entry with app_id, app_secret, domain via the settings
     // PATCH surface.
-    let post = test::TestRequest::post()
-        .uri("/bamboo/config")
-        .set_json(serde_json::json!({
+    let post = crate::test_http::post_json(
+        "/bamboo/config",
+        serde_json::json!({
             "expected_revision": 0,
             "connect": {
                 "platforms": [
@@ -2060,9 +1798,9 @@ async fn feishu_compatibility_write_rejects_mask_and_keeps_omitted_app_secret() 
                     }
                 ]
             }
-        }))
-        .to_request();
-    let post_resp = test::call_service(&app, post).await;
+        }),
+    );
+    let post_resp = http_test::call_service(&app, post).await;
     assert!(post_resp.status().is_success(), "set config should succeed");
 
     assert!(!config_file_path(&data_dir).exists());
@@ -2095,8 +1833,8 @@ async fn feishu_compatibility_write_rejects_mask_and_keeps_omitted_app_secret() 
     );
 
     // 2) GET masks app_secret but leaves app_id/domain visible.
-    let get = test::TestRequest::get().uri("/bamboo/config").to_request();
-    let body: serde_json::Value = test::call_and_read_body_json(&app, get).await;
+    let get = crate::test_http::get("/bamboo/config");
+    let body: serde_json::Value = http_test::call_and_read_body_json(&app, get).await;
     assert_eq!(
         body["connect"]["platforms"][0]["app_secret_configured"],
         true
@@ -2105,9 +1843,9 @@ async fn feishu_compatibility_write_rejects_mask_and_keeps_omitted_app_secret() 
     assert_eq!(body["connect"]["platforms"][0]["domain"], "lark");
 
     // 3) A masked placeholder is never accepted as data.
-    let post2 = test::TestRequest::post()
-        .uri("/bamboo/config")
-        .set_json(serde_json::json!({
+    let post2 = crate::test_http::post_json(
+        "/bamboo/config",
+        serde_json::json!({
             "expected_revision": 1,
             "connect": {
                 "platforms": [
@@ -2120,18 +1858,18 @@ async fn feishu_compatibility_write_rejects_mask_and_keeps_omitted_app_secret() 
                     }
                 ]
             }
-        }))
-        .to_request();
-    let post2_resp = test::call_service(&app, post2).await;
+        }),
+    );
+    let post2_resp = http_test::call_service(&app, post2).await;
     assert_eq!(
         post2_resp.status(),
         actix_web::http::StatusCode::BAD_REQUEST
     );
 
     // 4) Omission is the bounded compatibility form of `keep`.
-    let post3 = test::TestRequest::post()
-        .uri("/bamboo/config")
-        .set_json(serde_json::json!({
+    let post3 = crate::test_http::post_json(
+        "/bamboo/config",
+        serde_json::json!({
             "expected_revision": 1,
             "connect": {
                 "platforms": [
@@ -2143,16 +1881,16 @@ async fn feishu_compatibility_write_rejects_mask_and_keeps_omitted_app_secret() 
                     }
                 ]
             }
-        }))
-        .to_request();
-    let post3_resp = test::call_service(&app, post3).await;
+        }),
+    );
+    let post3_resp = http_test::call_service(&app, post3).await;
     assert!(
         post3_resp.status().is_success(),
         "secret-omitting update should succeed"
     );
 
-    let get2 = test::TestRequest::get().uri("/bamboo/config").to_request();
-    let body2: serde_json::Value = test::call_and_read_body_json(&app, get2).await;
+    let get2 = crate::test_http::get("/bamboo/config");
+    let body2: serde_json::Value = http_test::call_and_read_body_json(&app, get2).await;
     assert_eq!(
         body2["connect"]["platforms"][0]["app_secret_configured"], true,
         "app_secret must still read as configured"
@@ -2187,30 +1925,19 @@ async fn feishu_compatibility_write_rejects_mask_and_keeps_omitted_app_secret() 
 /// platform id even when removing a preceding entry shifts its array index.
 #[actix_web::test]
 async fn connect_omission_preserves_secret_when_preceding_platform_is_removed() {
-    use crate::app_state::AppState;
-    use actix_web::{test, web, App};
-
     // See the long NOTE on the Telegram test above for why the process-global
     // (not thread-local) encryption key is relied on here.
     let temp_dir = tempdir().expect("temp dir should be created");
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let data_dir = state.app_data_dir.clone();
     let app_state = web::Data::new(state);
 
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .route("/bamboo/config", web::get().to(super::get_bamboo_config))
-            .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
-    )
-    .await;
+    let app = crate::test_http::app(app_state.clone(), config_routes).await;
 
     // 1) Set both a Telegram bot token and a Feishu app_secret, in that order.
-    let post = test::TestRequest::post()
-        .uri("/bamboo/config")
-        .set_json(serde_json::json!({
+    let post = crate::test_http::post_json(
+        "/bamboo/config",
+        serde_json::json!({
             "expected_revision": 0,
             "connect": {
                 "platforms": [
@@ -2224,14 +1951,14 @@ async fn connect_omission_preserves_secret_when_preceding_platform_is_removed() 
                     }
                 ]
             }
-        }))
-        .to_request();
-    let post_resp = test::call_service(&app, post).await;
+        }),
+    );
+    let post_resp = http_test::call_service(&app, post).await;
     assert!(post_resp.status().is_success(), "set config should succeed");
 
     // 2) GET, confirm both entries round-trip masked, in stored order.
-    let get = test::TestRequest::get().uri("/bamboo/config").to_request();
-    let body: serde_json::Value = test::call_and_read_body_json(&app, get).await;
+    let get = crate::test_http::get("/bamboo/config");
+    let body: serde_json::Value = http_test::call_and_read_body_json(&app, get).await;
     assert_eq!(body["connect"]["platforms"][0]["type"], "telegram");
     assert_eq!(body["connect"]["platforms"][1]["type"], "feishu");
     assert_eq!(
@@ -2246,9 +1973,9 @@ async fn connect_omission_preserves_secret_when_preceding_platform_is_removed() 
 
     // 3) Re-POST with telegram removed and the Feishu secret omitted. The
     // stable id identifies the same entry even though it moves to index 0.
-    let post2 = test::TestRequest::post()
-        .uri("/bamboo/config")
-        .set_json(serde_json::json!({
+    let post2 = crate::test_http::post_json(
+        "/bamboo/config",
+        serde_json::json!({
             "expected_revision": 1,
             "connect": {
                 "platforms": [
@@ -2261,17 +1988,17 @@ async fn connect_omission_preserves_secret_when_preceding_platform_is_removed() 
                     }
                 ]
             }
-        }))
-        .to_request();
-    let post2_resp = test::call_service(&app, post2).await;
+        }),
+    );
+    let post2_resp = http_test::call_service(&app, post2).await;
     assert!(
         post2_resp.status().is_success(),
         "second set config should succeed"
     );
 
     // The feishu app_secret must still read as configured, not wiped.
-    let get2 = test::TestRequest::get().uri("/bamboo/config").to_request();
-    let body2: serde_json::Value = test::call_and_read_body_json(&app, get2).await;
+    let get2 = crate::test_http::get("/bamboo/config");
+    let body2: serde_json::Value = http_test::call_and_read_body_json(&app, get2).await;
     assert_eq!(
         body2["connect"]["platforms"][0]["type"], "feishu",
         "telegram entry should be gone, feishu now at index 0"
@@ -2311,17 +2038,12 @@ async fn connect_omission_preserves_secret_when_preceding_platform_is_removed() 
 /// revisioned typed section API until that transaction exists.
 #[actix_web::test]
 async fn reset_bamboo_config_rejects_modular_layout_without_mutation() {
-    use crate::app_state::AppState;
-    use actix_web::{test, web, App};
-
     let temp_dir = tempdir().expect("temp dir should be created");
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let data_dir = state.app_data_dir.clone();
     let app_state = web::Data::new(state);
 
-    let app = test::init_service(
+    let app = http_test::init_service(
         App::new()
             .app_data(app_state.clone())
             .route("/bamboo/config", web::get().to(super::get_bamboo_config))
@@ -2334,18 +2056,21 @@ async fn reset_bamboo_config_rejects_modular_layout_without_mutation() {
     .await;
 
     // Configure a connect platform (creates connect.json).
-    let post = test::TestRequest::post()
-        .uri("/bamboo/config")
-        .set_json(serde_json::json!({
+    let post = crate::test_http::post_json(
+        "/bamboo/config",
+        serde_json::json!({
             "expected_revision": 0,
             "connect": {
                 "platforms": [
                     { "type": "telegram", "token": "tg-reset-me", "allow_from": ["u1"] }
                 ]
             }
-        }))
-        .to_request();
-    assert!(test::call_service(&app, post).await.status().is_success());
+        }),
+    );
+    assert!(http_test::call_service(&app, post)
+        .await
+        .status()
+        .is_success());
 
     let connect_path = data_dir.join("connect.json");
     assert!(
@@ -2354,11 +2079,11 @@ async fn reset_bamboo_config_rejects_modular_layout_without_mutation() {
     );
 
     let connect_before = tokio::fs::read(&connect_path).await.unwrap();
-    let reset = test::TestRequest::post()
+    let reset = http_test::TestRequest::post()
         .uri("/bamboo/config/reset")
         .to_request();
     assert_eq!(
-        test::call_service(&app, reset).await.status(),
+        http_test::call_service(&app, reset).await.status(),
         actix_web::http::StatusCode::BAD_REQUEST
     );
     assert_eq!(tokio::fs::read(connect_path).await.unwrap(), connect_before);
@@ -2368,17 +2093,12 @@ async fn reset_bamboo_config_rejects_modular_layout_without_mutation() {
 /// may be partially removed.
 #[actix_web::test]
 async fn reset_bamboo_config_rejection_preserves_connect_backup() {
-    use crate::app_state::AppState;
-    use actix_web::{test, web, App};
-
     let temp_dir = tempdir().expect("temp dir should be created");
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let data_dir = state.app_data_dir.clone();
     let app_state = web::Data::new(state);
 
-    let app = test::init_service(
+    let app = http_test::init_service(
         App::new()
             .app_data(app_state.clone())
             .route("/bamboo/config", web::get().to(super::get_bamboo_config))
@@ -2397,18 +2117,21 @@ async fn reset_bamboo_config_rejection_preserves_connect_backup() {
         .into_iter()
         .enumerate()
     {
-        let post = test::TestRequest::post()
-            .uri("/bamboo/config")
-            .set_json(serde_json::json!({
+        let post = crate::test_http::post_json(
+            "/bamboo/config",
+            serde_json::json!({
                 "expected_revision": expected_revision,
                 "connect": {
                     "platforms": [
                         { "type": "telegram", "token": token, "allow_from": ["u1"] }
                     ]
                 }
-            }))
-            .to_request();
-        assert!(test::call_service(&app, post).await.status().is_success());
+            }),
+        );
+        assert!(http_test::call_service(&app, post)
+            .await
+            .status()
+            .is_success());
     }
 
     let connect_path = data_dir.join("connect.json");
@@ -2424,11 +2147,11 @@ async fn reset_bamboo_config_rejection_preserves_connect_backup() {
 
     let connect_before = tokio::fs::read(&connect_path).await.unwrap();
     let backup_before = tokio::fs::read(&connect_backup_path).await.unwrap();
-    let reset = test::TestRequest::post()
+    let reset = http_test::TestRequest::post()
         .uri("/bamboo/config/reset")
         .to_request();
     assert_eq!(
-        test::call_service(&app, reset).await.status(),
+        http_test::call_service(&app, reset).await.status(),
         actix_web::http::StatusCode::BAD_REQUEST
     );
     assert_eq!(tokio::fs::read(connect_path).await.unwrap(), connect_before);
@@ -2445,23 +2168,17 @@ async fn reset_bamboo_config_rejection_preserves_connect_backup() {
 /// booting against a corrupt one.
 #[actix_web::test]
 async fn get_config_recovery_status_reports_pending_state_after_corrupt_boot() {
-    use crate::app_state::AppState;
-    use actix_web::{test, web, App};
-
     // No pending recovery on a totally fresh data dir.
     let clean_dir = tempdir().expect("temp dir should be created");
-    let clean_state = AppState::new(clean_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
-    let clean_app = test::init_service(App::new().app_data(web::Data::new(clean_state)).route(
-        "/bamboo/config/recovery-status",
-        web::get().to(super::get_config_recovery_status),
-    ))
-    .await;
-    let get = test::TestRequest::get()
-        .uri("/bamboo/config/recovery-status")
-        .to_request();
-    let body: serde_json::Value = test::call_and_read_body_json(&clean_app, get).await;
+    let clean_state = AppState::for_test(clean_dir.path()).await;
+    let clean_app =
+        http_test::init_service(App::new().app_data(web::Data::new(clean_state)).route(
+            "/bamboo/config/recovery-status",
+            web::get().to(super::get_config_recovery_status),
+        ))
+        .await;
+    let get = crate::test_http::get("/bamboo/config/recovery-status");
+    let body: serde_json::Value = http_test::call_and_read_body_json(&clean_app, get).await;
     assert_eq!(body["pending"], false);
 
     // Boot against a corrupt config.json (no .bak) -> defaults + pending recovery.
@@ -2470,15 +2187,14 @@ async fn get_config_recovery_status_reports_pending_state_after_corrupt_boot() {
     let corrupt_state = AppState::new(corrupt_dir.path().to_path_buf())
         .await
         .expect("app state should still initialize");
-    let corrupt_app = test::init_service(App::new().app_data(web::Data::new(corrupt_state)).route(
-        "/bamboo/config/recovery-status",
-        web::get().to(super::get_config_recovery_status),
-    ))
-    .await;
-    let get = test::TestRequest::get()
-        .uri("/bamboo/config/recovery-status")
-        .to_request();
-    let body: serde_json::Value = test::call_and_read_body_json(&corrupt_app, get).await;
+    let corrupt_app =
+        http_test::init_service(App::new().app_data(web::Data::new(corrupt_state)).route(
+            "/bamboo/config/recovery-status",
+            web::get().to(super::get_config_recovery_status),
+        ))
+        .await;
+    let get = crate::test_http::get("/bamboo/config/recovery-status");
+    let body: serde_json::Value = http_test::call_and_read_body_json(&corrupt_app, get).await;
     assert_eq!(body["pending"], true);
     assert_eq!(body["status"]["confirmed"], false);
     assert_eq!(body["status"]["source"]["kind"], "defaults");
@@ -2492,20 +2208,15 @@ async fn get_config_recovery_status_reports_pending_state_after_corrupt_boot() {
 /// recovered config and flips `pending` to `false`; a subsequent GET agrees.
 #[actix_web::test]
 async fn confirm_config_recovery_endpoint_accept_clears_pending_state() {
-    use crate::app_state::AppState;
-    use actix_web::{test, web, App};
-
     let temp_dir = tempdir().expect("temp dir should be created");
     std::fs::write(
         temp_dir.path().join("config.json"),
         r#"{"http_proxy":"http://salvaged","env_vars":"bad-type"}"#,
     )
     .unwrap();
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let data_dir = state.app_data_dir.clone();
-    let app = test::init_service(
+    let app = http_test::init_service(
         App::new()
             .app_data(web::Data::new(state))
             .route(
@@ -2519,22 +2230,20 @@ async fn confirm_config_recovery_endpoint_accept_clears_pending_state() {
     )
     .await;
 
-    let confirm = test::TestRequest::post()
-        .uri("/bamboo/config/recovery/confirm")
-        .set_json(serde_json::json!({ "accept": true }))
-        .to_request();
-    let confirm_resp = test::call_service(&app, confirm).await;
+    let confirm = crate::test_http::post_json(
+        "/bamboo/config/recovery/confirm",
+        serde_json::json!({ "accept": true }),
+    );
+    let confirm_resp = http_test::call_service(&app, confirm).await;
     assert!(
         confirm_resp.status().is_success(),
         "accepting a pending recovery should succeed"
     );
-    let body: serde_json::Value = test::read_body_json(confirm_resp).await;
+    let body: serde_json::Value = http_test::read_body_json(confirm_resp).await;
     assert_eq!(body["pending"], false);
 
-    let get = test::TestRequest::get()
-        .uri("/bamboo/config/recovery-status")
-        .to_request();
-    let body: serde_json::Value = test::call_and_read_body_json(&app, get).await;
+    let get = crate::test_http::get("/bamboo/config/recovery-status");
+    let body: serde_json::Value = http_test::call_and_read_body_json(&app, get).await;
     assert_eq!(
         body["pending"], false,
         "a follow-up GET agrees the recovery is resolved"
@@ -2551,15 +2260,11 @@ async fn confirm_config_recovery_endpoint_accept_clears_pending_state() {
 
 #[actix_web::test]
 async fn confirmed_legacy_host_updates_raw_model_limits() {
-    use crate::app_state::AppState;
-    use actix_web::{http::StatusCode, test, web, App};
-    use serde_json::json;
-
     let dir = tempdir().unwrap();
     std::fs::write(config_file_path(dir.path()), b"invalid legacy config").unwrap();
-    let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+    let state = AppState::test_data(dir.path()).await;
     assert!(state.config_facade.is_none());
-    let app = test::init_service(
+    let app = http_test::init_service(
         App::new()
             .app_data(state.clone())
             .route("/bamboo/config", web::post().to(super::set_bamboo_config))
@@ -2574,40 +2279,33 @@ async fn confirmed_legacy_host_updates_raw_model_limits() {
         {"model_pattern":"fixture-alpha","max_context_tokens":44000,"max_output_tokens":4000,"safety_margin":701},
         {"model_pattern":"fixture-beta","max_context_tokens":66000,"max_output_tokens":5000,"safety_margin":702}
     ]);
-    let update = |value| {
-        test::TestRequest::post()
-            .uri("/bamboo/config")
-            .set_json(value)
-            .to_request()
-    };
+    let update = |value| crate::test_http::post_json("/bamboo/config", value);
     let path = model_limits_file_path(dir.path());
-    let refused = test::call_service(&app, update(json!({"model_limits":rows.clone()}))).await;
+    let refused = http_test::call_service(&app, update(json!({"model_limits":rows.clone()}))).await;
     assert_eq!(refused.status(), StatusCode::CONFLICT);
     assert!(!path.exists());
-    let confirm = test::TestRequest::post()
-        .uri("/bamboo/config/recovery/confirm")
-        .set_json(json!({"accept":true}))
-        .to_request();
-    assert!(test::call_service(&app, confirm)
+    let confirm =
+        crate::test_http::post_json("/bamboo/config/recovery/confirm", json!({"accept":true}));
+    assert!(http_test::call_service(&app, confirm)
         .await
         .status()
         .is_success());
     assert!(state.config_facade.is_none());
     assert!(!bamboo_config::modular_authority_boundary_present(dir.path()).unwrap());
 
-    let saved = test::call_service(&app, update(json!({"model_limits":rows.clone()}))).await;
+    let saved = http_test::call_service(&app, update(json!({"model_limits":rows.clone()}))).await;
     assert!(saved.status().is_success(), "{:?}", saved.status());
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
         rows
     );
-    let get = test::TestRequest::get().uri("/bamboo/config").to_request();
-    let view: serde_json::Value = test::call_and_read_body_json(&app, get).await;
+    let get = crate::test_http::get("/bamboo/config");
+    let view: serde_json::Value = http_test::call_and_read_body_json(&app, get).await;
     assert_eq!(view["model_limits"], rows);
     assert!(!bamboo_config::modular_authority_boundary_present(dir.path()).unwrap());
 
-    assert!(test::call_service(&app, update(json!({})))
+    assert!(http_test::call_service(&app, update(json!({})))
         .await
         .status()
         .is_success());
@@ -2619,7 +2317,7 @@ async fn confirmed_legacy_host_updates_raw_model_limits() {
     std::fs::remove_file(&lock_path).unwrap();
     std::fs::create_dir(&lock_path).unwrap();
     let failed =
-        test::call_service(&app, update(json!({"model_limits":replacement.clone()}))).await;
+        http_test::call_service(&app, update(json!({"model_limits":replacement.clone()}))).await;
     assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     std::fs::remove_dir(&lock_path).unwrap();
@@ -2635,7 +2333,8 @@ async fn confirmed_legacy_host_updates_raw_model_limits() {
             .open(&path)
             .unwrap();
         let failed =
-            test::call_service(&app, update(json!({"model_limits":replacement.clone()}))).await;
+            http_test::call_service(&app, update(json!({"model_limits":replacement.clone()})))
+                .await;
         assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         drop(held_target);
@@ -2647,7 +2346,8 @@ async fn confirmed_legacy_host_updates_raw_model_limits() {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
     }
 
-    let saved = test::call_service(&app, update(json!({"model_limits":replacement.clone()}))).await;
+    let saved =
+        http_test::call_service(&app, update(json!({"model_limits":replacement.clone()}))).await;
     assert!(saved.status().is_success());
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap(),
@@ -2670,7 +2370,7 @@ async fn confirmed_legacy_host_updates_raw_model_limits() {
             && !name.starts_with(".model_limits.json.replace-old.")
     }));
 
-    let cleared = test::call_service(&app, update(json!({"model_limits":[]}))).await;
+    let cleared = http_test::call_service(&app, update(json!({"model_limits":[]}))).await;
     assert!(cleared.status().is_success());
     assert!(!path.exists());
     state.shutdown().await;
@@ -2678,12 +2378,9 @@ async fn confirmed_legacy_host_updates_raw_model_limits() {
 
 #[actix_web::test]
 async fn cancelled_legacy_model_limits_write_finishes_before_queued_clear() {
-    use crate::app_state::AppState;
-    use serde_json::json;
-
     let dir = tempdir().unwrap();
     std::fs::write(config_file_path(dir.path()), b"invalid legacy config").unwrap();
-    let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+    let state = AppState::for_test(dir.path()).await;
     assert!(state.config_facade.is_none());
     state.confirm_config_recovery(true).await.unwrap();
 
@@ -2749,12 +2446,9 @@ async fn cancelled_legacy_model_limits_write_finishes_before_queued_clear() {
 
 #[actix_web::test]
 async fn legacy_model_limits_clear_uses_revisioned_section_after_layout_activation() {
-    use crate::app_state::AppState;
-    use serde_json::json;
-
     let dir = tempdir().unwrap();
     std::fs::write(config_file_path(dir.path()), b"invalid legacy config").unwrap();
-    let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+    let state = AppState::for_test(dir.path()).await;
     state.confirm_config_recovery(true).await.unwrap();
     assert!(state.config_facade.is_none());
 
@@ -2781,29 +2475,24 @@ async fn legacy_model_limits_clear_uses_revisioned_section_after_layout_activati
 /// still `true`.
 #[actix_web::test]
 async fn confirm_config_recovery_endpoint_reject_leaves_pending_state() {
-    use crate::app_state::AppState;
-    use actix_web::{test, web, App};
-
     let temp_dir = tempdir().expect("temp dir should be created");
     let corrupt_bytes = "}}} broken";
     std::fs::write(temp_dir.path().join("config.json"), corrupt_bytes).unwrap();
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
     let data_dir = state.app_data_dir.clone();
-    let app = test::init_service(App::new().app_data(web::Data::new(state)).route(
+    let app = http_test::init_service(App::new().app_data(web::Data::new(state)).route(
         "/bamboo/config/recovery/confirm",
         web::post().to(super::confirm_config_recovery),
     ))
     .await;
 
-    let confirm = test::TestRequest::post()
-        .uri("/bamboo/config/recovery/confirm")
-        .set_json(serde_json::json!({ "accept": false }))
-        .to_request();
-    let confirm_resp = test::call_service(&app, confirm).await;
+    let confirm = crate::test_http::post_json(
+        "/bamboo/config/recovery/confirm",
+        serde_json::json!({ "accept": false }),
+    );
+    let confirm_resp = http_test::call_service(&app, confirm).await;
     assert!(confirm_resp.status().is_success());
-    let body: serde_json::Value = test::read_body_json(confirm_resp).await;
+    let body: serde_json::Value = http_test::read_body_json(confirm_resp).await;
     assert_eq!(body["pending"], true, "reject leaves the recovery pending");
 
     let on_disk = tokio::fs::read_to_string(config_file_path(&data_dir))
@@ -2819,24 +2508,19 @@ async fn confirm_config_recovery_endpoint_reject_leaves_pending_state() {
 /// silent success.
 #[actix_web::test]
 async fn confirm_config_recovery_endpoint_errors_when_nothing_pending() {
-    use crate::app_state::AppState;
-    use actix_web::{test, web, App};
-
     let temp_dir = tempdir().expect("temp dir should be created");
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
-    let app = test::init_service(App::new().app_data(web::Data::new(state)).route(
+    let state = AppState::for_test(temp_dir.path()).await;
+    let app = http_test::init_service(App::new().app_data(web::Data::new(state)).route(
         "/bamboo/config/recovery/confirm",
         web::post().to(super::confirm_config_recovery),
     ))
     .await;
 
-    let confirm = test::TestRequest::post()
-        .uri("/bamboo/config/recovery/confirm")
-        .set_json(serde_json::json!({ "accept": true }))
-        .to_request();
-    let confirm_resp = test::call_service(&app, confirm).await;
+    let confirm = crate::test_http::post_json(
+        "/bamboo/config/recovery/confirm",
+        serde_json::json!({ "accept": true }),
+    );
+    let confirm_resp = http_test::call_service(&app, confirm).await;
     assert_eq!(
         confirm_resp.status(),
         actix_web::http::StatusCode::BAD_REQUEST

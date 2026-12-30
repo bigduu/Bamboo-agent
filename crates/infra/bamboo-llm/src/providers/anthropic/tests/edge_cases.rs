@@ -34,16 +34,9 @@ fn multiple_system_messages_joined() {
 
 #[test]
 fn assistant_message_with_both_content_and_tool_calls() {
-    use bamboo_domain::{FunctionCall, ToolCall};
+    use bamboo_domain::ToolCall;
 
-    let tool_call = ToolCall {
-        id: "call_1".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "search".to_string(),
-            arguments: r#"{"q":"test"}"#.to_string(),
-        },
-    };
+    let tool_call = ToolCall::function("call_1", "search", r#"{"q":"test"}"#);
 
     let messages = vec![Message::assistant(
         "Let me search for that.",
@@ -63,15 +56,8 @@ fn assistant_message_with_both_content_and_tool_calls() {
 
 #[test]
 fn tool_call_with_invalid_json_arguments_falls_back_to_object() {
-    use bamboo_domain::{FunctionCall, ToolCall};
-    let tool_call = ToolCall {
-        id: "call_1".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "search".to_string(),
-            arguments: "not valid json".to_string(),
-        },
-    };
+    use bamboo_domain::ToolCall;
+    let tool_call = ToolCall::function("call_1", "search", "not valid json");
 
     let messages = vec![Message::assistant("", Some(vec![tool_call]))];
     let out = super::build_anthropic_request(&messages, &[], "claude-test", 64, false, None, None);
@@ -213,15 +199,8 @@ fn assistant_reasoning_included_as_thinking_block_in_compat_mode() {
 
 #[test]
 fn assistant_reasoning_included_with_tool_calls_in_compat_mode() {
-    use bamboo_domain::{FunctionCall, ToolCall};
-    let tool_call = ToolCall {
-        id: "call_1".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "search".to_string(),
-            arguments: r#"{"q":"test"}"#.to_string(),
-        },
-    };
+    use bamboo_domain::ToolCall;
+    let tool_call = ToolCall::function("call_1", "search", r#"{"q":"test"}"#);
     let messages = vec![Message::assistant_with_reasoning(
         "",
         Some(vec![tool_call]),
@@ -374,19 +353,16 @@ fn signed_reasoning_omitted_when_thinking_disabled() {
 }
 
 fn tool_loop_messages(signature: Option<&str>) -> Vec<Message> {
-    use bamboo_domain::{FunctionCall, ToolCall};
+    use bamboo_domain::ToolCall;
     vec![
         Message::user("run a tool"),
         Message::assistant_with_reasoning(
             "",
-            Some(vec![ToolCall {
-                id: "call_1".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "search".to_string(),
-                    arguments: r#"{"q":"test"}"#.to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "call_1",
+                "search",
+                r#"{"q":"test"}"#,
+            )]),
             Some("Planning the search.".to_string()),
         )
         .with_reasoning_signature(signature.map(str::to_string)),

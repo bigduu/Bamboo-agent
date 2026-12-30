@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use bamboo_llm::provider::ResponsesRequestOptions;
 
-pub(super) fn has_responses_prompt_cache_breakpoint(value: &Value) -> bool {
+pub(in crate::handlers::openai) fn has_responses_prompt_cache_breakpoint(value: &Value) -> bool {
     match value {
         Value::Array(values) => values.iter().any(has_responses_prompt_cache_breakpoint),
         Value::Object(object) => {
@@ -29,27 +29,17 @@ fn parse_reasoning_summary(parameters: &HashMap<String, Value>) -> Option<String
                 .get("reasoning_summary")
                 .and_then(|value| value.as_str())
         })
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
+        .and_then(bamboo_domain::trim_nonempty_owned)
 }
 
 fn parse_include(parameters: &HashMap<String, Value>) -> Option<Vec<String>> {
     let value = parameters.get("include")?;
     let mut values = Vec::new();
-    if let Some(single) = value
-        .as_str()
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-    {
+    if let Some(single) = value.as_str().and_then(bamboo_domain::trim_nonempty) {
         values.push(single.to_string());
     } else if let Some(array) = value.as_array() {
         for entry in array {
-            let Some(text) = entry
-                .as_str()
-                .map(str::trim)
-                .filter(|item| !item.is_empty())
-            else {
+            let Some(text) = entry.as_str().and_then(bamboo_domain::trim_nonempty) else {
                 continue;
             };
             if !values.iter().any(|existing| existing == text) {
@@ -69,8 +59,7 @@ fn parse_truncation(parameters: &HashMap<String, Value>) -> Option<String> {
     let raw = parameters
         .get("truncation")
         .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())?;
+        .and_then(bamboo_domain::trim_nonempty)?;
     let normalized = raw.to_ascii_lowercase();
     match normalized.as_str() {
         "auto" | "disabled" => Some(normalized),
@@ -88,8 +77,7 @@ fn parse_text_verbosity(parameters: &HashMap<String, Value>) -> Option<String> {
                 .get("text_verbosity")
                 .and_then(|value| value.as_str())
         })
-        .map(str::trim)
-        .filter(|value| !value.is_empty())?;
+        .and_then(bamboo_domain::trim_nonempty)?;
 
     let normalized = raw.to_ascii_lowercase();
     match normalized.as_str() {
@@ -98,7 +86,7 @@ fn parse_text_verbosity(parameters: &HashMap<String, Value>) -> Option<String> {
     }
 }
 
-pub(super) fn parse_responses_request_options(
+pub(crate) fn parse_responses_request_options(
     parameters: &HashMap<String, Value>,
 ) -> ResponsesRequestOptions {
     let include = if parameters.contains_key("include") {
@@ -114,34 +102,25 @@ pub(super) fn parse_responses_request_options(
         };
 
     ResponsesRequestOptions {
-        instructions: None,
-        input_messages: None,
-        provider_transcript_groups: Vec::new(),
         reasoning_summary: parse_reasoning_summary(parameters),
         include,
         store: parameters.get("store").and_then(|value| value.as_bool()),
         previous_response_id: parameters
             .get("previous_response_id")
             .and_then(|value| value.as_str())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToString::to_string),
+            .and_then(bamboo_domain::trim_nonempty_owned),
         truncation: parse_truncation(parameters),
         text_verbosity,
         prompt_cache_key: parameters
             .get("prompt_cache_key")
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToString::to_string),
+            .and_then(bamboo_domain::trim_nonempty_owned),
         prompt_cache_options: parameters
             .get("prompt_cache_options")
             .filter(|value| value.is_object())
             .cloned(),
-        raw_input_with_cache_breakpoints: None,
-        prefix_epoch: None,
-        prefix_reset_reason: None,
         retain_protocol_events: true,
+        ..Default::default()
     }
 }
 

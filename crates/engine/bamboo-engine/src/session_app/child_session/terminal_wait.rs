@@ -615,10 +615,7 @@ fn observation(
 ) -> Option<Value> {
     let status = child.last_run_status()?;
     if !result_projection::observable_member(parent, child)
-        || !matches!(
-            status.as_str(),
-            "completed" | "timeout" | "error" | "cancelled" | "skipped"
-        )
+        || !bamboo_domain::is_terminal_child_status(status.as_str())
     {
         return None;
     }

@@ -19,7 +19,7 @@ async fn fixture() -> (
     HostSessionScopeToken,
 ) {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let mut caller = Session::new("caller", "model");
     caller.set_project_id_meta("caller-project");
     store.save_session(&caller).await.unwrap();
@@ -207,7 +207,7 @@ async fn current_permit_caller_and_reserved_target_are_rechecked_even_on_receipt
                 .recreate_root_session(&observed.id, "new-model")
                 .await
                 .unwrap();
-            let mut recreated = store.load_session(&observed.id).await.unwrap().unwrap();
+            let mut recreated = store.expect_session(&observed.id).await;
             assert_ne!(recreated.created_at, observed.created_at);
             recreated.set_project_id_meta(observed.project_id_meta().unwrap());
             if let Some(workspace) = observed.workspace_path_meta() {

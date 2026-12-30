@@ -86,9 +86,7 @@ async fn await_views(
     ids: &[String],
     ready: impl Fn(&Value, &[bool]) -> bool,
 ) -> Value {
-    let store = bamboo_storage::SessionStoreV2::new(f.data.clone())
-        .await
-        .unwrap();
+    let store = bamboo_storage::SessionStoreV2::for_test(f.data.clone()).await;
     let mut last = json!({"requested_ids":ids,"workers":[],"inspection":"not completed"});
     let outcome = tokio::time::timeout(Duration::from_secs(40), async {
         loop {
@@ -173,9 +171,7 @@ async fn five_native_questions_release_workers_survive_restart_and_answer_e_b_d_
         5 + question_retries,
         "only observed revision conflicts may add a model round before question yield"
     );
-    let store = bamboo_storage::SessionStoreV2::new(f.data.clone())
-        .await
-        .unwrap();
+    let store = bamboo_storage::SessionStoreV2::for_test(f.data.clone()).await;
     let mut persisted_conflicts = 0;
     for row in pending["data"].as_array().unwrap() {
         let observed = question_observation(&store, row).await;
@@ -282,9 +278,7 @@ async fn question_waiter_reads_completed_runtime_sidecar_over_stale_main() {
     use bamboo_agent_core::storage::Storage;
     use bamboo_domain::{Message, Session};
     let temp = tempfile::tempdir().unwrap();
-    let store = bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-        .await
-        .unwrap();
+    let store = bamboo_storage::SessionStoreV2::for_test(temp.path()).await;
     let root = Session::new("bamboo-default-supervisor", "fixture-model");
     store.save_session(&root).await.unwrap();
     let mut child = Session::new_child(
@@ -312,7 +306,7 @@ async fn question_waiter_reads_completed_runtime_sidecar_over_stale_main() {
         before,
         "runtime-only write preserves Main bytes"
     );
-    let canonical = store.load_session(&child.id).await.unwrap().unwrap();
+    let canonical = store.expect_session(&child.id).await;
     assert_eq!(canonical.last_run_status().as_deref(), Some("completed"));
     let row = json!({"assignments":[{"runtime":{"session_id":child.id}}]});
     assert!(
@@ -326,9 +320,7 @@ async fn question_diagnostics_identify_each_missing_boundary_and_latest_child() 
     use bamboo_agent_core::storage::Storage;
     use bamboo_domain::{Message, Session};
     let temp = tempfile::tempdir().unwrap();
-    let store = bamboo_storage::SessionStoreV2::new(temp.path().into())
-        .await
-        .unwrap();
+    let store = bamboo_storage::SessionStoreV2::for_test(temp.path()).await;
     let root = Session::new("diagnostic-supervisor", "fixture-model");
     store.save_session(&root).await.unwrap();
     let mut child = Session::new_child("diagnostic-child", &root.id, "fixture-model", "A");
@@ -451,9 +443,7 @@ async fn question_provider_and_diagnostics_count_only_exact_tool_conflicts() {
     use bamboo_agent_core::storage::Storage;
     use bamboo_domain::{Message, Session, ToolCall};
     let temp = tempfile::tempdir().unwrap();
-    let store = bamboo_storage::SessionStoreV2::new(temp.path().into())
-        .await
-        .unwrap();
+    let store = bamboo_storage::SessionStoreV2::for_test(temp.path()).await;
     let root = Session::new("retry-diagnostic-supervisor", "fixture-model");
     store.save_session(&root).await.unwrap();
     let mut child = Session::new_child("retry-diagnostic-child", &root.id, "fixture-model", "A");

@@ -7,7 +7,7 @@
 //! are replayed for a bounded window. Only digests are retained; raw keys and
 //! request payloads never enter the cache or logs.
 
-use crate::error::ResponseResult;
+use crate::error::{json_error, ResponseResult};
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -96,11 +96,10 @@ pub(crate) fn prepare_with_fallback<T: Serialize + ?Sized>(
                 error = %error,
                 "failed to fingerprint idempotent mutation request"
             );
-            HttpResponse::InternalServerError().json(serde_json::json!({
-                "error": crate::error::error_value(
-                    "Failed to fingerprint idempotent mutation request"
-                )
-            }))
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to fingerprint idempotent mutation request",
+            )
         })?;
 
     Ok(Some(PreparedMutationIdempotency {
@@ -380,11 +379,10 @@ impl MutationIdempotencyStore {
                     error = %error,
                     "failed to capture idempotent mutation response"
                 );
-                return HttpResponse::InternalServerError().json(serde_json::json!({
-                    "error": crate::error::error_value(
-                        "Failed to capture idempotent mutation response"
-                    )
-                }));
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to capture idempotent mutation response",
+                );
             }
         };
 

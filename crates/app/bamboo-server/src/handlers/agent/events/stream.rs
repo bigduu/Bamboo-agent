@@ -819,7 +819,7 @@ mod coalesce_tests {
     #[actix_web::test]
     async fn stream_disconnect_preserves_replay_and_pending_tokens_without_done() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().into()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let id = "disconnect-replay";
         for batch_ms in [0, 60_000] {
             for lagged in [false, true] {
@@ -864,11 +864,7 @@ mod coalesce_tests {
 
     async fn abandoned_startup_stream_body(batch_ms: u64) -> String {
         let dir = tempfile::tempdir().expect("temporary app data");
-        let state = web::Data::new(
-            AppState::new(dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(dir.path()).await;
         let session_id = format!("sse-abandoned-{batch_ms}");
         let mut session = Session::new(&session_id, "test-model");
         session.add_message(Message::user("slow startup"));
@@ -942,11 +938,7 @@ mod coalesce_tests {
     async fn live_sse_idle_probe_discovers_later_abandoned_turn() {
         for batch_ms in [0, 1_000] {
             let dir = tempfile::tempdir().expect("temporary app data");
-            let state = web::Data::new(
-                AppState::new(dir.path().to_path_buf())
-                    .await
-                    .expect("app state"),
-            );
+            let state = AppState::test_data(dir.path()).await;
             let session_id = format!("sse-late-pending-{batch_ms}");
             let mut session = Session::new(&session_id, "test-model");
             state.save_session(&mut session).await;

@@ -1,3 +1,4 @@
+use crate::test_http::TestApp as _;
 use crate::{app_state::AppState, error::AppError};
 use actix_web::{body::to_bytes, http::StatusCode, web};
 use bamboo_tools::BuiltinToolExecutor;
@@ -80,7 +81,7 @@ async fn skill_config_registers_expected_routes() {
         "/skills/filtered-tools",
         "/skills/available-workflows",
     ] {
-        let req = actix_web::test::TestRequest::get().uri(uri).to_request();
+        let req = crate::test_http::get(uri);
         let resp = actix_web::test::call_service(&app, req).await;
         assert_ne!(
             resp.status(),
@@ -93,18 +94,13 @@ async fn skill_config_registers_expected_routes() {
 #[actix_web::test]
 async fn reuse_draft_management_lists_only_complete_collector_output() {
     use actix_web::{http::header, test};
-    use bamboo_domain::{FunctionCall, Message, Session, ToolCall};
+    use bamboo_domain::{Message, Session, ToolCall};
     use serde_json::{json, Value};
 
     const URI: &str = "/api/v1/skills/reuse-drafts/candidates";
     let home = tempfile::tempdir().unwrap();
-    let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
-    let app = test::init_service(
-        actix_web::App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let state = AppState::test_data(home.path()).await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let local_get = |uri: &str| {
         test::TestRequest::get()
             .uri(uri)
@@ -125,18 +121,17 @@ async fn reuse_draft_management_lists_only_complete_collector_output() {
     for number in 1..=3 {
         let mut session = Session::new(format!("reuse-session-{number}"), "fixture");
         session.add_message(Message::user("private-user-content"));
-        let calls = ["Read", "Grep"].into_iter().map(|name| ToolCall {
-            id: name.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: json!({
+        let calls = ["Read", "Grep"].into_iter().map(|name| {
+            ToolCall::function(
+                name,
+                name,
+                json!({
                     "path": format!("/private-fixture/{number}"),
                     "paths": [format!("/private-fixture/{number}/child")],
                     "labels": {"private-operator-label": true},
                 })
                 .to_string(),
-            },
+            )
         });
         session.add_message(Message::assistant("", Some(calls.collect())));
         session.add_message(Message::tool_result("Read", "private-result"));
@@ -285,11 +280,7 @@ async fn reuse_draft_management_lists_only_complete_collector_output() {
 #[tokio::test]
 async fn get_available_workflows_returns_sorted_workflow_names() {
     let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let app_state = web::Data::new(
-        AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state should initialize"),
-    );
+    let app_state = AppState::test_data(temp_dir.path()).await;
     let workflows_dir = app_state.app_data_dir.join("workflows");
 
     tokio::fs::create_dir_all(&workflows_dir)
@@ -319,11 +310,7 @@ async fn get_available_workflows_returns_sorted_workflow_names() {
 #[tokio::test]
 async fn get_available_workflows_maps_listing_failures_to_internal_error() {
     let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let app_state = web::Data::new(
-        AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state should initialize"),
-    );
+    let app_state = AppState::test_data(temp_dir.path()).await;
     let workflows_path = app_state.app_data_dir.join("workflows");
 
     if workflows_path.exists() {
@@ -404,7 +391,7 @@ async fn skill_management_lists_one_complete_publication_without_changing_legacy
     )
     .await
     .unwrap();
-    let state = web::Data::new(AppState::new(data.to_path_buf()).await.unwrap());
+    let state = AppState::test_data(data.to_path_buf()).await;
     state.config.write().await.skills.disabled = vec!["management-disabled".into()];
     let store = state.skill_manager.store();
     let before = store.skill_catalog_snapshot().await;
@@ -427,14 +414,9 @@ async fn skill_management_lists_one_complete_publication_without_changing_legacy
         tokio::fs::write(file, invalid).await.unwrap();
     }
 
-    let app = actix_web::test::init_service(
-        actix_web::App::new()
-            .app_data(state.clone())
-            .configure(super::config),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), super::config).await;
     let get = |uri: &str| {
-        let request = actix_web::test::TestRequest::get().uri(uri).to_request();
+        let request = crate::test_http::get(uri);
         let app = &app;
         async move {
             let response = actix_web::test::call_service(app, request).await;
@@ -607,11 +589,7 @@ async fn historical_legacy_import_bundle_is_not_a_public_skill() {
         .await
         .expect("legacy bundle");
 
-    let state = web::Data::new(
-        AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = AppState::test_data(temp_dir.path()).await;
     let app = actix_web::test::init_service(
         actix_web::App::new()
             .app_data(state)
@@ -620,13 +598,7 @@ async fn historical_legacy_import_bundle_is_not_a_public_skill() {
     )
     .await;
 
-    let response = actix_web::test::call_service(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri("/skills?include_disabled=true")
-            .to_request(),
-    )
-    .await;
+    let response = app.get("/skills?include_disabled=true").await;
     assert_eq!(response.status(), StatusCode::OK);
     let listed: serde_json::Value = actix_web::test::read_body_json(response).await;
     assert!(!listed["skills"]
@@ -635,13 +607,7 @@ async fn historical_legacy_import_bundle_is_not_a_public_skill() {
         .iter()
         .any(|skill| skill["id"] == "legacy"));
 
-    let detail = actix_web::test::call_service(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri("/skills/legacy")
-            .to_request(),
-    )
-    .await;
+    let detail = app.get("/skills/legacy").await;
     assert_eq!(detail.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         tokio::fs::read_to_string(&bundle)
@@ -689,11 +655,7 @@ async fn orchestration_workflow_is_not_a_public_skill_but_explicit_migration_is(
     .await
     .expect("migrated skill");
 
-    let state = web::Data::new(
-        AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = AppState::test_data(temp_dir.path()).await;
     let app = actix_web::test::init_service(
         actix_web::App::new()
             .app_data(state)
@@ -702,13 +664,7 @@ async fn orchestration_workflow_is_not_a_public_skill_but_explicit_migration_is(
     )
     .await;
 
-    let response = actix_web::test::call_service(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri("/skills?include_disabled=true")
-            .to_request(),
-    )
-    .await;
+    let response = app.get("/skills?include_disabled=true").await;
     assert_eq!(response.status(), StatusCode::OK);
     let listed: serde_json::Value = actix_web::test::read_body_json(response).await;
     let listed_ids = listed["skills"]
@@ -724,13 +680,7 @@ async fn orchestration_workflow_is_not_a_public_skill_but_explicit_migration_is(
         ("deploy", StatusCode::NOT_FOUND),
         ("migrated", StatusCode::OK),
     ] {
-        let detail = actix_web::test::call_service(
-            &app,
-            actix_web::test::TestRequest::get()
-                .uri(&format!("/skills/{id}"))
-                .to_request(),
-        )
-        .await;
+        let detail = app.get(&format!("/skills/{id}")).await;
         assert_eq!(detail.status(), expected, "{id}");
     }
 }
@@ -738,11 +688,7 @@ async fn orchestration_workflow_is_not_a_public_skill_but_explicit_migration_is(
 #[tokio::test]
 async fn filtered_tools_rejects_runner_marker_when_pinned_snapshot_is_missing() {
     let temp_dir = tempfile::tempdir().expect("temp dir");
-    let app_state = web::Data::new(
-        AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let app_state = AppState::test_data(temp_dir.path()).await;
     let mut session = bamboo_agent_core::Session::new("missing-tools-pin", "model");
     session.metadata.insert(
         bamboo_skills::runtime_metadata::SKILL_RUNTIME_ACTIVATION_GENERATION_KEY.to_string(),
@@ -756,10 +702,7 @@ async fn filtered_tools_rejects_runner_marker_when_pinned_snapshot_is_missing() 
         bamboo_skills::runtime_metadata::SKILL_RUNTIME_SELECTED_SKILL_IDS_KEY.to_string(),
         r#"["review"]"#.to_string(),
     );
-    app_state.sessions.insert(
-        session.id.clone(),
-        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session.clone())),
-    );
+    app_state.sessions.publish(session.clone());
     app_state.save_session(&mut session).await;
 
     let error = super::get_filtered_tools(
@@ -791,10 +734,7 @@ async fn filtered_tools_rejects_runner_marker_when_pinned_snapshot_is_missing() 
         bamboo_skills::runtime_metadata::SKILL_RUNTIME_SELECTED_SKILL_REVISIONS_KEY.to_string(),
         serde_json::to_string(&descriptor.skill_revisions).expect("revisions"),
     );
-    app_state.sessions.insert(
-        mismatched.id.clone(),
-        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(mismatched.clone())),
-    );
+    app_state.sessions.publish(mismatched.clone());
     app_state.save_session(&mut mismatched).await;
     let mismatch_error = super::get_filtered_tools(
         app_state,
@@ -821,31 +761,23 @@ async fn linked_skill_reads_converge_without_watcher_events() {
 
     let root = tempfile::tempdir().unwrap();
     let home = root.path().canonicalize().unwrap();
-    let mut state = AppState::new(home.join("host")).await.unwrap();
+    let mut state = AppState::for_test(home.join("host")).await;
     let installed = home.join("profile/skills");
     let library = home.join("library");
     let bundle = library.join("linked-guide");
     std::fs::create_dir_all(&installed).unwrap();
     std::fs::create_dir_all(&bundle).unwrap();
     let manager = SkillManager::with_linked_library_root(
-        SkillStoreConfig {
-            skills_dir: installed.clone(),
-            ..Default::default()
-        },
+        SkillStoreConfig::for_directory(installed.clone()),
         &library,
     )
     .unwrap();
     // Load the initial publication without starting the native watcher.
     manager.store().reload().await.unwrap();
     state.skill_manager = Arc::new(manager);
-    let app = test::init_service(
-        actix_web::App::new()
-            .app_data(web::Data::new(state))
-            .configure(super::config),
-    )
-    .await;
+    let app = crate::test_http::app(web::Data::new(state), super::config).await;
     let get = |uri: &str| {
-        let request = test::TestRequest::get().uri(uri).to_request();
+        let request = crate::test_http::get(uri);
         let app = &app;
         async move {
             let response = test::call_service(app, request).await;
@@ -884,9 +816,7 @@ async fn linked_skill_reads_converge_without_watcher_events() {
     let list = get("/skills?include_management=true&search=linked-guide").await;
     assert_eq!(list["total"], 0);
     assert!(list["management"].is_object());
-    let req = test::TestRequest::get()
-        .uri("/skills/linked-guide")
-        .to_request();
+    let req = crate::test_http::get("/skills/linked-guide");
     assert_eq!(
         test::call_service(&app, req).await.status(),
         StatusCode::NOT_FOUND

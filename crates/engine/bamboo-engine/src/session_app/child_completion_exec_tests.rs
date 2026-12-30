@@ -71,27 +71,26 @@ async fn assert_background_exec_terminal_delivery(repair_wait: bool) {
     assert!(coordinator.supports_background_exec());
     if repair_wait {
         coordinator.sweep_child_waits(&mut HashMap::new()).await;
-        let rearmed = store.load_session(&session.id).await.unwrap().unwrap();
+        let rearmed = store.expect_session(&session.id).await;
         let wait = read_runtime_state(&rearmed).waiting_for_bash.unwrap();
         assert_eq!(wait.bash_ids, [handle.as_str()]);
         assert_eq!(wait.registered_at, suspended_at);
         assert_eq!(launches.load(Ordering::SeqCst), 0);
     } else {
-        let job =
-            bamboo_tools::tools::exec_command::reserve_background_job(&session.id, &handle).unwrap();
+        let job = bamboo_tools::tools::exec_command::reserve_background_job(&session.id, &handle)
+            .unwrap();
         coordinator.arrange_bound_exec_self_resume(job, &session);
     }
     tokio::fs::write(&gate, b"release").await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    within_secs(5, async {
         while inbox.inspect(&session.id).await.unwrap().pending == 0
             || launches.load(Ordering::SeqCst) == 0
         {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
-    .await
-    .unwrap();
-    let saved = store.load_session(&session.id).await.unwrap().unwrap();
+    .await;
+    let saved = store.expect_session(&session.id).await;
     assert!(read_runtime_state(&saved).waiting_for_bash.is_none());
     assert!(!saved.metadata.contains_key("runtime.background_exec_id"));
     assert_eq!(reservations.load(Ordering::SeqCst), 1);
@@ -183,7 +182,7 @@ async fn background_exec_delivery_does_not_overwrite_an_active_human_conversatio
             ShellCompletionKind::Exec,
         )
         .await;
-    let saved = store.load_session(&session.id).await.unwrap().unwrap();
+    let saved = store.expect_session(&session.id).await;
     assert_eq!(read_runtime_state(&saved).status, AgentStatusState::Running);
     assert!(read_runtime_state(&saved).waiting_for_bash.is_none());
     assert_eq!(
@@ -248,7 +247,7 @@ async fn background_exec_human_followup_finishes_without_rearming_superseded_wai
         .unwrap();
     wait_for_actor_startup_to_settle(&coordinator, &session.id).await;
     assert!(inbox.was_admitted(&session.id, &user.id).await.unwrap());
-    let saved = store.load_session(&session.id).await.unwrap().unwrap();
+    let saved = store.expect_session(&session.id).await;
     assert_eq!(saved.last_run_status().as_deref(), Some("completed"));
     assert!(!saved.has_runtime_wait());
     assert!(!saved.metadata.contains_key("runtime.background_exec_id"));
@@ -265,7 +264,7 @@ async fn background_exec_human_followup_finishes_without_rearming_superseded_wai
         .await;
     coordinator.sweep_child_waits(&mut HashMap::new()).await;
     wait_for_actor_startup_to_settle(&coordinator, &session.id).await;
-    let latest = store.load_session(&session.id).await.unwrap().unwrap();
+    let latest = store.expect_session(&session.id).await;
     assert!(!latest.persisted_wait_presence().1);
     assert_eq!(inbox.inspect(&session.id).await.unwrap().pending, 0);
     let calls = provider.0.lock().unwrap();
@@ -291,7 +290,7 @@ async fn background_exec_recovery_never_retimestamps_wait_after_human_takeover()
     let mut waits = HashMap::new();
     coordinator.sweep_child_waits(&mut waits).await;
     coordinator.sweep_child_waits(&mut waits).await;
-    let saved = store.load_session(&session.id).await.unwrap().unwrap();
+    let saved = store.expect_session(&session.id).await;
     assert!(!saved.has_runtime_wait());
     assert!(!saved.metadata.contains_key("runtime.background_exec_id"));
     assert_eq!(
@@ -379,7 +378,7 @@ async fn background_exec_superseded_wait_does_not_feed_or_wake_a_new_run() {
     );
     assert_eq!(reservations.load(Ordering::SeqCst), 0);
     assert_eq!(launches.load(Ordering::SeqCst), 0);
-    let saved = store.load_session(&session.id).await.unwrap().unwrap();
+    let saved = store.expect_session(&session.id).await;
     assert_eq!(read_runtime_state(&saved), new_runtime);
 }
 
@@ -454,7 +453,10 @@ async fn background_exec_queued_before_human_takeover_is_retired_with_its_result
         assert_eq!(inbox.inspect(id).await.unwrap().pending, 0);
         assert!(!inbox.was_admitted(id, &envelope.id).await.unwrap());
         let mut retained = std::fs::read_dir(
-            temp.path().join("sessions").join(id).join("inbox/cancelled"),
+            temp.path()
+                .join("sessions")
+                .join(id)
+                .join("inbox/cancelled"),
         )
         .unwrap();
         let receipt = std::fs::read(retained.next().unwrap().unwrap().path()).unwrap();
@@ -523,8 +525,7 @@ impl Storage for BackgroundExecRecoveryLoadGate {
     }
 
     async fn load_session(&self, id: &str) -> std::io::Result<Option<Session>> {
-        if id == self.target
-            && self.reads.fetch_add(1, Ordering::SeqCst) + 1 == self.pause_on_read
+        if id == self.target && self.reads.fetch_add(1, Ordering::SeqCst) + 1 == self.pause_on_read
         {
             self.entered.notify_one();
             self.release.notified().await;
@@ -612,11 +613,18 @@ async fn assert_missing_background_wait_resumes_owned_root(saved_handle: bool) {
         .unwrap();
     prior
         .directory
-        .finish_activation(&prior.owner.fence, Utc::now(), ActorActivationFinish::Succeeded)
+        .finish_activation(
+            &prior.owner.fence,
+            Utc::now(),
+            ActorActivationFinish::Succeeded,
+        )
         .await
         .unwrap();
     prior.disarm_abandonment();
-    let mut events = coordinator.get_or_create_event_sender(&session.id).await.subscribe();
+    let mut events = coordinator
+        .get_or_create_event_sender(&session.id)
+        .await
+        .subscribe();
 
     coordinator.reconcile_orphans_at_boot().await;
     tokio::time::timeout(Duration::from_secs(8), async {
@@ -630,11 +638,13 @@ async fn assert_missing_background_wait_resumes_owned_root(saved_handle: bool) {
     .expect("the original Root continues through its actual owned provider");
     wait_for_actor_startup_to_settle(&coordinator, &session.id).await;
     coordinator.sweep_child_waits(&mut HashMap::new()).await;
-    let recovered = store.load_session(&session.id).await.unwrap().unwrap();
+    let recovered = store.expect_session(&session.id).await;
     assert_eq!(recovered.created_at, session.created_at);
     assert!(read_runtime_state(&recovered).waiting_for_bash.is_none());
     assert!(!recovered.metadata.contains_key("runtime.suspend_reason"));
-    assert!(!recovered.metadata.contains_key("runtime.background_exec_id"));
+    assert!(!recovered
+        .metadata
+        .contains_key("runtime.background_exec_id"));
     let mut notices = bash_resume_notices(&recovered);
     let notice = notices.next().expect("one recovery notice");
     assert!(notices.next().is_none());
@@ -659,7 +669,7 @@ async fn missing_background_wait_without_handles_releases_after_grace() {
     store.save_session(&session).await.unwrap();
 
     coordinator.reconcile_orphans_at_boot().await;
-    let still_parked = store.load_session(&session.id).await.unwrap().unwrap();
+    let still_parked = store.expect_session(&session.id).await;
     assert_eq!(
         still_parked.metadata["runtime.suspend_reason"],
         "waiting_for_bash"
@@ -672,7 +682,7 @@ async fn missing_background_wait_without_handles_releases_after_grace() {
     coordinator.sweep_child_waits(&mut wait_states).await;
     coordinator.sweep_child_waits(&mut wait_states).await;
 
-    let recovered = store.load_session(&session.id).await.unwrap().unwrap();
+    let recovered = store.expect_session(&session.id).await;
     assert_eq!(recovered.created_at, session.created_at);
     assert!(read_runtime_state(&recovered).waiting_for_bash.is_none());
     assert!(!recovered.metadata.contains_key("runtime.suspend_reason"));
@@ -690,10 +700,13 @@ async fn missing_background_exec_wait_respects_durable_stop_intent() {
     let (session, mut runtime) = saved_exec_wait("stop-with-missing-background-wait", handle);
     store.save_session(&session).await.unwrap();
     assert_eq!(
-        coordinator.stop_background_exec(&session.id, handle).await.unwrap(),
+        coordinator
+            .stop_background_exec(&session.id, handle)
+            .await
+            .unwrap(),
         BackgroundExecStopOutcome::Unconfirmed
     );
-    let mut pending = store.load_session(&session.id).await.unwrap().unwrap();
+    let mut pending = store.expect_session(&session.id).await;
     runtime.waiting_for_bash = None;
     write_runtime_state(&mut pending, &runtime);
     store.save_session(&pending).await.unwrap();
@@ -701,7 +714,7 @@ async fn missing_background_exec_wait_respects_durable_stop_intent() {
     coordinator.reconcile_orphans_at_boot().await;
     coordinator.sweep_child_waits(&mut HashMap::new()).await;
 
-    let latest = store.load_session(&session.id).await.unwrap().unwrap();
+    let latest = store.expect_session(&session.id).await;
     assert!(has_background_exec_stop(&latest, handle));
     assert!(read_runtime_state(&latest).waiting_for_bash.is_none());
     assert!(bash_resume_notices(&latest).next().is_none());
@@ -724,17 +737,16 @@ async fn missing_background_exec_wait_yields_to_foreground_admitted_during_repai
     tokio::pin!(recovery);
     gate.wait_for_locked_load(recovery.as_mut()).await;
     let sender = coordinator.get_or_create_event_sender(&session.id).await;
-    let SessionExecutionReserveOutcome::Reserved(foreground) =
-        coordinator.reserve_session_execution(&session.id, &sender).await
+    let SessionExecutionReserveOutcome::Reserved(foreground) = coordinator
+        .reserve_session_execution(&session.id, &sender)
+        .await
     else {
         panic!("the foreground execution reserves before the old wait's repair writes");
     };
     gate.release.notify_one();
-    tokio::time::timeout(EXEC_RECOVERY_TEST_WAIT, &mut recovery)
-        .await
-        .unwrap();
+    await_within(EXEC_RECOVERY_TEST_WAIT, &mut recovery).await;
 
-    let saved = store.load_session(&session.id).await.unwrap().unwrap();
+    let saved = store.expect_session(&session.id).await;
     assert!(read_runtime_state(&saved).waiting_for_bash.is_none());
     assert!(bash_resume_notices(&saved).next().is_none());
     assert!(coordinator.sessions.get(&session.id).is_none());
@@ -758,8 +770,13 @@ async fn assert_recovery_survives_foreground(fail_locked_read: bool) {
     let handle = "restart-has-no-command-handle";
     let (mut session, waiting) = saved_exec_wait("recovered-background-exec", handle);
     store.save_session(&session).await.unwrap();
-    let (coordinator, gate) =
-        BackgroundExecRecoveryLoadGate::install(coordinator, &store, &session.id, 2, fail_locked_read);
+    let (coordinator, gate) = BackgroundExecRecoveryLoadGate::install(
+        coordinator,
+        &store,
+        &session.id,
+        2,
+        fail_locked_read,
+    );
 
     // Poll the real backstop inline so a failed assertion also cancels it.
     let recovery = coordinator.bash_self_resume(
@@ -809,7 +826,7 @@ async fn assert_recovery_survives_foreground(fail_locked_read: bool) {
     })
     .await
     .expect("backstop releases the resume lock while the foreground turn is active");
-    let active = store.load_session(&session.id).await.unwrap().unwrap();
+    let active = store.expect_session(&session.id).await;
     let active_runtime = read_runtime_state(&active);
     assert_eq!(active_runtime.status, AgentStatusState::Running);
     assert_eq!(active_runtime.waiting_for_bash, waiting.waiting_for_bash);
@@ -832,7 +849,7 @@ async fn assert_recovery_survives_foreground(fail_locked_read: bool) {
         .await
         .expect("same backstop handles the wait when the foreground turn ends");
 
-    let recovered = store.load_session(&session.id).await.unwrap().unwrap();
+    let recovered = store.expect_session(&session.id).await;
     assert_eq!(recovered.created_at, session.created_at);
     assert!(read_runtime_state(&recovered).waiting_for_bash.is_none());
     assert!(!recovered
@@ -901,7 +918,7 @@ async fn background_exec_recovery_ignores_replaced_wait_or_session_with_same_han
             .await
             .expect("locked backstop exits without handling the replacement");
 
-        let latest = store.load_session(&session.id).await.unwrap().unwrap();
+        let latest = store.expect_session(&session.id).await;
         assert_eq!(latest.created_at, session.created_at);
         assert_eq!(
             read_runtime_state(&latest).waiting_for_bash,
@@ -978,7 +995,7 @@ async fn background_exec_unconfirmed_stop_remains_retryable_and_blocks_its_wake(
             BackgroundExecStopOutcome::Unconfirmed
         );
     }
-    let pending = store.load_session(&session.id).await.unwrap().unwrap();
+    let pending = store.expect_session(&session.id).await;
     assert_eq!(pending.last_run_status().as_deref(), Some("suspended"));
     assert_eq!(
         read_runtime_state(&pending).waiting_for_bash,
@@ -1020,7 +1037,7 @@ async fn background_exec_unconfirmed_stop_remains_retryable_and_blocks_its_wake(
         .await;
     assert_eq!(inbox.inspect(&session.id).await.unwrap().pending, 0);
     assert_eq!(launches.load(Ordering::SeqCst), 0);
-    let pending = store.load_session(&session.id).await.unwrap().unwrap();
+    let pending = store.expect_session(&session.id).await;
     assert!(has_background_exec_stop(&pending, handle));
     assert_eq!(
         read_runtime_state(&pending).waiting_for_bash,
@@ -1045,7 +1062,7 @@ async fn background_exec_unconfirmed_stop_remains_retryable_and_blocks_its_wake(
             true,
         )
         .await;
-    let stopped = store.load_session(&session.id).await.unwrap().unwrap();
+    let stopped = store.expect_session(&session.id).await;
     assert_eq!(stopped.last_run_status().as_deref(), Some("cancelled"));
     assert!(read_runtime_state(&stopped).waiting_for_bash.is_none());
     coordinator
@@ -1116,19 +1133,13 @@ async fn background_exec_cache_publication_holds_the_same_lock_as_human_append()
             move |saved| {
                 entered_tx.send(()).unwrap();
                 release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                cache.insert(
-                    saved.id.clone(),
-                    Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                );
+                cache.publish(saved.clone());
             },
         )
         .await
         .unwrap();
     });
-    tokio::time::timeout(Duration::from_secs(5), entered_rx)
-        .await
-        .unwrap()
-        .unwrap();
+    within_secs(5, entered_rx).await.unwrap();
     let acquiring = coordinator.persistence.acquire_lock(&session.id);
     tokio::pin!(acquiring);
     assert!(
@@ -1146,15 +1157,12 @@ async fn background_exec_cache_publication_holds_the_same_lock_as_human_append()
                 latest.add_message(Message::user("new Human append after completion"));
             },
             |saved| {
-                coordinator.sessions.insert(
-                    saved.id.clone(),
-                    Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                );
+                coordinator.sessions.publish(saved.clone());
             },
         )
         .await
         .unwrap();
-    let durable = store.load_session(&session.id).await.unwrap().unwrap();
+    let durable = store.expect_session(&session.id).await;
     let cached = coordinator
         .sessions
         .get(&session.id)
@@ -1275,13 +1283,12 @@ async fn actor_exec_fixture() -> (
 
 async fn wait_for_actor_startup_to_settle(coordinator: &ChildCompletionCoordinator, target: &str) {
     let router = coordinator.agent.activation_router().unwrap();
-    tokio::time::timeout(Duration::from_secs(8), async {
+    within_secs(8, async {
         while router.has_activation_owner_or_reservation(target).await {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 #[tokio::test]
@@ -1356,10 +1363,16 @@ async fn background_exec_owned_actor_calls_provider_only_after_exact_receipt() {
                     )
                     .await
                     .unwrap();
-                clear_completed_exec_wait(&coordinator.persistence, &root, &info.bash_id, &owner, |_| {})
-                    .await
-                    .unwrap()
-                    .unwrap();
+                clear_completed_exec_wait(
+                    &coordinator.persistence,
+                    &root,
+                    &info.bash_id,
+                    &owner,
+                    |_| {},
+                )
+                .await
+                .unwrap()
+                .unwrap();
                 if case != "recovery" {
                     let (_, ready) = prepare_session_inbox_activation(
                         &coordinator.persistence,
@@ -1393,7 +1406,7 @@ async fn background_exec_owned_actor_calls_provider_only_after_exact_receipt() {
                         .await
                         .unwrap()
                         .unwrap();
-                    let mut checkpoint = store.load_session(&root.id).await.unwrap().unwrap();
+                    let mut checkpoint = store.expect_session(&root.id).await;
                     checkpoint.add_message(envelope.to_provider_message().unwrap());
                     checkpoint
                         .session_inbox_admission_mut()
@@ -1415,12 +1428,17 @@ async fn background_exec_owned_actor_calls_provider_only_after_exact_receipt() {
                         )
                         .await
                         .unwrap_err();
-                    assert!(bamboo_domain::SessionInboxError::is_owned_lease_expired(&error));
+                    assert!(bamboo_domain::SessionInboxError::is_owned_lease_expired(
+                        &error
+                    ));
                     assert!(!inbox.was_admitted(&root.id, &envelope.id).await.unwrap());
-                    let mut saved = store.load_session(&root.id).await.unwrap().unwrap();
+                    let mut saved = store.expect_session(&root.id).await;
                     assert!(!saved.has_runtime_wait());
                     assert!(!owner.permits_completion(&saved, &info.bash_id));
-                    assert!(is_matching_session_message(saved.messages.last().unwrap(), &envelope));
+                    assert!(is_matching_session_message(
+                        saved.messages.last().unwrap(),
+                        &envelope
+                    ));
                     interrupted
                         .directory
                         .finish_activation(
@@ -1447,7 +1465,12 @@ async fn background_exec_owned_actor_calls_provider_only_after_exact_receipt() {
                         write_runtime_state(&mut saved, &runtime);
                         saved.add_message(user);
                         store
-                            .save_root_actor_runtime(&successor.owner, &saved, false, Arc::new(|_| {}))
+                            .save_root_actor_runtime(
+                                &successor.owner,
+                                &saved,
+                                false,
+                                Arc::new(|_| {}),
+                            )
                             .await
                             .unwrap();
                         successor
@@ -1490,7 +1513,7 @@ async fn background_exec_owned_actor_calls_provider_only_after_exact_receipt() {
         wait_for_actor_startup_to_settle(&coordinator, &root.id).await;
 
         assert!(inbox.was_admitted(&root.id, &envelope.id).await.unwrap());
-        let saved = store.load_session(&root.id).await.unwrap().unwrap();
+        let saved = store.expect_session(&root.id).await;
         let message = saved
             .messages
             .iter()
@@ -1557,8 +1580,8 @@ async fn background_exec_owned_actor_calls_provider_only_after_exact_receipt() {
 #[tokio::test]
 async fn background_exec_owned_actor_rejects_missing_stale_and_human_gated_startup() {
     use bamboo_domain::{
-        ActorActivationFinish, SessionActivationPort, SessionInboxConsumerId, SessionInboxLeaseRequest,
-        SessionRuntimeStartup,
+        ActorActivationFinish, SessionActivationPort, SessionInboxConsumerId,
+        SessionInboxLeaseRequest, SessionRuntimeStartup,
     };
     let (_temp, store, inbox, coordinator, provider) = actor_exec_fixture().await;
     let router = coordinator.agent.activation_router().unwrap().clone();
@@ -1594,7 +1617,7 @@ async fn background_exec_owned_actor_rejects_missing_stale_and_human_gated_start
             .await
             .unwrap();
         actor.disarm_abandonment();
-        root = store.load_session(&root.id).await.unwrap().unwrap();
+        root = store.expect_session(&root.id).await;
         let owner = BackgroundExecWaitOwner::capture(&root, &info.bash_id).unwrap();
         let mut events =
             ResumeExecutionPort::get_or_create_event_sender(coordinator.as_ref(), &root.id)
@@ -1666,9 +1689,7 @@ async fn background_exec_owned_actor_rejects_missing_stale_and_human_gated_start
                 outcome
             }
         });
-        tokio::time::timeout(Duration::from_secs(8), entered.notified())
-            .await
-            .unwrap();
+        within_secs(8, entered.notified()).await;
         match case {
             "leased-other-run" => {
                 let lease = SessionInboxLeaseRequest {
@@ -1683,7 +1704,7 @@ async fn background_exec_owned_actor_rejects_missing_stale_and_human_gated_start
                 assert!(selected.is_some());
             }
             "human-after-reserve" => {
-                let mut latest = store.load_session(&root.id).await.unwrap().unwrap();
+                let mut latest = store.expect_session(&root.id).await;
                 latest.pending_question = Some(bamboo_domain::PendingQuestion {
                     tool_call_id: "latest-human-interaction".into(),
                     tool_name: "AskUserQuestion".into(),
@@ -1719,7 +1740,7 @@ async fn background_exec_owned_actor_rejects_missing_stale_and_human_gated_start
             !inbox.was_admitted(&root.id, &envelope.id).await.unwrap(),
             "{case}"
         );
-        let saved = store.load_session(&root.id).await.unwrap().unwrap();
+        let saved = store.expect_session(&root.id).await;
         assert_eq!(saved.messages.len(), 1, "{case}");
         assert_eq!(saved.has_pending_question(), case == "human-after-reserve");
     }
@@ -1767,7 +1788,7 @@ async fn background_exec_owned_actor_preserves_existing_runtime_waits() {
         }
         write_runtime_state(&mut root, &runtime);
         store.save_session(&root).await.unwrap();
-        let before = store.load_session(&root.id).await.unwrap().unwrap();
+        let before = store.expect_session(&root.id).await;
         assert!(before.has_runtime_wait(), "{case}");
         let envelope = shell_completion_envelope(
             &fixture_exec_result(&root.id),
@@ -1803,7 +1824,7 @@ async fn background_exec_owned_actor_preserves_existing_runtime_waits() {
             "{case}",
         );
         assert!(!router.has_activation_owner_or_reservation(&root.id).await);
-        let latest = store.load_session(&root.id).await.unwrap().unwrap();
+        let latest = store.expect_session(&root.id).await;
         assert_eq!(
             read_runtime_state(&latest),
             read_runtime_state(&before),
@@ -1868,7 +1889,7 @@ async fn background_exec_owned_actor_cannot_pre_admit_managed_work_input() {
             .unwrap(),
         SessionActivationDisposition::ActivationCoalesced,
     );
-    let mut latest = store.load_session(&root.id).await.unwrap().unwrap();
+    let mut latest = store.expect_session(&root.id).await;
     assert!(crate::ticket_runtime::is_managed_work_root(&latest));
     assert!(!latest.has_runtime_wait());
     assert_eq!(
@@ -1904,7 +1925,7 @@ async fn background_exec_owned_actor_cannot_pre_admit_managed_work_input() {
 
     assert!(!inbox.was_admitted(&root.id, &envelope.id).await.unwrap());
     assert!(provider.0.lock().unwrap().is_empty());
-    let saved = store.load_session(&root.id).await.unwrap().unwrap();
+    let saved = store.expect_session(&root.id).await;
     assert_eq!(saved.messages.len(), 1);
 }
 
@@ -2013,7 +2034,7 @@ async fn coalesced_background_startup_never_substitutes_an_earlier_ready_input()
     assert!(provider.0.lock().unwrap().is_empty());
     assert!(!inbox.was_admitted(&root.id, &human.id).await.unwrap());
     assert!(!inbox.was_admitted(&root.id, &runtime.id).await.unwrap());
-    let saved = store.load_session(&root.id).await.unwrap().unwrap();
+    let saved = store.expect_session(&root.id).await;
     assert_eq!(saved.messages.len(), 1);
 
     // An independent reconcile still selects the ready Human input.
@@ -2111,7 +2132,10 @@ fn saved_child_suspension_without_wait(id: &str, hook_point: Option<&str>) -> Se
     let mut session = Session::new(id, "model");
     session.title_generated = true;
     session.add_message(Message::user("Follow up on the delegated work."));
-    session.add_message(Message::assistant("I am waiting for the child session.", None));
+    session.add_message(Message::assistant(
+        "I am waiting for the child session.",
+        None,
+    ));
     let suspended_at = Utc::now() - chrono::Duration::minutes(2);
     let mut state = AgentRuntimeState::new(format!("prior-{id}"));
     state.status = AgentStatusState::Suspended;
@@ -2123,9 +2147,10 @@ fn saved_child_suspension_without_wait(id: &str, hook_point: Option<&str>) -> Se
     });
     write_runtime_state(&mut session, &state);
     session.set_last_run_status("suspended");
-    session
-        .metadata
-        .insert("runtime.suspend_reason".into(), "waiting_for_children".into());
+    session.metadata.insert(
+        "runtime.suspend_reason".into(),
+        "waiting_for_children".into(),
+    );
     session.updated_at = suspended_at;
     session
 }
@@ -2141,7 +2166,8 @@ async fn watchdog_recovers_missing_child_wait_on_owned_root() {
         ("legacy-reason", None),
     ];
     for (index, (name, hook_point)) in cases.into_iter().enumerate() {
-        let mut root = saved_child_suspension_without_wait(&format!("missing-child-wait-{name}"), hook_point);
+        let mut root =
+            saved_child_suspension_without_wait(&format!("missing-child-wait-{name}"), hook_point);
         let state = read_runtime_state(&root);
         if name == "after-child" {
             // The ordinary runner can reuse the same runtime ID in a later
@@ -2151,13 +2177,24 @@ async fn watchdog_recovers_missing_child_wait_on_owned_root() {
                 ChildWaitPolicy::All,
                 Utc::now() - chrono::Duration::hours(7),
             );
-            let old_expiry = ChildWaitExpiry::observe(&root, &state, "prior-actor".into(), old_wait).unwrap();
+            let old_expiry =
+                ChildWaitExpiry::observe(&root, &state, "prior-actor".into(), old_wait).unwrap();
             let old_input = old_expiry.envelope(&root.id).unwrap();
-            let receipt = bamboo_domain::SessionInboxReceipt { id: old_input.id.clone(), generation: 1 };
-            root.metadata.insert(bamboo_domain::CHILD_WAIT_EXPIRY_RECEIPT_KEY.into(),
-                serde_json::to_string(&CommittedChildWaitExpiry::new(old_expiry, &receipt)).unwrap());
+            let receipt = bamboo_domain::SessionInboxReceipt {
+                id: old_input.id.clone(),
+                generation: 1,
+            };
+            root.metadata.insert(
+                bamboo_domain::CHILD_WAIT_EXPIRY_RECEIPT_KEY.into(),
+                serde_json::to_string(&CommittedChildWaitExpiry::new(old_expiry, &receipt))
+                    .unwrap(),
+            );
             assert!(CommittedChildWaitExpiry::from_session(&root).is_some());
-            assert!(!CommittedChildWaitExpiry::matches_input(&root, &old_input, receipt.generation));
+            assert!(!CommittedChildWaitExpiry::matches_input(
+                &root,
+                &old_input,
+                receipt.generation
+            ));
         }
         store.save_session(&root).await.unwrap();
         if hook_point.is_some() {
@@ -2170,7 +2207,11 @@ async fn watchdog_recovers_missing_child_wait_on_owned_root() {
                 .unwrap();
             prior
                 .directory
-                .finish_activation(&prior.owner.fence, Utc::now(), ActorActivationFinish::Succeeded)
+                .finish_activation(
+                    &prior.owner.fence,
+                    Utc::now(),
+                    ActorActivationFinish::Succeeded,
+                )
                 .await
                 .unwrap();
             prior.disarm_abandonment();
@@ -2179,13 +2220,17 @@ async fn watchdog_recovers_missing_child_wait_on_owned_root() {
         let mut child = Session::new_child(&child_id, &root.id, "model", "Child");
         child.set_last_run_status("skipped");
         store.save_session(&child).await.unwrap();
-        let mut events = coordinator.get_or_create_event_sender(&root.id).await.subscribe();
+        let mut events = coordinator
+            .get_or_create_event_sender(&root.id)
+            .await
+            .subscribe();
 
         coordinator.sweep_child_waits(&mut HashMap::new()).await;
-        let saved = store.load_session(&root.id).await.unwrap().unwrap();
-        let mut notices = saved.messages.iter().filter(|message| {
-            message.content.contains("saved child wait is missing")
-        });
+        let saved = store.expect_session(&root.id).await;
+        let mut notices = saved
+            .messages
+            .iter()
+            .filter(|message| message.content.contains("saved child wait is missing"));
         let notice = notices.next().unwrap_or_else(|| {
             panic!("the watchdog persists an outcome-unknown continuation for {name}")
         });
@@ -2211,7 +2256,7 @@ async fn watchdog_recovers_missing_child_wait_on_owned_root() {
             assert_eq!(calls.len(), index + 1);
             assert!(calls[index].contains(&notice.id));
         }
-        let saved_child = store.load_session(&child_id).await.unwrap().unwrap();
+        let saved_child = store.expect_session(&child_id).await;
         assert_eq!(saved_child.last_run_status().as_deref(), Some("skipped"));
         assert!(saved_child.messages.is_empty());
         assert_eq!(inbox.inspect(&root.id).await.unwrap().pending, 0);
@@ -2241,11 +2286,21 @@ async fn watchdog_leaves_fresh_and_gated_missing_child_waits_suspended() {
         write_runtime_state(&mut root, &state);
         store.save_session(&root).await.unwrap();
 
-        coordinator.sweep_one_suspended_session(&root.id, None).await;
-        let saved = store.load_session(&root.id).await.unwrap().unwrap();
-        assert_eq!(saved.last_run_status().as_deref(), Some("suspended"), "{reason}");
+        coordinator
+            .sweep_one_suspended_session(&root.id, None)
+            .await;
+        let saved = store.expect_session(&root.id).await;
+        assert_eq!(
+            saved.last_run_status().as_deref(),
+            Some("suspended"),
+            "{reason}"
+        );
         assert_eq!(saved.messages.len(), root.messages.len(), "{reason}");
-        assert_eq!(read_runtime_state(&saved).suspension, state.suspension, "{reason}");
+        assert_eq!(
+            read_runtime_state(&saved).suspension,
+            state.suspension,
+            "{reason}"
+        );
     }
     assert!(provider.0.lock().unwrap().is_empty());
 }
@@ -2259,7 +2314,10 @@ async fn watchdog_expires_an_armed_wait_owned_by_the_saved_root_actor() {
         let mut root = Session::new(format!("ordinary-armed-expiry-{superseded}"), "model");
         root.title_generated = true;
         root.add_message(Message::user("Follow up on the delegated work."));
-        root.add_message(Message::assistant("I am waiting for the child session.", None));
+        root.add_message(Message::assistant(
+            "I am waiting for the child session.",
+            None,
+        ));
         store.save_session(&root).await.unwrap();
 
         let child_id = format!("persisted-child-{superseded}");
@@ -2267,11 +2325,19 @@ async fn watchdog_expires_an_armed_wait_owned_by_the_saved_root_actor() {
         child.set_last_run_status("running");
         store.save_session(&child).await.unwrap();
         let actor_run = uuid::Uuid::new_v4().to_string();
-        let mut prior = coordinator.agent.persistence()
-            .bind_root_actor_execution(&root, &actor_run).await.unwrap().unwrap();
+        let mut prior = coordinator
+            .agent
+            .persistence()
+            .bind_root_actor_execution(&root, &actor_run)
+            .await
+            .unwrap()
+            .unwrap();
         let mut runtime = AgentRuntimeState::new(&root.id);
-        let wait = WaitingForChildrenState::for_children(vec![child_id.clone()], ChildWaitPolicy::All,
-            Utc::now() - chrono::Duration::hours(7));
+        let wait = WaitingForChildrenState::for_children(
+            vec![child_id.clone()],
+            ChildWaitPolicy::All,
+            Utc::now() - chrono::Duration::hours(7),
+        );
         runtime.status = AgentStatusState::Suspended;
         runtime.suspension = Some(SuspensionState {
             reason: "waiting_for_children".into(),
@@ -2282,30 +2348,67 @@ async fn watchdog_expires_an_armed_wait_owned_by_the_saved_root_actor() {
         runtime.waiting_for_children = Some(wait.clone());
         write_runtime_state(&mut root, &runtime);
         root.set_last_run_status("suspended");
-        root.metadata.insert("runtime.suspend_reason".into(), "waiting_for_children".into());
-        prior.persistence.save_runtime_session(&mut root).await.unwrap();
-        prior.directory.finish_root_activation_observed(
-            &prior.owner, Utc::now(), ActorActivationFinish::Succeeded, None,
-        ).await.unwrap();
+        root.metadata.insert(
+            "runtime.suspend_reason".into(),
+            "waiting_for_children".into(),
+        );
+        prior
+            .persistence
+            .save_runtime_session(&mut root)
+            .await
+            .unwrap();
+        prior
+            .directory
+            .finish_root_activation_observed(
+                &prior.owner,
+                Utc::now(),
+                ActorActivationFinish::Succeeded,
+                None,
+            )
+            .await
+            .unwrap();
         prior.disarm_abandonment();
-        root = store.load_session(&root.id).await.unwrap().unwrap();
+        root = store.expect_session(&root.id).await;
         assert_eq!(prior.owner.fence.run_id, actor_run);
         assert_ne!(actor_run, runtime.run_id);
-        assert!(bamboo_storage::SessionStoreV2::root_runtime_matches_activation(&root, &prior.owner.fence).unwrap());
+        assert!(
+            bamboo_storage::SessionStoreV2::root_runtime_matches_activation(
+                &root,
+                &prior.owner.fence
+            )
+            .unwrap()
+        );
 
         if superseded {
             // A later Actor with the old logic's matching runtime ID
             // never persisted this suspension.
-            let mut later = coordinator.agent.persistence()
-                .bind_root_actor_execution(&root, &runtime.run_id).await.unwrap().unwrap();
-            later.directory.finish_activation(&later.owner.fence, Utc::now(), ActorActivationFinish::Succeeded)
-                .await.unwrap();
+            let mut later = coordinator
+                .agent
+                .persistence()
+                .bind_root_actor_execution(&root, &runtime.run_id)
+                .await
+                .unwrap()
+                .unwrap();
+            later
+                .directory
+                .finish_activation(
+                    &later.owner.fence,
+                    Utc::now(),
+                    ActorActivationFinish::Succeeded,
+                )
+                .await
+                .unwrap();
             later.disarm_abandonment();
         }
 
-        let mut events = coordinator.get_or_create_event_sender(&root.id).await.subscribe();
-        coordinator.sweep_one_suspended_session(&root.id, None).await;
-        let saved = store.load_session(&root.id).await.unwrap().unwrap();
+        let mut events = coordinator
+            .get_or_create_event_sender(&root.id)
+            .await
+            .subscribe();
+        coordinator
+            .sweep_one_suspended_session(&root.id, None)
+            .await;
+        let saved = store.expect_session(&root.id).await;
         if superseded {
             assert_eq!(read_runtime_state(&saved).waiting_for_children, Some(wait));
             assert!(CommittedChildWaitExpiry::from_session(&saved).is_none());
@@ -2315,7 +2418,10 @@ async fn watchdog_expires_an_armed_wait_owned_by_the_saved_root_actor() {
         }
         let committed = CommittedChildWaitExpiry::from_session(&saved)
             .expect("the Actor owning this armed wait authorizes its expiry");
-        assert_eq!(committed.expiry.actor_activation_id, prior.owner.fence.activation_id);
+        assert_eq!(
+            committed.expiry.actor_activation_id,
+            prior.owner.fence.activation_id
+        );
         assert!(read_runtime_state(&saved).waiting_for_children.is_none());
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {
@@ -2329,9 +2435,11 @@ async fn watchdog_expires_an_armed_wait_owned_by_the_saved_root_actor() {
         {
             let calls = provider.0.lock().unwrap();
             assert_eq!(calls.len(), 1);
-            assert!(calls[0].iter().any(|id| id == committed.receipt().id.as_str()));
+            assert!(calls[0]
+                .iter()
+                .any(|id| id == committed.receipt().id.as_str()));
         }
-        let saved_child = store.load_session(&child_id).await.unwrap().unwrap();
+        let saved_child = store.expect_session(&child_id).await;
         assert_eq!(saved_child.last_run_status().as_deref(), Some("running"));
         assert!(saved_child.messages.is_empty());
         assert_eq!(inbox.inspect(&root.id).await.unwrap().pending, 0);
@@ -2522,7 +2630,7 @@ async fn owned_child_wait_expiry_survives_commit_before_activation() {
                 | "plan_gate"
                 | "managed_work"
         ) {
-            let mut latest = store.load_session(&root.id).await.unwrap().unwrap();
+            let mut latest = store.expect_session(&root.id).await;
             let mut current = read_runtime_state(&latest);
             match case {
                 "human_gate" => {
@@ -2585,9 +2693,7 @@ async fn owned_child_wait_expiry_survives_commit_before_activation() {
         );
         assert_eq!(tokio::fs::read(&main).await.unwrap(), prior_history);
 
-        let reopened = bamboo_storage::SessionStoreV2::new(temp.path().into())
-            .await
-            .unwrap();
+        let reopened = bamboo_storage::SessionStoreV2::for_test(temp.path()).await;
         let control = reopened
             .load_runtime_control_plane(&root.id)
             .await
@@ -2601,7 +2707,7 @@ async fn owned_child_wait_expiry_survives_commit_before_activation() {
             assert!(CommittedChildWaitExpiry::from_session(&control).is_none());
             match case {
                 "human_gate" => {
-                    let full = reopened.load_session(&root.id).await.unwrap().unwrap();
+                    let full = reopened.expect_session(&root.id).await;
                     assert!(full.has_pending_question());
                 }
                 "legacy_hook_gate" => {
@@ -2670,7 +2776,7 @@ async fn owned_child_wait_expiry_survives_commit_before_activation() {
             );
 
             if case == "promoted_stale" {
-                let mut latest = store.load_session(&root.id).await.unwrap().unwrap();
+                let mut latest = store.expect_session(&root.id).await;
                 let mut current = read_runtime_state(&latest);
                 current.run_id = "newer-suspended-run".into();
                 write_runtime_state(&mut latest, &current);
@@ -2743,13 +2849,11 @@ async fn owned_child_wait_expiry_survives_commit_before_activation() {
             .await;
         wait_for_actor_startup_to_settle(&coordinator, &root.id).await;
         assert_eq!(provider.0.lock().unwrap().len(), 1);
-        let saved = store.load_session(&root.id).await.unwrap().unwrap();
+        let saved = store.expect_session(&root.id).await;
         assert_eq!(
             store
-                .load_session(&child_id)
+                .expect_session(&child_id)
                 .await
-                .unwrap()
-                .unwrap()
                 .last_run_status()
                 .as_deref(),
             Some("running"),

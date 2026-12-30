@@ -2,7 +2,7 @@
 //! No fixture resolver, seeded Q, or historical input is used to grant access.
 
 use super::*;
-use bamboo_agent_core::tools::{FunctionCall, ToolSchema};
+use bamboo_agent_core::tools::ToolSchema;
 use bamboo_domain::{ImageUrlRef, MessagePart, TokenBudget};
 use bamboo_engine::ExecuteRequestBuilder;
 use bamboo_llm::retry::UpstreamRetry;
@@ -43,14 +43,11 @@ impl SkillsProvider {
             NEXT_PROVIDER_CALL.fetch_add(1, Ordering::Relaxed)
         );
         trace.pending = Some((id.clone(), name.to_owned()));
-        LLMChunk::ToolCalls(vec![ToolCall {
+        LLMChunk::ToolCalls(vec![ToolCall::function(
             id,
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.to_owned(),
-                arguments: args.to_string(),
-            },
-        }])
+            name.to_owned(),
+            args.to_string(),
+        )])
     }
     fn next(&self, messages: &[Message], tools: &[ToolSchema]) -> Vec<LLMChunk> {
         let mut trace = self.trace.lock().unwrap();
@@ -405,12 +402,7 @@ async fn sdk_typed_actual_defaults_reads_multiple_main_pages_references_then_tas
         .count()
         == 1));
     drop(trace);
-    let saved = agent
-        .storage()
-        .load_session(&session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = agent.storage().expect_session(&session.id).await;
     assert_eq!(
         saved
             .messages
@@ -487,12 +479,7 @@ async fn sdk_typed_exact_durable_existing_accepts_and_unsaved_or_wrong_revision_
         .run(&mut session, "initial ordinary task")
         .await
         .unwrap();
-    session = agent
-        .storage()
-        .load_session(&session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    session = agent.storage().expect_session(&session.id).await;
     let selection = selections(&agent, &["sdk-existing"]).await;
     agent
         .run_with_skills(
@@ -509,12 +496,7 @@ async fn sdk_typed_exact_durable_existing_accepts_and_unsaved_or_wrong_revision_
             .count(),
         2
     );
-    session = agent
-        .storage()
-        .load_session(&session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    session = agent.storage().expect_session(&session.id).await;
     let before_calls = provider.0.lock().unwrap().len();
     let mut invalid = selection;
     invalid[0].revision += 1;
@@ -636,12 +618,7 @@ async fn sdk_run_session_and_restart_cannot_restore_a_historical_input_grant() {
         let history_id = history.id.clone();
         session.add_message(history);
         agent.storage().save_session(&session).await.unwrap();
-        session = agent
-            .storage()
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        session = agent.storage().expect_session(&session.id).await;
         if resume {
             agent.resume(&mut session).await.unwrap();
         } else {
@@ -726,14 +703,7 @@ async fn sdk_real_default_guard_drop_cancel_and_no_context_deny_without_q_or_for
     let guard = defaults.begin_without_input(&session, cancel.clone());
     let run = guard.run.clone();
     let tools = guard.tools(agent.inner.default_tools().clone());
-    let call = ToolCall {
-        id: "fake-context-call".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "skills_list".into(),
-            arguments: "{}".into(),
-        },
-    };
+    let call = ToolCall::function("fake-context-call", "skills_list", "{}");
     assert!(tools.execute(&call).await.is_err());
     let mut ctx = ToolExecutionContext::none(&call.id);
     ctx.session_id = Some(&session.id);
@@ -902,12 +872,7 @@ async fn supervisor_delegation_first_sdk_denies_selected_skill_before_append_and
             .get_or_create_default("claude-test")
             .await
             .unwrap();
-        let mut session = agent
-            .storage()
-            .load_session(&bootstrap.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut session = agent.storage().expect_session(&bootstrap.session_id).await;
         session.set_root_orchestration_only(ultra).unwrap();
         let defaults = agent.sdk_skills.as_ref().unwrap();
         defaults.sessions.save(&mut session).await.unwrap();
@@ -939,15 +904,7 @@ async fn supervisor_delegation_first_sdk_denies_selected_skill_before_append_and
         assert!(result.unwrap_err().to_string().contains("delegat"));
         assert_eq!(serde_json::to_value(&session).unwrap(), before);
         assert_eq!(
-            serde_json::to_value(
-                agent
-                    .storage()
-                    .load_session(&session.id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-            )
-            .unwrap(),
+            serde_json::to_value(agent.storage().expect_session(&session.id).await).unwrap(),
             before,
             "denial must precede durable input or runtime publication",
         );
@@ -1211,12 +1168,7 @@ impl LLMProvider for LegacyCheckpointProvider {
         model: &str,
     ) -> Result<LLMStream, LLMError> {
         let repository = self.repository.lock().unwrap().as_ref().unwrap().clone();
-        let saved = repository
-            .storage()
-            .load_session(&self.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = repository.storage().expect_session(&self.session_id).await;
         self.saved_before_provider.lock().unwrap().push(saved);
         assert!(!tools.iter().any(|tool| matches!(
             tool.function.name.as_str(),
@@ -1279,14 +1231,11 @@ async fn real_loaded_instruction_history(
         bamboo_skills::WORKFLOW_SELECTION_METADATA_KEY.into(),
         serde_json::to_string(&selection).unwrap(),
     );
-    let call = ToolCall {
-        id: "actual-old-load-call".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "load_skill".into(),
-            arguments: json!({"skill_id":"sdk-loaded-history"}).to_string(),
-        },
-    };
+    let call = ToolCall::function(
+        "actual-old-load-call",
+        "load_skill",
+        json!({"skill_id":"sdk-loaded-history"}).to_string(),
+    );
     session.add_message(Message::assistant("", Some(vec![call.clone()])));
     defaults.sessions.save(&mut session).await.unwrap();
     let loader = bamboo_server_tools::skill_runtime::LoadSkillTool::new(
@@ -1309,10 +1258,8 @@ async fn real_loaded_instruction_history(
     session = defaults
         .sessions
         .storage()
-        .load_session(&session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&session_id)
+        .await;
     let receipt_message = Message::tool_result_with_status(&call.id, receipt.result, true);
     let receipt_id = receipt_message.id.clone();
     session.add_message(receipt_message);
@@ -1468,12 +1415,7 @@ async fn sdk_real_loaded_instruction_converts_checkpointed_history_once_and_rest
     );
     // Restart through the public SDK on the actual saved checkpoint. No fresh
     // User is created, and the old loaded receipt cannot restore a read grant.
-    let saved = agent
-        .storage()
-        .load_session(session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = agent.storage().expect_session(session_id).await;
     let restarted_provider = Arc::new(LegacyCheckpointProvider {
         repository: Mutex::new(None),
         session_id: session_id.into(),
@@ -1543,12 +1485,7 @@ async fn supervisor_delegation_first_sdk_legacy_history_rejects_before_conversio
                 .get_or_create_default("claude-test")
                 .await
                 .unwrap();
-            let mut session = agent
-                .storage()
-                .load_session(&bootstrap.session_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let mut session = agent.storage().expect_session(&bootstrap.session_id).await;
             let incarnation = Some(bootstrap.incarnation_id);
             session.set_root_orchestration_only(ultra).unwrap();
             // Model an old trusted Supervisor checkpoint with an actually loaded
@@ -1597,12 +1534,7 @@ async fn supervisor_delegation_first_sdk_legacy_history_rejects_before_conversio
             // error must not migrate away the evidence and make the retry pass.
             for restart in 0..2 {
                 let resumed_agent = build(home.path(), provider.clone()).await;
-                let mut resumed = resumed_agent
-                    .storage()
-                    .load_session(&session.id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let mut resumed = resumed_agent.storage().expect_session(&session.id).await;
                 let result = resumed_agent.run_session(&mut resumed).await;
                 assert!(result.is_err(), "Supervisor Ultra={ultra}, canonical={canonical_selection}, restart={restart}: legacy Skill reached the provider");
                 assert!(result.unwrap_err().to_string().contains("delegat"));
@@ -1610,12 +1542,7 @@ async fn supervisor_delegation_first_sdk_legacy_history_rejects_before_conversio
                     provider.0.lock().unwrap().is_empty(),
                     "legacy instructions must never reach a provider"
                 );
-                let durable = resumed_agent
-                    .storage()
-                    .load_session(&session.id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let durable = resumed_agent.storage().expect_session(&session.id).await;
                 let defaults = resumed_agent.sdk_skills.as_ref().unwrap();
                 let cached = defaults
                     .sessions
@@ -1704,12 +1631,7 @@ async fn sdk_typed_registered_router_busy_cancel_and_drop_release_before_canonic
         let defaults = agent.sdk_skills.as_ref().unwrap();
         defaults.sessions.save(&mut session).await.unwrap();
         // Reload the genuine durable Existing input after runtime-only budget state is stripped.
-        session = agent
-            .storage()
-            .load_session(&target)
-            .await
-            .unwrap()
-            .unwrap();
+        session = agent.storage().expect_session(&target).await;
         let selections = selections(&agent, &["sdk-router-owner"]).await;
         let before = serde_json::to_value(&session).unwrap();
         let mut contender = session.clone();
@@ -1778,15 +1700,7 @@ async fn sdk_typed_registered_router_busy_cancel_and_drop_release_before_canonic
         }
         assert_eq!(serde_json::to_value(&session).unwrap(), before);
         assert_eq!(
-            serde_json::to_value(
-                agent
-                    .storage()
-                    .load_session(&target)
-                    .await
-                    .unwrap()
-                    .unwrap()
-            )
-            .unwrap(),
+            serde_json::to_value(agent.storage().expect_session(&target).await).unwrap(),
             before
         );
         assert!(provider.trace.lock().unwrap().requests.is_empty());
@@ -1902,12 +1816,7 @@ async fn sdk_typed_cancel_wakes_real_public_router_reservation_wait_without_appe
         );
         assert!(router.current_run_id(&target).await.is_none());
         let before = serde_json::to_value(&session).unwrap();
-        let durable_before = agent
-            .storage()
-            .load_session(&target)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable_before = agent.storage().expect_session(&target).await;
         let cancel = CancellationToken::new();
         if already_cancelled {
             cancel.cancel();
@@ -1935,15 +1844,7 @@ async fn sdk_typed_cancel_wakes_real_public_router_reservation_wait_without_appe
         }
         assert_eq!(serde_json::to_value(&session).unwrap(), before);
         assert_eq!(
-            serde_json::to_value(
-                agent
-                    .storage()
-                    .load_session(&target)
-                    .await
-                    .unwrap()
-                    .unwrap()
-            )
-            .unwrap(),
+            serde_json::to_value(agent.storage().expect_session(&target).await).unwrap(),
             serde_json::to_value(&durable_before).unwrap()
         );
         assert!(provider.0.lock().unwrap().is_empty());
@@ -1979,15 +1880,7 @@ async fn sdk_typed_cancel_wakes_real_public_router_reservation_wait_without_appe
         }
         assert_eq!(serde_json::to_value(&session).unwrap(), before);
         assert_eq!(
-            serde_json::to_value(
-                agent
-                    .storage()
-                    .load_session(&target)
-                    .await
-                    .unwrap()
-                    .unwrap()
-            )
-            .unwrap(),
+            serde_json::to_value(agent.storage().expect_session(&target).await).unwrap(),
             serde_json::to_value(&durable_before).unwrap()
         );
         assert!(router.current_run_id(&target).await.is_none());

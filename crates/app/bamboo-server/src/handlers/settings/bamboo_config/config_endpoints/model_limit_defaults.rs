@@ -148,9 +148,7 @@ mod tests {
         ))
         .await;
 
-        let request = test::TestRequest::get()
-            .uri("/bamboo/model-limits/defaults")
-            .to_request();
+        let request = crate::test_http::get("/bamboo/model-limits/defaults");
         let response = test::call_service(&app, request).await;
 
         assert!(response.status().is_success());
@@ -223,12 +221,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let request = test::TestRequest::post()
             .uri("/api/v1/bamboo/model-limits/effective")
             .insert_header(("host", "localhost:9562"))

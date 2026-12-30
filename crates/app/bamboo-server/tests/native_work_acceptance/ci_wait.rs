@@ -90,7 +90,7 @@ async fn one_subagent_wait_resumes_after_ci_without_model_polls() {
     reply.send(Observation::Pending).unwrap();
     let (second, reply) = next(&mut probes).await;
     assert_eq!(second, expected);
-    let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    let saved = state.storage.expect_session(&root.id).await;
     assert!(saved.has_runtime_wait());
     assert!(!saved.metadata.contains_key(LAST_WAIT));
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
@@ -113,7 +113,7 @@ async fn one_subagent_wait_resumes_after_ci_without_model_polls() {
         .unwrap();
     let saved = tokio::time::timeout(WAIT, async {
         loop {
-            let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
+            let saved = state.storage.expect_session(&root.id).await;
             if saved.last_run_status().as_deref() == Some("completed") {
                 break saved;
             }

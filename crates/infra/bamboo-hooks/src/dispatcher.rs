@@ -955,7 +955,7 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_post_tool_hooks_resolve_stdin_operation_from_original_call() {
-        use bamboo_agent_core::{FunctionCall, Message, ToolCall};
+        use bamboo_agent_core::{Message, ToolCall};
         for (input, legacy_name) in [
             (json!({"session_id":"exec", "chars":""}), "BashOutput"),
             (json!({"session_id":"exec", "chars":"yes\n"}), "BashInput"),
@@ -968,14 +968,11 @@ mod tests {
             let mut session = Session::new("test", "model");
             session.messages.push(Message::assistant(
                 "",
-                Some(vec![ToolCall {
-                    id: "stdin-call".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "write_stdin".into(),
-                        arguments: input.to_string(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(
+                    "stdin-call",
+                    "write_stdin",
+                    input.to_string(),
+                )]),
             ));
             let payload = HookPayload::ToolResult {
                 tool_name: "write_stdin".into(),

@@ -15,8 +15,8 @@ impl MemoryTool {
             pieces,
         } = request;
         if pieces.is_empty() {
-            return Err(ToolError::InvalidArguments(
-                "split requires at least one piece".to_string(),
+            return Err(ToolError::invalid_arguments(
+                "split requires at least one piece",
             ));
         }
         let memory_access = self
@@ -87,8 +87,8 @@ impl MemoryTool {
             project_key,
         } = request;
         if ids.len() < 2 {
-            return Err(ToolError::InvalidArguments(
-                "consolidate requires at least two source memory ids".to_string(),
+            return Err(ToolError::invalid_arguments(
+                "consolidate requires at least two source memory ids",
             ));
         }
         let r#type = r#type.as_deref().map(Self::parse_type).transpose()?;
@@ -100,7 +100,7 @@ impl MemoryTool {
             .await?
             .require_ids(ids.iter().map(String::as_str))?;
         let ids: Vec<String> = ids.iter().map(|id| id.trim().to_string()).collect();
-        let missing = || ToolError::Execution("one or more source memories not found".to_string());
+        let missing = || ToolError::execution("one or more source memories not found");
         // Jiandu inherits from the first distinct source. The first
         // requested ID is still first when duplicate IDs are removed.
         let (scope, source_type) = memory_access
@@ -144,18 +144,11 @@ impl MemoryTool {
             filters,
             mode,
         } = request;
-        let mode = match mode
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
+        let mode = match mode.as_deref().and_then(bamboo_domain::trim_nonempty) {
             Some(value) => Self::parse_status(value)?,
             None => DurableMemoryStatus::Archived,
         };
-        let id = id
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
+        let id = id.as_deref().and_then(bamboo_domain::trim_nonempty);
         if let Some(id) = id {
             // An older explicit scope still selects the legacy ID lookup. With no
             // scope at all, let the authorized locator choose the source.

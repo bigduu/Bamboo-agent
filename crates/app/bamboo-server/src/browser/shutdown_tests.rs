@@ -1,6 +1,7 @@
 //! Real process-exit fixtures use a synthetic EOF-checkpointing host only.
 
 use super::*;
+use bamboo_infrastructure::test_support::within_secs;
 
 const FIXTURE: &str = "BAMBOO_BROWSER_SHUTDOWN_FIXTURE";
 const MODE: &str = "BAMBOO_BROWSER_SHUTDOWN_MODE";
@@ -134,7 +135,7 @@ fn browser_shutdown_process_fixture() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let mut state = crate::app_state::AppState::new(data.clone()).await.unwrap();
+        let mut state = crate::app_state::AppState::for_test(data.clone()).await;
         state.browser = Arc::new(BrowserManager::with_fixture_profile_root(
             data.join("browser-profiles"),
         ));
@@ -142,13 +143,12 @@ fn browser_shutdown_process_fixture() {
             let browser = state.browser.clone();
             let opening = tokio::spawn(async move { browser.open("shutdown-chat").await });
             let path = profile::shared_directory(&data.join("browser-profiles")).unwrap();
-            tokio::time::timeout(Duration::from_secs(2), async {
+            within_secs(2, async {
                 while !path.join("fixture-readiness-entered").is_file() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
-            .await
-            .unwrap();
+            .await;
             let shutdown = state.shutdown();
             tokio::pin!(shutdown);
             let escaped = tokio::select! {
@@ -169,13 +169,12 @@ fn browser_shutdown_process_fixture() {
                 let session = state.browser.shared.drain().await;
                 drop(session);
                 let path = profile::shared_directory(&data.join("browser-profiles")).unwrap();
-                tokio::time::timeout(Duration::from_secs(2), async {
+                within_secs(2, async {
                     while !path.join(".bamboo-profile-close-pending").is_file() {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 })
-                .await
-                .unwrap();
+                .await;
             }
             state.shutdown().await;
         }

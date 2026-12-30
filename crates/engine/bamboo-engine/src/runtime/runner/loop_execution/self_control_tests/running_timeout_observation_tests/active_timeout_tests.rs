@@ -214,12 +214,7 @@ async fn self_control_active_parallel_safe_running_timeout_is_terminal_before_si
             && message
                 .content
                 .starts_with("Forbidden later provider answer")));
-    let durable = fixture
-        .storage
-        .load_session(SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = fixture.storage.expect_session(SESSION_ID).await;
     assert_eq!(read_loop_state(&durable).unwrap().unwrap(), state);
     for session in [&fixture.session, &durable] {
         assert!(session.pending_question.is_none());

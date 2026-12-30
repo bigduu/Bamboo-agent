@@ -261,7 +261,7 @@ async fn fault_parent_inbox_before_checkpoint_reopens_and_never_replays_provider
         .unwrap();
     assert_eq!(fault(&f).await.payload, original.payload);
     f.state.shutdown().await;
-    let store = Arc::new(SessionStoreV2::new(f.home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(f.home.path()).await;
     let inbox = FileSessionInbox::new(store, bamboo_domain::SessionInboxLimits::default());
     let receipt = inbox
         .deliver_supervisor_observer_fault(&f.reference, OBSERVER, due)
@@ -445,17 +445,13 @@ async fn fault_delivery_failure_is_bounded_durable_and_preserves_original_payloa
     assert_eq!(f.probe.parent_calls.load(Ordering::SeqCst), 0);
     assert_eq!(f.probe.calls.load(Ordering::SeqCst), 0);
     f.state.shutdown().await;
-    let store = Arc::new(SessionStoreV2::new(f.home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(f.home.path()).await;
     let inbox = FileSessionInbox::new(store.clone(), Default::default());
     assert!(inbox
         .deliver_supervisor_observer_fault(&f.reference, OBSERVER, now + chrono::Duration::days(1))
         .await
         .is_err());
-    let parent = store
-        .load_root_authority(&f.reference.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let parent = store.expect_root_authority(&f.reference.session_id).await;
     assert_eq!(
         parent.supervisor_management.unwrap().subscriptions[OBSERVER]
             .terminal_fault

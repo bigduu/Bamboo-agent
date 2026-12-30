@@ -1,4 +1,4 @@
-use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+use bamboo_agent_core::tools::ToolCall;
 
 use super::sse::{
     done_chunk_bytes, parse_tool_call_arguments, token_chunk_bytes, tool_call_chunk_bytes,
@@ -25,14 +25,7 @@ fn token_chunk_bytes_encodes_text_delta() {
 
 #[test]
 fn tool_call_chunk_bytes_falls_back_to_empty_args_for_invalid_json() {
-    let tool_call = ToolCall {
-        id: "call-1".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "list_files".to_string(),
-            arguments: "{invalid".to_string(),
-        },
-    };
+    let tool_call = ToolCall::function("call-1", "list_files", "{invalid");
 
     let bytes = tool_call_chunk_bytes(tool_call).expect("tool-call chunk should serialize");
     let json = decode_sse_json(bytes);

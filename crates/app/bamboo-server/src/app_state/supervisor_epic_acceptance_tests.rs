@@ -11,7 +11,7 @@
 use super::AppState;
 use async_trait::async_trait;
 use bamboo_agent_core::tools::{
-    FunctionCall, Tool, ToolCall, ToolCtx, ToolError, ToolOutcome, ToolResult, ToolSchema,
+    Tool, ToolCall, ToolCtx, ToolError, ToolOutcome, ToolResult, ToolSchema,
 };
 use bamboo_domain::{
     Message, ObserverChangeKind, ObserverViewChange, PendingQuestion, PendingQuestionSource,
@@ -22,6 +22,7 @@ use bamboo_engine::session_app::child_session::{
     create_child_action, planner_artifact, ChildSessionPort, CreateChildInput,
 };
 use bamboo_engine::session_app::supervisor::SupervisorSessionService;
+use bamboo_infrastructure::test_support::await_within;
 use bamboo_llm::{Config, LLMChunk, LLMError, LLMProvider, LLMStream, ProviderRegistry};
 use serde_json::{json, Value};
 use std::{
@@ -65,14 +66,7 @@ const PRIVATE_B: &str = "ORIGINAL_ROOT_B_PRIVATE_HISTORY";
 const WAIT: Duration = Duration::from_secs(90);
 
 fn call(name: &str, id: &str, arguments: Value) -> LLMChunk {
-    LLMChunk::ToolCalls(vec![ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: name.into(),
-            arguments: arguments.to_string(),
-        },
-    }])
+    LLMChunk::ToolCalls(vec![ToolCall::function(id, name, arguments.to_string())])
 }
 fn tool_json(messages: &[Message], id: &str) -> Option<Value> {
     let message = messages
@@ -686,7 +680,7 @@ async fn host(home: &Path, probe: Arc<Probe>) -> AppState {
     state
 }
 async fn load(state: &AppState, id: &str) -> Session {
-    state.storage.load_session(id).await.unwrap().unwrap()
+    state.storage.expect_session(id).await
 }
 async fn user(state: &AppState, id: &str, content: &str) {
     let receipt = state
@@ -1005,9 +999,7 @@ async fn two_project_tracker_planner_followup_and_restart_preserve_original_auth
         })
         .await
         .unwrap();
-    tokio::time::timeout(WAIT, probe.tracker_entered.notified())
-        .await
-        .unwrap();
+    await_within(WAIT, probe.tracker_entered.notified()).await;
     user(&state, parent_id, USER).await;
     let grant = load(&state, parent_id)
         .await
@@ -1104,9 +1096,7 @@ async fn two_project_tracker_planner_followup_and_restart_preserve_original_auth
         .enqueue_child_run(&planning, &planner)
         .await
         .unwrap();
-    tokio::time::timeout(WAIT, probe.planner_entered.notified())
-        .await
-        .unwrap();
+    await_within(WAIT, probe.planner_entered.notified()).await;
     let planner_wait = planning
         .agent_runtime_state
         .as_ref()

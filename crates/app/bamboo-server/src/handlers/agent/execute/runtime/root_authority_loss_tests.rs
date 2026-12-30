@@ -1,5 +1,6 @@
 //! Exercise the ordinary HTTP execute adapter's actual publication route.
 
+use bamboo_infrastructure::test_support::{await_within, within_secs};
 use std::{fs::File, path::Path, sync::Arc, time::Duration};
 
 use actix_web::web;
@@ -56,7 +57,7 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(directory.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(directory.path()).await;
         // Keep the real notification relay enabled, with no external delivery.
         {
             let mut config = state.config.write().await;
@@ -234,9 +235,7 @@ async fn http_full_account_queue_at_start_interrupts_obsolete_transport() {
     let sequence = fixture.state.account_sink.latest_seq();
     tokio::time::pause();
     let (input, mut history) = fixture.start();
-    tokio::time::timeout(Duration::from_secs(60), input.closed())
-        .await
-        .unwrap();
+    within_secs(60, input.closed()).await;
     tokio::time::resume();
 
     assert!(
@@ -260,10 +259,7 @@ async fn rejected_event_interrupts_http_run(event: AgentEvent) {
         fixture.next().await,
         AgentEvent::ExecutionStarted { .. }
     ));
-    tokio::time::timeout(WAIT, account.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    await_within(WAIT, account.recv()).await.unwrap();
     fixture.revoke().await;
     let persisted = fixture.persisted();
     let (mut visible_events, _) = fixture.visible.subscribe_with_snapshot();
@@ -340,7 +336,7 @@ async fn http_root_authority_loss_after_account_admission_preserves_successor() 
         })
         .unwrap();
     drop(claim);
-    tokio::time::timeout(WAIT, input.closed()).await.unwrap();
+    await_within(WAIT, input.closed()).await;
     assert!(fixture.cancel.is_cancelled());
     assert!(!fixture
         .publication

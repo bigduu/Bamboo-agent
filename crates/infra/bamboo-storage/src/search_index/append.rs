@@ -146,7 +146,7 @@ impl Prefixes {
             // Hash the exact inputs to both FTS projections and the ordinary
             // row, in index order. Reclassify artifacts over the full session:
             // an appended tool call can affect a preceding message.
-            let role = super::delta::role_name(&message.role);
+            let role = message.role.as_str();
             for field in [
                 message.id.as_str(),
                 role,

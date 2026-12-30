@@ -24,7 +24,7 @@ const MAX_FILE: usize = 4 * 1024 * 1024;
 const MAX_RECORDS: usize = 128;
 
 fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid Main checkpoint log")
+    crate::invalid_data("invalid Main checkpoint log")
 }
 
 struct View<'a> {

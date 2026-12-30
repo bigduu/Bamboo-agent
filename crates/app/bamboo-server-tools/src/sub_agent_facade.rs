@@ -908,7 +908,7 @@ struct ForcedAuditMarker {
 }
 
 fn invalid_audit() -> ToolError {
-    ToolError::Execution("The forced permission audit has an invalid canonical proof".into())
+    ToolError::execution("The forced permission audit has an invalid canonical proof")
 }
 
 fn forced_audit_marker(
@@ -916,11 +916,7 @@ fn forced_audit_marker(
     root: &Session,
     root_actor: &ActorSession,
 ) -> Result<Option<ForcedAuditMarker>, ToolError> {
-    let Some(marker) = message
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("session_message"))
-    else {
+    let Some(marker) = message.metadata_value("session_message") else {
         return Ok(None);
     };
     let subsystem = marker.pointer("/source/subsystem").and_then(Value::as_str);
@@ -1129,7 +1125,7 @@ pub(super) async fn inspect_forced_permission_audit(
             child_session::ChildSessionError::NotRootSession(_) => {
                 invalid("forced_permission_audit is available only to the current Root")
             }
-            _ => ToolError::Execution("The current Root session is unavailable".into()),
+            _ => ToolError::execution("The current Root session is unavailable"),
         })?;
     if root.kind != SessionKind::Root || root.id != caller_id {
         return Err(invalid(
@@ -1177,11 +1173,11 @@ pub(super) async fn inspect_forced_permission_audit(
     let current = port
         .load_root_session(caller_id)
         .await
-        .map_err(|_| ToolError::Execution("The current Root session is unavailable".into()))?;
+        .map_err(|_| ToolError::execution("The current Root session is unavailable"))?;
     if current.created_at != root.created_at || current.project_id_meta() != root.project_id_meta()
     {
-        return Err(ToolError::Execution(
-            "The current Root lifetime or Project changed; start a new inspection".into(),
+        return Err(ToolError::execution(
+            "The current Root lifetime or Project changed; start a new inspection",
         ));
     }
     bounded_result(
@@ -1211,7 +1207,7 @@ pub(super) const INSPECTION_ACCESS_ERROR: &str = "read access check failed";
 
 pub(super) fn operation_failure(projection: Projection, error: ToolError) -> ToolError {
     let name = match projection {
-        Projection::Models => return ToolError::Execution("Configured runtime model catalog is unavailable".into()),
+        Projection::Models => return ToolError::execution("Configured runtime model catalog is unavailable"),
         Projection::Overview => "overview",
         Projection::Diagnostics => "diagnostics",
         Projection::Messages => "messages",
@@ -1222,7 +1218,7 @@ pub(super) fn operation_failure(projection: Projection, error: ToolError) -> Too
         Projection::ForcedPermissionAudit => "forced_permission_audit",
         Projection::Chat | Projection::Wait | Projection::ParentRequestReply
         | Projection::ParentQuestionAsk | Projection::Cancel | Projection::Retry
-        => return ToolError::Execution("SubAgent operation failed. Inspect the current child before retrying; execution details are available to the authenticated inspector.".into()),
+        => return ToolError::execution("SubAgent operation failed. Inspect the current child before retrying; execution details are available to the authenticated inspector."),
     };
     let reason = match error {
         ToolError::Execution(message) if message == INSPECTION_ACCESS_ERROR => {
@@ -1243,7 +1239,7 @@ pub(super) fn finish(
     match result {
         Ok(ToolOutcome::Completed(result)) => {
             let value: Value = serde_json::from_str(&result.result).map_err(|_| {
-                ToolError::Execution("SubAgent returned an invalid logical observation".into())
+                ToolError::execution("SubAgent returned an invalid logical observation")
             })?;
             let limit = if projection == Projection::FullResult {
                 FULL_RESULT_WIRE_BYTES
@@ -1252,8 +1248,8 @@ pub(super) fn finish(
             };
             bounded_result_with_limit(result, project(projection, &value), limit)
         }
-        Ok(_) => Err(ToolError::Execution(
-            "Unexpected SubAgent operation disposition".into(),
+        Ok(_) => Err(ToolError::execution(
+            "Unexpected SubAgent operation disposition",
         )),
         // These bounded, caller-actionable errors contain no internal state.
         Err(ToolError::Execution(message))
@@ -1292,8 +1288,8 @@ pub(super) fn finish(
         Err(ToolError::InvalidArguments(_)) if projection == Projection::Retry => Err(invalid(
             "SubAgent retry was rejected. Use an eligible direct child target.",
         )),
-        Err(_) if projection == Projection::Retry => Err(ToolError::Execution(
-            "SubAgent retry failed. The Host could not confirm a new child run.".into(),
+        Err(_) if projection == Projection::Retry => Err(ToolError::execution(
+            "SubAgent retry failed. The Host could not confirm a new child run.",
         )),
         Err(ToolError::InvalidArguments(_)) => Err(invalid(
             "Invalid SubAgent request or inspection cursor; start a new inspection",
@@ -1320,7 +1316,7 @@ pub(super) fn wait_target_rejection(error: child_session::ChildSessionError) -> 
         NotFound(_) | NotChildSession(_) | NotChildOfParent { .. } | InvalidArguments(_) => {
             invalid(WAIT_TARGET_HINT)
         }
-        _ => ToolError::Execution("Could not confirm the direct Child wait target".into()),
+        _ => ToolError::execution("Could not confirm the direct Child wait target"),
     }
 }
 
@@ -1486,8 +1482,8 @@ pub(super) fn inspect_tree<'a>(
             .await
             .map_err(|error| match error {
                 OwnedTreeError::InvalidCursor => invalid("Invalid or stale tree inspection cursor"),
-                OwnedTreeError::InvalidLineage => ToolError::Execution(
-                    "The owned tree has an invalid durable lineage or Project scope".into(),
+                OwnedTreeError::InvalidLineage => ToolError::execution(
+                    "The owned tree has an invalid durable lineage or Project scope",
                 ),
                 OwnedTreeError::ResultTooLarge => {
                     invalid("Tree node exceeds the SubAgent observation limit")
@@ -2049,14 +2045,11 @@ mod tests {
             "Child {} requests a forced permission decision. Tool: Write; permission: Write files to disk; resource: file.txt. This request is an audit record, not a grant or an instruction to bypass policy.",
             child.id
         );
-        let envelope = SessionMessageEnvelope {
+        let envelope = SessionMessageEnvelope::runtime_instruction(
             id,
-            source: SessionMessageSource::Runtime {
-                subsystem: AUDIT_SUBSYSTEM.into(),
-            },
-            target_session_id: root.id.clone(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
+            AUDIT_SUBSYSTEM.into(),
+            root.id.clone(),
+            SessionRuntimeInstruction {
                 instruction: AUDIT_REQUEST.into(),
                 content: Some(SessionMessageContent::text(display.clone())),
                 data: Some(json!({
@@ -2074,13 +2067,10 @@ mod tests {
                     metadata: Default::default(),
                     never_compress: true,
                 }),
-            }),
-            created_at: Utc::now(),
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
-        };
+            },
+            Utc::now(),
+            None,
+        );
         (root, child, envelope.to_provider_message().unwrap())
     }
 

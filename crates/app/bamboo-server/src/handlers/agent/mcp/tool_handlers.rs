@@ -1,8 +1,9 @@
-use actix_web::{web, HttpResponse, Responder};
+use actix_web::{http::StatusCode, web, HttpResponse, Responder};
 use bamboo_mcp::McpRuntimeSnapshot;
 
 use super::api_types::{ToolInfo, ToolListResponse};
 use crate::app_state::AppState;
+use crate::error::json_error;
 
 /// Lists all MCP tools from all servers
 ///
@@ -24,9 +25,10 @@ pub async fn get_server_tools(
     let snapshot = state.mcp_manager.snapshot();
 
     if snapshot.server_info(&server_id).is_none() {
-        return HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value(format!("Server '{}' not found", server_id))
-        }));
+        return json_error(
+            StatusCode::NOT_FOUND,
+            format!("Server '{}' not found", server_id),
+        );
     }
     tool_list_response(&snapshot, Some(&server_id))
 }

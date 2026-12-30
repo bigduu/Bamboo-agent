@@ -104,12 +104,7 @@ async fn child_token_history_benchmark() {
     .unwrap();
     let f = Fixture::with_history(None, mib).await;
     f.store.flush_search_index().await;
-    let mut root = f
-        .store
-        .load_session(&f.owner.root_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut root = f.store.expect_session(&f.owner.root_session_id).await;
     let (input, rx) = mpsc::channel(1);
     let (tx, mut output) = mpsc::channel(1);
     let (sink, mut projections) = mpsc::unbounded_channel();

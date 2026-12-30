@@ -55,9 +55,7 @@ pub(crate) async fn save_store(path: &Path, store: &PromptPresetStore) -> Result
     Ok(())
 }
 
-pub(super) fn read_default_prompt_content() -> String {
-    bamboo_engine::prompt_defaults::read_global_default_system_prompt_template()
-}
+pub(super) use bamboo_engine::prompt_defaults::read_global_default_system_prompt_template as read_default_prompt_content;
 
 pub(super) fn normalize_name(value: &str) -> Option<String> {
     let trimmed = value.trim();
@@ -78,10 +76,7 @@ pub(super) fn normalize_content(value: &str) -> Option<String> {
 }
 
 pub(super) fn normalize_optional_description(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
+    value.and_then(bamboo_domain::trim_nonempty_owned)
 }
 
 pub(super) fn validate_preset_id(id: &str) -> bool {

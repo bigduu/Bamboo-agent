@@ -38,18 +38,8 @@ impl Storage for TestStorage {
 
 fn test_context(session_id: &str) -> ToolCtx {
     ToolExecutionContext {
-        executing_supervisor: None,
         session_id: Some(session_id),
-        root_session_id: None,
-        tool_call_id: "tool-call-1",
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
+        ..ToolExecutionContext::none("tool-call-1")
     }
     .to_tool_ctx()
 }
@@ -73,10 +63,7 @@ fn build_tool_with_optional_session(
 ) -> (LedgerTool, Arc<dyn Storage>) {
     let sessions: bamboo_engine::SessionCache = Arc::default();
     if let Some(session) = session {
-        sessions.insert(
-            session.id.clone(),
-            Arc::new(bamboo_engine::SessionSnapshot::new(session)),
-        );
+        sessions.publish(session);
     }
     let storage: Arc<dyn Storage> = Arc::new(TestStorage::default());
     let persistence = Arc::new(LockedSessionStore::new(storage.clone()));
@@ -102,21 +89,13 @@ async fn invoke(tool: &LedgerTool, session_id: &str, args: Value) -> Value {
 }
 
 async fn personal_tool(home: &std::path::Path) -> (PersonalLedgerTool, ToolCtx) {
-    let storage = Arc::new(
-        bamboo_storage::SessionStoreV2::new(home.join("sessions"))
-            .await
-            .unwrap(),
-    );
+    let storage = bamboo_storage::SessionStoreV2::shared_for_test(home.join("sessions")).await;
     let bootstrap =
         bamboo_engine::session_app::supervisor::SupervisorSessionService::new(storage.clone())
             .get_or_create_default("model")
             .await
             .unwrap();
-    let session = storage
-        .load_session(&bootstrap.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let session = storage.expect_session(&bootstrap.session_id).await;
     let repo = bamboo_engine::SessionRepository::new(
         Default::default(),
         storage.clone(),
@@ -195,30 +174,25 @@ async fn personal_ledger_rejects_untrusted_and_stale_callers_and_invalid_inputs(
 
 #[tokio::test]
 async fn personal_ledger_retries_are_bound_to_the_original_assistant_message() {
-    use bamboo_agent_core::tools::{context::AssistantToolCallBatch, FunctionCall, ToolCall};
+    use bamboo_agent_core::tools::{context::AssistantToolCallBatch, ToolCall};
     let dir = tempfile::tempdir().unwrap();
     let (tool, ctx) = personal_tool(dir.path()).await;
     let session = tool
         .0
         .session_repo
         .storage()
-        .load_session(ctx.session_id().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(ctx.session_id().unwrap())
+        .await;
     let args = json!({"action":"create","title":"Book the next visit"});
     let create = |message_id: &str| {
         let batch = AssistantToolCallBatch::from_forwarded_checkpoint(
             &session,
             &bamboo_domain::SessionMessageId::parse(message_id).unwrap(),
-            ToolCall {
-                id: ctx.tool_call_id.to_string(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "personal_ledger".into(),
-                    arguments: args.to_string(),
-                },
-            },
+            ToolCall::function(
+                ctx.tool_call_id.to_string(),
+                "personal_ledger",
+                args.to_string(),
+            ),
         );
         AssistantToolCallBatch::scope(Some(batch), tool.invoke(args.clone(), ctx.clone()))
     };
@@ -320,16 +294,12 @@ async fn assigned_project_ledger_scope_is_stable_across_workspace_switches() {
             "Ledger Project",
             None,
             vec![
-                bamboo_domain::WorkspaceBinding {
-                    path: workspace_one.to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                },
-                bamboo_domain::WorkspaceBinding {
-                    path: workspace_two.to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                },
+                bamboo_domain::WorkspaceBinding::path_only(
+                    workspace_one.to_string_lossy().into_owned(),
+                ),
+                bamboo_domain::WorkspaceBinding::path_only(
+                    workspace_two.to_string_lossy().into_owned(),
+                ),
             ],
         )
         .unwrap();
@@ -663,22 +633,20 @@ async fn promote_lifts_incomplete_task_items_and_remaps_relations() {
     let (tool, storage) = build_tool(dir.path());
 
     let mut session = Session::new("session-1", "test-model");
-    session.task_list = Some(TaskList {
-        session_id: "session-1".to_string(),
-        title: "work".to_string(),
-        items: vec![
-            TaskItem {
-                id: "t1".to_string(),
-                description: "Design the schema".to_string(),
-                status: TaskItemStatus::Completed,
-                ..TaskItem::default()
-            },
-            TaskItem {
-                id: "t2".to_string(),
-                description: "Implement the store".to_string(),
-                status: TaskItemStatus::InProgress,
-                ..TaskItem::default()
-            },
+    session.task_list = Some(TaskList::for_test(
+        "session-1".to_string(),
+        "work".to_string(),
+        vec![
+            TaskItem::new(
+                "t1".to_string(),
+                "Design the schema".to_string(),
+                TaskItemStatus::Completed,
+            ),
+            TaskItem::new(
+                "t2".to_string(),
+                "Implement the store".to_string(),
+                TaskItemStatus::InProgress,
+            ),
             TaskItem {
                 id: "t3".to_string(),
                 description: "Write the docs".to_string(),
@@ -686,9 +654,7 @@ async fn promote_lifts_incomplete_task_items_and_remaps_relations() {
                 ..TaskItem::default()
             },
         ],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    });
+    ));
     storage.save_session(&session).await.unwrap();
 
     let promoted = invoke(&tool, "session-1", serde_json::json!({"action": "promote"})).await;

@@ -1,18 +1,11 @@
 #[cfg(test)]
 mod tests {
     use crate::runtime::token_estimation::{estimate_completion_tokens, estimate_prompt_tokens};
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use bamboo_agent_core::tools::ToolCall;
     use bamboo_agent_core::Message;
 
     fn make_tool_call(name: &str, args: &str) -> ToolCall {
-        ToolCall {
-            id: "call-123".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: args.to_string(),
-            },
-        }
+        ToolCall::function("call-123", name.to_string(), args.to_string())
     }
 
     #[test]

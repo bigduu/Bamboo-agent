@@ -11,14 +11,14 @@ pub async fn list_workflows(data_dir: &Path) -> Result<Vec<String>, AppError> {
     }
 
     let mut workflows = Vec::new();
-    let mut entries = fs::read_dir(&workflows_dir).await.map_err(|e| {
-        AppError::InternalError(anyhow::anyhow!("Failed to read workflows dir: {}", e))
-    })?;
+    let mut entries = fs::read_dir(&workflows_dir)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to read workflows dir: {}", e))?;
 
     while let Some(entry) = entries
         .next_entry()
         .await
-        .map_err(|e| AppError::InternalError(anyhow::anyhow!("Failed to read entry: {}", e)))?
+        .map_err(|e| anyhow::anyhow!("Failed to read entry: {}", e))?
     {
         let path = entry.path();
         if path.is_file() {

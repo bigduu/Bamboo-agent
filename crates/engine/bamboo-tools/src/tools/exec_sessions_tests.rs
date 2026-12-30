@@ -1647,7 +1647,7 @@ mod process_tests {
 
     #[tokio::test]
     async fn retired_tool_names_cannot_route_to_a_live_exec_handle() {
-        use bamboo_agent_core::{FunctionCall, ToolCall, ToolExecutionContext, ToolExecutor};
+        use bamboo_agent_core::{ToolCall, ToolExecutionContext, ToolExecutor};
 
         let _environment = environment();
         let first = start("cat".into(), "legacy-boundary-exec", true).await;
@@ -1661,14 +1661,11 @@ mod process_tests {
             ("BashInput", json!({"bash_id":id,"input":"injected"})),
             ("KillShell", json!({"shell_id":id})),
         ] {
-            let call = ToolCall {
-                id: format!("retired-{name}"),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: name.to_string(),
-                    arguments: args.to_string(),
-                },
-            };
+            let call = ToolCall::function(
+                format!("retired-{name}"),
+                name.to_string(),
+                args.to_string(),
+            );
             let result = executor
                 .execute_with_context(
                     &call,

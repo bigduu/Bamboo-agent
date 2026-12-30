@@ -371,8 +371,7 @@ impl LLMProvider for AnthropicProvider {
             .map_err(LLMError::Api)?;
         let required_tool = options
             .and_then(|options| options.required_tool.as_deref())
-            .map(str::trim)
-            .filter(|name| !name.is_empty());
+            .and_then(bamboo_domain::trim_nonempty);
         let capability_loading_mode = self.capability_loading_mode(model, required_tool).await;
         let messages = if ir.system_blocks.is_empty() {
             ir.flatten()

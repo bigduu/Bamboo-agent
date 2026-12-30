@@ -16,7 +16,7 @@ use std::process::Command;
 async fn nested_snapshot_is_private_read_only_and_stable_after_restart() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
-    let store = SessionStoreV2::new(home.clone()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.clone()).await;
     let mut root = Session::new("windows-snapshot-root", "PRIVATE-MODEL");
     root.title = "Visible root".into();
     let parent = Session::new_child_of("windows-parent", &root, "PRIVATE-MODEL", "Parent");
@@ -50,7 +50,7 @@ async fn nested_snapshot_is_private_read_only_and_stable_after_restart() {
     assert!(!home
         .join("sessions/windows-snapshot-root/actor-authority.json")
         .exists());
-    let reopened = SessionStoreV2::new(home.clone()).await.unwrap();
+    let reopened = SessionStoreV2::for_test(home.clone()).await;
     let again = reopened
         .actor_subtree_snapshot(
             ActorSnapshotPrincipal::host_owner(),
@@ -89,7 +89,7 @@ async fn nested_snapshot_is_private_read_only_and_stable_after_restart() {
 async fn stale_identity_and_tight_budgets_fail_without_partial_tree() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
-    let store = SessionStoreV2::new(home.clone()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.clone()).await;
     let root = Session::new("windows-stale-root", "model");
     let child = Session::new_child_of("windows-stale-child", &root, "model", "Child");
     let sibling = Session::new_child_of("windows-stale-sibling", &root, "model", "Child");
@@ -182,7 +182,7 @@ fn retained_directory_and_file_handles_reject_reparse_replacement() {
 async fn live_actor_fence_authorizes_self_and_descendants_but_not_siblings_or_foreign_roots() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.clone()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.clone()).await;
     let root = Session::new("windows-live-root", "PRIVATE-MODEL");
     let parent = Session::new_child_of("windows-live-parent", &root, "PRIVATE-MODEL", "Parent");
     let child = Session::new_child_of("windows-live-child", &parent, "PRIVATE-MODEL", "Child");
@@ -301,7 +301,7 @@ async fn live_actor_fence_authorizes_self_and_descendants_but_not_siblings_or_fo
 async fn regular_file_symlink_replacement_is_rejected_and_open_handle_retains_original() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
-    let store = SessionStoreV2::new(home.clone()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.clone()).await;
     let root = Session::new("windows-symlink-root", "PRIVATE-MODEL");
     store.save_session(&root).await.unwrap();
     let directory = home.join("sessions/windows-symlink-root");
@@ -520,7 +520,7 @@ fn unsupported_namespaces_selectors_and_object_kinds_fail_without_writes() {
 async fn changed_birth_stale_actor_and_root_authority_fail_without_repair() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
-    let store = SessionStoreV2::new(home.clone()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.clone()).await;
     let mut root = Session::new("windows-authority-root", "model");
     root.created_at = Utc::now() - chrono::Duration::seconds(30);
     let mut parent = Session::new_child_of("windows-authority-parent", &root, "model", "Parent");
@@ -692,7 +692,7 @@ async fn changed_birth_stale_actor_and_root_authority_fail_without_repair() {
 async fn pending_task_and_copy_journals_leave_owned_home_unchanged() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
-    let store = SessionStoreV2::new(home.clone()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.clone()).await;
     let root = Session::new("windows-pending-root", "model");
     let child = Session::new_child_of("windows-pending-child", &root, "model", "Child");
     store.save_session(&root).await.unwrap();

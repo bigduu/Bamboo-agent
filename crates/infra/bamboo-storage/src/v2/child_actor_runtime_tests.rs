@@ -70,7 +70,7 @@ async fn child_model_call_usage_replays_once_and_rejects_superseded_writers() {
         (f._home, f.owner, f.base, directory)
     };
 
-    let reopened = SessionStoreV2::new(data.path().into()).await.unwrap();
+    let reopened = SessionStoreV2::for_test(data.path()).await;
     reopened
         .commit_child_model_call_usage(&owner, call.clone())
         .await
@@ -105,15 +105,13 @@ async fn child_model_call_usage_replays_once_and_rejects_superseded_writers() {
         .unwrap();
     let now = Utc::now();
     let activation = reopened
-        .claim_activation(&ActorActivationClaim {
-            actor_id: CHILD.into(),
-            run_id: "local-run-b".into(),
-            lease_owner: "tokio-owner-b".into(),
-            lease_expires_at: now + LeaseDuration::minutes(1),
-            inbox_generation: 0,
-            placement_ref: None,
+        .claim_activation(&ActorActivationClaim::local_for(
+            CHILD.into(),
+            "local-run-b".into(),
+            "tokio-owner-b".into(),
             now,
-        })
+            LeaseDuration::minutes(1),
+        ))
         .await
         .unwrap();
     let replacement = ChildActorRuntimeWrite::from_session(activation.fence(), &base).unwrap();
@@ -180,7 +178,7 @@ async fn child_model_call_usage_replays_once_and_rejects_superseded_writers() {
         .await
         .unwrap();
     drop(reopened);
-    let cold = SessionStoreV2::new(data.path().into()).await.unwrap();
+    let cold = SessionStoreV2::for_test(data.path()).await;
     let first = cold
         .load_child_run_model_usage(ROOT, CHILD, base.created_at, &owner.fence.run_id)
         .await
@@ -218,18 +216,17 @@ async fn task_status_update_uses_the_current_native_child_writer() {
 
     let fixture = Fixture::new().await;
     let now = Utc::now();
-    let original = TaskList {
-        session_id: ROOT.into(),
-        title: "Legacy plan copy".into(),
-        items: vec![TaskItem {
+    let original = TaskList::at(
+        ROOT.into(),
+        "Legacy plan copy".into(),
+        vec![TaskItem {
             id: "step".into(),
             description: "Work item".into(),
             ..TaskItem::default()
         }],
-        created_at: now,
-        updated_at: now,
-    };
-    let mut root = fixture.a.load_session(ROOT).await.unwrap().unwrap();
+        now,
+    );
+    let mut root = fixture.a.expect_session(ROOT).await;
     root.set_task_list(original.clone());
     root.set_task_list_version_meta("7");
     fixture.a.save_runtime_state(&root).await.unwrap();
@@ -320,24 +317,22 @@ impl Fixture {
     }
     async fn with_duration(duration: LeaseDuration) -> Self {
         let home = tempfile::tempdir().unwrap();
-        let a = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let a = SessionStoreV2::shared_for_test(home.path()).await;
         let root = Session::new(ROOT, "model");
         a.save_session(&root).await.unwrap();
         let mut base = Session::new_child_of(CHILD, &root, "model", "native Child");
         base.add_message(Message::user("original Child assignment"));
         a.save_session(&base).await.unwrap();
-        let b = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let b = SessionStoreV2::shared_for_test(home.path()).await;
         let now = Utc::now();
         let activation = a
-            .claim_activation(&ActorActivationClaim {
-                actor_id: CHILD.into(),
-                run_id: "local-run-a".into(),
-                lease_owner: "tokio-owner-a".into(),
-                lease_expires_at: now + duration,
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                CHILD.into(),
+                "local-run-a".into(),
+                "tokio-owner-a".into(),
                 now,
-            })
+                duration,
+            ))
             .await
             .unwrap();
         a.start_activation(&activation.fence(), Utc::now())
@@ -368,15 +363,13 @@ impl Fixture {
         let now = Utc::now();
         let activation = self
             .a
-            .claim_activation(&ActorActivationClaim {
-                actor_id: ROOT.into(),
-                run_id: "root-run".into(),
-                lease_owner: "root-worker".into(),
-                lease_expires_at: now + LeaseDuration::minutes(30),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                ROOT.into(),
+                "root-run".into(),
+                "root-worker".into(),
                 now,
-            })
+                LeaseDuration::minutes(30),
+            ))
             .await
             .unwrap();
         let fence = activation.fence();
@@ -503,14 +496,14 @@ async fn child_snapshot_reuse_retains_runtime_and_persists_new_transcript() {
     child.add_message(Message::assistant("more text", None));
     child.updated_at = stable;
     f.save(&mut child, false).await.unwrap();
-    let saved = f.b.load_session(CHILD).await.unwrap().unwrap();
+    let saved = f.b.expect_session(CHILD).await;
     assert_eq!(saved.messages.last().unwrap().content, "more text");
     assert_eq!(saved.last_run_status().as_deref(), Some("running"));
     child.set_last_run_status("completed");
     child.agent_runtime_state.as_mut().unwrap().status = AgentStatusState::Completed;
     f.save(&mut child, false).await.unwrap();
     assert_ne!(std::fs::read(&path).unwrap(), before);
-    let saved = f.b.load_session(CHILD).await.unwrap().unwrap();
+    let saved = f.b.expect_session(CHILD).await;
     assert_eq!(saved.last_run_status().as_deref(), Some("completed"));
 }
 
@@ -533,7 +526,7 @@ async fn running_child_tail_reopens_and_folds_back_on_finalization() {
             .as_str()
             .unwrap()
             .contains(text));
-        let reopened = f.b.load_session(CHILD).await.unwrap().unwrap();
+        let reopened = f.b.expect_session(CHILD).await;
         assert_eq!(reopened.messages.last().unwrap().content, text);
         assert_eq!(reopened.messages.len(), child.messages.len());
     }
@@ -542,7 +535,7 @@ async fn running_child_tail_reopens_and_folds_back_on_finalization() {
     f.save(&mut child, false).await.unwrap();
     let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert!(raw["messages"].get("tail").is_none());
-    let reopened = f.b.load_session(CHILD).await.unwrap().unwrap();
+    let reopened = f.b.expect_session(CHILD).await;
     assert_eq!(
         reopened.messages.last().unwrap().content,
         "second short update"
@@ -579,7 +572,7 @@ async fn child_full_and_runtime_publish_exact_canonical_snapshot_with_held_guard
         })
         .await
         .unwrap();
-        let durable = f.b.load_session(CHILD).await.unwrap().unwrap();
+        let durable = f.b.expect_session(CHILD).await;
         let published = f.seen.lock().unwrap()[0].clone();
         assert_eq!(
             serde_json::to_value(&durable).unwrap(),
@@ -710,15 +703,13 @@ async fn child_finished_generation_cannot_write_publish_or_claim_after_successor
         .unwrap();
     let now = Utc::now();
     let successor =
-        f.b.claim_activation(&ActorActivationClaim {
-            actor_id: CHILD.into(),
-            run_id: "local-run-b".into(),
-            lease_owner: "tokio-owner-b".into(),
-            lease_expires_at: now + LeaseDuration::minutes(1),
-            inbox_generation: 0,
-            placement_ref: None,
+        f.b.claim_activation(&ActorActivationClaim::local_for(
+            CHILD.into(),
+            "local-run-b".into(),
+            "tokio-owner-b".into(),
             now,
-        })
+            LeaseDuration::minutes(1),
+        ))
         .await
         .unwrap();
     f.b.start_activation(&successor.fence(), Utc::now())
@@ -774,7 +765,7 @@ async fn child_owned_input_checkpoint_appends_cursor_acks_and_reads_back_once() 
         .join("inbox/cur")
         .join(&claim.claim.claim_id)
         .exists());
-    let durable = f.b.load_session(CHILD).await.unwrap().unwrap();
+    let durable = f.b.expect_session(CHILD).await;
     assert_eq!(
         durable
             .messages
@@ -883,7 +874,7 @@ async fn bound_locked_child_persistence_consumes_owned_inbox_through_runtime_hoo
         .checkpoint_runtime_session(&mut session)
         .await
         .unwrap();
-    let durable = f.b.load_session(CHILD).await.unwrap().unwrap();
+    let durable = f.b.expect_session(CHILD).await;
     assert_eq!(durable.messages.last().unwrap().content, "runtime answer");
     let next = bound
         .admit_root_inbox(&mut session, f.raw.clone(), Some("local-run-a"))
@@ -985,7 +976,7 @@ async fn child_input_lease_starts_after_waiting_for_inbox_guards() {
         assert_eq!(admission.admission_error, None, "queued={queued}");
         assert_eq!(admission.merged, usize::from(queued));
         assert_eq!(f.raw.was_admitted(CHILD, &input.id).await.unwrap(), queued);
-        let durable = f.b.load_session(CHILD).await.unwrap().unwrap();
+        let durable = f.b.expect_session(CHILD).await;
         assert_eq!(
             durable
                 .messages
@@ -1101,7 +1092,7 @@ async fn native_child_defers_fresh_nested_outcomes_at_the_provider_boundary() {
         [&first, &input, &second].map(|envelope| envelope.id.to_string())
     );
     assert!(raw.was_admitted(CHILD, &replay.id).await.unwrap());
-    let snapshot = f.b.load_session(CHILD).await.unwrap().unwrap();
+    let snapshot = f.b.expect_session(CHILD).await;
     assert_eq!(
         snapshot
             .session_inbox_admission()
@@ -1135,7 +1126,7 @@ async fn native_child_defers_fresh_nested_outcomes_at_the_provider_boundary() {
         ids(subsequent),
         [&deferred, &tail].map(|envelope| envelope.id.to_string())
     );
-    let snapshot = f.b.load_session(CHILD).await.unwrap().unwrap();
+    let snapshot = f.b.expect_session(CHILD).await;
     for envelope in delivered {
         assert!(raw.was_admitted(CHILD, &envelope.id).await.unwrap());
         let mut matching = snapshot
@@ -1207,7 +1198,7 @@ async fn aborted_child_input_publisher_keeps_started_job_and_inbox_physically_lo
         !f.raw.was_admitted(CHILD, &input.id).await.unwrap(),
         "aborted waiter cannot skip ACK protocol"
     );
-    let durable = f.b.load_session(CHILD).await.unwrap().unwrap();
+    let durable = f.b.expect_session(CHILD).await;
     assert_eq!(
         durable
             .messages
@@ -1218,7 +1209,7 @@ async fn aborted_child_input_publisher_keeps_started_job_and_inbox_physically_lo
     );
     f.checkpoint(&recovery_claim).await.unwrap();
     assert!(f.raw.was_admitted(CHILD, &input.id).await.unwrap());
-    let recovered = f.b.load_session(CHILD).await.unwrap().unwrap();
+    let recovered = f.b.expect_session(CHILD).await;
     assert_eq!(
         recovered
             .messages
@@ -1291,20 +1282,17 @@ async fn expired_child_owner_is_rechecked_at_actual_filesystem_replace() {
 }
 
 fn native_question(f: &Fixture) -> Session {
-    use bamboo_domain::{AgentRuntimeState, FunctionCall, PendingQuestionSource, ToolCall};
+    use bamboo_domain::{AgentRuntimeState, PendingQuestionSource, ToolCall};
     let mut child = f.base.clone();
     child.agent_runtime_state = Some(AgentRuntimeState::new(&f.owner.fence.run_id));
     child.set_last_run_status("running");
     child.add_message(Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "native-question-call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "AskUserQuestion".into(),
-                arguments: "{}".into(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "native-question-call",
+            "AskUserQuestion",
+            "{}",
+        )]),
     ));
     child.add_message(Message::tool_result_with_status(
         "native-question-call",
@@ -1330,11 +1318,11 @@ fn native_question(f: &Fixture) -> Session {
 async fn native_child_question_full_checkpoint_normalizes_and_replays_exact_request() {
     use bamboo_domain::{ParentQuestion, PendingQuestionSource, PARENT_QUESTION_REQUEST_KEY};
     let f = Fixture::new().await;
-    let parent = f.a.load_session(ROOT).await.unwrap().unwrap();
+    let parent = f.a.expect_session(ROOT).await;
     let mut candidate = native_question(&f);
     let mut stale_agentic = candidate.clone();
     f.save(&mut candidate, false).await.unwrap();
-    let canonical = f.b.load_session(CHILD).await.unwrap().unwrap();
+    let canonical = f.b.expect_session(CHILD).await;
     assert_eq!(
         candidate.pending_question.as_ref().unwrap().source,
         PendingQuestionSource::DirectParent
@@ -1364,7 +1352,7 @@ async fn native_child_question_full_checkpoint_normalizes_and_replays_exact_requ
         Some(request.clone())
     );
     f.save(&mut candidate, true).await.unwrap();
-    let replay = f.b.load_session(CHILD).await.unwrap().unwrap();
+    let replay = f.b.expect_session(CHILD).await;
     assert_eq!(ParentQuestion::for_pending(&parent, &replay), Some(request));
     assert!(!replay
         .metadata
@@ -1423,7 +1411,7 @@ async fn native_child_question_runtime_only_requires_canonical_paired_history() 
     let f = Fixture::new().await;
     let mut candidate = native_question(&f);
     assert!(f.save(&mut candidate, true).await.is_err());
-    let unchanged = f.b.load_session(CHILD).await.unwrap().unwrap();
+    let unchanged = f.b.expect_session(CHILD).await;
     assert!(unchanged.pending_question.is_none());
     assert!(!unchanged.metadata.contains_key(PARENT_QUESTION_REQUEST_KEY));
 
@@ -1439,8 +1427,8 @@ async fn native_child_question_runtime_only_requires_canonical_paired_history() 
         std::fs::read(f.directory().join("session.json")).unwrap(),
         main_before
     );
-    let parent = f.a.load_session(ROOT).await.unwrap().unwrap();
-    let canonical = f.b.load_session(CHILD).await.unwrap().unwrap();
+    let parent = f.a.expect_session(ROOT).await;
+    let canonical = f.b.expect_session(CHILD).await;
     assert_eq!(
         ParentQuestion::for_pending(&parent, &candidate),
         ParentQuestion::for_pending(&parent, &canonical)
@@ -1455,7 +1443,7 @@ async fn native_child_question_default_writers_never_issue_parent_requests() {
     let mut cold_child = native_question(&f);
     cold_child.id = "unbound-clarification".into();
     f.a.save_session(&cold_child).await.unwrap();
-    let saved = f.a.load_session(&cold_child.id).await.unwrap().unwrap();
+    let saved = f.a.expect_session(&cold_child.id).await;
     assert_eq!(
         saved.pending_question.unwrap().source,
         PendingQuestionSource::AgenticClarification
@@ -1467,7 +1455,7 @@ async fn native_child_question_default_writers_never_issue_parent_requests() {
     root.pending_question = cold_child.pending_question;
     root.metadata = cold_child.metadata;
     f.a.save_session(&root).await.unwrap();
-    let saved = f.a.load_session(&root.id).await.unwrap().unwrap();
+    let saved = f.a.expect_session(&root.id).await;
     assert_eq!(
         saved.pending_question.unwrap().source,
         PendingQuestionSource::AgenticClarification
@@ -1480,13 +1468,13 @@ async fn parent_answer_preserves_a_committed_child_title() {
     let f = Fixture::new().await;
     let mut candidate = native_question(&f);
     f.save(&mut candidate, false).await.unwrap();
-    let mut parent = f.a.load_session(ROOT).await.unwrap().unwrap();
+    let mut parent = f.a.expect_session(ROOT).await;
     let request = bamboo_domain::ParentQuestion::for_pending(&parent, &candidate).unwrap();
     parent.add_message(request.envelope().to_provider_message().unwrap());
     f.b.save_session(&parent).await.unwrap();
 
     f.b.inspect_actor(CHILD).await.unwrap();
-    let mut renamed = f.b.load_session(CHILD).await.unwrap().unwrap();
+    let mut renamed = f.b.expect_session(CHILD).await;
     renamed.title = "Renamed while waiting for the parent".into();
     renamed.title_version += 1;
     renamed.metadata_version += 1;
@@ -1500,7 +1488,7 @@ async fn parent_answer_preserves_a_committed_child_title() {
     assert!(newly_answered);
     assert_eq!(answered.title, renamed.title);
     assert_eq!(answered.messages.last().unwrap().content, "A");
-    let committed = f.a.load_session(CHILD).await.unwrap().unwrap();
+    let committed = f.a.expect_session(CHILD).await;
     assert_eq!(committed.title, renamed.title);
     assert_eq!(committed.messages.last().unwrap().content, "A");
 }
@@ -1512,7 +1500,7 @@ async fn native_child_question_fast_parent_answer_wins_over_stale_final_checkpoi
     let mut candidate = native_question(&f);
     let mut stale_agentic = candidate.clone();
     f.save(&mut candidate, false).await.unwrap();
-    let mut parent = f.a.load_session(ROOT).await.unwrap().unwrap();
+    let mut parent = f.a.expect_session(ROOT).await;
     let request = ParentQuestion::for_pending(&parent, &candidate).unwrap();
     parent.add_message(request.envelope().to_provider_message().unwrap());
     f.b.save_session(&parent).await.unwrap();
@@ -1541,7 +1529,7 @@ async fn native_child_question_fast_parent_answer_wins_over_stale_final_checkpoi
         Some(resolution.clone())
     );
     f.save(&mut candidate, true).await.unwrap();
-    let final_child = f.b.load_session(CHILD).await.unwrap().unwrap();
+    let final_child = f.b.expect_session(CHILD).await;
     assert_eq!(final_child.messages.last().unwrap().content, "A");
     assert_eq!(
         ParentQuestionResolution::from_child(&parent, &final_child, &request.id),
@@ -1623,7 +1611,7 @@ async fn native_child_question_expired_owner_cannot_publish_issued_request() {
         before_runtime
     );
     assert!(f.seen.lock().unwrap().is_empty());
-    let saved = f.b.load_session(CHILD).await.unwrap().unwrap();
+    let saved = f.b.expect_session(CHILD).await;
     assert!(!saved.metadata.contains_key(PARENT_QUESTION_REQUEST_KEY));
 }
 
@@ -1736,15 +1724,13 @@ async fn child_bound_read_rejects_takeover_during_snapshot_materialization() {
             .unwrap();
         let now = Utc::now();
         let successor =
-            f.b.claim_activation(&ActorActivationClaim {
-                actor_id: CHILD.into(),
-                run_id: "read-successor-run".into(),
-                lease_owner: "read-successor-owner".into(),
-                lease_expires_at: now + LeaseDuration::minutes(1),
-                inbox_generation: 0,
-                placement_ref: None,
+            f.b.claim_activation(&ActorActivationClaim::local_for(
+                CHILD.into(),
+                "read-successor-run".into(),
+                "read-successor-owner".into(),
                 now,
-            })
+                LeaseDuration::minutes(1),
+            ))
             .await
             .unwrap();
         f.b.start_activation(&successor.fence(), Utc::now())
@@ -1785,7 +1771,7 @@ async fn child_bound_read_rejects_delete_rebirth_during_snapshot_materialization
         let f = Fixture::new().await;
         let (paused, read) = paused_bound_read(&f, pause_after_read, kind).await;
         assert!(f.b.delete_session(CHILD).await.unwrap());
-        let parent = f.b.load_session(ROOT).await.unwrap().unwrap();
+        let parent = f.b.expect_session(ROOT).await;
         let mut reborn = Session::new_child_of(CHILD, &parent, "new-model", "new Child birth");
         assert_ne!(reborn.created_at, f.owner.created_at);
         reborn.add_message(Message::user("successor-private transcript"));
@@ -1799,7 +1785,7 @@ async fn child_bound_read_rejects_delete_rebirth_during_snapshot_materialization
         assert!(error
             .get_ref()
             .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>()));
-        let canonical = f.b.load_session(CHILD).await.unwrap().unwrap();
+        let canonical = f.b.expect_session(CHILD).await;
         assert_eq!(canonical.created_at, reborn.created_at);
         assert_eq!(
             canonical.messages.last().unwrap().content,
@@ -1898,7 +1884,7 @@ async fn actor_checkpoint_cost() {
     assert!(samples > 0);
     for mib in [0, 10, 35] {
         let f = Fixture::with_duration(LeaseDuration::minutes(30)).await;
-        let mut root = f.a.load_session(ROOT).await.unwrap().unwrap();
+        let mut root = f.a.expect_session(ROOT).await;
         let mut child = f.base.clone();
         if mib > 0 {
             root.add_message(Message::user("r".repeat(mib * 1024 * 1024)));
@@ -1969,7 +1955,7 @@ async fn actor_checkpoint_cost() {
             println!("checkpoint root_mib={mib} op={op} us={elapsed:?}");
         }
         for session in [root, child] {
-            let loaded = f.b.load_session(&session.id).await.unwrap().unwrap();
+            let loaded = f.b.expect_session(&session.id).await;
             assert_eq!(loaded.messages.len(), session.messages.len());
             assert_eq!(loaded.messages[0].content, session.messages[0].content);
         }
@@ -1979,7 +1965,7 @@ async fn actor_checkpoint_cost() {
 #[tokio::test]
 async fn warm_child_proofs_recheck_parent_payload_and_live_witnesses() {
     let f = Fixture::new().await;
-    let mut root = f.a.load_session(ROOT).await.unwrap().unwrap();
+    let mut root = f.a.expect_session(ROOT).await;
     root.add_message(Message::user("r".repeat(128 * 1024)));
     f.a.save_session(&root).await.unwrap();
     let mut child = f.base.clone();
@@ -2053,7 +2039,7 @@ async fn root_runtime_guard_publishes_complete_history_even_from_a_control_only_
         }
     }
     let f = Fixture::new().await;
-    let mut root = f.a.load_session(ROOT).await.unwrap().unwrap();
+    let mut root = f.a.expect_session(ROOT).await;
     root.add_message(Message::user("r".repeat(1024 * 1024)));
     f.a.save_session(&root).await.unwrap();
     let owner = f.claim_root(&root).await;
@@ -2079,7 +2065,7 @@ async fn root_runtime_guard_publishes_complete_history_even_from_a_control_only_
     f.a.save_root_actor_runtime(&owner, &root, false, f.publisher())
         .await
         .unwrap();
-    let saved = f.b.load_session(ROOT).await.unwrap().unwrap();
+    let saved = f.b.expect_session(ROOT).await;
     let published = f.seen.lock().unwrap();
     assert_eq!(published.len(), 2);
     assert_eq!(published[0].messages.len(), 1);

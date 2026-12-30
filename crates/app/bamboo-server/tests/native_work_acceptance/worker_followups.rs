@@ -1,5 +1,6 @@
 //! The Manager reuses independent Workers across turns and a Host restart.
 use super::*;
+use bamboo_infrastructure::test_support::await_within;
 
 const TOOL: &str = "project_manager_work";
 use bamboo_tools::permission::{PermissionRule, PermissionType};
@@ -32,7 +33,7 @@ pub(super) fn grant_batch(state: &AppState, manager: &Session) {
 }
 
 async fn settled(state: &AppState, id: &str) {
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, async {
         loop {
             if !state
                 .session_activation_router
@@ -40,10 +41,8 @@ async fn settled(state: &AppState, id: &str) {
                 .await
                 && state
                     .storage
-                    .load_session(id)
+                    .expect_session(id)
                     .await
-                    .unwrap()
-                    .unwrap()
                     .last_run_status()
                     .as_deref()
                     == Some("completed")
@@ -53,17 +52,13 @@ async fn settled(state: &AppState, id: &str) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 async fn next(
     received: &mut mpsc::UnboundedReceiver<native_work::ModelRequest>,
 ) -> native_work::ModelRequest {
-    tokio::time::timeout(WAIT, received.recv())
-        .await
-        .unwrap()
-        .unwrap()
+    await_within(WAIT, received.recv()).await.unwrap()
 }
 
 fn followup(session: &Value, message: &str) -> Value {
@@ -111,14 +106,13 @@ async fn queue_manager_report(
                     subsystem: "project_scan".into(),
                 },
                 kind: SessionMessageKind::RuntimeInstruction,
-                body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-                    instruction: "project_scan_dispatched_v1".into(),
-                    content: Some(SessionMessageContent::text(
-                        "Prior project dispatch report.",
-                    )),
-                    data: None,
-                    provider_message: None,
-                }),
+                body: SessionMessageBody::RuntimeInstruction(
+                    SessionRuntimeInstruction::with_content(
+                        "project_scan_dispatched_v1".into(),
+                        SessionMessageContent::text("Prior project dispatch report."),
+                        None,
+                    ),
+                ),
                 created_at: chrono::Utc::now(),
                 thread_id: None,
                 in_reply_to: None,
@@ -363,10 +357,8 @@ async fn a_saved_manager_condition_remains_armed_until_explicit_project_resume()
         );
         let mut manager = state
             .storage
-            .load_session(opened["session_id"].as_str().unwrap())
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(opened["session_id"].as_str().unwrap())
+            .await;
         state.shutdown().await;
         // The saved condition timed out while the Host was closed.
         let registered_at = chrono::Utc::now() - chrono::Duration::seconds(2);
@@ -415,10 +407,8 @@ async fn a_saved_manager_condition_remains_armed_until_explicit_project_resume()
     );
     assert!(state
         .storage
-        .load_session(&manager)
+        .expect_session(&manager)
         .await
-        .unwrap()
-        .unwrap()
         .has_runtime_wait());
     owner_post!(
         app,
@@ -431,7 +421,7 @@ async fn a_saved_manager_condition_remains_armed_until_explicit_project_resume()
         .send(LLMChunk::Token("Timeout reviewed.".into()))
         .unwrap();
     settled(&state, &manager).await;
-    let saved = state.storage.load_session(&manager).await.unwrap().unwrap();
+    let saved = state.storage.expect_session(&manager).await;
     assert!(!saved.has_runtime_wait());
     assert_eq!(
         saved
@@ -477,10 +467,8 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
         );
         let manager = state
             .storage
-            .load_session(opened["session_id"].as_str().unwrap())
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(opened["session_id"].as_str().unwrap())
+            .await;
         for lane in ["red", "blue", "green"] {
             let create = json!({"action":"create_session","title":lane,"message":format!("Check {lane}."),"operation_id":uuid::Uuid::new_v4()});
             let first = project_tool(&state, &manager, TOOL, create, true).await;
@@ -494,7 +482,7 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
             // One Worker predates first-input metadata. Reuse must still
             // verify the original creation message and permanent receipt.
             if lane == "green" {
-                let mut legacy = state.storage.load_session(&id).await.unwrap().unwrap();
+                let mut legacy = state.storage.expect_session(&id).await;
                 let removed = legacy
                     .metadata
                     .remove(bamboo_orchestration::managed_session::project_worker::FIRST_INPUT_KEY)
@@ -510,12 +498,7 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
     };
 
     let state = web::Data::new(Box::pin(host(&root, provider.clone())).await);
-    let manager = state
-        .storage
-        .load_session(&manager_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let manager = state.storage.expect_session(&manager_id).await;
     let list = json!({"action":"list_sessions"});
     let page = project_tool(&state, &manager, TOOL, list.clone(), true).await;
     let sessions = page["sessions"].as_array().unwrap();
@@ -791,12 +774,7 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
     state.shutdown().await;
     drop(state);
     let state = web::Data::new(Box::pin(host(&root, provider.clone())).await);
-    let manager = state
-        .storage
-        .load_session(&manager_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let manager = state.storage.expect_session(&manager_id).await;
     let progress = project_tool(
         &state,
         &manager,
@@ -843,7 +821,7 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
         observed["results"][0]["activation"], "pending_activation_deferred",
         "{observed}"
     );
-    let mut paused = state.storage.load_session(&ids[2]).await.unwrap().unwrap();
+    let mut paused = state.storage.expect_session(&ids[2]).await;
     paused.set_pending_question(
         "question".into(),
         "ask_user".into(),
@@ -905,7 +883,7 @@ async fn project_manager_continues_three_workers_without_replacing_or_repeating_
     );
     // A lost response can be recovered under a new Plan overlay. The same
     // stale selection must not publish a new instruction or wake the Worker.
-    let mut planned = state.storage.load_session(&ids[0]).await.unwrap().unwrap();
+    let mut planned = state.storage.expect_session(&ids[0]).await;
     planned
         .agent_runtime_state
         .get_or_insert_default()
@@ -994,10 +972,8 @@ async fn manager_resumes_for_the_first_worker_in_the_final_backoff_interval() {
     use bamboo_orchestration::managed_session::project_worker::watch;
     let mut manager = state
         .storage
-        .load_session(opened["session_id"].as_str().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(opened["session_id"].as_str().unwrap())
+        .await;
     let mut active = Vec::new();
     for lane in ["red", "blue", "green"] {
         let create = json!({"action":"create_session","title":lane,"message":format!("Check {lane}."),"operation_id":uuid::Uuid::new_v4()});
@@ -1059,12 +1035,7 @@ async fn manager_resumes_for_the_first_worker_in_the_final_backoff_interval() {
     );
     let started = std::time::Instant::now();
     loop {
-        let s = state
-            .storage
-            .load_session(&manager.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let s = state.storage.expect_session(&manager.id).await;
         let snap = bamboo_orchestration::status::snapshot(&s, chrono::Utc::now());
 
         if !snap["wait"].is_null() {
@@ -1104,12 +1075,7 @@ async fn manager_resumes_for_the_first_worker_in_the_final_backoff_interval() {
         .unwrap();
     settled(&state, &ids[2]).await;
     let resumed = next(&mut received).await;
-    let s = state
-        .storage
-        .load_session(&manager.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let s = state.storage.expect_session(&manager.id).await;
     let receipt = s
         .messages
         .iter()
@@ -1248,7 +1214,7 @@ async fn manager_collects_two_worker_outcomes_without_an_explicit_wait() {
             .unwrap();
         settled(&state, &ids[id]).await;
     }
-    let manager = state.storage.load_session(pm).await.unwrap().unwrap();
+    let manager = state.storage.expect_session(pm).await;
     let report = project_tool(
         &state,
         &manager,
@@ -1321,7 +1287,7 @@ async fn manager_collects_two_worker_outcomes_without_an_explicit_wait() {
     settled(&state, pm).await;
     // Let the third result arrive during a real user gate. No automatic
     // resume may consume a human decision. Leave that outcome for restart.
-    let mut paused = state.storage.load_session(pm).await.unwrap().unwrap();
+    let mut paused = state.storage.expect_session(pm).await;
     {
         use bamboo_orchestration::managed_session::project_worker::watch;
         // The two automatic results must stay retired even without the
@@ -1359,7 +1325,7 @@ async fn manager_collects_two_worker_outcomes_without_an_explicit_wait() {
     drop(app);
     // Simulate the user having resolved the question before the first
     // reconciliation on the replacement Host. The old event feed is gone.
-    let mut resumed = state.storage.load_session(pm).await.unwrap().unwrap();
+    let mut resumed = state.storage.expect_session(pm).await;
     assert!(resumed.has_pending_question());
     resumed.clear_pending_question();
     resumed.set_last_run_status("completed");

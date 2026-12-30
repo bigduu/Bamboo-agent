@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use bamboo_agent_core::tools::{FrameworkSessionToolKind, FunctionSchema, ToolCall, ToolSchema};
+use bamboo_agent_core::tools::{FrameworkSessionToolKind, ToolCall, ToolSchema};
 use bamboo_agent_core::AgentEvent;
 use bamboo_domain::{ProviderModelRef, Session, SessionKind};
 use bamboo_engine::execution::child_completion::{
@@ -42,19 +42,12 @@ pub(super) fn enabled(config: &bamboo_llm::Config) -> bool {
 }
 
 pub(super) fn tool() -> ToolSchema {
-    ToolSchema {
-        schema_type: "function".into(),
-        function: FunctionSchema {
-            name: TOOL.into(),
-            description: "Delegate one self-contained text analysis when the user asks for a subagent. Include the necessary context. The local child cannot use tools or access a project. Use its returned result to answer the user.".into(),
-            parameters: serde_json::json!({
+    ToolSchema::function(TOOL, "Delegate one self-contained text analysis when the user asks for a subagent. Include the necessary context. The local child cannot use tools or access a project. Use its returned result to answer the user.", serde_json::json!({
                 "type": "object",
                 "properties": {"message": {"type":"string","description":"The bounded text assignment and any context required to answer it"}},
                 "required": ["message"],
                 "additionalProperties": false
-            }),
-        },
-    }
+            }))
 }
 
 #[derive(Deserialize)]

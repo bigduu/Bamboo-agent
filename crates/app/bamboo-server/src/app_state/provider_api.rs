@@ -148,9 +148,7 @@ mod tests {
     /// Helper: create AppState from a temp dir.
     async fn make_state() -> (tempfile::TempDir, AppState) {
         let temp_dir = tempfile::tempdir().expect("temp dir");
-        let state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state");
+        let state = AppState::for_test(temp_dir.path()).await;
         (temp_dir, state)
     }
 
@@ -242,7 +240,7 @@ mod tests {
         });
         std::fs::write(temp.path().join("config.json"), legacy.to_string()).unwrap();
 
-        let state = AppState::new(temp.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(temp.path()).await;
         assert!(state.get_provider_for_model_ref(&target).is_err());
         let relay = bamboo_domain::ProviderModelRef::new("relay", "relay-chat");
         assert!(state.get_provider_for_model_ref(&relay).is_ok());
@@ -266,7 +264,7 @@ mod tests {
 
     #[tokio::test]
     async fn root_agent_advertises_browser_and_dispatches_it_with_session_context() {
-        use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolError, ToolExecutionContext};
+        use bamboo_agent_core::tools::{ToolCall, ToolError, ToolExecutionContext};
 
         let (_temp, state) = make_state().await;
         let root = state.tools_for(ToolSurface::Root);
@@ -284,15 +282,11 @@ mod tests {
             .iter()
             .any(|schema| schema.function.name == "browser"));
 
-        let call = ToolCall {
-            id: "browser-call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "browser".into(),
-                arguments: serde_json::json!({"action":"snapshot","session_id":"other"})
-                    .to_string(),
-            },
-        };
+        let call = ToolCall::function(
+            "browser-call",
+            "browser",
+            serde_json::json!({"action":"snapshot","session_id":"other"}).to_string(),
+        );
         let mut context = ToolExecutionContext::none(&call.id);
         context.session_id = Some("current-chat");
         assert!(matches!(
@@ -303,7 +297,7 @@ mod tests {
 
     #[tokio::test]
     async fn root_agent_advertises_browser_eval_only_for_current_chat() {
-        use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolError, ToolExecutionContext};
+        use bamboo_agent_core::tools::{ToolCall, ToolError, ToolExecutionContext};
 
         let (_temp, state) = make_state().await;
         let root = state.tools_for(ToolSurface::Root);
@@ -321,20 +315,17 @@ mod tests {
             .iter()
             .any(|schema| schema.function.name == "browser_eval"));
 
-        let call = ToolCall {
-            id: "browser-eval-call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "browser_eval".into(),
-                arguments: serde_json::json!({
-                    "code":"1",
-                    "expected_epoch":17,
-                    "expected_url":"about:blank",
-                    "session_id":"other-chat"
-                })
-                .to_string(),
-            },
-        };
+        let call = ToolCall::function(
+            "browser-eval-call",
+            "browser_eval",
+            serde_json::json!({
+                "code":"1",
+                "expected_epoch":17,
+                "expected_url":"about:blank",
+                "session_id":"other-chat"
+            })
+            .to_string(),
+        );
         let mut context = ToolExecutionContext::none(&call.id);
         context.session_id = Some("current-chat");
         assert!(matches!(
@@ -354,7 +345,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the Playwright Chromium runtime"]
     async fn root_browser_eval_changes_the_same_page_as_dom_and_screenshot() {
-        use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolExecutionContext};
+        use bamboo_agent_core::tools::{ToolCall, ToolExecutionContext};
 
         const PAGE: &str = r#"<!doctype html><title>Shared page</title>
 <button id="increment">Increment</button><output id="count">Count 0</output>"#;
@@ -373,18 +364,17 @@ mod tests {
             .unwrap();
         let epoch = navigated["page_epoch"].as_u64().unwrap();
         let root = state.tools_for(ToolSurface::Root);
-        let dispatch = |code: &str, expected_epoch: u64, expected_url: &str| ToolCall {
-            id: "browser-eval-call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "browser_eval".into(),
-                arguments: serde_json::json!({
+        let dispatch = |code: &str, expected_epoch: u64, expected_url: &str| {
+            ToolCall::function(
+                "browser-eval-call",
+                "browser_eval",
+                serde_json::json!({
                     "code":code,
                     "expected_epoch":expected_epoch,
                     "expected_url":expected_url
                 })
                 .to_string(),
-            },
+            )
         };
         let call = dispatch(
             "(() => { document.querySelector('#count').textContent = 'Count 7'; return {title:document.title,count:document.querySelector('#count').textContent}; })()",
@@ -456,7 +446,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires BAMBOO_BROWSER_TEST_URL and the Playwright Chromium runtime"]
     async fn root_agent_browser_actions_share_the_workbench_page() {
-        use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolExecutionContext};
+        use bamboo_agent_core::tools::{ToolCall, ToolExecutionContext};
 
         let url = std::env::var("BAMBOO_BROWSER_TEST_URL").expect("fixture URL");
         let (_temp, state) = make_browser_state().await;
@@ -474,13 +464,8 @@ mod tests {
         let epoch = navigated["page_epoch"].as_u64().unwrap();
         let root = state.tools_for(ToolSurface::Root);
 
-        let dispatch = |action: serde_json::Value| ToolCall {
-            id: "browser-call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "browser".into(),
-                arguments: action.to_string(),
-            },
+        let dispatch = |action: serde_json::Value| {
+            ToolCall::function("browser-call", "browser", action.to_string())
         };
         let click = dispatch(serde_json::json!({
             "action": "click",
@@ -524,7 +509,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the Playwright Chromium runtime"]
     async fn root_native_select_updates_the_shared_browser_dom_and_screenshot() {
-        use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolExecutionContext};
+        use bamboo_agent_core::tools::{ToolCall, ToolExecutionContext};
 
         const PAGE: &str = r#"<!doctype html><title>Native select</title>
 <label for="color">Color</label><select id="color" onchange="document.querySelector('#chosen').textContent='Chosen '+this.value"><option value="">None</option><option value="red">Red</option></select>
@@ -544,20 +529,17 @@ mod tests {
             .unwrap();
         let epoch = navigated["page_epoch"].as_u64().unwrap();
         let root = state.tools_for(ToolSurface::Root);
-        let call = ToolCall {
-            id: "browser-native-select-call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "browser".into(),
-                arguments: serde_json::json!({
-                    "action":"select_option",
-                    "selector":"#color",
-                    "values":["red"],
-                    "expected_epoch":epoch
-                })
-                .to_string(),
-            },
-        };
+        let call = ToolCall::function(
+            "browser-native-select-call",
+            "browser",
+            serde_json::json!({
+                "action":"select_option",
+                "selector":"#color",
+                "values":["red"],
+                "expected_epoch":epoch
+            })
+            .to_string(),
+        );
         let mut context = ToolExecutionContext::none(&call.id);
         context.session_id = Some(chat);
         context.bypass_permissions = true;
@@ -593,7 +575,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the Playwright Chromium runtime"]
     async fn root_browser_host_controls_change_the_same_page_as_the_workbench() {
-        use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolExecutionContext};
+        use bamboo_agent_core::tools::{ToolCall, ToolExecutionContext};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         const PAGE: &str = r#"<!doctype html><html><head><title>Browser tool controls</title>
@@ -619,13 +601,8 @@ mod tests {
         let (_temp, state) = make_browser_state().await;
         let session_id = "browser-tool-host-controls";
         let root = state.tools_for(ToolSurface::Root);
-        let dispatch = |action: serde_json::Value| ToolCall {
-            id: "browser-call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "browser".into(),
-                arguments: action.to_string(),
-            },
+        let dispatch = |action: serde_json::Value| {
+            ToolCall::function("browser-call", "browser", action.to_string())
         };
         macro_rules! run {
             ($args:expr) => {{
@@ -782,7 +759,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the Playwright Chromium runtime"]
     async fn root_browser_semantic_targets_share_the_workbench_page() {
-        use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolExecutionContext};
+        use bamboo_agent_core::tools::{ToolCall, ToolExecutionContext};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::time::{sleep, timeout, Duration};
 
@@ -833,13 +810,8 @@ window.onmessage=e=>{if(e.data?.kind==='frame-ready')document.querySelector('#fr
         let (_temp, state) = make_browser_state().await;
         let session_id = "browser-tool-semantic-targets";
         let root = state.tools_for(ToolSurface::Root);
-        let dispatch = |action: serde_json::Value| ToolCall {
-            id: "semantic-browser-call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "browser".into(),
-                arguments: action.to_string(),
-            },
+        let dispatch = |action: serde_json::Value| {
+            ToolCall::function("semantic-browser-call", "browser", action.to_string())
         };
         macro_rules! run {
             ($args:expr) => {{
@@ -1170,7 +1142,7 @@ parent.postMessage('old-ready','*');setTimeout(()=>location.replace('/new'),4000
     #[tokio::test]
     #[ignore = "requires the Playwright Chromium runtime"]
     async fn waiting_browser_targets_do_not_retarget_after_navigation() {
-        use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolExecutionContext};
+        use bamboo_agent_core::tools::{ToolCall, ToolExecutionContext};
         use tokio::time::{sleep, timeout, Duration};
 
         const MAIN: &str = r#"<!doctype html><html><head><title>Pay target</title></head><body>
@@ -1197,13 +1169,8 @@ parent.postMessage('old-ready','*');setTimeout(()=>location.replace('/pay-new'),
         let (_temp, state) = make_browser_state().await;
         let session_id = "browser-pinned-target-navigation";
         let root = state.tools_for(ToolSurface::Root);
-        let dispatch = |action: serde_json::Value| ToolCall {
-            id: "pinned-browser-call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "browser".into(),
-                arguments: action.to_string(),
-            },
+        let dispatch = |action: serde_json::Value| {
+            ToolCall::function("pinned-browser-call", "browser", action.to_string())
         };
         macro_rules! browser_context {
             ($call:expr) => {{

@@ -29,8 +29,7 @@ pub struct CodexCliDiscovery {
 /// required by the executor.
 pub async fn discover_codex_cli(binary: Option<&str>) -> Result<CodexCliDiscovery, String> {
     let requested = binary
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .and_then(bamboo_domain::trim_nonempty)
         .unwrap_or("codex");
     let resolved = resolve_binary(requested).ok_or_else(|| missing_binary_error(requested))?;
     ensure_executable(&resolved)?;

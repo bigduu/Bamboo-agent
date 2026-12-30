@@ -121,14 +121,7 @@ impl LLMProvider for PolicyContractProvider {
 }
 
 fn policy_call(id: &str, arguments: Value) -> ToolCall {
-    ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "loop_control".into(),
-            arguments: arguments.to_string(),
-        },
-    }
+    ToolCall::function(id, "loop_control", arguments.to_string())
 }
 
 fn tool_start_count(events: &[AgentEvent], id: &str) -> usize {
@@ -263,12 +256,7 @@ async fn self_control_owner_rejections_open_the_same_batch_policy_circuit() {
         admitted_objectives(&fixture.session.messages),
         vec![(FIRST_OBJECTIVE, 1)]
     );
-    let durable = fixture
-        .storage
-        .load_session(SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = fixture.storage.expect_session(SESSION_ID).await;
     assert_eq!(read_loop_state(&durable).unwrap(), Some(state));
     fixture.close().await;
 }
@@ -320,12 +308,7 @@ async fn self_control_successful_status_charges_the_round_call_budget_once() {
         "status cannot start a loop"
     );
     assert!(admitted_objectives(&fixture.session.messages).is_empty());
-    let durable = fixture
-        .storage
-        .load_session(SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = fixture.storage.expect_session(SESSION_ID).await;
     assert!(read_loop_state(&durable).unwrap().is_none());
     fixture.close().await;
 }

@@ -7,7 +7,7 @@ use super::tool_schemas::{
 };
 use bamboo_agent_core::agent::types::{TaskItem, TaskItemStatus, TaskList};
 use bamboo_agent_core::tools::{
-    FunctionSchema, ToolCall, ToolExecutionContext, ToolExecutor, ToolResult, ToolSchema,
+    ToolCall, ToolExecutionContext, ToolExecutor, ToolResult, ToolSchema,
 };
 use bamboo_agent_core::{Message, Session};
 use bamboo_domain::{
@@ -18,7 +18,6 @@ use bamboo_skills::runtime_metadata::{
     SKILL_RUNTIME_SELECTED_SKILL_REVISIONS_KEY,
 };
 use bamboo_skills::{SkillManager, SkillStoreConfig};
-use chrono::Utc;
 use std::sync::{Arc, Mutex};
 
 struct StaticToolExecutor {
@@ -53,12 +52,7 @@ impl ToolExecutor for StaticToolExecutor {
         &self,
         _call: &ToolCall,
     ) -> bamboo_agent_core::tools::executor::Result<ToolResult> {
-        Ok(ToolResult {
-            success: true,
-            result: "ok".to_string(),
-            display_preference: None,
-            images: Vec::new(),
-        })
+        Ok(ToolResult::text(true, "ok"))
     }
 
     fn list_tools(&self) -> Vec<ToolSchema> {
@@ -76,16 +70,15 @@ impl ToolExecutor for RecordingToolExecutor {
             .lock()
             .expect("recording tool lock")
             .push(call.clone());
-        Ok(ToolResult {
-            success: true,
-            result: serde_json::json!({
+        Ok(ToolResult::text(
+            true,
+            serde_json::json!({
                 "skill_id": "review",
                 "instructions": "REPORT_ONLY_ACTIONABLE_FINDINGS"
             })
             .to_string(),
-            display_preference: Some("Collapsible".to_string()),
-            images: Vec::new(),
-        })
+        )
+        .with_display_preference("Collapsible"))
     }
 
     async fn execute_with_context(
@@ -111,14 +104,11 @@ impl ToolExecutor for RecordingToolExecutor {
 }
 
 fn schema(name: &str) -> ToolSchema {
-    ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: name.to_string(),
-            description: format!("{name} tool"),
-            parameters: serde_json::json!({ "type": "object", "properties": {} }),
-        },
-    }
+    ToolSchema::function(
+        name.to_string(),
+        format!("{name} tool"),
+        serde_json::json!({ "type": "object", "properties": {} }),
+    )
 }
 
 fn mark_test_activation_current(session: &mut Session, skill_id: &str) {
@@ -287,10 +277,9 @@ async fn lifecycle_replay_after_ack_save_failure_has_one_observable_identity() {
 #[tokio::test]
 async fn session_setup_publishes_current_skill_allowlist_before_tool_execution() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: directory.path().join("skills"),
-        ..Default::default()
-    }));
+    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        directory.path().join("skills"),
+    )));
     manager.initialize().await.expect("initialize skills");
     let persistence = Arc::new(RecordingPersistence::default());
     let config = crate::runtime::config::AgentLoopConfig {
@@ -400,10 +389,9 @@ async fn oversized_workspace_bundles_do_not_block_model_setup() {
         "id: oversized-workflow\nname: Test workflow\ndescription: Runs tools\nversion: '1'\ncomposition:\n  type: call\n  tool: read_file\n  args: {}\n",
     )
     .unwrap();
-    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: directory.path().join("global-skills"),
-        ..Default::default()
-    }));
+    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        directory.path().join("global-skills"),
+    )));
     manager.initialize().await.unwrap();
     for (session_id, selection) in [
         ("ordinary-chat", None),
@@ -453,10 +441,7 @@ async fn oversized_workspace_bundles_do_not_block_model_setup() {
 #[tokio::test]
 async fn oversized_replacement_preserves_restorable_legacy_activation() {
     let directory = tempfile::tempdir().unwrap();
-    let skills = SkillStoreConfig {
-        skills_dir: directory.path().join("skills"),
-        ..Default::default()
-    };
+    let skills = SkillStoreConfig::for_directory(directory.path().join("skills"));
     let root = skills.skills_dir.join("retained-skill");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(
@@ -516,10 +501,9 @@ async fn oversized_replacement_preserves_restorable_legacy_activation() {
 #[tokio::test]
 async fn automatic_selection_preserves_prompt_budget_when_resuming_without_candidates() {
     let directory = tempfile::tempdir().unwrap();
-    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: directory.path().join("skills"),
-        ..Default::default()
-    }));
+    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        directory.path().join("skills"),
+    )));
     manager.initialize().await.unwrap();
     let logger = crate::runtime::runner::logging::DebugLogger::new(false);
 
@@ -582,10 +566,9 @@ async fn retained_automatic_candidates_resume_the_workflow_that_was_loaded() {
         )
         .unwrap();
     }
-    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
+    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
         skills_dir,
-        ..Default::default()
-    }));
+    )));
     manager.initialize().await.unwrap();
     let config = crate::runtime::config::AgentLoopConfig {
         skill_manager: Some(manager.clone()),
@@ -639,10 +622,7 @@ async fn retained_automatic_candidates_resume_the_workflow_that_was_loaded() {
 #[tokio::test]
 async fn pre_execute_explicit_snapshot_restores_after_restart_without_suspended_runtime() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let config = SkillStoreConfig {
-        skills_dir: directory.path().join("skills"),
-        ..Default::default()
-    };
+    let config = SkillStoreConfig::for_directory(directory.path().join("skills"));
     let first = Arc::new(SkillManager::with_config(config.clone()));
     first.initialize().await.expect("initialize first manager");
     let review = first
@@ -727,10 +707,9 @@ async fn pre_execute_explicit_snapshot_restores_after_restart_without_suspended_
 #[tokio::test]
 async fn session_setup_requires_model_issued_load_for_one_explicit_skill() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: directory.path().join("skills"),
-        ..Default::default()
-    }));
+    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        directory.path().join("skills"),
+    )));
     manager.initialize().await.expect("initialize skills");
     let persistence = Arc::new(RecordingPersistence::default());
     let config = crate::runtime::config::AgentLoopConfig {
@@ -802,10 +781,9 @@ async fn session_setup_requires_model_issued_load_for_one_explicit_skill() {
 #[tokio::test]
 async fn permission_style_second_prepare_preserves_unchanged_explicit_activation() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: directory.path().join("skills"),
-        ..Default::default()
-    }));
+    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        directory.path().join("skills"),
+    )));
     manager.initialize().await.expect("initialize skills");
     let persistence = Arc::new(RecordingPersistence::default());
     let config = crate::runtime::config::AgentLoopConfig {
@@ -924,10 +902,9 @@ fn activation_reset_preserves_same_explicit_and_clears_superseded_selection() {
 #[tokio::test]
 async fn legacy_runner_parity_preserves_typed_resume_context_and_original_checkpoint() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: directory.path().join("skills"),
-        ..Default::default()
-    }));
+    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        directory.path().join("skills"),
+    )));
     manager.initialize().await.expect("initialize skills");
     let review = manager
         .store()
@@ -979,14 +956,11 @@ async fn legacy_runner_parity_preserves_typed_resume_context_and_original_checkp
     record_test_activation_from_pinned_snapshot(&mut session, "review");
     session.add_message(Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "original-load-call".into(),
-            tool_type: "function".into(),
-            function: bamboo_agent_core::tools::FunctionCall {
-                name: "load_skill".into(),
-                arguments: r#"{"skill_id":"review"}"#.into(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "original-load-call",
+            "load_skill",
+            r#"{"skill_id":"review"}"#,
+        )]),
     ));
     session.add_message(Message::tool_result_with_status(
         "original-load-call",
@@ -1108,10 +1082,9 @@ fn legacy_runner_parity_preserves_raw_terminal_schema_and_degraded_round_contrac
 #[tokio::test]
 async fn pin_failure_clears_stale_runtime_selection_and_revision_metadata() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: directory.path().join("skills"),
-        ..Default::default()
-    }));
+    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        directory.path().join("skills"),
+    )));
     manager.initialize().await.expect("initialize skills");
     let review = vec!["review".to_string()];
     for index in 0..256 {
@@ -2951,9 +2924,6 @@ fn refresh_prompt_snapshot_from_session_restores_prompt_memory_observability_fro
         "runtime_prompt_memory_observability".to_string(),
         serde_json::to_string(&bamboo_agent_core::PromptMemoryObservability {
             project_prompt_injection_enabled: true,
-            relevant_recall_enabled: false,
-            relevant_recall_rerank_enabled: false,
-            project_first_dream_enabled: false,
             latest_user_query_present: true,
             resolved_project_key: Some("project-key".to_string()),
             session_notes_status: "loaded".to_string(),
@@ -2963,15 +2933,11 @@ fn refresh_prompt_snapshot_from_session_restores_prompt_memory_observability_fro
             global_dream_fallback_status: "forced_loaded".to_string(),
             dream_source: "global_fallback".to_string(),
             session_topic_count: 1,
-            truncated_session_topic_count: 0,
-            relevant_memory_count: 0,
             session_note_section_chars: 10,
             project_memory_index_section_chars: 20,
-            relevant_memory_section_chars: 0,
-            project_dream_section_chars: 0,
             global_dream_fallback_section_chars: 40,
-            context_pressure_warning_chars: 0,
             external_memory_section_chars: 120,
+            ..Default::default()
         })
         .expect("observability should serialize"),
     );
@@ -3021,13 +2987,9 @@ fn apply_system_prompt_contexts_persists_runtime_prompt_metadata() {
     let _lock = crate::runtime::tests::env_cache_lock_acquire();
     let mut config_with_env = bamboo_llm::Config::default();
     config_with_env.env_vars = vec![bamboo_config::EnvVarEntry {
-        name: "TEST_TOOL_TOKEN".to_string(),
-        value: "hidden-value".to_string(),
-        secret: true,
-        value_encrypted: None,
-        credential_ref: None,
         configured: true,
         description: Some("Runtime test token".to_string()),
+        ..bamboo_config::EnvVarEntry::inline("TEST_TOOL_TOKEN", "hidden-value", true)
     }];
     config_with_env.publish_env_vars();
 
@@ -3140,13 +3102,9 @@ fn prompt_assembly_report_component_values_match_sections() {
     let _lock = crate::runtime::tests::env_cache_lock_acquire();
     let mut config_with_env = bamboo_llm::Config::default();
     config_with_env.env_vars = vec![bamboo_config::EnvVarEntry {
-        name: "TEST_TOOL_TOKEN".to_string(),
-        value: "hidden-value".to_string(),
-        secret: true,
-        value_encrypted: None,
-        credential_ref: None,
         configured: true,
         description: Some("Runtime test token".to_string()),
+        ..bamboo_config::EnvVarEntry::inline("TEST_TOOL_TOKEN", "hidden-value", true)
     }];
     config_with_env.publish_env_vars();
 
@@ -3241,13 +3199,9 @@ fn build_stable_prompt_frame_contains_only_invariant_system_content() {
     let _lock = crate::runtime::tests::env_cache_lock_acquire();
     let mut config_with_env = bamboo_llm::Config::default();
     config_with_env.env_vars = vec![bamboo_config::EnvVarEntry {
-        name: "TEST_PROMPT_ENVELOPE_TOKEN".to_string(),
-        value: "hidden-value".to_string(),
-        secret: true,
-        value_encrypted: None,
-        credential_ref: None,
         configured: true,
         description: Some("Prompt envelope token".to_string()),
+        ..bamboo_config::EnvVarEntry::inline("TEST_PROMPT_ENVELOPE_TOKEN", "hidden-value", true)
     }];
     config_with_env.publish_env_vars();
 
@@ -3326,18 +3280,15 @@ fn build_stable_prompt_frame_strips_round_dynamic_prompt_blocks() {
         "skill.context".to_string(),
         "## Skill\nUse the skill".to_string(),
     );
-    session.task_list = Some(TaskList {
-        session_id: session.id.clone(),
-        title: "Agent Tasks".to_string(),
-        items: vec![TaskItem {
-            id: "task-1".to_string(),
-            description: "do the thing".to_string(),
-            status: TaskItemStatus::InProgress,
-            ..TaskItem::default()
-        }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    });
+    session.task_list = Some(TaskList::for_test(
+        session.id.clone(),
+        "Agent Tasks".to_string(),
+        vec![TaskItem::new(
+            "task-1".to_string(),
+            "do the thing".to_string(),
+            TaskItemStatus::InProgress,
+        )],
+    ));
     session.conversation_summary = Some(bamboo_agent_core::ConversationSummary::new(
         "Older work was compressed.",
         2,
@@ -3418,10 +3369,9 @@ async fn runtime_skill_context_rejects_another_projects_workspace_overlay() {
             resources: Vec::new(),
         },
     };
-    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: directory.path().join("global-skills"),
-        ..Default::default()
-    }));
+    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        directory.path().join("global-skills"),
+    )));
     manager.initialize().await.expect("initialize skills");
     let resolver = Arc::new(crate::project_context::ProjectContextResolver::new(
         Arc::new(CrossProjectSource {

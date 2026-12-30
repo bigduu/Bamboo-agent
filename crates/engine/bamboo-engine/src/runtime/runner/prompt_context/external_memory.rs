@@ -159,7 +159,7 @@ impl PromptMemoryExposureProvenance {
     }
 }
 
-pub(super) fn strip_existing_external_memory(prompt: &str) -> String {
+pub(in crate::runtime::runner) fn strip_existing_external_memory(prompt: &str) -> String {
     strip_wrapped_sections(
         prompt,
         EXTERNAL_MEMORY_START_MARKER,

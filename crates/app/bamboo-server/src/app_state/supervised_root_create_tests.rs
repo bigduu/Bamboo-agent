@@ -5,8 +5,8 @@ use std::{sync::Arc, time::Duration};
 use actix_web::{http::StatusCode, test, web, App};
 
 use bamboo_agent_core::tools::{
-    with_executing_session_caller, ExecutingSupervisorObservation, FunctionCall, ToolCall,
-    ToolError, ToolExecutionContext, ToolExecutionSessionFlags, ToolOutcome,
+    with_executing_session_caller, ExecutingSupervisorObservation, ToolCall, ToolError,
+    ToolExecutionContext, ToolExecutionSessionFlags, ToolOutcome,
 };
 use bamboo_domain::{
     ActorActivationStatus, ActorDirectoryPort, RootModeOperationAction, RootModeOperationRequest,
@@ -80,12 +80,7 @@ impl Fixture {
         // The real HTTP read exposes the default domain without a privileged
         // authorizer or a scope PUT. Per-operation tool approval below remains
         // independent; no Project ACL is injected into this fixture.
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         let response = test::call_service(
             &app,
             test::TestRequest::get()
@@ -105,10 +100,8 @@ impl Fixture {
         drop(app);
         let original = state
             .storage
-            .load_root_authority(&supervisor.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_root_authority(&supervisor.session_id)
+            .await;
         state
             .storage
             .root_mode_operation(&RootModeOperationRequest {
@@ -127,10 +120,8 @@ impl Fixture {
             .unwrap();
         let original = state
             .storage
-            .load_root_authority(&supervisor.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_root_authority(&supervisor.session_id)
+            .await;
         assert_eq!(original.root_orchestration_only_enabled(), ultra);
         // An exact native session grant for the fixture operation. No bypass,
         // auto-approve, identity override, or permissions on a worker are used.
@@ -188,16 +179,9 @@ impl Fixture {
         let supervisor = self
             .state
             .storage
-            .load_root_authority(&self.supervisor.session_id)
-            .await
-            .unwrap()
-            .unwrap();
-        let app = test::init_service(
-            App::new()
-                .app_data(self.state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+            .expect_root_authority(&self.supervisor.session_id)
+            .await;
+        let app = crate::test_http::app(self.state.clone(), crate::routes::configure_routes).await;
         let response = test::call_service(
             &app,
             test::TestRequest::patch()
@@ -260,21 +244,8 @@ impl Fixture {
         args: Value,
         observe_original_caller: bool,
     ) -> Result<ToolOutcome, ToolError> {
-        let executing = self
-            .state
-            .storage
-            .load_root_authority(session_id)
-            .await
-            .unwrap()
-            .unwrap();
-        let call = ToolCall {
-            id: "supervised-root-create".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: args.to_string(),
-            },
-        };
+        let executing = self.state.storage.expect_root_authority(session_id).await;
+        let call = ToolCall::function("supervised-root-create", name, args.to_string());
         let mut ctx = ToolExecutionContext::none(&call.id);
         ctx.session_id = Some(&executing.id);
         ctx.root_session_id = Some(&executing.id);
@@ -302,10 +273,8 @@ async fn assert_create_is_independent_and_exact_retry(ultra: bool) {
     let before = f
         .state
         .storage
-        .load_session(&f.supervisor.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&f.supervisor.session_id)
+        .await;
     let scope = f.invoke(json!({"action":"scope"})).await;
     assert_eq!(scope["state_revision"], 0);
     assert_eq!(scope["allowed_projects"], json!([]));
@@ -321,7 +290,7 @@ async fn assert_create_is_independent_and_exact_retry(ultra: bool) {
     assert_eq!(response["action"], "create");
     assert_eq!(response["admitted"], true);
     let id = response["target_session_id"].as_str().unwrap();
-    let root = f.state.storage.load_session(id).await.unwrap().unwrap();
+    let root = f.state.storage.expect_session(id).await;
     assert_eq!(root.kind, SessionKind::Root);
     assert_eq!(root.root_session_id, id);
     assert!(root.parent_session_id.is_none());
@@ -359,10 +328,8 @@ async fn assert_create_is_independent_and_exact_retry(ultra: bool) {
     let after = f
         .state
         .storage
-        .load_session(&f.supervisor.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&f.supervisor.session_id)
+        .await;
     assert_eq!(after.created_at, before.created_at);
     assert_eq!(after.authority_identity, before.authority_identity);
     assert_eq!(
@@ -527,7 +494,7 @@ async fn supervised_root_uses_chat_default_with_model_ref_rollout_disabled() {
         request["request"]["thinking_mode"] = json!(mode);
         let receipt = f.invoke(request).await;
         let id = receipt["target_session_id"].as_str().unwrap();
-        let root = f.state.storage.load_session(id).await.unwrap().unwrap();
+        let root = f.state.storage.expect_session(id).await;
         assert_eq!(root.model, target.model);
         assert_eq!(root.model_ref.as_ref(), Some(&target));
         assert_eq!(root.root_thinking_mode(), mode);
@@ -573,16 +540,9 @@ async fn supervisor_permission_change_checks_owner_and_scope_at_matching_revisio
     let source = f
         .state
         .storage
-        .load_root_authority(&f.supervisor.session_id)
-        .await
-        .unwrap()
-        .unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(f.state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+        .expect_root_authority(&f.supervisor.session_id)
+        .await;
+    let app = crate::test_http::app(f.state.clone(), crate::routes::configure_routes).await;
     for (peer, update, expected_status) in [
         (
             "192.0.2.1:12345",
@@ -708,14 +668,11 @@ impl LLMProvider for WorkerPermissionProvider {
                 .any(|message| message.tool_call_id.as_deref() == Some(*id))
         });
         let response = if let Some((id, command)) = next {
-            LLMChunk::ToolCalls(vec![ToolCall {
-                id: (*id).into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "exec_command".into(),
-                    arguments: json!({"cmd": command}).to_string(),
-                },
-            }])
+            LLMChunk::ToolCalls(vec![ToolCall::function(
+                *id,
+                "exec_command",
+                json!({"cmd": command}).to_string(),
+            )])
         } else {
             LLMChunk::Token(SHELL_PROBES_DONE.into())
         };
@@ -787,7 +744,7 @@ async fn inherited_supervisor_auto_runs_three_commands_without_approval() {
         let id = created["target_session_id"].as_str().unwrap();
         let root = timeout(Duration::from_secs(20), async {
             loop {
-                let root = f.state.storage.load_session(id).await.unwrap().unwrap();
+                let root = f.state.storage.expect_session(id).await;
                 assert!(
                     root.pending_question.is_none(),
                     "Auto worker asked for approval"
@@ -840,10 +797,8 @@ async fn inherited_supervisor_auto_runs_three_commands_without_approval() {
         assert_eq!(
             f.state
                 .storage
-                .load_session(id)
+                .expect_session(id)
                 .await
-                .unwrap()
-                .unwrap()
                 .agent_runtime_state
                 .unwrap()
                 .effective_permission_mode(),
@@ -853,10 +808,8 @@ async fn inherited_supervisor_auto_runs_three_commands_without_approval() {
         let bypass_worker = f
             .state
             .storage
-            .load_root_authority(next["target_session_id"].as_str().unwrap())
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_root_authority(next["target_session_id"].as_str().unwrap())
+            .await;
         assert_eq!(
             bypass_worker
                 .agent_runtime_state
@@ -1029,7 +982,7 @@ async fn supervisor_parallel_dispatch_crossing_inbox_lease(before_receipt: bool)
         assert_eq!(actor.run_id, run);
         assert_eq!(actor.status, ActorActivationStatus::Succeeded);
         assert_eq!(actor.attempt, 1, "one activation for the original Root");
-        let durable = f.state.storage.load_session(id).await.unwrap().unwrap();
+        let durable = f.state.storage.expect_session(id).await;
         assert_eq!(
             durable
                 .messages
@@ -1096,13 +1049,7 @@ async fn supervisor_creates_and_continues_standalone_roots_without_inheriting_a_
         assert_eq!(created["admitted"], true);
         assert!(created["project_id"].is_null());
         let id = created["target_session_id"].as_str().unwrap();
-        let root = f
-            .state
-            .storage
-            .load_root_authority(id)
-            .await
-            .unwrap()
-            .unwrap();
+        let root = f.state.storage.expect_root_authority(id).await;
         assert_eq!(root.kind, SessionKind::Root);
         assert!(root.project_id_meta().is_none());
         assert!(root.parent_session_id.is_none());
@@ -1178,13 +1125,7 @@ async fn supervisor_creates_and_continues_standalone_roots_without_inheriting_a_
         let conflict: Value = serde_json::from_str(&conflict.result).unwrap();
         assert_eq!(conflict["code"], "idempotency_conflict");
 
-        let current = f
-            .state
-            .storage
-            .load_root_authority(id)
-            .await
-            .unwrap()
-            .unwrap();
+        let current = f.state.storage.expect_root_authority(id).await;
         let target = bamboo_domain::SupervisorCurrentUserTarget::capture(&current).unwrap();
         permissions
             .grant_typed_scoped_session_permission(
@@ -1310,13 +1251,7 @@ async fn supervisor_can_create_an_ordinary_ultra_worker_before_its_first_turn() 
         for name in ["session_control", "work_dispatch"] {
             assert!(!catalog.iter().any(|tool| tool == name), "{catalog:?}");
         }
-        let root = f
-            .state
-            .storage
-            .load_root_authority(id)
-            .await
-            .unwrap()
-            .unwrap();
+        let root = f.state.storage.expect_root_authority(id).await;
         assert!(root.authority_identity.is_ordinary());
         assert_eq!(root.root_thinking_mode(), RootThinkingMode::Ultra);
         assert_eq!(root.root_session_id, id);
@@ -1366,7 +1301,7 @@ async fn assert_v2_spawn_uses_root_port_in_both_modes(ultra: bool) {
     let created = f.invoke_named("spawn_session", request.clone()).await;
     assert_eq!(created["admitted"], true);
     let id = created["target_session_id"].as_str().unwrap();
-    let root = f.state.storage.load_session(id).await.unwrap().unwrap();
+    let root = f.state.storage.expect_session(id).await;
     assert_eq!(root.kind, SessionKind::Root);
     assert_eq!(root.session_version, Some(2));
     assert_eq!(root.root_session_id, id);
@@ -1398,10 +1333,8 @@ async fn assert_v2_spawn_uses_root_port_in_both_modes(ultra: bool) {
     let canonical = f
         .state
         .storage
-        .load_session(&f.supervisor.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&f.supervisor.session_id)
+        .await;
     let bound = f
         .state
         .tools_for(crate::tools::ToolSurface::Root)
@@ -1477,10 +1410,8 @@ async fn work_bound_supervisor_chat_case(standard: bool, stable_message_id: bool
     let original = f
         .state
         .storage
-        .load_root_authority(&f.supervisor.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(&f.supervisor.session_id)
+        .await;
     if standard {
         f.state
             .storage
@@ -1600,13 +1531,7 @@ async fn work_bound_supervisor_chat_case(standard: bool, stable_message_id: bool
     let created = f.invoke(f.request(operation)).await;
     assert_eq!(created["admitted"], true);
     let id = created["target_session_id"].as_str().unwrap();
-    let root = f
-        .state
-        .storage
-        .load_root_authority(id)
-        .await
-        .unwrap()
-        .unwrap();
+    let root = f.state.storage.expect_root_authority(id).await;
     assert_eq!(root.kind, SessionKind::Root);
     assert!(root.parent_session_id.is_none() && root.authority_identity.is_ordinary());
     assert_eq!(root.supervisor_incarnation_id(), None);

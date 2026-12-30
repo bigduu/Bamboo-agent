@@ -123,10 +123,8 @@ async fn owner_scope_cas_is_explicit_restartable_and_does_not_initialize_work() 
     assert_eq!(scope.allowed_projects, [project].into());
     let authority = recovered
         .storage
-        .load_root_authority(&reference.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(&reference.session_id)
+        .await;
     assert!(!authority.root_orchestration_only_enabled());
     assert!(authority.messages.is_empty());
     assert!(!recovered.config.read().await.features.ticket_mutation);
@@ -139,12 +137,7 @@ async fn owner_scope_cas_is_explicit_restartable_and_does_not_initialize_work() 
 async fn owner_scope_rejects_remote_and_worker_without_creating_supervisor() {
     let home = tempfile::tempdir().unwrap();
     let state = web::Data::new(Box::pin(AppState::new(home.path().into())).await.unwrap());
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     for method in [Method::GET, Method::PUT] {
         let request = test::TestRequest::default().method(method).uri(URI)
             .peer_addr("192.0.2.1:12345".parse().unwrap())
@@ -255,15 +248,7 @@ async fn owner_scope_revoke_and_regrant_never_attach_or_revive_existing_root() {
     root.set_project_id_meta(f.project.to_string());
     root.add_message(bamboo_domain::Message::user("private target history"));
     f.state.storage.save_session(&root).await.unwrap();
-    let before = serde_json::to_value(
-        f.state
-            .storage
-            .load_session(&root.id)
-            .await
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap();
+    let before = serde_json::to_value(f.state.storage.expect_session(&root.id).await).unwrap();
     assert_eq!(
         f.call(Method::PUT, Some(f.update(0, vec![f.project.clone()])))
             .await
@@ -293,15 +278,7 @@ async fn owner_scope_revoke_and_regrant_never_attach_or_revive_existing_root() {
     assert!(link.authorized);
     assert!(!link.link.unwrap().enabled);
     assert_eq!(
-        serde_json::to_value(
-            f.state
-                .storage
-                .load_session(&root.id)
-                .await
-                .unwrap()
-                .unwrap()
-        )
-        .unwrap(),
+        serde_json::to_value(f.state.storage.expect_session(&root.id).await).unwrap(),
         before
     );
     assert!(!f.home.path().join("tickets").exists());
@@ -351,12 +328,7 @@ async fn owner_scope_same_revision_race_commits_only_one_desired_set() {
 async fn owner_scope_get_missing_or_ordinary_default_never_promotes_identity() {
     let home = tempfile::tempdir().unwrap();
     let state = web::Data::new(Box::pin(AppState::new(home.path().into())).await.unwrap());
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     let request = || {
         test::TestRequest::get()
             .uri(URI)
@@ -383,15 +355,7 @@ async fn owner_scope_get_missing_or_ordinary_default_never_promotes_identity() {
     let body: Value = test::read_body_json(response).await;
     assert_eq!(body["code"], "supervisor_identity_mismatch");
     assert_eq!(
-        serde_json::to_value(
-            state
-                .storage
-                .load_session(&ordinary.id)
-                .await
-                .unwrap()
-                .unwrap()
-        )
-        .unwrap(),
+        serde_json::to_value(state.storage.expect_session(&ordinary.id).await).unwrap(),
         serde_json::to_value(&ordinary).unwrap()
     );
     state.shutdown().await;
@@ -399,7 +363,7 @@ async fn owner_scope_get_missing_or_ordinary_default_never_promotes_identity() {
 
 async fn model_scope(f: &Fixture) -> Value {
     use bamboo_agent_core::tools::{
-        ExecutingSupervisorObservation, FunctionCall, ToolCall, ToolExecutionContext, ToolOutcome,
+        ExecutingSupervisorObservation, ToolCall, ToolExecutionContext, ToolOutcome,
     };
     let executing = f
         .state
@@ -408,14 +372,11 @@ async fn model_scope(f: &Fixture) -> Value {
         .await
         .unwrap()
         .unwrap();
-    let call = ToolCall {
-        id: "scope-diagnostic".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "session_control".into(),
-            arguments: json!({"action":"scope"}).to_string(),
-        },
-    };
+    let call = ToolCall::function(
+        "scope-diagnostic",
+        "session_control",
+        json!({"action":"scope"}).to_string(),
+    );
     let mut ctx = ToolExecutionContext::none(&call.id);
     ctx.session_id = Some(&executing.id);
     ctx.root_session_id = Some(&executing.id);
@@ -465,10 +426,8 @@ async fn ultra_owner_scope_and_model_observation_use_management_revision_not_wor
     let canonical = f
         .state
         .storage
-        .load_root_authority(&f.reference.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(&f.reference.session_id)
+        .await;
     f.state
         .storage
         .root_mode_operation(&RootModeOperationRequest {
@@ -504,10 +463,8 @@ async fn ultra_owner_scope_and_model_observation_use_management_revision_not_wor
     let canonical = f
         .state
         .storage
-        .load_root_authority(&f.reference.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(&f.reference.session_id)
+        .await;
     assert!(canonical.root_orchestration_only_enabled());
     assert_eq!(canonical.root_tool_authority_revision, 1);
     assert!(!f.home.path().join("tickets").exists());
@@ -543,12 +500,7 @@ async fn owner_scope_damaged_authority_fails_closed_without_repair() {
 #[actix_web::test]
 async fn review_loopback_token_omission_cannot_self_grant_project_scope() {
     let f = Fixture::new().await;
-    let app = test::init_service(
-        App::new()
-            .app_data(f.state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(f.state.clone(), configure_routes).await;
     for forged in [false, true] {
         let request = test::TestRequest::put()
             .uri(URI)
@@ -583,12 +535,7 @@ async fn review_loopback_token_omission_cannot_self_grant_project_scope() {
 async fn review_put_before_bootstrap_reports_missing_without_creating_identity() {
     let home = tempfile::tempdir().unwrap();
     let state = web::Data::new(Box::pin(AppState::new(home.path().into())).await.unwrap());
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     let response=test::call_service(&app,test::TestRequest::put().uri(URI)
         .peer_addr("127.0.0.1:12345".parse().unwrap())
         .set_json(json!({"incarnation_id":uuid::Uuid::new_v4(),"expected_state_revision":0,"allowed_projects":[]})).to_request()).await;

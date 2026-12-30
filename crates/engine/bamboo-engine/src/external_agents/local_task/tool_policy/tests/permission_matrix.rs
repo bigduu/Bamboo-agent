@@ -95,9 +95,7 @@ async fn delegated_read_only_auto_checks_effects_and_rejects_a_retired_actor_aft
         Err(ToolError::Execution(message)) if message.contains("fence rejected")
     ));
     drop((delegated, fixture.store));
-    let reopened = bamboo_storage::SessionStoreV2::new(fixture._home.path().into())
-        .await
-        .unwrap();
+    let reopened = bamboo_storage::SessionStoreV2::for_test(fixture._home.path()).await;
     let replay = bind(Arc::new(reopened));
     assert!(matches!(
         dispatch(&replay, &child.id, &read).await,

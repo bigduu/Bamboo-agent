@@ -33,7 +33,7 @@ fn validate_interval_trigger_accepts_positive_values() {
 
 #[actix_web::test]
 async fn schedule_preview_matches_create_without_claiming_disabled_runs() {
-    use actix_web::{http::StatusCode, test, web, App};
+    use actix_web::{http::StatusCode, test, web};
     use chrono::{Duration, Timelike, Utc};
     use serde_json::{json, Value};
 
@@ -43,12 +43,7 @@ async fn schedule_preview_matches_create_without_claiming_disabled_runs() {
             .await
             .unwrap(),
     );
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let post = |path: &str, body: &Value| {
         test::TestRequest::post()
             .uri(path)

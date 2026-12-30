@@ -2,6 +2,7 @@
 //! Each owner masks just its own reference in a temporary JSON value. Files
 //! are checked in the original order so the first failure remains actionable.
 use super::*;
+use crate::config_store::invalid_config;
 
 const OPTIONAL_LEGACY: &[&str] = &[PROVIDERS_FILE, MCP_FILE, BROKER_FILE];
 
@@ -96,7 +97,7 @@ pub(super) fn contains_credential_reference(value: &Value, expected: &str) -> bo
 
 fn reject_shared(owner: &str, shared: bool) -> ConfigStoreResult<()> {
     if shared {
-        return Err(ConfigStoreError::Validation(format!(
+        return Err(invalid_config(format!(
             "{owner} credential reference is shared by another consumer"
         )));
     }
@@ -388,8 +389,8 @@ pub(super) fn ensure_broker_ref_exclusive(
             object.remove("credential_ref");
         }
         if contains_credential_reference(&broker, reference.as_str()) {
-            return Err(ConfigStoreError::Validation(
-                "broker credential reference is shared inside broker configuration".to_string(),
+            return Err(invalid_config(
+                "broker credential reference is shared inside broker configuration",
             ));
         }
     }
@@ -415,8 +416,8 @@ pub(super) fn ensure_no_durable_non_proxy_consumers(
             }
         }
         if contains_non_proxy_credential_reference(&document, touched_ref, false) {
-            return Err(ConfigStoreError::Validation(
-                "proxy auth credential reference has a durable non-proxy consumer".to_string(),
+            return Err(invalid_config(
+                "proxy auth credential reference has a durable non-proxy consumer",
             ));
         }
         Ok(())

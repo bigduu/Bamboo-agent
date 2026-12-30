@@ -29,7 +29,7 @@ pub(super) const HEADER_BYTES: usize = PREFIX.len() + 10 + MIDDLE.len();
 const FRAME_BYTES: usize = HEADER_BYTES + CLOSE.len();
 
 fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "invalid compact Main authority")
+    crate::invalid_data("invalid compact Main authority")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -414,10 +414,9 @@ struct OutcomePresence {
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
 struct OutcomeRuntimeMetadata {
-    #[serde(default)]
     project_id: Option<String>,
-    #[serde(default)]
     supervised_root_outcomes: Option<SupervisedRootOutcomes>,
 }
 

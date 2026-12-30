@@ -168,7 +168,7 @@ pub(super) fn read_initialized_actor_record(
     session: &Session,
     project: Option<&ProjectId>,
 ) -> io::Result<ActorDirectoryEntry> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid census Actor witness");
+    let invalid = || crate::invalid_data("invalid census Actor witness");
     let record: ActorDirectoryEntry = serde_json::from_slice(record).map_err(|_| invalid())?;
     let marker: ActorInitializedMarker = serde_json::from_slice(marker).map_err(|_| invalid())?;
     if record.validate().is_err()
@@ -1097,12 +1097,8 @@ impl SessionStoreV2 {
         let tree = Arc::clone(tree);
         let scan_guard = Arc::new((tree.clone(), guards.clone()));
         let replacements = super::owned_filesystem_job(&scan_guard, move || {
-            let invalid = || {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid descendant Actor authority during Child deletion",
-                )
-            };
+            let invalid =
+                || crate::invalid_data("invalid descendant Actor authority during Child deletion");
             match std::fs::symlink_metadata(&directory) {
                 Ok(metadata) if metadata.file_type().is_dir() => {}
                 Ok(_) => return Err(invalid()),
@@ -3103,9 +3099,7 @@ mod tests {
     #[tokio::test]
     async fn legacy_child_without_parent_created_at_is_still_rejected_by_lineage() {
         let home = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
         let root = Session::new("legacy-birth-root", "model");
         store.save_session(&root).await.unwrap();
         // `new_child` leaves parent_created_at None: exactly the shape of a
@@ -3128,9 +3122,7 @@ mod tests {
     #[tokio::test]
     async fn inconsistent_legacy_child_depth_is_still_rejected() {
         let home = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
         let root = Session::new("legacy-reject-root", "model");
         store.save_session(&root).await.unwrap();
         let mut child =

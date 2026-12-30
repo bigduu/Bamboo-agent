@@ -25,18 +25,8 @@ async fn ask_agent_tool_queries_a_broker_agent() {
     // The in-server tool, as a root session would invoke it.
     let tool = AskAgentTool::new(endpoint, "tok");
     let ctx = ToolExecutionContext {
-        executing_supervisor: None,
         session_id: Some("root-session"),
-        root_session_id: None,
-        tool_call_id: "tc1",
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
+        ..ToolExecutionContext::none("tc1")
     };
     let result = tool
         .invoke(
@@ -62,18 +52,8 @@ async fn ask_agent_tool_queries_a_broker_agent() {
 async fn ask_agent_tool_rejects_unknown_mode() {
     let tool = AskAgentTool::new("ws://127.0.0.1:1", "tok");
     let ctx = ToolExecutionContext {
-        executing_supervisor: None,
         session_id: Some("root-session"),
-        root_session_id: None,
-        tool_call_id: "tc2",
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
+        ..ToolExecutionContext::none("tc2")
     };
     let err = tool
         .invoke(
@@ -87,25 +67,15 @@ async fn ask_agent_tool_rejects_unknown_mode() {
 
 fn root_ctx<'a>(session_id: &'a str, tool_call_id: &'a str) -> ToolExecutionContext<'a> {
     ToolExecutionContext {
-        executing_supervisor: None,
         session_id: Some(session_id),
-        root_session_id: None,
-        tool_call_id,
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
+        ..ToolExecutionContext::none(tool_call_id)
     }
 }
 
 #[tokio::test]
 async fn existing_direct_child_query_reads_durable_history_and_steer_requires_messenger() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let mut root = Session::new("canonical-root", "echo-model");
     root.set_project_id_meta("project-a");
     store.save_session(&root).await.unwrap();
@@ -140,22 +110,13 @@ async fn existing_direct_child_query_reads_durable_history_and_steer_requires_me
     assert!(error
         .to_string()
         .contains("SessionMessenger is unavailable"));
-    assert_eq!(
-        store
-            .load_session(&child.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .messages
-            .len(),
-        1
-    );
+    assert_eq!(store.expect_session(&child.id).await.messages.len(), 1);
 }
 
 #[tokio::test]
 async fn known_non_direct_or_wrong_project_actor_never_falls_back_to_broker() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let mut root = Session::new("root-a", "echo-model");
     root.set_project_id_meta("project-a");
     store.save_session(&root).await.unwrap();
@@ -243,7 +204,7 @@ async fn host_bound_ask_uses_saved_child_or_live_alias_before_broker_send() {
     // A live broker peer named "worker" makes a raw-mailbox fallback observable.
     let (endpoint, _broker_dir) = broker_with_echo_worker().await;
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let registry: DeployedRegistry = Arc::default();
     let actor_id = host_bound_deployment(&store, &registry).await;
     let unbound_process = tokio::process::Command::new("sleep")
@@ -266,10 +227,7 @@ async fn host_bound_ask_uses_saved_child_or_live_alias_before_broker_send() {
     tokio::spawn(async move {
         let _ = serve_executor(
             &fabric_endpoint,
-            AgentRef {
-                session_id: "node-n1".into(),
-                role: None,
-            },
+            AgentRef::session("node-n1"),
             "tok",
             Arc::new(EchoExecutor),
         )
@@ -306,7 +264,7 @@ async fn host_bound_ask_uses_saved_child_or_live_alias_before_broker_send() {
         assert_eq!(value["snapshot"]["message_count"], 0);
         assert!(value.get("answer").is_none());
     }
-    let before = store.load_session(&actor_id).await.unwrap().unwrap();
+    let before = store.expect_session(&actor_id).await;
     for (question, mode, reason) in [
         ("tell me about your private transcript", "query", "status"),
         (
@@ -324,7 +282,7 @@ async fn host_bound_ask_uses_saved_child_or_live_alias_before_broker_send() {
             .unwrap_err();
         assert!(error.to_string().contains(reason));
     }
-    let after = store.load_session(&actor_id).await.unwrap().unwrap();
+    let after = store.expect_session(&actor_id).await;
     assert_eq!(
         serde_json::to_value(after.messages).unwrap(),
         serde_json::to_value(before.messages).unwrap()
@@ -377,7 +335,7 @@ async fn host_bound_ask_uses_saved_child_or_live_alias_before_broker_send() {
 
     // Reopening the durable store retains exact Child query authority, but it
     // does not restore the former worker mailbox or ephemeral deployment alias.
-    let restarted_store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let restarted_store = SessionStoreV2::shared_for_test(home.path()).await;
     assert!(restarted_store.inspect_actor(&actor_id).await.is_ok());
     let restarted_tool = AskAgentTool::new("ws://127.0.0.1:1", "tok")
         .with_deployments(Arc::default(), restarted_store);
@@ -448,10 +406,7 @@ async fn broker_with_echo_worker() -> (String, tempfile::TempDir) {
     tokio::spawn(async move {
         let _ = serve_executor(
             &ep,
-            AgentRef {
-                session_id: "worker".into(),
-                role: None,
-            },
+            AgentRef::session("worker"),
             "tok",
             Arc::new(EchoExecutor),
         )
@@ -481,18 +436,8 @@ async fn concurrent_asks_to_one_worker_are_each_answered_correctly() {
             let sid = format!("root-{i}");
             let tc = format!("tc-{i}");
             let ctx = ToolExecutionContext {
-                executing_supervisor: None,
                 session_id: Some(&sid),
-                root_session_id: None,
-                tool_call_id: &tc,
-                event_tx: None,
-                available_tool_schemas: None,
-                bypass_permissions: false,
-                auto_approve_permissions: false,
-                plan_read_only: false,
-                can_async_resume: false,
-                bash_completion_sink: None,
-                pre_parsed_args: None,
+                ..ToolExecutionContext::none(&tc)
             };
             let result = tool
                 .invoke(

@@ -1,7 +1,8 @@
+use bamboo_infrastructure::test_support::within_secs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+use bamboo_agent_core::tools::ToolCall;
 use bamboo_agent_core::{AgentEvent, ToolSchema};
 use bamboo_llm::{LLMChunk, LLMError, LLMProvider, LLMStream, ProviderRegistry};
 use serde_json::{json, Value};
@@ -65,14 +66,7 @@ fn tool_result(messages: &[Message], id: &str) -> Value {
 }
 
 fn call(id: &str, name: &str, arguments: Value) -> LLMChunk {
-    LLMChunk::ToolCalls(vec![ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: name.into(),
-            arguments: arguments.to_string(),
-        },
-    }])
+    LLMChunk::ToolCalls(vec![ToolCall::function(id, name, arguments.to_string())])
 }
 
 #[async_trait::async_trait]
@@ -408,9 +402,7 @@ async fn run_exec_wait(mode: WaitMode, should_time_out: bool, exit_code: u8) {
             if let Some(job) =
                 bamboo_tools::tools::exec_command::reserve_background_job(&session_id, &handle)
             {
-                tokio::time::timeout(Duration::from_secs(3), job.completion())
-                    .await
-                    .unwrap();
+                within_secs(3, job.completion()).await;
             }
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -582,9 +574,7 @@ async fn a_later_cancelled_turn_cannot_stop_a_previous_turn_service() {
     );
     assert!(next.drain().await);
     std::fs::write(&gate, b"release").unwrap();
-    let completed = tokio::time::timeout(Duration::from_secs(3), job.completion())
-        .await
-        .unwrap();
+    let completed = within_secs(3, job.completion()).await;
     assert_eq!(completed.status, "completed");
     assert_eq!(completed.exit_code, Some(0));
 }

@@ -23,9 +23,7 @@ impl TicketApplication {
         request: BindWorkSession,
     ) -> Result<Value> {
         if !matches!(principal, Principal::User { .. }) || request.operation_id.is_nil() {
-            return Err(Error::ScopeDenied(
-                "User-directed Work binding required".into(),
-            ));
+            return Err(Error::denied("User-directed Work binding required"));
         }
         // The User action selects the target. Only the canonical Supervisor is
         // the durable sender of the Work contract and source of its ACK.
@@ -76,7 +74,7 @@ impl TicketApplication {
             .tickets
             .get(&request.work_id)
             .filter(|_| snapshot.project.links.get(&request.work_id) == Some(&project.id))
-            .ok_or_else(|| Error::ScopeDenied("Work is outside this Project".into()))?;
+            .ok_or_else(|| Error::denied("Work is outside this Project"))?;
         if ticket.record_revision != request.expected_record_revision {
             return Err(Error::RevisionConflict);
         }
@@ -86,8 +84,8 @@ impl TicketApplication {
             || ticket.active_assignment.is_some()
             || !matches!(ticket.state, WorkState::Draft | WorkState::Ready)
         {
-            return Err(Error::InvalidTransition(
-                "Work must be an unpaused Draft or Ready card".into(),
+            return Err(Error::invalid(
+                "Work must be an unpaused Draft or Ready card",
             ));
         }
         let root = self
@@ -95,21 +93,19 @@ impl TicketApplication {
             .load_execution_admission_snapshot(&request.session_id)
             .await?
             .filter(|session| session.created_at == request.session_created_at)
-            .ok_or_else(|| Error::ScopeDenied("Original Session is unavailable".into()))?;
+            .ok_or_else(|| Error::denied("Original Session is unavailable"))?;
         let path = root
             .workspace_path_meta()
-            .ok_or_else(|| Error::ResourceBlocked("Session has no explicit worktree".into()))?;
+            .ok_or_else(|| Error::blocked("Session has no explicit worktree"))?;
         if !SessionCallerReference::from(&root).is_ordinary_root()
             || root.project_id_meta().as_deref() != Some(project.id.as_str())
             || project_manager::manager_matches(&project, &root)
         {
-            return Err(Error::ScopeDenied(
-                "Select an ordinary Session in this Project".into(),
-            ));
+            return Err(Error::denied("Select an ordinary Session in this Project"));
         }
         if ticket_runtime::read_dispatch(&root)?.is_some() {
-            return Err(Error::ResourceBlocked(
-                "This Session is already a Work execution Session".into(),
+            return Err(Error::blocked(
+                "This Session is already a Work execution Session",
             ));
         }
         require_existing_context_idle(&root)?;
@@ -131,9 +127,7 @@ impl TicketApplication {
                     )
                 })
         {
-            return Err(Error::ResourceBlocked(
-                "Wait for the current Session run to finish".into(),
-            ));
+            return Err(Error::blocked("Wait for the current Session run to finish"));
         }
 
         let workspace_projects = Arc::clone(&host.creator.projects);
@@ -146,17 +140,15 @@ impl TicketApplication {
             )
         })
         .await
-        .map_err(|error| Error::AuthorityUnavailable(error.to_string()))??;
+        .map_err(Error::unavailable)??;
         bamboo_engine::ticket_worker_plan::files::verify_workspace(workspace.clone()).await?;
         let projects = &host.creator.projects;
         if projects
             .workspace_owner_for_project(&workspace.worktree, Some(&project.id))
-            .map_err(|error| Error::ScopeDenied(error.to_string()))?
+            .map_err(Error::denied)?
             .is_none_or(|owner| owner.id != project.id)
         {
-            return Err(Error::ScopeDenied(
-                "Session worktree belongs to another Project".into(),
-            ));
+            return Err(Error::denied("Session worktree belongs to another Project"));
         }
         let canonical = crate::project_context::validate_explicit_session_workspace_with_resolver(
             projects,
@@ -164,11 +156,9 @@ impl TicketApplication {
             &workspace.worktree,
             &host.creator.workspace,
         )
-        .map_err(|error| Error::ScopeDenied(error.to_string()))?;
+        .map_err(Error::denied)?;
         if canonical != Path::new(&workspace.worktree) {
-            return Err(Error::ScopeDenied(
-                "Session worktree is not canonical".into(),
-            ));
+            return Err(Error::denied("Session worktree is not canonical"));
         }
         project_scan::verify_required_inputs(&service, ticket, &workspace).await?;
         let latest_context = snapshot
@@ -179,9 +169,7 @@ impl TicketApplication {
         if latest_context
             .is_some_and(|context| context.workspace_binding.path != workspace.worktree)
         {
-            return Err(Error::ResourceBlocked(
-                "Work is prepared for another worktree".into(),
-            ));
+            return Err(Error::blocked("Work is prepared for another worktree"));
         }
         let context = ProjectContextSnapshot {
             project_id: project.id.clone(),
@@ -202,7 +190,7 @@ impl TicketApplication {
         host.creator
             .check_original_caller(&caller)
             .await
-            .map_err(|error| Error::ScopeDenied(error.to_string()))?;
+            .map_err(Error::denied)?;
         self.record_update_dispatch().await?;
 
         let receipt = {
@@ -221,9 +209,7 @@ impl TicketApplication {
                         task_projection_base: ExistingWorkRoot::next_task_projection_base(&root)?,
                     };
                     if !existing.matches_checkpoint(current) {
-                        return Err(Error::ResourceBlocked(
-                            "The Session changed before binding".into(),
-                        ));
+                        return Err(Error::blocked("The Session changed before binding"));
                     }
                     require_existing_context_idle(current)?;
                     let target = ManagedWorkRoot {
@@ -243,9 +229,7 @@ impl TicketApplication {
                         &|spec| {
                             managed_work::validate_start(spec)?;
                             if !managed_work::matches_root(&target, spec, current) {
-                                return Err(Error::ScopeDenied(
-                                    "Session and Work workspace differ".into(),
-                                ));
+                                return Err(Error::denied("Session and Work workspace differ"));
                             }
                             Ok(target.clone())
                         },
@@ -294,7 +278,7 @@ impl TicketApplication {
                 .load_runtime_control_plane(id)
                 .await?
                 .filter(|root| managed_work::matches_root(target, spec, root))
-                .ok_or_else(|| Error::ScopeDenied("Original Work Session changed".into()))
+                .ok_or_else(|| Error::denied("Original Work Session changed"))
         };
         let root = {
             let _guard = host.persistence.acquire_lock(id).await;
@@ -309,9 +293,7 @@ impl TicketApplication {
                             || existing.prior_activation_id != activation
                             || !managed_work::matches_root(target, spec, current)
                         {
-                            return Err(Error::ResourceBlocked(
-                                "The Session changed before binding".into(),
-                            ));
+                            return Err(Error::blocked("The Session changed before binding"));
                         }
                         require_existing_context_idle(current)?;
                         ticket_runtime::require_dispatch_permission(service, dispatch)?;
@@ -334,7 +316,7 @@ impl TicketApplication {
             bamboo_engine::session_messaging::MAX_SUPERVISOR_FOLLOWUP_BYTES,
         )?;
         if ticket_runtime::read_dispatch(&root)?.as_ref() != Some(dispatch) {
-            return Err(Error::ScopeDenied("Ticket binding changed".into()));
+            return Err(Error::denied("Ticket binding changed"));
         }
         let observed_target = SupervisorCurrentUserTarget::capture(&root)
             .map_err(|error| Error::ScopeDenied(error.into()))?;
@@ -351,7 +333,7 @@ impl TicketApplication {
                     expected_dispatch: root
                         .metadata
                         .get(ticket_runtime::TICKET_DISPATCH_KEY)
-                        .ok_or_else(|| Error::ScopeDenied("Ticket binding disappeared".into()))?,
+                        .ok_or_else(|| Error::denied("Ticket binding disappeared"))?,
                 },
             )
             .await;
@@ -374,7 +356,7 @@ impl TicketApplication {
             return Ok(observed);
         };
         if receipt.generation == 0 || target.input_id(&session_id).as_ref() != Some(&receipt.id) {
-            return Err(Error::ScopeDenied("Work input identity changed".into()));
+            return Err(Error::denied("Work input identity changed"));
         }
         Ok(DispatchObservation::Pending {
             session_id,
@@ -382,7 +364,7 @@ impl TicketApplication {
                 receipt_id: receipt.id,
                 generation: receipt.generation,
                 operation_id: bamboo_domain::SessionMessageId::parse(operation)
-                    .map_err(|error| Error::ScopeDenied(error.to_string()))?,
+                    .map_err(Error::denied)?,
             }),
         })
     }
@@ -395,9 +377,9 @@ impl ManagedWorkHost {
             None => ProviderModelRef::new(config.effective_default_provider(), &root.model),
         };
         model.provider = resolve_provider_routing_key(config, &model.provider, &self.providers)
-            .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+            .map_err(Error::unavailable)?;
         if model.model.trim().is_empty() || model.model == "unknown" {
-            return Err(Error::ScopeDenied("Session has no execution model".into()));
+            return Err(Error::denied("Session has no execution model"));
         }
         model.reasoning_effort = root.reasoning_effort;
         Ok(model)
@@ -410,7 +392,7 @@ fn require_existing_context_idle(root: &Session) -> Result<()> {
     let goal_running =
         goal_state::read_goal_state(root).is_some_and(|state| state.status.is_active());
     let loop_pending = counted_loop::read_loop_state(root)
-        .map_err(|error| Error::ResourceBlocked(error.to_string()))?
+        .map_err(Error::blocked)?
         .is_some_and(|state| {
             matches!(
                 state.status,
@@ -418,8 +400,8 @@ fn require_existing_context_idle(root: &Session) -> Result<()> {
             )
         });
     if goal_running || loop_pending || root.is_parked_for_planned_update() {
-        return Err(Error::ResourceBlocked(
-            "Finish or stop the Session's active Goal or Loop first".into(),
+        return Err(Error::blocked(
+            "Finish or stop the Session's active Goal or Loop first",
         ));
     }
     Ok(())

@@ -1,7 +1,7 @@
 //! Real native Question -> owned stop -> patrol wait -> process reopen.
 //! The same test is its own bounded child-process fixture; only the parent
 //! owns/removes the disposable root. No receipt/stop/Actor record is seeded.
-use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+use bamboo_agent_core::tools::ToolCall;
 use bamboo_domain::WorkspaceBinding;
 use bamboo_engine::execution::AgentStatus;
 use bamboo_llm::LLMChunk;
@@ -134,11 +134,7 @@ async fn seed(root: &Path) {
         .bind_workspace(
             &project.id,
             project.revision,
-            WorkspaceBinding {
-                path: workspace.repo.clone(),
-                label: None,
-                git_common_dir: None,
-            },
+            WorkspaceBinding::path_only(workspace.repo.clone()),
         )
         .unwrap();
     let (service, authority) = state.tickets.authority(user()).await.unwrap();
@@ -167,13 +163,7 @@ async fn seed(root: &Path) {
             &authority,
             "patrol-create",
             vec![
-                Operation::Create {
-                    temp_id: "work".into(),
-                    kind: bamboo_tickets::TicketKind::Work,
-                    parent: None,
-                    contract: contract.clone(),
-                    depends_on: BTreeSet::new(),
-                },
+                Operation::create_work("work".into(), contract.clone()),
                 Operation::AssociateProject {
                     ticket_id: "work".into(),
                     project_id: project.id.clone(),
@@ -346,13 +336,10 @@ async fn seed(root: &Path) {
         .unwrap();
     assert_eq!(original.reason, Reason::EvidenceUnknown);
     assert!(original.escalation.is_some());
-    request.reply.send(LLMChunk::ToolCalls(vec![ToolCall {
-        id: CALL.into(), tool_type: "function".into(),
-        function: FunctionCall { name: "Task".into(), arguments: json!({
+    request.reply.send(LLMChunk::ToolCalls(vec![ToolCall::function(CALL, "Task", json!({
             "tasks":[{"id":"own-question-step","content":"Await the precise owner answer","status":"blocked"}],
             "question":{"prompt":"Which exact bounded acceptance should this Work use?"}
-        }).to_string() },
-    }])).unwrap();
+        }).to_string())])).unwrap();
     let (snapshot, sample) = tokio::time::timeout(WAIT, async {
         loop {
             let snapshot = service.published().unwrap().1;

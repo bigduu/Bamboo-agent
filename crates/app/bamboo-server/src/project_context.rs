@@ -511,9 +511,7 @@ fn validate_workspace_assignment_with(
     resolve_workspace: impl FnOnce(std::path::PathBuf) -> std::path::PathBuf,
     explicit_is_project_path: bool,
 ) -> Result<Option<std::path::PathBuf>, ProjectWorkspaceValidationError> {
-    let explicit_workspace = requested_workspace
-        .map(str::trim)
-        .filter(|workspace| !workspace.is_empty());
+    let explicit_workspace = requested_workspace.and_then(bamboo_domain::trim_nonempty);
     if explicit_is_project_path && explicit_workspace.is_none() {
         return Err(ProjectWorkspaceValidationError::Invalid {
             code: "project_path_missing",
@@ -1008,11 +1006,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(ProjectStore::open(home.path()).unwrap());
         let project = store.create("Current", None).unwrap();
-        let storage = Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.path().to_owned())
-                .await
-                .unwrap(),
-        );
+        let storage = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
         let source =
             ProjectStoreContextSource::new(store.clone()).with_session_storage(storage.clone());
         let id = uuid::Uuid::new_v4();
@@ -1345,11 +1339,9 @@ mod tests {
             .create_with_bindings(
                 "Owner",
                 None,
-                vec![bamboo_domain::WorkspaceBinding {
-                    path: confined.path().to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                }],
+                vec![bamboo_domain::WorkspaceBinding::path_only(
+                    confined.path().to_string_lossy().into_owned(),
+                )],
             )
             .expect("owner Project");
         let other = store.create("Other", None).expect("other Project");

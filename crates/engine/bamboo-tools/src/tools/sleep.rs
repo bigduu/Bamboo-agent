@@ -61,9 +61,7 @@ impl Tool for SleepTool {
             .map_err(|e| ToolError::InvalidArguments(format!("Invalid sleep args: {e}")))?;
 
         if parsed.seconds < 0.0 {
-            return Err(ToolError::InvalidArguments(
-                "seconds cannot be negative".to_string(),
-            ));
+            return Err(ToolError::invalid_arguments("seconds cannot be negative"));
         }
         if parsed.seconds > MAX_SLEEP_SECONDS {
             return Err(ToolError::InvalidArguments(format!(
@@ -79,9 +77,9 @@ impl Tool for SleepTool {
 
         sleep(Duration::from_secs_f64(parsed.seconds)).await;
 
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result: format!(
+        Ok(ToolOutcome::Completed(ToolResult::text(
+            true,
+            format!(
                 "Slept for {} seconds{}",
                 parsed.seconds,
                 parsed
@@ -90,9 +88,7 @@ impl Tool for SleepTool {
                     .map(|r| format!(" ({r})"))
                     .unwrap_or_default()
             ),
-            display_preference: None,
-            images: Vec::new(),
-        }))
+        )))
     }
 }
 

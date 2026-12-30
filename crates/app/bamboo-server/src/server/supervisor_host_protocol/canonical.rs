@@ -146,11 +146,7 @@ impl ScopeStore for CanonicalScope {
 fn publication_result(result: io::Result<bamboo_domain::SupervisorManagementReceipt>) -> Outcome {
     match result {
         Ok(receipt) => Outcome::Committed { receipt },
-        Err(error)
-            if error
-                .get_ref()
-                .is_some_and(|inner| inner.is::<bamboo_domain::SessionAuthorityConflict>()) =>
-        {
+        Err(error) if bamboo_domain::SessionAuthorityConflict::is_cause_of(&error) => {
             Outcome::Refused {
                 code: "scope_revision_conflict",
                 status_code: 409,

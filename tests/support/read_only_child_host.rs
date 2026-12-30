@@ -105,13 +105,10 @@ Inspect the assigned workspace using Read and Glob. Report the evidence to the p
     }
 
     pub async fn session(&self, id: &str) -> Session {
-        SessionStoreV2::new(self.data.clone())
+        SessionStoreV2::for_test(self.data.clone())
             .await
-            .unwrap()
-            .load_session(id)
+            .expect_session(id)
             .await
-            .unwrap()
-            .unwrap()
     }
 }
 

@@ -53,10 +53,7 @@ fn typed_request(message: &Message) -> Result<Option<PermissionRequest>, AgentEr
             "Supervisor authority cannot originate in the result payload",
         ));
     }
-    let metadata_request = message
-        .metadata
-        .as_ref()
-        .and_then(|value| value.get("permission_request"));
+    let metadata_request = message.metadata_value("permission_request");
     let payload_request = payload
         .as_ref()
         .and_then(|value| value.get("permission_request"));
@@ -178,11 +175,7 @@ impl Agent {
                             .and_then(|value| value.get("status"))
                             .and_then(serde_json::Value::as_str)
                             != Some("awaiting_permission_approval")
-                        || session
-                            .metadata
-                            .get("runtime.suspend_reason")
-                            .map(String::as_str)
-                            != Some("awaiting_clarification")
+                        || session.suspend_reason() != Some("awaiting_clarification")
                     {
                         return Err(invalid("pending approval state is contradictory"));
                     }

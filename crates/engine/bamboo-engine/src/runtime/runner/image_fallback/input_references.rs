@@ -185,10 +185,7 @@ pub(crate) fn image_reference_reader(
         let reader = attachment_reader.clone();
         Box::pin(async move {
             let source = source.ok_or_else(|| {
-                ToolError::InvalidArguments(
-                "Unknown image reference. Use the exact reference from this executing conversation."
-                    .into(),
-            )
+                ToolError::invalid_arguments("Unknown image reference. Use the exact reference from this executing conversation.")
             })?;
             if let Some((owner, attachment_id)) =
                 super::attachment_urls::parse_bamboo_attachment_url(&source)
@@ -199,23 +196,15 @@ pub(crate) fn image_reference_reader(
                         .bytes()
                         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
                 {
-                    return Err(ToolError::InvalidArguments(
-                        "Image reference is invalid or belongs to another Session; no attachment was read.".into(),
-                    ));
+                    return Err(ToolError::invalid_arguments("Image reference is invalid or belongs to another Session; no attachment was read."));
                 }
-                let reader = reader.ok_or_else(|| ToolError::Execution(
-                    "The retained image attachment reader is unavailable. Use an authorized local image file or ask the host to restore attachment access.".into(),
-                ))?;
+                let reader = reader.ok_or_else(|| ToolError::execution("The retained image attachment reader is unavailable. Use an authorized local image file or ask the host to restore attachment access."))?;
                 let (bytes, _) = reader.read_attachment(owner, attachment_id).await
-                    .map_err(|_| ToolError::Execution(
-                        "The retained image could not be read. Reattach the original image or use an authorized local image file.".into(),
-                    ))?
-                    .ok_or_else(|| ToolError::Execution(
-                        "The retained image attachment was not found. Reattach the original image or use an authorized local image file.".into(),
-                    ))?;
+                    .map_err(|_| ToolError::execution("The retained image could not be read. Reattach the original image or use an authorized local image file."))?
+                    .ok_or_else(|| ToolError::execution("The retained image attachment was not found. Reattach the original image or use an authorized local image file."))?;
                 if bytes.len() > MAX_VIEW_IMAGE_BYTES {
-                    return Err(ToolError::Execution(
-                        "Retained image exceeds the ViewImage size limit.".into(),
+                    return Err(ToolError::execution(
+                        "Retained image exceeds the ViewImage size limit.",
                     ));
                 }
                 return Ok(bytes);
@@ -223,19 +212,15 @@ pub(crate) fn image_reference_reader(
             if let Some((header, data)) = source.trim().split_once(',') {
                 if header.starts_with("data:image/") && header.ends_with(";base64") {
                     if data.len() > MAX_VIEW_IMAGE_BYTES.div_ceil(3) * 4 {
-                        return Err(ToolError::Execution(
-                            "Retained image exceeds the ViewImage size limit.".into(),
+                        return Err(ToolError::execution(
+                            "Retained image exceeds the ViewImage size limit.",
                         ));
                     }
                     return base64::engine::general_purpose::STANDARD.decode(data)
-                        .map_err(|_| ToolError::Execution(
-                            "Retained inline image data is invalid. Reattach the original image or use an authorized local image file.".into(),
-                        ));
+                        .map_err(|_| ToolError::execution("Retained inline image data is invalid. Reattach the original image or use an authorized local image file."));
                 }
             }
-            Err(ToolError::InvalidArguments(
-                "This retained image source cannot be opened by ViewImage. Reattach the original image or use an authorized local image file; no remote URL was fetched.".into(),
-            ))
+            Err(ToolError::invalid_arguments("This retained image source cannot be opened by ViewImage. Reattach the original image or use an authorized local image file; no remote URL was fetched."))
         })
     })
 }

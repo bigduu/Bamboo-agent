@@ -138,6 +138,8 @@ pub mod service_manager;
 pub mod services;
 pub mod session_app;
 mod skill_runtime;
+#[cfg(test)]
+mod test_http;
 #[cfg(all(test, target_os = "macos"))]
 mod test_unwinding;
 pub mod tool_event_policy;

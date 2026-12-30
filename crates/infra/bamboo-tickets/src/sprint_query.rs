@@ -64,7 +64,7 @@ impl TicketService {
     ) -> Result<ReadEnvelope<Vec<SprintSummary>>> {
         authority.supervisor()?;
         if !(1..=100).contains(&request.limit) {
-            return Err(Error::InvalidTransition("Sprint list limit 1..100".into()));
+            return Err(Error::invalid("Sprint list limit 1..100"));
         }
         let hash = content_hash(&canonical_bytes(&(
             "sprint-list-v1",
@@ -140,9 +140,9 @@ pub(crate) fn board_members(
                 .sprint
                 .sprints
                 .get(sprint_id)
-                .ok_or_else(|| Error::InvalidTransition("Sprint not found".into()))?;
+                .ok_or_else(|| Error::invalid("Sprint not found"))?;
             if &sprint.project_id != project_id {
-                return Err(Error::ScopeDenied("Sprint Project mismatch".into()));
+                return Err(Error::denied("Sprint Project mismatch"));
             }
             Ok(Some(sprint.members.clone()))
         }

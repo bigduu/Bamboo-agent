@@ -120,12 +120,11 @@ async fn check(protocol: Protocol, frames: &[Value], outcome: Outcome) {
     session.add_message(Message::user("one original input"));
     storage.save_session(&session).await.unwrap();
     let (tx, mut rx) = mpsc::channel(256);
-    let result = tokio::time::timeout(
-        Duration::from_secs(10),
+    let result = bamboo_infrastructure::test_support::within_secs(
+        10,
         agent.execute(&mut session, direct_request(tx, CancellationToken::new())),
     )
-    .await
-    .unwrap();
+    .await;
     let requests = generation_requests(&server).await;
     let expected = match outcome {
         Interrupted => 1,
@@ -139,7 +138,7 @@ async fn check(protocol: Protocol, frames: &[Value], outcome: Outcome) {
     );
     assert!(requests.iter().all(|r| r.url.path().ends_with(path)));
     assert_eq!(tools.0.load(Ordering::SeqCst), after_read);
-    let saved = storage.load_session(&session.id).await.unwrap().unwrap();
+    let saved = storage.expect_session(&session.id).await;
     if matches!(outcome, Interrupted | Exhausted) {
         assert!(result.is_err(), "{protocol:?} {frames:?}");
         let interrupted: Vec<_> = saved

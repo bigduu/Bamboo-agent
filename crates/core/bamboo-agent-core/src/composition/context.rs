@@ -138,24 +138,14 @@ mod tests {
     #[test]
     fn test_nested_scope() {
         let mut parent = ExecutionContext::new();
-        let result = ToolResult {
-            success: true,
-            result: "parent_value".to_string(),
-            display_preference: None,
-            images: Vec::new(),
-        };
+        let result = ToolResult::text(true, "parent_value");
         parent.bind("shared".to_string(), result);
 
         assert_eq!(parent.lookup("shared").unwrap().result, "parent_value");
         assert!(parent.lookup("nonexistent").is_none());
 
         let mut child = parent.nested_scope();
-        let child_result = ToolResult {
-            success: true,
-            result: "child_value".to_string(),
-            display_preference: None,
-            images: Vec::new(),
-        };
+        let child_result = ToolResult::text(true, "child_value");
         child.bind("child_only".to_string(), child_result);
 
         // Child can see parent's bindings

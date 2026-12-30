@@ -47,13 +47,7 @@ fn create(service: &TicketService, title: &str) -> String {
         service,
         &format!("create-{title}"),
         vec![
-            Operation::Create {
-                temp_id: "work".into(),
-                kind: TicketKind::Work,
-                parent: None,
-                contract: contract(title),
-                depends_on: BTreeSet::new(),
-            },
+            Operation::create_work("work".into(), contract(title)),
             Operation::Ready {
                 work_id: "work".into(),
             },
@@ -359,12 +353,8 @@ fn measure_full_manifest_write_amplification_at_bounded_fixture_sizes() {
         let mut first_id = None;
         for base in (0..count).step_by(50) {
             let operations = (base..(base + 50).min(count))
-                .map(|i| Operation::Create {
-                    temp_id: format!("work-{i}"),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract(&format!("Work {i}")),
-                    depends_on: BTreeSet::new(),
+                .map(|i| {
+                    Operation::create_work(format!("work-{i}"), contract(&format!("Work {i}")))
                 })
                 .collect();
             let receipt = execute(&service, &format!("seed-{base}"), operations);

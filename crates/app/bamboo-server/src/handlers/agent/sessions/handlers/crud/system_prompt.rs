@@ -84,13 +84,9 @@ mod tests {
     fn publish_test_env_context() {
         let mut config = bamboo_llm::Config::default();
         config.env_vars = vec![bamboo_config::EnvVarEntry {
-            name: "TEST_TOOL_TOKEN".to_string(),
-            value: "hidden-value".to_string(),
-            secret: true,
-            value_encrypted: None,
-            credential_ref: None,
             configured: true,
             description: Some("Snapshot test token".to_string()),
+            ..bamboo_config::EnvVarEntry::inline("TEST_TOOL_TOKEN", "hidden-value", true)
         }];
         config.publish_env_vars();
     }
@@ -99,9 +95,7 @@ mod tests {
     async fn handler_returns_project_dream_snapshot_from_persisted_session() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        let state = crate::app_state::AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state should initialize");
+        let state = crate::app_state::AppState::for_test(temp_dir.path()).await;
         let state = web::Data::new(state);
 
         let mut session = Session::new("session-handler-project-dream", "gpt-5");
@@ -147,9 +141,7 @@ mod tests {
     async fn system_prompt_get_does_not_materialize_fallback_workspace() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        let state = crate::app_state::AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state");
+        let state = crate::app_state::AppState::for_test(temp_dir.path()).await;
         let session_id = format!("prompt-read-only-{}", uuid::Uuid::new_v4());
         let mut session = Session::new(&session_id, "gpt-5");
         session
@@ -189,19 +181,15 @@ mod tests {
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
         let workspace = temp_dir.path().join("workspace");
         std::fs::create_dir_all(&workspace).expect("workspace");
-        let state = crate::app_state::AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state should initialize");
+        let state = crate::app_state::AppState::for_test(temp_dir.path()).await;
         let project = state
             .project_store
             .create_with_bindings(
                 "Prompt Snapshot Project",
                 None,
-                vec![bamboo_domain::WorkspaceBinding {
-                    path: workspace.to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                }],
+                vec![bamboo_domain::WorkspaceBinding::path_only(
+                    workspace.to_string_lossy().into_owned(),
+                )],
             )
             .expect("create Project");
         let state = web::Data::new(state);
@@ -287,9 +275,7 @@ mod tests {
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
         let workspace = temp_dir.path().join("foreign-workspace");
         std::fs::create_dir_all(&workspace).expect("workspace");
-        let state = crate::app_state::AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state should initialize");
+        let state = crate::app_state::AppState::for_test(temp_dir.path()).await;
         let assigned_project = state
             .project_store
             .create("Assigned Project", None)
@@ -299,11 +285,9 @@ mod tests {
             .create_with_bindings(
                 "Workspace Owner",
                 None,
-                vec![bamboo_domain::WorkspaceBinding {
-                    path: workspace.to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                }],
+                vec![bamboo_domain::WorkspaceBinding::path_only(
+                    workspace.to_string_lossy().into_owned(),
+                )],
             )
             .expect("workspace owner");
         let state = web::Data::new(state);

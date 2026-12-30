@@ -7,12 +7,7 @@
 use super::*;
 
 async fn assert_pending_rounds_checkpoint(h: &Harness, expected: &LoopState) {
-    let durable = h
-        .storage
-        .load_session(&h.session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = h.storage.expect_session(&h.session.id).await;
     assert_eq!(
         counted_loop::read_loop_state(&durable).unwrap().as_ref(),
         Some(expected),

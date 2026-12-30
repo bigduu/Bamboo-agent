@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use actix_web::{body::MessageBody, web, HttpResponse};
+use crate::error::json_error;
+use actix_web::{body::MessageBody, http::StatusCode, web, HttpResponse};
 use bamboo_config::ConfigStoreError;
 use bamboo_domain::storage::SupervisorApprovalCommit;
 use bamboo_domain::{SupervisorApprovalResponseOrigin, SUPERVISOR_APPROVAL_RESPONSE_KEY};
@@ -43,7 +44,7 @@ fn selected_matcher(
             .iter()
             .find(|matcher| matcher.id == "exact_resource")
             .cloned()
-            .ok_or_else(|| AppError::BadRequest("request has no exact matcher".to_string())),
+            .ok_or_else(|| AppError::bad_request("request has no exact matcher")),
     }
 }
 
@@ -68,8 +69,8 @@ fn durable_rule_for_decision(
         _ => return Ok(None),
     };
     if scope == PermissionRuleScope::Global && !decision.confirm_global {
-        return Err(AppError::BadRequest(
-            "global allow requires explicit second confirmation".to_string(),
+        return Err(AppError::bad_request(
+            "global allow requires explicit second confirmation",
         ));
     }
     let matcher = selected_matcher(request, decision)?;
@@ -78,9 +79,7 @@ fn durable_rule_for_decision(
         .map_err(AppError::BadRequest)?;
     let workspace_path = if scope == PermissionRuleScope::Workspace {
         Some(request.workspace_path.clone().ok_or_else(|| {
-            AppError::BadRequest(
-                "workspace decision requires a stable workspace identity".to_string(),
-            )
+            AppError::bad_request("workspace decision requires a stable workspace identity")
         })?)
     } else {
         None
@@ -130,8 +129,8 @@ fn recovered_durable_decision(
         return Ok(None);
     };
     if matching.next().is_some() {
-        return Err(AppError::BadRequest(
-            "permission request has conflicting durable receipt rules".to_string(),
+        return Err(AppError::bad_request(
+            "permission request has conflicting durable receipt rules",
         ));
     }
     let decision_kind = match rule.scope {
@@ -140,8 +139,8 @@ fn recovered_durable_decision(
         }
         PermissionRuleScope::Global if rule.id == global_id => PermissionDecisionKind::AllowGlobal,
         _ => {
-            return Err(AppError::BadRequest(
-                "permission request has a malformed durable receipt rule".to_string(),
+            return Err(AppError::bad_request(
+                "permission request has a malformed durable receipt rule",
             ));
         }
     };
@@ -156,8 +155,8 @@ fn recovered_durable_decision(
     let expected_rule =
         durable_rule_for_decision(request, &recovered)?.expect("recovered decision is durable");
     if expected_rule != *rule {
-        return Err(AppError::BadRequest(
-            "permission request has a conflicting durable receipt rule".to_string(),
+        return Err(AppError::bad_request(
+            "permission request has a conflicting durable receipt rule",
         ));
     }
     Ok(Some(recovered))
@@ -608,8 +607,8 @@ pub(super) async fn apply_permission_decision(
     response_guard: bamboo_engine::session_app::respond::PendingResponseGuard,
 ) -> Result<HttpResponse, AppError> {
     if decision.request_generation.trim().is_empty() {
-        return Err(AppError::BadRequest(
-            "permission decision generation must not be blank".to_string(),
+        return Err(AppError::bad_request(
+            "permission decision generation must not be blank",
         ));
     }
     let expected_tool_call_id = decision.request_id.clone();
@@ -635,19 +634,16 @@ pub(super) async fn apply_permission_decision(
     } else {
         state.storage.load_session(&session_id).await
     }
-    .map_err(|error| {
-        AppError::InternalError(anyhow::anyhow!(
-            "Failed to inspect Session compatibility: {error}"
-        ))
-    })?
+    .map_err(|error| anyhow::anyhow!("Failed to inspect Session compatibility: {error}"))?
     .ok_or_else(|| AppError::NotFound("session".to_string()))?;
     if expected_approval.is_some_and(|(target, occurrence)| {
         !target.matches_session(&session)
             || bamboo_domain::pending_permission_occurrence(&session).as_ref() != Some(occurrence)
     }) {
-        return Ok(HttpResponse::Conflict().json(serde_json::json!({
-            "error": crate::error::error_value("The approval request has already been handled or changed. Refresh its reference.")
-        })));
+        return Ok(json_error(
+            StatusCode::CONFLICT,
+            "The approval request has already been handled or changed. Refresh its reference.",
+        ));
     }
     if let Some(response) =
         crate::handlers::agent::sessions::SessionSummary::execution_conflict(&session)
@@ -892,17 +888,15 @@ pub(super) async fn apply_permission_decision(
         // A committed choice remains replayable after a crash. A new late
         // choice cannot change any permission scope.
         if overdue && recovered.is_none() {
-            return Ok(HttpResponse::Conflict().json(serde_json::json!({
-                "error": crate::error::error_value("Tool approval expired")
-            })));
+            return Ok(json_error(StatusCode::CONFLICT, "Tool approval expired"));
         }
         if !timeout {
             config.register_pending_request(request.clone());
         }
         if let Some(recovered) = recovered {
             if !request.allowed_decisions.contains(&recovered.decision) {
-                return Err(AppError::BadRequest(
-                    "durable receipt records a decision that was not allowed".to_string(),
+                return Err(AppError::bad_request(
+                    "durable receipt records a decision that was not allowed",
                 ));
             }
             if !same_durable_decision_semantics(&recovered, &decision) {
@@ -979,9 +973,7 @@ pub(super) async fn apply_permission_decision(
                 }
                 PermissionDecisionKind::AllowWorkspace | PermissionDecisionKind::AllowGlobal => {
                     let expected_revision = decision.expected_policy_revision.ok_or_else(|| {
-                        AppError::BadRequest(
-                            "durable decision requires expected_policy_revision".to_string(),
-                        )
+                        AppError::bad_request("durable decision requires expected_policy_revision")
                     })?;
                     let durable_rule = durable_rule_for_decision(&request, &decision)?
                         .expect("workspace/global decision builds a durable rule");
@@ -1018,9 +1010,7 @@ pub(super) async fn apply_permission_decision(
                         Ok::<_, AppError>((snapshot, mutation_guard))
                     });
                     let (_snapshot, returned_guard) = mutation.await.map_err(|error| {
-                        AppError::InternalError(anyhow::anyhow!(
-                            "permission mutation task failed: {error}"
-                        ))
+                        anyhow::anyhow!("permission mutation task failed: {error}")
                     })??;
                     permission_guard = Some(returned_guard);
                 }
@@ -1090,18 +1080,17 @@ pub(super) async fn apply_permission_decision(
             permission_guard.take(),
         )
         .await
-        .map_err(|error| AppError::InternalError(anyhow::anyhow!(error.to_string())))?;
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         let status = response.status();
-        let body = response.into_body().try_into_bytes().map_err(|_| {
-            AppError::InternalError(anyhow::anyhow!("Expected a JSON response submission body"))
-        })?;
+        let body = response
+            .into_body()
+            .try_into_bytes()
+            .map_err(|_| anyhow::anyhow!("Expected a JSON response submission body"))?;
         (status, body)
     };
 
     if !status.is_success() {
-        if is_once(decision.decision)
-            && status == actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
-        {
+        if is_once(decision.decision) && status == StatusCode::INTERNAL_SERVER_ERROR {
             // Canonical readback can identify a winning choice even when this
             // writer could not confirm or publish the checkpoint.
             let current = state
@@ -1126,11 +1115,7 @@ pub(super) async fn apply_permission_decision(
                 if !same_durable_decision_semantics(&saved.decision, &decision) {
                     return Ok(resolved_decision_conflict(&saved.decision, &decision));
                 }
-                return Ok(HttpResponse::InternalServerError().json(serde_json::json!({
-                    "error": crate::error::error_value(
-                        "Permission response was saved but execution could not be confirmed. Retry the same decision."
-                    ),
-                })));
+                return Ok(json_error(StatusCode::INTERNAL_SERVER_ERROR, "Permission response was saved but execution could not be confirmed. Retry the same decision."));
             }
         }
         return Ok(HttpResponse::build(status)
@@ -1140,22 +1125,18 @@ pub(super) async fn apply_permission_decision(
     if is_once(decision.decision) {
         config
             .record_decision_receipt(receipt.clone())
-            .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?;
+            .map_err(|error| anyhow::anyhow!(error))?;
     }
     drop(permission_guard.take());
     let resume: serde_json::Value = serde_json::from_slice(&response_body).map_err(|error| {
-        AppError::InternalError(anyhow::anyhow!(
-            "successful response submission returned invalid JSON: {error}"
-        ))
+        anyhow::anyhow!("successful response submission returned invalid JSON: {error}")
     })?;
     let auto_resume_status = resume
         .get("auto_resume_status")
         .and_then(serde_json::Value::as_str)
         .map(ToOwned::to_owned)
         .ok_or_else(|| {
-            AppError::InternalError(anyhow::anyhow!(
-                "successful response submission omitted auto_resume_status"
-            ))
+            anyhow::anyhow!("successful response submission omitted auto_resume_status")
         })?;
     Ok(HttpResponse::Ok().json(PermissionDecisionResponse {
         success: true,
@@ -1169,7 +1150,7 @@ pub(super) async fn apply_permission_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_agent_core::{FunctionCall, Message, PendingQuestionSource, Session, ToolCall};
+    use bamboo_agent_core::{Message, PendingQuestionSource, Session, ToolCall};
     use bamboo_engine::execution::{AgentRunner, AgentStatus};
     use bamboo_engine::session_app::respond::{
         PERMISSION_REEXECUTE_GENERATION_METADATA_KEY, PERMISSION_REEXECUTE_METADATA_KEY,
@@ -1276,14 +1257,11 @@ mod tests {
             0,
             Message::assistant(
                 "",
-                Some(vec![ToolCall {
-                    id: request.request_id.clone(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: request.tool_name.clone(),
-                        arguments: r#"{"command":"cargo test"}"#.into(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(
+                    request.request_id.clone(),
+                    request.tool_name.clone(),
+                    r#"{"command":"cargo test"}"#,
+                )]),
             ),
         );
         let result = session.messages.last_mut().unwrap();
@@ -1349,7 +1327,7 @@ mod tests {
             .unwrap();
         clock.sweep(&host, start + Duration::seconds(1799)).await;
         assert!(notices(&mut rx).is_empty());
-        let saved = host.storage.load_session(id).await.unwrap().unwrap();
+        let saved = host.storage.expect_session(id).await;
         assert_eq!(bamboo_domain::pending_permission_since(&saved), Some(start));
         let snapshot = host.permission_section.snapshot();
         let mut candidate = snapshot.data.as_ref().clone();
@@ -1360,7 +1338,7 @@ mod tests {
         let revision = host.permission_section.snapshot().revision;
         clock.sweep(&host, start + Duration::minutes(30)).await;
         assert_eq!(notices(&mut rx), ["Tool approval expired"]);
-        let saved = host.storage.load_session(id).await.unwrap().unwrap();
+        let saved = host.storage.expect_session(id).await;
         assert!(saved.pending_question.is_none());
         let receipt = super::super::pending::persisted_permission_decision_receipt(
             &saved,
@@ -1420,7 +1398,7 @@ mod tests {
             actix_web::http::StatusCode::CONFLICT
         );
         assert_eq!(notices(&mut rx), ["Tool approval expired"]);
-        let saved = state.storage.load_session(id).await.unwrap().unwrap();
+        let saved = state.storage.expect_session(id).await;
         assert!(saved.pending_question.is_none());
         assert_eq!(
             config
@@ -1469,7 +1447,7 @@ mod tests {
             clock.sweep(&host, Utc::now() + Duration::hours(2)).await;
             assert!(notices(&mut rx).is_empty());
         }
-        let current = host.storage.load_session("legacy").await.unwrap().unwrap();
+        let current = host.storage.expect_session("legacy").await;
         assert_eq!(current.pending_question, old.pending_question);
         assert!(bamboo_domain::pending_permission_since(&current).is_none());
         host.shutdown().await;
@@ -1487,7 +1465,7 @@ mod tests {
         host.save_and_cache_session(&mut session).await;
         let mut rx = host.get_session_event_sender(id).await.subscribe();
         ApprovalDeadlines::default().sweep(&host, Utc::now()).await;
-        let saved = host.storage.load_session(id).await.unwrap().unwrap();
+        let saved = host.storage.expect_session(id).await;
         assert!(saved.pending_question.is_none());
         let occurrence = bamboo_domain::pending_timeout_handoff(&saved).unwrap();
         assert_eq!(notices(&mut rx), ["Tool approval expired"]);
@@ -1510,7 +1488,7 @@ mod tests {
         let mut rx = host.get_session_event_sender(id).await.subscribe();
         let mut clock = ApprovalDeadlines::default();
         clock.sweep(&host, Utc::now()).await;
-        let saved = host.storage.load_session(id).await.unwrap().unwrap();
+        let saved = host.storage.expect_session(id).await;
         assert!(!saved
             .metadata
             .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY));
@@ -1699,11 +1677,7 @@ mod tests {
     #[actix_web::test]
     async fn focused_browser_pending_request_rejects_forged_remembered_decisions() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let state = web::Data::new(
-            AppState::new(dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(dir.path()).await;
         for (index, args) in [
             serde_json::json!({"action":"type","text":"private text","expected_epoch":17}),
             serde_json::json!({"action":"key","key":"Tab","expected_epoch":17}),
@@ -1739,14 +1713,11 @@ mod tests {
                 0,
                 Message::assistant(
                     "",
-                    Some(vec![ToolCall {
-                        id: request_id.clone(),
-                        tool_type: "function".to_string(),
-                        function: FunctionCall {
-                            name: "browser".to_string(),
-                            arguments: args.to_string(),
-                        },
-                    }]),
+                    Some(vec![ToolCall::function(
+                        request_id.clone(),
+                        "browser",
+                        args.to_string(),
+                    )]),
                 ),
             );
             state.save_and_cache_session(&mut session).await;
@@ -1805,19 +1776,16 @@ mod tests {
             0,
             Message::assistant(
                 "",
-                Some(vec![ToolCall {
-                    id: request_id.to_string(),
-                    tool_type: "function".to_string(),
-                    function: FunctionCall {
-                        name: "browser".to_string(),
-                        arguments: serde_json::json!({
-                            "action":"type",
-                            "text":"private input",
-                            "expected_epoch":17,
-                        })
-                        .to_string(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(
+                    request_id.to_string(),
+                    "browser",
+                    serde_json::json!({
+                        "action":"type",
+                        "text":"private input",
+                        "expected_epoch":17,
+                    })
+                    .to_string(),
+                )]),
             ),
         );
         let initial = decision_test_host(dir.path()).await;
@@ -1925,11 +1893,7 @@ mod tests {
     #[actix_web::test]
     async fn replayed_decision_returns_immediately_while_successor_is_running() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let state = web::Data::new(
-            AppState::new(dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(dir.path()).await;
         let session_id = "permission-replay-running-successor";
         state
             .storage
@@ -2004,11 +1968,7 @@ mod tests {
     #[actix_web::test]
     async fn replayed_old_decision_cannot_consume_a_newer_permission_question() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let state = web::Data::new(
-            AppState::new(dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(dir.path()).await;
         let session_id = "permission-replay-newer-question";
         let old_decision = PermissionDecision {
             request_id: "request-a".to_string(),
@@ -2073,11 +2033,7 @@ mod tests {
     #[actix_web::test]
     async fn replayed_old_generation_cannot_consume_reused_request_id() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let state = web::Data::new(
-            AppState::new(dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(dir.path()).await;
         let session_id = "permission-reused-request-id";
         let request_id = "reused-request";
         let old_decision = PermissionDecision {
@@ -2203,7 +2159,7 @@ mod tests {
 
     #[actix_web::test]
     async fn remembered_owner_continuation_is_readable_after_host_restart() {
-        use actix_web::{http::StatusCode, test, App};
+        use actix_web::{http::StatusCode, test};
         use bamboo_engine::session_app::supervisor::SupervisorSessionService;
         use std::time::Duration;
 
@@ -2233,12 +2189,7 @@ mod tests {
             .unwrap()
             .register_pending_request(request);
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         let response = test::call_service(
             &app,
             test::TestRequest::post()
@@ -2264,12 +2215,7 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                let durable = state
-                    .storage
-                    .load_session(session_id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let durable = state.storage.expect_session(session_id).await;
                 let occurrence =
                     bamboo_domain::latest_response_occurrence(&durable, request_id).unwrap();
                 if occurrence.has_continuation_claim(&durable) {
@@ -2283,12 +2229,7 @@ mod tests {
         state.shutdown().await;
 
         let restarted = decision_test_host(home.path()).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(restarted.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(restarted.clone(), crate::routes::configure_routes).await;
         let reply = test::call_service(
             &app,
             test::TestRequest::get()
@@ -2340,12 +2281,7 @@ mod tests {
             failed.status(),
             actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
         );
-        let saved = state
-            .storage
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = state.storage.expect_session(&session.id).await;
         assert!(saved.pending_question.is_none());
         assert!(saved
             .metadata
@@ -2355,10 +2291,8 @@ mod tests {
         ApprovalDeadlines::default().sweep(&host, Utc::now()).await;
         assert!(host
             .storage
-            .load_session(&session.id)
+            .expect_session(&session.id)
             .await
-            .unwrap()
-            .unwrap()
             .metadata
             .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY));
         let retry = submit_permission_decision(
@@ -2414,12 +2348,7 @@ mod tests {
             response.status(),
             actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
         );
-        let pending = state
-            .storage
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let pending = state.storage.expect_session(&session.id).await;
         assert_eq!(
             bamboo_domain::pending_permission_occurrence(&pending),
             Some(occurrence)
@@ -2492,12 +2421,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.status(), actix_web::http::StatusCode::OK);
-        let answered = reopened
-            .storage
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let answered = reopened.storage.expect_session(&session.id).await;
         assert!(answered.pending_question.is_none());
         let receipt = super::super::pending::persisted_permission_decision_receipt(
             &answered,
@@ -2668,11 +2592,7 @@ mod tests {
     #[actix_web::test]
     async fn stale_policy_contract_refreshes_then_retry_uses_current_revision() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let state = web::Data::new(
-            AppState::new(dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(dir.path()).await;
         let session_id = "permission-stale-policy-refresh";
         let request_id = "permission-stale-request";
         let request = test_permission_request(

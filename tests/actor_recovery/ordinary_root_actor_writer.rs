@@ -797,10 +797,10 @@ async fn planned_update_commits_real_predecessor_and_resumes_roots_in_a_successo
     let intent: Value = serde_json::from_slice(&intent).unwrap();
     assert_eq!(intent["request"], request.to_string());
     assert_eq!(intent["roots"].as_array().unwrap().len(), roots.len());
-    let store = Arc::new(SessionStoreV2::new(data.clone()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(data.clone()).await;
     let mut predecessors = Vec::new();
     for id in &roots {
-        let session = store.load_session(id).await.unwrap().unwrap();
+        let session = store.expect_session(id).await;
         assert_eq!(session.last_run_status().as_deref(), Some("suspended"));
         assert!(session.is_parked_for_planned_update());
         let owner = store.inspect_actor(id).await.unwrap().activation.unwrap();
@@ -848,7 +848,7 @@ async fn planned_update_commits_real_predecessor_and_resumes_roots_in_a_successo
         "planned_update_resume_pending"
     );
     for (id, (snapshot, fence)) in roots.iter().zip(&predecessors) {
-        let parked = store.load_session(id).await.unwrap().unwrap();
+        let parked = store.expect_session(id).await;
         assert!(parked.is_parked_for_planned_update());
         assert_eq!(parked.last_run_status().as_deref(), Some("suspended"));
         assert_eq!(
@@ -866,15 +866,13 @@ async fn planned_update_commits_real_predecessor_and_resumes_roots_in_a_successo
     assert!(matches!(
         store
             .claim_root_activation_observed(
-                &bamboo_domain::ActorActivationClaim {
-                    actor_id: snapshot.id.clone(),
-                    run_id: "unexpected-before-resume".into(),
-                    lease_owner: "fixture-ordinary-recovery".into(),
-                    lease_expires_at: now + chrono::Duration::seconds(15),
-                    inbox_generation: 0,
-                    placement_ref: None,
+                &bamboo_domain::ActorActivationClaim::local_for(
+                    snapshot.id.clone(),
+                    "unexpected-before-resume".into(),
+                    "fixture-ordinary-recovery".into(),
                     now,
-                },
+                    chrono::Duration::seconds(15)
+                ),
                 snapshot,
             )
             .await,
@@ -928,7 +926,7 @@ async fn planned_update_commits_real_predecessor_and_resumes_roots_in_a_successo
     for (id, (_, predecessor)) in roots[..crash_index].iter().zip(&predecessors) {
         tokio::time::timeout(WAIT, async {
             loop {
-                let session = store.load_session(id).await.unwrap().unwrap();
+                let session = store.expect_session(id).await;
                 if session.last_run_status().as_deref() == Some("completed") {
                     assert_eq!(
                         session.messages.last().unwrap().content,
@@ -973,7 +971,7 @@ async fn planned_update_commits_real_predecessor_and_resumes_roots_in_a_successo
         interrupted.lease_epoch,
         predecessors[crash_index].1.lease_epoch + 1
     );
-    let projected = store.load_session(crash_root).await.unwrap().unwrap();
+    let projected = store.expect_session(crash_root).await;
     assert!(
         SessionStoreV2::root_runtime_matches_activation(&projected, &interrupted.fence()).unwrap()
     );
@@ -1300,7 +1298,7 @@ impl Fixture {
         let mut b = Host::start(&data, "b");
         Self::healthy(&client, &mut b, scenario, "B", None).await;
         assert_ne!(a.base, b.base);
-        let store = SessionStoreV2::new(data.clone()).await.unwrap();
+        let store = SessionStoreV2::for_test(data.clone()).await;
         assert_eq!(
             probe.calls.load(Ordering::SeqCst),
             0,
@@ -1315,7 +1313,7 @@ impl Fixture {
                 .all(|request| request["model"] != "writer-root"),
             "bare Root startup must not even attempt a foreground provider request"
         );
-        let empty = store.load_session(&root).await.unwrap().unwrap();
+        let empty = store.expect_session(&root).await;
         assert_eq!(empty.kind, bamboo_domain::SessionKind::Root);
         assert!(!empty.root_orchestration_only);
         assert_eq!(
@@ -1455,7 +1453,7 @@ impl Fixture {
     }
 
     async fn canonical(&self) -> Session {
-        self.store.load_session(&self.root).await.unwrap().unwrap()
+        self.store.expect_session(&self.root).await
     }
 
     async fn model_usage_receipts(&self) -> Vec<RootModelCallUsageReceipt> {

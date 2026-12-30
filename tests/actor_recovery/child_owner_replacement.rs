@@ -90,8 +90,8 @@ async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
         if call == 1 {
             let id = probe.child_id.lock().unwrap().clone().unwrap();
             let input = probe.message_id.lock().unwrap().clone().unwrap();
-            let store = Arc::new(SessionStoreV2::new(probe.data.clone()).await.unwrap());
-            let child = store.load_session(&id).await.unwrap().unwrap();
+            let store = SessionStoreV2::shared_for_test(probe.data.clone()).await;
+            let child = store.expect_session(&id).await;
             let actor = store.inspect_actor(&id).await.unwrap();
             assert_eq!(actor.actor.current_attempt, 2);
             assert_eq!(
@@ -208,8 +208,8 @@ async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
         let id = created["child_session_id"].as_str().unwrap().to_string();
         *probe.child_id.lock().unwrap() = Some(id.clone());
         // Normal cold-session watchdog configuration, before any Actor claim.
-        let store = SessionStoreV2::new(probe.data.clone()).await.unwrap();
-        let mut child = store.load_session(&id).await.unwrap().unwrap();
+        let store = SessionStoreV2::for_test(probe.data.clone()).await;
+        let mut child = store.expect_session(&id).await;
         child
             .metadata
             .insert("child_watchdog.max_total_secs".into(), "30".into());
@@ -561,8 +561,8 @@ async fn root_settled(
 ) -> bamboo_domain::Session {
     let result = tokio::time::timeout(WAIT, async {
         loop {
-            let store = SessionStoreV2::new(probe.data.clone()).await.unwrap();
-            let root = store.load_session(ROOT).await.unwrap().unwrap();
+            let store = SessionStoreV2::for_test(probe.data.clone()).await;
+            let root = store.expect_session(ROOT).await;
             let rows: Value = client
                 .get(format!("{}/sessions", host.base))
                 .send()
@@ -607,8 +607,8 @@ async fn root_settled(
     match result {
         Ok(root) => root,
         Err(_) => {
-            let store = SessionStoreV2::new(probe.data.clone()).await.unwrap();
-            let root = store.load_session(ROOT).await.unwrap().unwrap();
+            let store = SessionStoreV2::for_test(probe.data.clone()).await;
+            let root = store.expect_session(ROOT).await;
             let requests = probe.requests.lock().unwrap().clone();
             let messages: Vec<_> = root
                 .messages
@@ -750,8 +750,8 @@ async fn replacement_fixture(delayed_release: bool) {
     .await
     .expect("original Child provider stream established");
     let id = probe.child_id.lock().unwrap().clone().unwrap();
-    let store = Arc::new(SessionStoreV2::new(data.clone()).await.unwrap());
-    let before = store.load_session(&id).await.unwrap().unwrap();
+    let store = SessionStoreV2::shared_for_test(data.clone()).await;
+    let before = store.expect_session(&id).await;
     let old = store.inspect_actor(&id).await.unwrap();
     let old_activation = old.activation.as_ref().unwrap();
     assert_eq!(old_activation.status, ActorActivationStatus::Running);
@@ -811,7 +811,7 @@ async fn replacement_fixture(delayed_release: bool) {
         assert_eq!(request.activation_run_id, old_activation.run_id);
         assert_eq!(request.created_at, before.created_at);
         assert_eq!(request.generation, pending.generation);
-        let cut = store.load_session(&id).await.unwrap().unwrap();
+        let cut = store.expect_session(&id).await;
         assert_eq!(
             cut.messages
                 .iter()
@@ -909,7 +909,7 @@ async fn replacement_fixture(delayed_release: bool) {
         }
     })
     .await;
-    let child = store.load_session(&id).await.unwrap().unwrap();
+    let child = store.expect_session(&id).await;
     let authority = store.inspect_actor(&id).await.unwrap();
     assert!(
         admitted.is_ok(),
@@ -933,7 +933,7 @@ async fn replacement_fixture(delayed_release: bool) {
     );
     tokio::time::timeout(WAIT, async {
         loop {
-            let child = store.load_session(&id).await.unwrap().unwrap();
+            let child = store.expect_session(&id).await;
             if child
                 .messages
                 .iter()
@@ -956,7 +956,7 @@ async fn replacement_fixture(delayed_release: bool) {
     .await
     .unwrap_or_else(|_| panic!("replacement did not commit: {}", b.tail()));
     wait_child_quiet(&client, &b, &id).await;
-    let replaced = store.load_session(&id).await.unwrap().unwrap();
+    let replaced = store.expect_session(&id).await;
     let replacement = store.inspect_actor(&id).await.unwrap();
     let new_activation = replacement.activation.as_ref().unwrap();
     assert_ne!(new_activation.run_id, old_activation.run_id);
@@ -1051,7 +1051,7 @@ async fn replacement_fixture(delayed_release: bool) {
                 .is_some_and(|text| text.contains(OLD_REPLY))),
         "stale Child output must be rejected before token publication"
     );
-    let final_child = store.load_session(&id).await.unwrap().unwrap();
+    let final_child = store.expect_session(&id).await;
     assert_eq!(
         final_child.last_run_status(),
         replaced.last_run_status(),

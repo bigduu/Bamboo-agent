@@ -1,5 +1,6 @@
 use super::*;
 use bamboo_agent_core::Message;
+use bamboo_infrastructure::test_support::within_secs;
 use futures::StreamExt;
 use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
 
@@ -182,9 +183,7 @@ async fn unrelated_app_state_publication_is_not_excluded_by_the_module_guard() {
     // helper. It can publish None while the module's guard remains held.
     let second_dir = tempfile::tempdir().unwrap();
     trace.phase("second_state_setup_begin");
-    let mut second = AppState::new(second_dir.path().to_path_buf())
-        .await
-        .unwrap();
+    let mut second = AppState::for_test(second_dir.path()).await;
     second.stop_config_watcher_for_test();
     trace.phase("setup_complete");
     assert_eq!(
@@ -218,7 +217,7 @@ async fn configured_state_inner(proxy: &str) -> (tempfile::TempDir, AppState) {
         .unwrap(),
     )
     .unwrap();
-    let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+    let mut state = AppState::for_test(dir.path()).await;
     state.stop_config_watcher_for_test();
     (dir, state)
 }
@@ -459,7 +458,7 @@ async fn dependent_edits_remain_configurable_without_a_default_provider() {
     let mut initial = Config::default();
     initial.provider = "openai".to_string();
     initial.save_to_dir(dir.path().to_path_buf()).unwrap();
-    let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+    let mut state = AppState::for_test(dir.path()).await;
     state.stop_config_watcher_for_test();
     assert!(state.provider_registry.get_default().is_none());
     let mut core = section(&state, SectionId::Core);
@@ -622,10 +621,7 @@ async fn dependent_cancelled_commit_finishes_before_later_configuration_generati
                 .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(5), committed_rx)
-        .await
-        .unwrap()
-        .unwrap();
+    within_secs(5, committed_rx).await.unwrap();
     caller.abort();
     assert!(state.config_io_lock.try_lock().is_err());
     let later = {
@@ -637,11 +633,7 @@ async fn dependent_cancelled_commit_finishes_before_later_configuration_generati
         })
     };
     release_tx.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), later)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    within_secs(5, later).await.unwrap().unwrap();
     assert_eq!(state.config.read().await.http_proxy, second.uri());
     assert_eq!(state.config.read().await.keyword_masking.entries.len(), 1);
     request(&state).await;

@@ -12,7 +12,7 @@ use serde_json::json;
 use std::time::Duration;
 
 use crate::app_state::AppState;
-use crate::error::{error_value, json_error_with_code, json_internal_server_error};
+use crate::error::{json_error, json_error_with_code, json_internal_server_error};
 use crate::handlers::agent::events;
 use crate::tools::ToolSurface;
 
@@ -26,11 +26,11 @@ pub use history::{
 const COMPACTION_DEADLINE: Duration = Duration::from_secs(300);
 
 fn conflict(detail: impl Into<String>) -> HttpResponse {
-    HttpResponse::Conflict().json(json!({ "error": error_value(detail) }))
+    json_error(StatusCode::CONFLICT, detail)
 }
 
 fn not_found() -> HttpResponse {
-    HttpResponse::NotFound().json(json!({ "error": error_value("Session not found") }))
+    json_error(StatusCode::NOT_FOUND, "Session not found")
 }
 
 /// Observe the active attempt and last durably applied compression for a Session.
@@ -221,9 +221,10 @@ async fn compact_owned_session(
             json_internal_server_error(format!("Could not bind the Session writer: {error}"))
         })?
     else {
-        return Ok(HttpResponse::ServiceUnavailable().json(json!({
-            "error": error_value("Direct compression requires the Session's Root writer"),
-        })));
+        return Ok(json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Direct compression requires the Session's Root writer",
+        ));
     };
     let Some(mut staged) = access.inspect_for_response(id).await.map_err(|error| {
         json_internal_server_error(format!("Could not inspect the Session: {error}"))
@@ -268,9 +269,7 @@ async fn compact_owned_session(
             Some(key)
         } else {
             if let Err(detail) = history::apply(&mut staged, change.action) {
-                return Ok(
-                    HttpResponse::UnprocessableEntity().json(json!({"error": error_value(detail)}))
-                );
+                return Ok(json_error(StatusCode::UNPROCESSABLE_ENTITY, detail));
             }
             let expected = history::revision(&staged)?;
             let activity = state.agent.begin_context_compaction(&observed);
@@ -331,9 +330,10 @@ async fn compact_owned_session(
     };
     let Ok(result) = result else {
         activity.record_outcome("timed_out");
-        return Ok(HttpResponse::GatewayTimeout().json(json!({
-            "error": error_value("Context compression timed out before saving"),
-        })));
+        return Ok(json_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "Context compression timed out before saving",
+        ));
     };
     if result.is_err() {
         activity.record_outcome("failed");
@@ -371,9 +371,10 @@ async fn compact_owned_session(
             ));
         }
         Err(error) => {
-            return Ok(HttpResponse::UnprocessableEntity().json(json!({
-                "error": error_value(format!("Could not compress the Session: {error}")),
-            })))
+            return Ok(json_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("Could not compress the Session: {error}"),
+            ))
         }
     }
 

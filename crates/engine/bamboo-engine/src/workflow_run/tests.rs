@@ -1,3 +1,4 @@
+use bamboo_infrastructure::test_support::within_secs;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -1546,10 +1547,7 @@ async fn workflow_choice_parallel_cancellation_closes_selected_step() {
         let engine = engine.clone();
         tokio::spawn(async move { engine.run(request(flow, json!({}))).await.unwrap() })
     };
-    let permit = tokio::time::timeout(std::time::Duration::from_secs(10), started.acquire())
-        .await
-        .unwrap()
-        .unwrap();
+    let permit = within_secs(10, started.acquire()).await.unwrap();
     permit.forget();
     let run_id = engine.list_run_ids().await.unwrap().pop().unwrap();
     engine.cancel(&run_id).await.unwrap();
@@ -3922,7 +3920,7 @@ async fn workflow_agent_wall_time_waits_for_child_stop_and_accounts_usage() {
         WorkflowRunStatus::Running
     );
     agents.stopped.add_permits(8);
-    let terminal = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    let terminal = within_secs(2, async {
         loop {
             let snapshot = engine.progress(&running.run_id, 0).await.unwrap().snapshot;
             if snapshot.status.is_terminal() {
@@ -3931,8 +3929,7 @@ async fn workflow_agent_wall_time_waits_for_child_stop_and_accounts_usage() {
             tokio::task::yield_now().await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(
         terminal.failure.unwrap().code,
         WorkflowFailureCode::BudgetExceeded
@@ -4068,7 +4065,7 @@ async fn workflow_agent_handoff_control(wall_timeout: bool) {
     if let Some(cancel) = cancel {
         cancel.await.unwrap().unwrap();
     }
-    let terminal = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let terminal = within_secs(5, async {
         loop {
             let snapshot = engine.progress(&running.run_id, 0).await.unwrap().snapshot;
             if snapshot.status.is_terminal() && !engine.is_run_active(&running.run_id) {
@@ -4077,8 +4074,7 @@ async fn workflow_agent_handoff_control(wall_timeout: bool) {
             tokio::task::yield_now().await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(
         terminal.usage.tokens, 17,
         "exactly one result handoff survives cancellation/drop"
@@ -4645,12 +4641,7 @@ async fn completed_prefix_inactive_cancel_owns_admission_before_terminal_commit(
         let run_id = checkpoint.run_id.clone();
         tokio::spawn(async move { engine.cancel(&run_id).await })
     };
-    tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        repository.paused.notified(),
-    )
-    .await
-    .unwrap();
+    within_secs(3, repository.paused.notified()).await;
     assert!(engine.is_run_active(&checkpoint.run_id));
     assert!(engine
         .continue_completed_prefix(
@@ -4672,11 +4663,7 @@ async fn completed_prefix_inactive_cancel_owns_admission_before_terminal_commit(
         checkpoint
     );
     repository.release.notify_one();
-    let cancelled = tokio::time::timeout(std::time::Duration::from_secs(3), cancellation)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    let cancelled = within_secs(3, cancellation).await.unwrap().unwrap();
     assert_eq!(cancelled.status, WorkflowRunStatus::Cancelled);
     assert_eq!(cancelled.usage, checkpoint.usage);
     assert_eq!(cancelled.steps, checkpoint.steps);

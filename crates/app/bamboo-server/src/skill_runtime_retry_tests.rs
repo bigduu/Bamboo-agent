@@ -45,14 +45,11 @@ impl LLMProvider for RetryScopeProvider {
                 json!({"file_path":self.inner.workspace.join("task.txt")}),
             );
             return Ok(Box::pin(futures::stream::iter([
-                Ok(LLMChunk::ToolCalls(vec![ToolCall {
-                    id: call_id.into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: name.into(),
-                        arguments: args.to_string(),
-                    },
-                }])),
+                Ok(LLMChunk::ToolCalls(vec![ToolCall::function(
+                    call_id,
+                    name,
+                    args.to_string(),
+                )])),
                 Ok(LLMChunk::Done),
             ])));
         }
@@ -127,7 +124,7 @@ async fn error_retry_after_scope_revocation_starts_from_current_workspace() {
     .await
     .expect("terminal owner must finish its release before Retry");
     provider.retrying.store(true, Ordering::Release);
-    let before = state.storage.load_session(id).await.unwrap().unwrap();
+    let before = state.storage.expect_session(id).await;
     let before_user_ids: Vec<_> = before
         .messages
         .iter()
@@ -150,7 +147,7 @@ async fn error_retry_after_scope_revocation_starts_from_current_workspace() {
     assert_eq!(status, StatusCode::ACCEPTED, "Retry resume: {response}");
     assert_ne!(response["run_id"].as_str().unwrap(), first_run_id);
     assert!(matches!(done(&state, id).await, AgentStatus::Completed));
-    let stored = state.storage.load_session(id).await.unwrap().unwrap();
+    let stored = state.storage.expect_session(id).await;
     assert_eq!(
         workspace_identity(&stored).unwrap(),
         Some(current.canonicalize().unwrap())
@@ -186,14 +183,7 @@ fn interrupted_session(id: &str) -> Session {
     session.add_message(Message::user(
         "Keep the completed action; recover the missing result",
     ));
-    let call = |id: &str| ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "Read".into(),
-            arguments: "{}".into(),
-        },
-    };
+    let call = |id: &str| ToolCall::function(id, "Read", "{}");
     session.add_message(Message::assistant("", Some(vec![call("completed-action")])));
     session.add_message(Message::tool_result(
         "completed-action",
@@ -253,12 +243,7 @@ async fn error_retry_of_activated_root_preserves_completed_results_and_user_iden
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{response}");
-    let stored = state
-        .storage
-        .load_session(&original.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let stored = state.storage.expect_session(&original.id).await;
     assert_eq!(stored.created_at, original.created_at);
     assert_eq!(
         stored
@@ -290,12 +275,7 @@ async fn error_retry_rejects_a_live_owner_without_history_or_provider_effects() 
     let state = state(home.path(), provider.clone()).await;
     let original = interrupted_session("retry-live-root");
     let reservation = own_interrupted_root(&state, &original).await;
-    let before = state
-        .storage
-        .load_session(&original.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let before = state.storage.expect_session(&original.id).await;
     let (status, response) = http(
         &state,
         &format!("/api/v1/sessions/{}/messages/truncate", original.id),
@@ -303,12 +283,7 @@ async fn error_retry_rejects_a_live_owner_without_history_or_provider_effects() 
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{response}");
-    let after = state
-        .storage
-        .load_session(&original.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let after = state.storage.expect_session(&original.id).await;
     assert_eq!(
         serde_json::to_value(after).unwrap(),
         serde_json::to_value(before).unwrap()
@@ -341,12 +316,7 @@ async fn dropped_retry_preparation_releases_writer_without_replacing_retained_ru
             runner.visible_messages.clone(),
         )
     };
-    let current = state
-        .storage
-        .load_session(&original.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let current = state.storage.expect_session(&original.id).await;
     let mut preparation =
         reserve_session_preparation(&state.agent, &state.agent_runners, &original.id)
             .await

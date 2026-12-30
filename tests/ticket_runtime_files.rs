@@ -211,13 +211,12 @@ async fn actual_stopped_native_unknown_file_is_reconciled_offline_without_rewrit
         .unwrap()
         .to_owned();
     eprintln!("unknown-file fixture phase: waiting for held Worker provider");
-    tokio::time::timeout(Duration::from_secs(60), async {
+    bamboo_infrastructure::test_support::within_secs(60, async {
         while f.probe.held.load(Ordering::SeqCst) != 1 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     let system = sysinfo::System::new_all().expect("initialize the test process table");
     let host_pid = f.host.as_ref().unwrap().0.id();
     let pids: Vec<_> = system
@@ -235,7 +234,7 @@ async fn actual_stopped_native_unknown_file_is_reconciled_offline_without_rewrit
     f.probe.release.notify_waiters();
     eprintln!("unknown-file fixture phase: waiting for first stopped outcome_unknown");
     let inspect = json!({"ids":[work],"depth":0,"sections":["assignments","submissions"],"budget_bytes":65536,"fixed_commit":null});
-    let view = tokio::time::timeout(Duration::from_secs(120), async {
+    let view = bamboo_infrastructure::test_support::within_secs(120, async {
         loop {
             let view = post(&f.client, &f.base, "/tickets/inspect", &inspect).await;
             let a = &view["data"][0]["assignments"][0];
@@ -245,8 +244,7 @@ async fn actual_stopped_native_unknown_file_is_reconciled_offline_without_rewrit
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     eprintln!("unknown-file fixture phase: stopped outcome_unknown observed");
     assert!(
         f.host
@@ -414,7 +412,7 @@ async fn actual_stopped_native_unknown_file_is_reconciled_offline_without_rewrit
     let admitted = post(&f.client, &f.base, "/tickets/dispatch", &next).await;
     assert_eq!(admitted["errors"], json!([]), "{admitted}");
     eprintln!("unknown-file fixture phase: explicit retry dispatched, waiting submitted");
-    let completed = tokio::time::timeout(Duration::from_secs(120), async {
+    let completed = bamboo_infrastructure::test_support::within_secs(120, async {
         loop {
             let view = post(&f.client, &f.base, "/tickets/inspect", &inspect).await;
             if view["data"][0]["ticket"]["state"] == "submitted" {
@@ -423,8 +421,7 @@ async fn actual_stopped_native_unknown_file_is_reconciled_offline_without_rewrit
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     eprintln!("unknown-file fixture phase: explicit retry submitted");
     assert_eq!(completed["data"][0]["ticket"]["generation"], 2);
     let submission = completed["data"][0]["submissions"]
@@ -543,13 +540,12 @@ async fn expired_capacity_lease_cannot_admit_same_worktree_while_native_pid_is_a
     .await;
     let dispatched = dispatch_with_settings_retry(&f.client, &f.base, &start).await;
     assert_eq!(dispatched["errors"], json!([]), "{dispatched}");
-    tokio::time::timeout(Duration::from_secs(30), async {
+    bamboo_infrastructure::test_support::within_secs(30, async {
         while f.probe.held.load(Ordering::SeqCst) != 1 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     let host_pid = f.host.as_ref().unwrap().0.id();
     let system = sysinfo::System::new_all().expect("initialize the test process table");
     let pids: Vec<_> = system
@@ -661,7 +657,7 @@ async fn expired_capacity_lease_cannot_admit_same_worktree_while_native_pid_is_a
     .await;
     post(&f.client, &f.base, "/tickets/update", &cancel).await;
     let inspect = json!({"ids":[a],"depth":0,"sections":["assignments"],"budget_bytes":65536,"fixed_commit":null});
-    tokio::time::timeout(Duration::from_secs(20), async {
+    bamboo_infrastructure::test_support::within_secs(20, async {
         loop {
             let view = post(&f.client, &f.base, "/tickets/inspect", &inspect).await;
             if view["data"][0]["assignments"][0]["process_stopped"] == true {
@@ -670,8 +666,7 @@ async fn expired_capacity_lease_cannot_admit_same_worktree_while_native_pid_is_a
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert_ne!(
         unsafe { libc::kill(pid as i32, 0) },
         0,

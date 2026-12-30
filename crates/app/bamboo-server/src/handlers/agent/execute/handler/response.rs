@@ -1,4 +1,5 @@
 use super::ExecuteOrigin;
+use crate::error::json_error;
 use actix_web::{http::StatusCode, HttpResponse};
 
 use super::super::{ExecuteResponse, ExecuteSyncInfo};
@@ -6,15 +7,11 @@ use super::super::{ExecuteResponse, ExecuteSyncInfo};
 pub(super) struct QueuedChatHandoff;
 
 pub(super) fn bad_request_error_response(message: impl Into<String>) -> HttpResponse {
-    HttpResponse::BadRequest().json(serde_json::json!({
-        "error": crate::error::error_value(message.into())
-    }))
+    json_error(StatusCode::BAD_REQUEST, message)
 }
 
 pub(super) fn internal_server_error_response(message: impl Into<String>) -> HttpResponse {
-    HttpResponse::InternalServerError().json(serde_json::json!({
-        "error": crate::error::error_value(message.into())
-    }))
+    json_error(StatusCode::INTERNAL_SERVER_ERROR, message)
 }
 
 pub(super) fn completed_response(

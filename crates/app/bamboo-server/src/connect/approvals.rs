@@ -1223,6 +1223,7 @@ impl ConnectResumePort {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_http::TestApp as _;
 
     // Consumer-level resolver/dispatch regression; it does not launch an
     // approval session or claim an end-to-end Connect resume.
@@ -1405,7 +1406,7 @@ mod tests {
             .await;
     }
 
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use bamboo_agent_core::tools::ToolCall;
     use bamboo_agent_core::Message;
 
     use super::*;
@@ -1665,7 +1666,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_cancel_before_submit_still_publishes_committed_answer() {
-        use actix_web::{test, web, App};
+        use actix_web::web;
         let (_dir, state, providers) = crate::model_routing_test_support::state().await;
         let state = web::Data::new(state);
         let mut session = Session::new("response-cancel-before-submit", "chat-model");
@@ -1695,27 +1696,19 @@ mod tests {
                 .respond_and_resume(&session_id, Some("call-before"), "Approve".into())
                 .await
         });
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         tokio::time::timeout(std::time::Duration::from_secs(5), hook.reached.notified())
             .await
             .expect("owner must reach the gate before submission");
-        let before = state
-            .storage
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let before = state.storage.expect_session(&session.id).await;
         caller.abort();
         let cancelled = matches!(caller.await, Err(error) if error.is_cancelled());
-        let patch = test::call_service(&app, test::TestRequest::patch()
-            .uri(&format!("/api/v1/sessions/{}", session.id))
-            .set_json(serde_json::json!({"model_ref": {"provider": "fast-c", "model": "cheap-model"}}))
-            .to_request()).await;
+        let patch = app
+            .patch_json(
+                &format!("/api/v1/sessions/{}", session.id),
+                serde_json::json!({"model_ref": {"provider": "fast-c", "model": "cheap-model"}}),
+            )
+            .await;
         hook.resume.notify_one();
         assert!(cancelled);
         assert!(before.pending_question.is_some());
@@ -1739,12 +1732,7 @@ mod tests {
             }
         }
         assert!(saw_error);
-        let saved = state
-            .storage
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = state.storage.expect_session(&session.id).await;
         assert!(saved.pending_question.is_none());
         assert_eq!(
             saved.model_ref,
@@ -1861,12 +1849,7 @@ mod tests {
             *providers["chat-b"].models.lock().unwrap(),
             vec!["chat-model"]
         );
-        let mut saved = state
-            .storage
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut saved = state.storage.expect_session(&session.id).await;
         let canonical = bamboo_domain::ProviderModelRef::new("chat-b", "chat-model")
             .with_reasoning_effort(bamboo_domain::ReasoningEffort::High);
         assert_eq!(saved.model_ref, Some(canonical.clone()));
@@ -1912,7 +1895,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_response_profile_change_after_commit_publishes_without_resuming() {
-        use actix_web::{test, web, App};
+        use actix_web::web;
         for cancel_caller in [false, true] {
             let (_dir, state, providers) = crate::model_routing_test_support::state().await;
             let state = web::Data::new(state);
@@ -1947,25 +1930,12 @@ mod tests {
                     .respond_and_resume(&session_id, Some("call-race"), "Approve".into())
                     .await
             });
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(crate::routes::configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
             tokio::time::timeout(std::time::Duration::from_secs(5), hook.reached.notified())
                 .await
                 .expect("response must commit before the startup gate");
-            let committed = state
-                .storage
-                .load_session(&session.id)
-                .await
-                .unwrap()
-                .unwrap();
-            let patch = test::call_service(&app, test::TestRequest::patch()
-                .uri(&format!("/api/v1/sessions/{}", session.id))
-                .set_json(serde_json::json!({"model_ref": {"provider": "fast-c", "model": "cheap-model"}}))
-                .to_request()).await;
+            let committed = state.storage.expect_session(&session.id).await;
+            let patch = app.patch_json(&format!("/api/v1/sessions/{}", session.id), serde_json::json!({"model_ref": {"provider": "fast-c", "model": "cheap-model"}})).await;
             if cancel_caller {
                 answer.abort();
             }
@@ -2007,12 +1977,7 @@ mod tests {
                 }
             }
             assert!(saw_error);
-            let saved = state
-                .storage
-                .load_session(&session.id)
-                .await
-                .unwrap()
-                .unwrap();
+            let saved = state.storage.expect_session(&session.id).await;
             assert!(saved.pending_question.is_none());
             assert_eq!(
                 saved.model_ref,
@@ -2517,14 +2482,11 @@ mod tests {
     ) {
         session.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: call_id.to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "Write".to_string(),
-                    arguments: arguments.to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                call_id.to_string(),
+                "Write",
+                arguments.to_string(),
+            )]),
         ));
         let mut result = Message::tool_result(
             call_id,

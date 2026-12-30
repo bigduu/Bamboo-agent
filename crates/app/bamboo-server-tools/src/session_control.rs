@@ -71,23 +71,22 @@ pub mod versioned {
             ctx: &ToolCtx,
         ) -> Result<SessionCallerReference, ToolError> {
             if ctx.plan_read_only {
-                return Err(ToolError::Execution(
-                    "spawn_session is unavailable in Plan mode".into(),
+                return Err(ToolError::execution(
+                    "spawn_session is unavailable in Plan mode",
                 ));
             }
             let caller = ctx.session_id().ok_or_else(|| {
-                ToolError::Execution("spawn_session requires the original executing Session".into())
+                ToolError::execution("spawn_session requires the original executing Session")
             })?;
             let observation = ctx.executing_caller_for(caller).ok_or_else(|| {
-                ToolError::Execution(
-                    "spawn_session requires the original Host-observed caller identity".into(),
+                ToolError::execution(
+                    "spawn_session requires the original Host-observed caller identity",
                 )
             })?;
             let canonical = load_canonical(self.storage.as_ref(), caller).await?;
             if !observation.matches_session(&canonical) {
-                return Err(ToolError::Execution(
-                    "spawn_session requires the same live caller lifetime and authority snapshot"
-                        .into(),
+                return Err(ToolError::execution(
+                    "spawn_session requires the same live caller lifetime and authority snapshot",
                 ));
             }
             self.check_disabled(&canonical).await?;
@@ -107,8 +106,8 @@ pub mod versioned {
             // original observation; never refresh it from the later snapshot.
             let final_canonical = load_canonical(self.storage.as_ref(), caller).await?;
             if !observation.matches_session(&final_canonical) {
-                return Err(ToolError::Execution(
-                    "spawn_session caller changed during Host scope admission".into(),
+                return Err(ToolError::execution(
+                    "spawn_session caller changed during Host scope admission",
                 ));
             }
             self.check_disabled(&final_canonical).await?;
@@ -128,8 +127,8 @@ pub mod versioned {
                 .as_deref()
                     == Some("spawn_session")
             }) {
-                return Err(ToolError::Execution(
-                    "spawn_session is disabled by this Host".into(),
+                return Err(ToolError::execution(
+                    "spawn_session is disabled by this Host",
                 ));
             }
             Ok(())
@@ -143,10 +142,10 @@ pub mod versioned {
             .map_err(|error| {
                 ToolError::Execution(format!("spawn contract admission failed: {error}"))
             })?
-            .ok_or_else(|| ToolError::Execution("spawn contract Session is unavailable".into()))?;
+            .ok_or_else(|| ToolError::execution("spawn contract Session is unavailable"))?;
         session
             .check_execution_compatibility()
-            .map_err(|error| ToolError::Execution(error.to_string()))?;
+            .map_err(ToolError::execution)?;
         Ok(session)
     }
 
@@ -186,9 +185,7 @@ pub mod versioned {
     #[async_trait]
     impl ToolExecutor for RootSpawnPermissionGate {
         async fn execute(&self, _call: &ToolCall) -> Result<ToolResult, ToolError> {
-            Err(ToolError::Execution(
-                "permission-only Root operation gate".into(),
-            ))
+            Err(ToolError::execution("permission-only Root operation gate"))
         }
         async fn check_permissions_for_resolved(
             &self,
@@ -198,8 +195,8 @@ pub mod versioned {
             ctx: &ToolExecutionContext<'_>,
         ) -> Result<Option<ToolOutcome>, ToolError> {
             if execution_name != "spawn_session" {
-                return Err(ToolError::Execution(
-                    "Root operation permission owner differs".into(),
+                return Err(ToolError::execution(
+                    "Root operation permission owner differs",
                 ));
             }
             self.0
@@ -254,12 +251,12 @@ pub mod versioned {
                 Some(FRAMEWORK_ROOT_SPAWN_CONTRACT_V1) if execution_name == "spawn_session" => {
                     Ok(&self.independent)
                 }
-                Some(FRAMEWORK_ROOT_SPAWN_CONTRACT_V1) => Err(ToolError::Execution(
-                    "retained Root contract has a different exact owner".into(),
+                Some(FRAMEWORK_ROOT_SPAWN_CONTRACT_V1) => Err(ToolError::execution(
+                    "retained Root contract has a different exact owner",
                 )),
                 _ if execution_name == "spawn_session" && !execution.contract_known() => {
-                    Err(ToolError::Execution(
-                        "retained spawn owner has unknown provenance; resend explicitly".into(),
+                    Err(ToolError::execution(
+                        "retained spawn owner has unknown provenance; resend explicitly",
                     ))
                 }
                 // The legacy chain still owns exact custom tools shadowed by
@@ -284,17 +281,15 @@ pub mod versioned {
         ) -> Result<(&'a Arc<dyn ToolExecutor>, String), ToolError> {
             let version = if bamboo_domain::independent_root_spawn_reference(reference) {
                 let id = ctx.session_id.ok_or_else(|| {
-                    ToolError::Execution(
-                        "spawn_session requires a canonical Session context".into(),
-                    )
+                    ToolError::execution("spawn_session requires a canonical Session context")
                 })?;
                 let session = load_canonical(self.storage.as_ref(), id).await?;
                 if self
                     .contract
                     .is_some_and(|v2| v2 != session.independent_root_spawn_contract())
                 {
-                    return Err(ToolError::Execution(
-                        "spawn contract changed; reload the original Session".into(),
+                    return Err(ToolError::execution(
+                        "spawn contract changed; reload the original Session",
                     ));
                 }
                 session.session_version
@@ -329,14 +324,14 @@ pub mod versioned {
                     || execution_name == "spawn_session"
                 {
                     let id = ctx.session_id.ok_or_else(|| {
-                        ToolError::Execution("retained spawn requires its canonical Session".into())
+                        ToolError::execution("retained spawn requires its canonical Session")
                     })?;
                     let session = load_canonical(self.storage.as_ref(), id).await?;
                     if self.contract.is_some_and(|contract| {
                         contract != session.independent_root_spawn_contract()
                     }) {
-                        return Err(ToolError::Execution(
-                            "spawn contract changed; reload the original Session".into(),
+                        return Err(ToolError::execution(
+                            "spawn contract changed; reload the original Session",
                         ));
                     }
                 }
@@ -345,8 +340,8 @@ pub mod versioned {
                         && tools.execution_contract_for_exact(execution_name)
                             != retained.execution_contract())
                 {
-                    return Err(ToolError::Execution(
-                        "retained exact owner or execution contract is unavailable".into(),
+                    return Err(ToolError::execution(
+                        "retained exact owner or execution contract is unavailable",
                     ));
                 }
                 if retained.execution_contract() == Some(FRAMEWORK_ROOT_SPAWN_CONTRACT_V1) {
@@ -358,17 +353,15 @@ pub mod versioned {
                 || execution_name == "spawn_session"
             {
                 let id = ctx.session_id.ok_or_else(|| {
-                    ToolError::Execution(
-                        "retained spawn operation requires its canonical Session".into(),
-                    )
+                    ToolError::execution("retained spawn operation requires its canonical Session")
                 })?;
                 let session = load_canonical(self.storage.as_ref(), id).await?;
                 if self
                     .contract
                     .is_some_and(|v2| v2 != session.independent_root_spawn_contract())
                 {
-                    return Err(ToolError::Execution(
-                        "spawn contract changed; reload the original Session".into(),
+                    return Err(ToolError::execution(
+                        "spawn contract changed; reload the original Session",
                     ));
                 }
                 self.selected()
@@ -1038,23 +1031,23 @@ impl Tool for SessionControlTool {
             && args["action"] != "directory"
             && args["action"] != "observe_run"
         {
-            return Err(ToolError::Execution(
-                "session_control is unavailable in Plan mode".into(),
+            return Err(ToolError::execution(
+                "session_control is unavailable in Plan mode",
             ));
         }
         let caller = ctx.session_id().ok_or_else(|| {
-            ToolError::Execution("session_control requires a session_id in tool context".into())
+            ToolError::execution("session_control requires a session_id in tool context")
         })?;
         let supervisor = ctx
             .executing_supervisor_for(caller)
             .ok_or_else(|| {
-                ToolError::Execution(
-                    "session_control requires the original executing Supervisor identity".into(),
+                ToolError::execution(
+                    "session_control requires the original executing Supervisor identity",
                 )
             })?
             .supervisor_reference();
         let original = ctx.executing_caller_for(caller).ok_or_else(|| {
-            ToolError::Execution("session_control requires its original complete caller".into())
+            ToolError::execution("session_control requires its original complete caller")
         })?;
         let followup = match serde_json::from_value(args).map_err(|error| {
             ToolError::InvalidArguments(format!("invalid session_control arguments: {error}"))
@@ -1065,24 +1058,23 @@ impl Tool for SessionControlTool {
                 decision,
             } => {
                 if bamboo_tools::permission::permission_replay_active(caller, &ctx.tool_call_id) {
-                    return Err(ToolError::Execution(
-                        "Approval replay cannot decide a handoff".into(),
+                    return Err(ToolError::execution(
+                        "Approval replay cannot decide a handoff",
                     ));
                 }
                 bamboo_domain::validate_supervisor_target_id(&target_session_id)
                     .map_err(|error| ToolError::InvalidArguments(error.into()))?;
-                let port = self.root_run.as_ref().ok_or_else(|| {
-                    ToolError::Execution("managed_approval_handoff_unavailable".into())
-                })?;
+                let port = self
+                    .root_run
+                    .as_ref()
+                    .ok_or_else(|| ToolError::execution("managed_approval_handoff_unavailable"))?;
                 return port
                     .decide_approval(original, target_session_id, &approval_reference, decision)
                     .await
                     .map(ToolOutcome::Completed);
             }
             SessionControlArgs::Scope => {
-                let creator = self.root_creator.as_ref().ok_or_else(|| ToolError::Execution(
-                    "supervised_root_create_unavailable: this Host has no scoped Root creation port".into(),
-                ))?;
+                let creator = self.root_creator.as_ref().ok_or_else(|| ToolError::execution("supervised_root_create_unavailable: this Host has no scoped Root creation port"))?;
                 return creator
                     .scope_observed(original)
                     .await
@@ -1093,9 +1085,7 @@ impl Tool for SessionControlTool {
                 limit,
                 cursor,
             } => {
-                let port = self.directory.as_ref().ok_or_else(|| ToolError::Execution(
-                    "session_directory_unavailable: this Host has no authorized session directory port".into(),
-                ))?;
+                let port = self.directory.as_ref().ok_or_else(|| ToolError::execution("session_directory_unavailable: this Host has no authorized session directory port"))?;
                 let request = directory::SupervisorDirectoryRequest {
                     query,
                     limit,
@@ -1116,9 +1106,7 @@ impl Tool for SessionControlTool {
             }
             SessionControlArgs::Create { request } => {
                 request.validate()?;
-                let creator = self.root_creator.as_ref().ok_or_else(|| ToolError::Execution(
-                    "supervised_root_create_unavailable: this Host has no scoped Root creation port".into(),
-                ))?;
+                let creator = self.root_creator.as_ref().ok_or_else(|| ToolError::execution("supervised_root_create_unavailable: this Host has no scoped Root creation port"))?;
                 return creator
                     .create_observed(original, request)
                     .await
@@ -1133,14 +1121,15 @@ impl Tool for SessionControlTool {
                 target_ref
                     .validate_root_run_target_id(target_session_id.as_deref())
                     .map_err(|error| ToolError::InvalidArguments(error.into()))?;
-                let port = self.root_run.as_ref().ok_or_else(|| {
-                    ToolError::Execution("supervised_root_run_unavailable".into())
-                })?;
+                let port = self
+                    .root_run
+                    .as_ref()
+                    .ok_or_else(|| ToolError::execution("supervised_root_run_unavailable"))?;
                 let result = match input_receipt {
                     Some(input) => {
                         if input.generation == 0 {
-                            return Err(ToolError::InvalidArguments(
-                                "input_receipt.generation must be positive".into(),
+                            return Err(ToolError::invalid_arguments(
+                                "input_receipt.generation must be positive",
                             ));
                         }
                         let receipt = SessionInboxReceipt {
@@ -1162,13 +1151,12 @@ impl Tool for SessionControlTool {
                 validate_root_run_caller(original, &supervisor)?;
                 validate_root_run_target(&target_session_id, &target_ref)?;
                 if !bamboo_domain::valid_session_run_id(&expected_run_id) {
-                    return Err(ToolError::InvalidArguments(
-                        "invalid expected_run_id".into(),
-                    ));
+                    return Err(ToolError::invalid_arguments("invalid expected_run_id"));
                 }
-                let port = self.root_run.as_ref().ok_or_else(|| {
-                    ToolError::Execution("supervised_root_run_unavailable".into())
-                })?;
+                let port = self
+                    .root_run
+                    .as_ref()
+                    .ok_or_else(|| ToolError::execution("supervised_root_run_unavailable"))?;
                 return port
                     .wait_run(original, &target_ref, &expected_run_id)
                     .await
@@ -1183,14 +1171,13 @@ impl Tool for SessionControlTool {
                         &selection.target_ref,
                     )?;
                     if !bamboo_domain::valid_session_run_id(&selection.expected_run_id) {
-                        return Err(ToolError::InvalidArguments(
-                            "invalid expected_run_id".into(),
-                        ));
+                        return Err(ToolError::invalid_arguments("invalid expected_run_id"));
                     }
                 }
-                let port = self.root_run.as_ref().ok_or_else(|| {
-                    ToolError::Execution("supervised_root_run_unavailable".into())
-                })?;
+                let port = self
+                    .root_run
+                    .as_ref()
+                    .ok_or_else(|| ToolError::execution("supervised_root_run_unavailable"))?;
                 return port
                     .wait_outcomes(original, &outcome_targets)
                     .await
@@ -1205,16 +1192,14 @@ impl Tool for SessionControlTool {
                     .validate_root_run_target_id(None)
                     .map_err(|error| ToolError::InvalidArguments(error.into()))?;
                 if !bamboo_domain::valid_session_run_id(&expected_run_id) {
-                    return Err(ToolError::InvalidArguments(
-                        "invalid expected_run_id".into(),
-                    ));
+                    return Err(ToolError::invalid_arguments("invalid expected_run_id"));
                 }
                 let port = self
                     .root_run
                     .as_ref()
                     .filter(|port| port.supports_delivery_verification())
                     .ok_or_else(|| {
-                        ToolError::Execution("managed_delivery_verification_unavailable".into())
+                        ToolError::execution("managed_delivery_verification_unavailable")
                     })?;
                 return port
                     .verify_delivery(original, &target_ref, &expected_run_id)
@@ -1229,13 +1214,12 @@ impl Tool for SessionControlTool {
                 validate_root_run_caller(original, &supervisor)?;
                 validate_root_run_target(&target_session_id, &target_ref)?;
                 if !bamboo_domain::valid_session_run_id(&expected_run_id) {
-                    return Err(ToolError::InvalidArguments(
-                        "invalid expected_run_id".into(),
-                    ));
+                    return Err(ToolError::invalid_arguments("invalid expected_run_id"));
                 }
-                let port = self.root_run.as_ref().ok_or_else(|| {
-                    ToolError::Execution("supervised_root_run_unavailable".into())
-                })?;
+                let port = self
+                    .root_run
+                    .as_ref()
+                    .ok_or_else(|| ToolError::execution("supervised_root_run_unavailable"))?;
                 let gate = bamboo_domain::AdmissionGate::default();
                 let _pending = CancelPendingRootRun(gate.clone());
                 return port
@@ -1270,8 +1254,8 @@ impl Tool for SessionControlTool {
                     receipt_operation_id.as_deref(),
                 )?;
                 if bamboo_tools::permission::permission_replay_active(caller, &ctx.tool_call_id) {
-                    return Err(ToolError::Execution(
-                        "session_control loop requires a fresh command, not approval replay".into(),
+                    return Err(ToolError::execution(
+                        "session_control loop requires a fresh command, not approval replay",
                     ));
                 }
                 let receipt = self
@@ -1284,7 +1268,7 @@ impl Tool for SessionControlTool {
                         receipt_operation_id.as_deref(),
                     )
                     .await
-                    .map_err(|error| ToolError::Execution(error.to_string()))?;
+                    .map_err(ToolError::execution)?;
                 // Preserve the host/target's actual queued or committed
                 // result. Delivery alone never manufactures applied=true.
                 return Ok(ToolOutcome::Completed(ToolResult::text(
@@ -1296,12 +1280,10 @@ impl Tool for SessionControlTool {
         let (target_session_id, target_ref, operation_id, message, notify_on_material_event) =
             followup;
         let target_ref = target_ref.filter(|target| target.session_id == target_session_id)
-            .ok_or_else(|| ToolError::InvalidArguments(
-                "followup requires the exact current_user_target from session_history list/inspect; no Project grant or attachment is needed".into()
-            ))?;
+            .ok_or_else(|| ToolError::invalid_arguments("followup requires the exact current_user_target from session_history list/inspect; no Project grant or attachment is needed"))?;
         if notify_on_material_event && target_ref.kind != bamboo_domain::SessionKind::Root {
-            return Err(ToolError::InvalidArguments(
-                "material notifications require an independent Root".into(),
+            return Err(ToolError::invalid_arguments(
+                "material notifications require an independent Root",
             ));
         }
         let result = self
@@ -1386,8 +1368,8 @@ fn validate_root_run_caller(
                 incarnation_id: supervisor.incarnation_id,
             })
     {
-        return Err(ToolError::Execution(
-            "original Supervisor observations disagree".into(),
+        return Err(ToolError::execution(
+            "original Supervisor observations disagree",
         ));
     }
     Ok(())
@@ -1491,8 +1473,8 @@ fn validate_loop_arguments(
     bamboo_domain::validate_supervisor_target_id(target_session_id)
         .map_err(|error| ToolError::InvalidArguments(error.into()))?;
     if target_session_id == supervisor.session_id {
-        return Err(ToolError::InvalidArguments(
-            "Supervisor loop control cannot target itself".into(),
+        return Err(ToolError::invalid_arguments(
+            "Supervisor loop control cannot target itself",
         ));
     }
     bamboo_domain::validate_scoped_loop_control_command(command)
@@ -1500,18 +1482,18 @@ fn validate_loop_arguments(
     if expected_link_revision == Some(0)
         || (!matches!(command, LoopControlRequest::Status) && expected_link_revision.is_none())
     {
-        return Err(ToolError::InvalidArguments(
-            "loop expected_link_revision must be nonzero and is required for mutations".into(),
+        return Err(ToolError::invalid_arguments(
+            "loop expected_link_revision must be nonzero and is required for mutations",
         ));
     }
     if let Some(operation_id) = receipt_operation_id {
         if !matches!(command, LoopControlRequest::Status) {
-            return Err(ToolError::InvalidArguments(
-                "receipt_operation_id is only valid for loop status".into(),
+            return Err(ToolError::invalid_arguments(
+                "receipt_operation_id is only valid for loop status",
             ));
         }
         uuid::Uuid::parse_str(operation_id).map_err(|_| {
-            ToolError::InvalidArguments("receipt_operation_id must be a valid UUID".into())
+            ToolError::invalid_arguments("receipt_operation_id must be a valid UUID")
         })?;
     }
     Ok(())

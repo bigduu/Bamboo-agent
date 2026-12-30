@@ -2,7 +2,7 @@ use super::*;
 use crate::provider::{LLMProvider, LLMRequestOptions};
 use crate::providers::GeminiProvider;
 use crate::types::LLMChunk;
-use bamboo_domain::{FunctionSchema, ToolResultImage};
+use bamboo_domain::ToolResultImage;
 use futures::TryStreamExt;
 use serde_json::json;
 use wiremock::{
@@ -18,20 +18,17 @@ const GEMINI_STREAM: &str = concat!(
 );
 
 fn lookup_tool() -> ToolSchema {
-    ToolSchema {
-        schema_type: "function".into(),
-        function: FunctionSchema {
-            name: "lookup".into(),
-            description: "Look up a city".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": { "city": { "$ref": "#/$defs/city" } },
-                "$defs": { "city": { "type": "string" } },
-                "additionalProperties": false,
-                "required": ["city"]
-            }),
-        },
-    }
+    ToolSchema::function(
+        "lookup",
+        "Look up a city",
+        json!({
+            "type": "object",
+            "properties": { "city": { "$ref": "#/$defs/city" } },
+            "$defs": { "city": { "type": "string" } },
+            "additionalProperties": false,
+            "required": ["city"]
+        }),
+    )
 }
 
 #[tokio::test]

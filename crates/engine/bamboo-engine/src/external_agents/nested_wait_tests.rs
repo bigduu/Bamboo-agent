@@ -80,7 +80,7 @@ mod nested_wait_tests {
 
     async fn check_wait(sibling: Sibling) {
         let home = tempfile::tempdir().unwrap();
-        let host = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let host = SessionStoreV2::shared_for_test(home.path()).await;
         let root = Session::new("root", "model");
         let child = Session::new_child_of("remote", &root, "model", "task");
         let budget = Session::new_child_of("budget", &child, "model", "reserve");
@@ -90,18 +90,16 @@ mod nested_wait_tests {
 
         // A second store releases the Root budget. Do not wait for filesystem
         // notifications or refresh the Host's cached child status.
-        let peer = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let peer = SessionStoreV2::for_test(home.path()).await;
         let now = chrono::Utc::now();
         let reservation = peer
-            .claim_activation(&ActorActivationClaim {
-                actor_id: budget.id.clone(),
-                run_id: "budget-run".into(),
-                lease_owner: "other-host".into(),
-                lease_expires_at: now + chrono::Duration::minutes(2),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                budget.id.clone(),
+                "budget-run".into(),
+                "other-host".into(),
                 now,
-            })
+                chrono::Duration::minutes(2),
+            ))
             .await
             .unwrap();
         peer.finish_activation_observed(

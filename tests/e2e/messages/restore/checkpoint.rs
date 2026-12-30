@@ -1,8 +1,5 @@
 use super::*;
-use bamboo_agent_core::{
-    tools::{FunctionCall, ToolCall},
-    workspace_state, Tool, ToolCtx, ToolOutcome,
-};
+use bamboo_agent_core::{tools::ToolCall, workspace_state, Tool, ToolCtx, ToolOutcome};
 use bamboo_tools::tools::{
     file_change::{
         create_checkpoint,
@@ -15,14 +12,11 @@ use std::{fs, path::Path};
 fn record(session: &mut Session, name: &str, id: &str, file: &Path, body: String) {
     session.add_message(Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: json!({"file_path":file}).to_string(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            id,
+            name,
+            json!({"file_path":file}).to_string(),
+        )]),
     ));
     session.add_message(Message::tool_result_with_status(id, body, true));
 }
@@ -162,12 +156,7 @@ async fn preview_rejects_changed_files_and_history_then_restores_only_recorded_c
     assert_eq!(blocked.status(), 409);
     assert_eq!(fs::read(&modified).unwrap(), b"user edit");
     assert!(created.exists() && !deleted.exists());
-    let mut current = state
-        .storage
-        .load_session(&session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut current = state.storage.expect_session(&session.id).await;
     assert_eq!(current.messages.len(), session.messages.len());
     fs::write(&modified, b"after").unwrap();
     current.add_message(Message::user("another turn"));
@@ -205,12 +194,7 @@ async fn preview_rejects_changed_files_and_history_then_restores_only_recorded_c
     assert_eq!(result["target_message_id"], target);
     assert_eq!(result["restore_files"], true);
     assert_eq!(result["preview_token"], fresh["preview_token"]);
-    let restored = state
-        .storage
-        .load_session(&session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let restored = state.storage.expect_session(&session.id).await;
     assert_eq!(restored.messages.len(), 1);
     assert_eq!(restored.messages[0].id, target);
     assert_eq!(fs::read(&modified).unwrap(), b"before");

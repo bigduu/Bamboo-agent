@@ -170,11 +170,7 @@ async fn exercise(case: Case) {
             "Installation",
             None,
             workspace.repo,
-            vec![WorkspaceBinding {
-                path: workspace.worktree.clone(),
-                label: None,
-                git_common_dir: None,
-            }],
+            vec![WorkspaceBinding::path_only(workspace.worktree.clone())],
         )
         .unwrap();
     let outside = state
@@ -225,10 +221,8 @@ async fn exercise(case: Case) {
         );
         let manager = state
             .storage
-            .load_session(opened["session_id"].as_str().unwrap())
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(opened["session_id"].as_str().unwrap())
+            .await;
         let revision = service.published().unwrap().1.tickets[&selected].record_revision;
         super::managed_root::project_tool(
             &state,
@@ -386,12 +380,7 @@ async fn exercise(case: Case) {
             workspace.worktree
         );
         let receipt = attempt.runtime.as_ref().unwrap();
-        let worker = state
-            .storage
-            .load_session(&receipt.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let worker = state.storage.expect_session(&receipt.session_id).await;
         assert_eq!(worker.kind, SessionKind::Root);
         assert_eq!(
             worker.project_id_meta().as_deref(),

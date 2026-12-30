@@ -17,14 +17,11 @@ struct ExternalFileProvider {
 impl ExternalFileProvider {
     fn call(&self, id: &str, name: &str, arguments: Value) -> LLMStream {
         Box::pin(futures::stream::iter([
-            Ok(LLMChunk::ToolCalls(vec![ToolCall {
-                id: id.into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: name.into(),
-                    arguments: arguments.to_string(),
-                },
-            }])),
+            Ok(LLMChunk::ToolCalls(vec![ToolCall::function(
+                id,
+                name,
+                arguments.to_string(),
+            )])),
             Ok(LLMChunk::Done),
         ]))
     }
@@ -163,7 +160,7 @@ async fn native_http_external_write_and_edit_preserve_workspace_and_warm_reader(
             },
         )
         .unwrap();
-    let before = state.storage.load_session(&id).await.unwrap().unwrap();
+    let before = state.storage.expect_session(&id).await;
     let (status, input) = http(
         &state,
         "/api/v1/chat",
@@ -185,7 +182,7 @@ async fn native_http_external_write_and_edit_preserve_workspace_and_warm_reader(
     assert!(matches!(terminal, AgentStatus::Completed), "{terminal:?}");
     assert_eq!(provider.stage.load(Ordering::Acquire), 4);
     assert_eq!(std::fs::read_to_string(&provider.file).unwrap(), AFTER);
-    let durable = state.storage.load_session(&id).await.unwrap().unwrap();
+    let durable = state.storage.expect_session(&id).await;
     assert_eq!(
         workspace_identity(&durable).unwrap(),
         Some(workspace.clone())

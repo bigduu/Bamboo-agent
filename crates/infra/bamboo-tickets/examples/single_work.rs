@@ -42,11 +42,9 @@ fn main() -> Result<()> {
         &supervisor,
         "create",
         vec![
-            Operation::Create {
-                temp_id: "work".into(),
-                kind: TicketKind::Work,
-                parent: None,
-                contract: Contract {
+            Operation::create_work(
+                "work".into(),
+                Contract {
                     title: "Deterministic sum".into(),
                     objective: "Compute 2+3".into(),
                     constraints: vec!["No external side effects".into()],
@@ -54,8 +52,7 @@ fn main() -> Result<()> {
                     user_acceptance_required: true,
                     allowed_tools: BTreeSet::from(["Task".into()]),
                 },
-                depends_on: BTreeSet::new(),
-            },
+            ),
             Operation::Ready {
                 work_id: "work".into(),
             },

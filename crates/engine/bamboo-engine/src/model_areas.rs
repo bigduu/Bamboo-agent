@@ -348,17 +348,6 @@ mod tests {
         assert!(summary_route_digest(&config).is_none());
     }
 
-    macro_rules! test_config {
-        (@assign $config:ident, providers, $value:expr) => { *$config.providers_mut() = $value; };
-        (@assign $config:ident, memory, $value:expr) => { *$config.memory_mut() = $value; };
-        (@assign $config:ident, subagents, $value:expr) => { *$config.subagents_mut() = $value; };
-        (@assign $config:ident, $field:ident, $value:expr) => { $config.$field = $value; };
-        ($($field:ident: $value:expr),* $(,)?) => {{
-            let mut config = Config::default();
-            $(test_config!(@assign config, $field, $value);)*
-            config
-        }};
-    }
     use bamboo_agent_core::tools::ToolSchema;
     use bamboo_agent_core::Message;
     use bamboo_config::{DefaultsConfig, FeatureFlags};
@@ -390,29 +379,24 @@ mod tests {
 
     fn defaults_with_all_areas() -> DefaultsConfig {
         DefaultsConfig {
-            chat: ProviderModelRef::new("openai", "gpt-chat"),
             fast: Some(ProviderModelRef::new("openai", "gpt-fast")),
             task_summary: Some(ProviderModelRef::new("openai", "gpt-summary")),
             vision: Some(ProviderModelRef::new("openai", "gpt-vision")),
             memory_background: Some(ProviderModelRef::new("openai", "gpt-memory")),
-            planning: None,
-            search: None,
-            code_review: None,
-            work_review: None,
             sub_agent: Some(ProviderModelRef::new("openai", "gpt-sub")),
-            subagent_models: HashMap::new(),
+            ..DefaultsConfig::for_chat(ProviderModelRef::new("openai", "gpt-chat"))
         }
     }
 
     fn config_with_defaults(defaults: DefaultsConfig) -> Config {
-        test_config! {
-            provider: "openai".to_string(),
-            features: FeatureFlags {
-                provider_model_ref: true,
-                ..Default::default()
-            },
-            defaults: Some(defaults),
-        }
+        let mut config = Config::default();
+        config.provider = "openai".to_string();
+        config.features = FeatureFlags {
+            provider_model_ref: true,
+            ..Default::default()
+        };
+        config.defaults = Some(defaults);
+        config
     }
 
     // ---- Global area models read from defaults.<area> ----
@@ -545,30 +529,22 @@ mod tests {
     #[test]
     fn legacy_mode_resolves_fast_from_provider_config() {
         // Flag OFF: no `defaults`, fast comes from the provider's global config.
-        let config = test_config! {
-            provider: "openai".to_string(),
-            features: FeatureFlags {
-                provider_model_ref: false,
+        let mut config = Config::default();
+        config.provider = "openai".to_string();
+        config.features = FeatureFlags {
+            provider_model_ref: false,
+            ..Default::default()
+        };
+        config.defaults = None;
+        *config.providers_mut() = ProviderConfigs {
+            openai: Some(OpenAIConfig {
+                api_key: "test".to_string(),
+                model: Some("gpt-4o".to_string()),
+                fast_model: Some("gpt-4o-mini".to_string()),
+                extra: Default::default(),
                 ..Default::default()
-            },
-            defaults: None,
-            providers: ProviderConfigs {
-                openai: Some(OpenAIConfig {
-                    api_key: "test".to_string(),
-                    api_key_from_env: false,
-                    api_key_encrypted: None,
-                    credential_ref: None,
-                    base_url: None,
-                    model: Some("gpt-4o".to_string()),
-                    fast_model: Some("gpt-4o-mini".to_string()),
-                    vision_model: None,
-                    reasoning_effort: None,
-                    responses_only_models: vec![],
-                    request_overrides: None,
-                    extra: Default::default(),
-                }),
-                ..ProviderConfigs::default()
-            },
+            }),
+            ..ProviderConfigs::default()
         };
 
         let areas = resolve_global_area_models(&config, "openai", &test_registry());

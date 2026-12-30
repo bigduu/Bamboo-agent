@@ -72,9 +72,7 @@ impl TicketApplication {
         }] = command.operations.as_slice()
         else {
             if preflight.is_some() {
-                return Err(Error::InvalidTransition(
-                    "preflight requires exactly one Start".into(),
-                ));
+                return Err(Error::invalid("preflight requires exactly one Start"));
             }
             return self
                 .dispatch_managed_start(principal, command, caller, None, None)
@@ -106,30 +104,29 @@ impl TicketApplication {
                 .dispatch_managed_start(principal, command, caller, None, preflight.map(|_| route))
                 .await;
         }
-        let caller = caller
-            .ok_or_else(|| Error::ScopeDenied("original Work dispatch caller missing".into()))?;
+        let caller =
+            caller.ok_or_else(|| Error::denied("original Work dispatch caller missing"))?;
         let supervisor = self.preview_caller(caller).await?;
         self.require_managed_work_enabled().await?;
         self.preflight_ticket_starts(starts).await?;
         self.validate_project_operations(&service, command)?;
-        let adapter = self.adapter.get().ok_or_else(|| {
-            Error::AuthorityUnavailable("Ticket Child adapter unavailable".into())
-        })?;
+        let adapter = self
+            .adapter
+            .get()
+            .ok_or_else(|| Error::unavailable("Ticket Child adapter unavailable"))?;
         if adapter.scheduler.acquire().is_none() {
-            return Err(Error::AuthorityUnavailable(
-                "Ticket Child scheduler unavailable".into(),
-            ));
+            return Err(Error::unavailable("Ticket Child scheduler unavailable"));
         }
         // Resolve the same role as create_ticket_child_action. The eventual
         // queue owner checks the frozen profile and current launch again.
         if let Some(profile) = adapter
             .resolve_named_profile(&supervisor, "worker")
             .await
-            .map_err(|e| Error::ScopeDenied(e.to_string()))?
+            .map_err(Error::denied)?
         {
             if !profile.supports_tool("Task") {
-                return Err(Error::ScopeDenied(
-                    "Native Work requires Task in the selected worker profile".into(),
+                return Err(Error::denied(
+                    "Native Work requires Task in the selected worker profile",
                 ));
             }
         }
@@ -137,7 +134,7 @@ impl TicketApplication {
             .update_admission
             .enter()
             .await
-            .map_err(|e| Error::ResourceBlocked(e.to_string()))?;
+            .map_err(Error::blocked)?;
         self.require_managed_work_enabled().await?;
         self.preview_caller(caller).await?;
         service.preview_start(&authority, command, None)?;
@@ -151,7 +148,7 @@ impl TicketApplication {
             .filter(|root| {
                 root.supervisor_incarnation_id().is_some() && caller.matches_session(root)
             })
-            .ok_or_else(|| Error::ScopeDenied("Work preview caller changed".into()))
+            .ok_or_else(|| Error::denied("Work preview caller changed"))
     }
 
     pub(super) async fn dispatch_managed_start(
@@ -185,8 +182,8 @@ impl TicketApplication {
         if command.operations.len() > 64 {
             return Err(Error::ContextBudgetExceeded);
         }
-        let caller = caller
-            .ok_or_else(|| Error::ScopeDenied("original Work dispatch caller missing".into()))?;
+        let caller =
+            caller.ok_or_else(|| Error::denied("original Work dispatch caller missing"))?;
         let (service, authority) = self.authority(principal).await?;
         let (_, snapshot) = service.published()?;
         let host = self.managed_work_host.get().ok_or_else(host_unavailable)?;
@@ -194,7 +191,7 @@ impl TicketApplication {
             .creator
             .check_original_caller(caller)
             .await
-            .map_err(|error| Error::ScopeDenied(error.to_string()))?;
+            .map_err(Error::denied)?;
         if let bamboo_orchestration::dispatch::Admission::Replay(_) =
             bamboo_orchestration::dispatch::decide(&snapshot, command)?
         {
@@ -205,7 +202,7 @@ impl TicketApplication {
             host.creator
                 .check_original_caller(caller)
                 .await
-                .map_err(|error| Error::ScopeDenied(error.to_string()))?;
+                .map_err(Error::denied)?;
             let receipt = if let Some((project, _, initiator)) = placement {
                 initiator.verify(self, project).await?;
                 let _project = initiator.retain_for_start(self, project)?;
@@ -226,7 +223,7 @@ impl TicketApplication {
             session_id: supervisor.id.clone(),
             incarnation_id: supervisor
                 .supervisor_incarnation_id()
-                .ok_or_else(|| Error::ScopeDenied("canonical Work Supervisor required".into()))?,
+                .ok_or_else(|| Error::denied("canonical Work Supervisor required"))?,
         };
         let scope = host
             .creator
@@ -247,7 +244,7 @@ impl TicketApplication {
         let mut projects = BTreeMap::new();
         for workspace in starts {
             let workspace = workspace.ok_or_else(|| {
-                Error::ScopeDenied("Managed Work requires an explicit isolated worktree".into())
+                Error::denied("Managed Work requires an explicit isolated worktree")
             })?;
             bamboo_engine::ticket_worker_plan::files::verify_workspace(workspace.clone()).await?;
             let owner = host
@@ -257,7 +254,7 @@ impl TicketApplication {
                     &workspace.worktree,
                     placement.map(|(project, _, _)| &project.id),
                 )
-                .map_err(|error| Error::ScopeDenied(error.to_string()))?;
+                .map_err(Error::denied)?;
             let Some(project) = owner.filter(|p| p.status == ProjectStatus::Active) else {
                 let source = host
                     .creator
@@ -266,7 +263,7 @@ impl TicketApplication {
                         &workspace.repo,
                         placement.map(|(project, _, _)| &project.id),
                     )
-                    .map_err(|error| Error::ScopeDenied(error.to_string()))?
+                    .map_err(Error::denied)?
                     .filter(|p| p.status == ProjectStatus::Active);
                 let required = source.as_ref().map_or_else(
                     || format!("an active Project owning {}", workspace.repo),
@@ -291,9 +288,9 @@ impl TicketApplication {
                 &workspace.worktree,
                 &host.creator.workspace,
             )
-            .map_err(|error| Error::ScopeDenied(error.to_string()))?;
+            .map_err(Error::denied)?;
             if path != Path::new(&workspace.worktree) {
-                return Err(Error::ScopeDenied("Worktree path must be canonical".into()));
+                return Err(Error::denied("Worktree path must be canonical"));
             }
             crate::handlers::agent::worktrees::check_dispatch_root(
                 &worktrees,
@@ -303,8 +300,8 @@ impl TicketApplication {
             )
             .map_err(Error::ScopeDenied)?;
             if placement.is_some_and(|(expected, _, _)| expected.id != project.id) {
-                return Err(Error::ScopeDenied(
-                    "Managed Work workspace belongs to another Project".into(),
+                return Err(Error::denied(
+                    "Managed Work workspace belongs to another Project",
                 ));
             }
             projects.insert(workspace.worktree.clone(), project.id);
@@ -328,7 +325,7 @@ impl TicketApplication {
         host.creator
             .check_original_caller(caller)
             .await
-            .map_err(|error| Error::ScopeDenied(error.to_string()))?;
+            .map_err(Error::denied)?;
         if let Some((project, _, initiator)) = placement {
             initiator.verify(self, project).await?;
         }
@@ -343,7 +340,7 @@ impl TicketApplication {
                 .as_ref()
                 .and_then(|workspace| projects.get(&workspace.worktree))
                 .cloned()
-                .ok_or_else(|| Error::ScopeDenied("Worktree Project changed".into()))?;
+                .ok_or_else(|| Error::denied("Worktree Project changed"))?;
             Ok(ManagedWorkRoot {
                 owner_coding_operation,
                 operation_id: uuid::Uuid::new_v4(),
@@ -375,7 +372,7 @@ impl TicketApplication {
                 .update_admission
                 .enter()
                 .await
-                .map_err(|e| Error::ResourceBlocked(e.to_string()))?;
+                .map_err(Error::blocked)?;
             self.preview_caller(caller).await?;
             service.preview_start(&authority, command, Some((&select_root, &validate_input)))?;
             return Ok(preview_response(command, route));
@@ -393,9 +390,7 @@ impl TicketApplication {
     pub(super) async fn require_managed_work_enabled(&self) -> Result<()> {
         let config = self.config.read().await;
         if !config.features.ticket_mutation || !config.features.ticket_dispatch {
-            return Err(Error::AuthorityUnavailable(
-                "Work dispatch is disabled".into(),
-            ));
+            return Err(Error::unavailable("Work dispatch is disabled"));
         }
         Ok(())
     }
@@ -428,14 +423,14 @@ impl TicketApplication {
             .get(&spec.work_id)
             .is_some_and(|project_id| project_id != &target.project_id)
         {
-            return Err(Error::ScopeDenied(
-                "managed Root Project differs from the Work Project".into(),
+            return Err(Error::denied(
+                "managed Root Project differs from the Work Project",
             ));
         }
         let workspace = spec
             .workspace
             .as_ref()
-            .ok_or_else(|| Error::ScopeDenied("Worktree missing".into()))?;
+            .ok_or_else(|| Error::denied("Worktree missing"))?;
         bamboo_engine::ticket_worker_plan::files::verify_workspace(workspace.clone()).await?;
         if let Some(existing) = &target.existing {
             return self
@@ -460,7 +455,7 @@ impl TicketApplication {
             .creator
             .create_managed_work(service, spec, &dispatch, request)
             .await
-            .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+            .map_err(Error::unavailable)?;
         let response: Value = serde_json::from_str(&result.result)?;
         if response["admitted"] != true {
             return Ok(DispatchObservation::OutcomeUnknown {
@@ -479,13 +474,13 @@ impl TicketApplication {
         let receipt_id = target
             .input_id(&session_id)
             .filter(|id| response["receipt_id"].as_str() == Some(id.as_str()))
-            .ok_or_else(|| Error::ScopeDenied("managed Root input identity changed".into()))?;
+            .ok_or_else(|| Error::denied("managed Root input identity changed"))?;
         let generation = response["generation"]
             .as_u64()
             .filter(|generation| *generation != 0)
-            .ok_or_else(|| Error::ScopeDenied("managed Root input generation missing".into()))?;
+            .ok_or_else(|| Error::denied("managed Root input generation missing"))?;
         let operation_id = bamboo_domain::SessionMessageId::parse(target.operation_id.to_string())
-            .map_err(|error| Error::ScopeDenied(error.to_string()))?;
+            .map_err(Error::denied)?;
         Ok(DispatchObservation::Pending {
             session_id,
             first_input: Some(bamboo_domain::ObserverSupervisedRootInput {
@@ -535,7 +530,7 @@ impl ManagedWorkHost {
                 if let Some(root) = root.as_ref() {
                     if ticket_runtime::read_dispatch(root)?.as_ref() == Some(&dispatch) {
                         if !managed_work::matches_root(target, spec, root) {
-                            return Err(Error::ScopeDenied("Original Work Session changed".into()));
+                            return Err(Error::denied("Original Work Session changed"));
                         }
                         self.stop_unadmitted_root(
                             &supervisor,
@@ -570,11 +565,7 @@ impl ManagedWorkHost {
                 None if operation.as_ref().is_none_or(|record| {
                     record.session_id == id && record.supervised_delivery.is_none()
                 }) => {}
-                _ => {
-                    return Err(Error::ScopeDenied(
-                        "reserved Work Root lifetime changed".into(),
-                    ))
-                }
+                _ => return Err(Error::denied("reserved Work Root lifetime changed")),
             }
             self.stop_unadmitted_root(&supervisor, &id, root.as_ref(), None)
                 .await?;
@@ -583,15 +574,14 @@ impl ManagedWorkHost {
                 != root.as_ref().map(|root| root.created_at)
                 || current.as_ref().is_some_and(|root| !matches(root))
             {
-                return Err(Error::ScopeDenied(
-                    "reserved Work Root lifetime changed".into(),
-                ));
+                return Err(Error::denied("reserved Work Root lifetime changed"));
             }
             return managed_work::confirm_unadmitted_stop(service, key, spec);
         };
-        let admission = intent.managed_admission.as_ref().ok_or_else(|| {
-            Error::ScopeDenied("managed Work cancellation has no exact admission".into())
-        })?;
+        let admission = intent
+            .managed_admission
+            .as_ref()
+            .ok_or_else(|| Error::denied("managed Work cancellation has no exact admission"))?;
         let expected = ticket_runtime::dispatch_binding(service, key, &intent.immutable_spec)?;
         let root = self
             .creator
@@ -604,9 +594,7 @@ impl ManagedWorkHost {
                     && ticket_runtime::read_dispatch(root).ok().flatten().as_ref()
                         == Some(&expected)
             })
-            .ok_or_else(|| {
-                Error::ScopeDenied("managed Work cancellation lifetime changed".into())
-            })?;
+            .ok_or_else(|| Error::denied("managed Work cancellation lifetime changed"))?;
         let root = SupervisorCurrentUserTarget::capture(&root)
             .map_err(|error| Error::ScopeDenied(error.into()))?;
         // The committed Work cancellation is the Host's authority. The
@@ -622,10 +610,10 @@ impl ManagedWorkHost {
                 bamboo_domain::AdmissionGate::default(),
             )
             .await
-            .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+            .map_err(Error::unavailable)?;
         if !result.success {
-            return Err(Error::AuthorityUnavailable(
-                "managed Work exact cancellation unconfirmed".into(),
+            return Err(Error::unavailable(
+                "managed Work exact cancellation unconfirmed",
             ));
         }
         Ok(())
@@ -641,8 +629,7 @@ impl ManagedWorkHost {
         let runs = self.runs.get().ok_or_else(host_unavailable)?;
         let runner = runs.runners.read().await.get(id).cloned();
         if let Some(runner) = runner {
-            let root =
-                root.ok_or_else(|| Error::ScopeDenied("unadmitted Root disappeared".into()))?;
+            let root = root.ok_or_else(|| Error::denied("unadmitted Root disappeared"))?;
             let target = SupervisorCurrentUserTarget::capture(root)
                 .map_err(|error| Error::ScopeDenied(error.into()))?;
             // A pending or already-finalizing owner can refuse the signal.
@@ -666,16 +653,16 @@ impl ManagedWorkHost {
                 }) => {}
             Err(ActorDirectoryError::NotFound(_)) if root.is_none() => {}
             _ => {
-                return Err(Error::AuthorityUnavailable(
-                    "unadmitted Work Actor has no confirmed stop".into(),
+                return Err(Error::unavailable(
+                    "unadmitted Work Actor has no confirmed stop",
                 ));
             }
         }
         if runs.router.has_activation_owner_or_reservation(id).await
             || runs.runners.read().await.contains_key(id)
         {
-            return Err(Error::AuthorityUnavailable(
-                "unadmitted Work Root activation is still pending".into(),
+            return Err(Error::unavailable(
+                "unadmitted Work Root activation is still pending",
             ));
         }
         Ok(())
@@ -691,14 +678,12 @@ impl ManagedWorkHost {
             configured.map_or(config.provider.as_str(), |model| &model.provider),
             &self.providers,
         )
-        .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+        .map_err(Error::unavailable)?;
         let model = configured
             .map(|model| model.model.clone())
             .or_else(|| get_fast_model_for_provider(config, &provider))
             .filter(|model| !model.trim().is_empty())
-            .ok_or_else(|| {
-                Error::AuthorityUnavailable("configured Fast route unavailable".into())
-            })?;
+            .ok_or_else(|| Error::unavailable("configured Fast route unavailable"))?;
         Ok(ProviderModelRef {
             model,
             reasoning_effort: config
@@ -713,7 +698,7 @@ impl ManagedWorkHost {
 }
 
 fn host_unavailable() -> Error {
-    Error::AuthorityUnavailable("managed Work Root Host unavailable".into())
+    Error::unavailable("managed Work Root Host unavailable")
 }
 
 fn preview_response(command: &Command, route: routing::Route) -> Value {

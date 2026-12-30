@@ -1,6 +1,6 @@
 //! Real owner cancellation after a native Task write, with no synthesized stop/result.
 use actix_web::{http::StatusCode, test, web, App};
-use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+use bamboo_agent_core::tools::ToolCall;
 use bamboo_domain::{Role, WorkspaceBinding};
 use bamboo_engine::ticket_worker_plan::TicketWorkerPlan;
 use bamboo_llm::LLMChunk;
@@ -120,14 +120,7 @@ async fn next(requests: &mut mpsc::UnboundedReceiver<ModelRequest>) -> ModelRequ
 }
 
 fn task_chunk(id: &str, arguments: &Value) -> LLMChunk {
-    LLMChunk::ToolCalls(vec![ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "Task".into(),
-            arguments: arguments.to_string(),
-        },
-    }])
+    LLMChunk::ToolCalls(vec![ToolCall::function(id, "Task", arguments.to_string())])
 }
 
 fn task_result<'a>(request: &'a ModelRequest, id: &str) -> &'a bamboo_domain::Message {
@@ -184,11 +177,7 @@ async fn cancelled_inflight_work_cannot_replay_task_or_regain_authority_after_re
                 .bind_workspace(
                     &project.id,
                     project.revision,
-                    WorkspaceBinding {
-                        path: workspace.repo.clone(),
-                        label: None,
-                        git_common_dir: None,
-                    },
+                    WorkspaceBinding::path_only(workspace.repo.clone()),
                 )
                 .unwrap();
             let (service, owner) = state
@@ -238,10 +227,7 @@ async fn cancelled_inflight_work_cannot_replay_task_or_regain_authority_after_re
                 TicketWorkerPlan::from_runtime_receipt(service.clone(), &assignment).unwrap();
             let mut stale_child = state
                 .storage
-                .load_session(&runtime.session_id)
-                .await
-                .unwrap()
-                .unwrap();
+                .expect_session(&runtime.session_id).await;
             let cancel = service
                 .prepare_command(
                     &owner,
@@ -315,10 +301,7 @@ async fn cancelled_inflight_work_cannot_replay_task_or_regain_authority_after_re
                 loop {
                     let child = state
                         .storage
-                        .load_session(&runtime.session_id)
-                        .await
-                        .unwrap()
-                        .unwrap();
+                        .expect_session(&runtime.session_id).await;
                     if child
                         .metadata
                         .get("runtime.local_task.state")
@@ -426,7 +409,7 @@ async fn cancelled_inflight_work_cannot_replay_task_or_regain_authority_after_re
         .as_ref()
         .unwrap()
         .session_id;
-    let child = state.storage.load_session(child_id).await.unwrap().unwrap();
+    let child = state.storage.expect_session(child_id).await;
     let cold_stop: Value =
         serde_json::from_str(&child.metadata["ticket.runtime.owned_stop.v1"]).unwrap();
     assert_eq!(cold_stop, stop_receipt);
