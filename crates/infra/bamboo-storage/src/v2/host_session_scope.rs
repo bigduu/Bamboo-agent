@@ -140,6 +140,10 @@ enum LegacySessionDeliveryAuthority {
     Peer {
         _guard: PeerDeliveryGuard,
     },
+    CurrentUserPeer {
+        _guard: Box<HostScopedSessionGuards>,
+        ticket_binding: Option<String>,
+    },
     Supervisor {
         _guard: Box<super::supervisor_management::CurrentUserTargetGuard>,
     },
@@ -154,8 +158,25 @@ pub(crate) struct LegacySessionDeliveryGuards {
 }
 
 impl LegacySessionDeliveryGuards {
-    pub(crate) fn peer_ticket_bound(&self) -> bool {
-        matches!(&self._authority, LegacySessionDeliveryAuthority::Peer { _guard } if _guard.ticket_bound)
+    pub(crate) fn current_user_ticket_binding(&self) -> Option<&str> {
+        match &self._authority {
+            LegacySessionDeliveryAuthority::CurrentUserPeer { ticket_binding, .. } => {
+                ticket_binding.as_deref()
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn peer_requires_worker_gate(&self, queue_only: bool) -> bool {
+        match &self._authority {
+            LegacySessionDeliveryAuthority::Peer { _guard } => _guard.ticket_bound,
+            // Only the current-user path permits bounded peer text at a
+            // running Worker's safe point. It cannot request a new turn.
+            LegacySessionDeliveryAuthority::CurrentUserPeer { ticket_binding, .. } => {
+                ticket_binding.is_some() && !queue_only
+            }
+            LegacySessionDeliveryAuthority::Supervisor { .. } => false,
+        }
     }
 
     pub(crate) fn is_supervisor_root_target(&self) -> bool {
@@ -171,7 +192,8 @@ impl LegacySessionDeliveryGuards {
             LegacySessionDeliveryAuthority::Supervisor { _guard } => {
                 Some((&_guard.source, &_guard.target))
             }
-            LegacySessionDeliveryAuthority::Peer { .. } => None,
+            LegacySessionDeliveryAuthority::Peer { .. }
+            | LegacySessionDeliveryAuthority::CurrentUserPeer { .. } => None,
         }
     }
 }
@@ -229,6 +251,81 @@ impl SessionStoreV2 {
             }
         }
         Ok(())
+    }
+
+    /// Retain both trees and the caller's publication fence through physical
+    /// delivery. Neither a Supervisor nor a Project Manager gets control rights
+    /// from this path, and a revoked Host grant cannot fall back to it.
+    pub(crate) async fn lock_current_user_peer_delivery(
+        &self,
+        caller: &SessionCallerReference,
+        target: &Session,
+        reply_to: Option<&bamboo_domain::SessionMessageEnvelope>,
+    ) -> io::Result<LegacySessionDeliveryGuards> {
+        validate_session_id(&caller.session_id)?;
+        if caller.session_id == target.id {
+            return Err(denied("peer delivery requires a distinct Session"));
+        }
+        let absence = self
+            .host_scope_registry
+            .retain_never_installed(&caller.session_id)
+            .await?;
+        let wait = SessionLockWait::Wait;
+        let (_, source) = self
+            .current_user_peer_source(&caller.session_id, wait)
+            .await?
+            .ok_or_else(|| denied("peer caller is unavailable"))?;
+        let (_, receiver) = self
+            .current_user_peer_source(&target.id, wait)
+            .await?
+            .ok_or_else(|| denied("peer target is unavailable"))?;
+        let (guards, [source, receiver]) = self
+            .lock_host_scope_control_observations(&[source, receiver], wait)
+            .await?;
+        if !caller.matches_session(&source)
+            || bamboo_domain::SessionPeerEntry::reference(target)?
+                != bamboo_domain::SessionPeerEntry::reference(&receiver)?
+        {
+            return Err(denied("peer Session identity changed"));
+        }
+        for endpoint in [&source, &receiver] {
+            let root = self
+                .load_root_authority_unchecked(&endpoint.root_session_id)
+                .await?
+                .ok_or_else(|| denied("peer Root is unavailable"))?;
+            if !Self::local_peer_origin(&root) || !Self::local_peer_origin(endpoint) {
+                return Err(denied("current-user peers require local Session trees"));
+            }
+        }
+        // A reset keeps the same Session birth. The exact received marker
+        // (including created_at) must still belong to the live conversation.
+        if let Some(proof) = reply_to {
+            if receiver
+                .conversation_reset
+                .as_ref()
+                .and_then(|state| state.receipts.last())
+                .is_some_and(|receipt| proof.created_at <= receipt.reset_at)
+            {
+                return Err(denied("peer reply predates the target conversation"));
+            }
+            self.check_peer_reply_proof(&source.id, &source.root_session_id, proof)
+                .await?;
+        }
+        let relative = match receiver.kind {
+            SessionKind::Root => Self::root_rel_path(&receiver.id),
+            SessionKind::Child => Self::child_rel_path(&receiver.root_session_id, &receiver.id),
+        };
+        Ok(LegacySessionDeliveryGuards {
+            inbox_dir: self.abs_path_from_rel(&relative).join("inbox"),
+            _authority: LegacySessionDeliveryAuthority::CurrentUserPeer {
+                _guard: Box::new(guards),
+                ticket_binding: receiver
+                    .metadata
+                    .get(bamboo_domain::session::inbox::TICKET_DISPATCH_KEY)
+                    .cloned(),
+            },
+            _absence: Some(absence),
+        })
     }
 
     pub(crate) async fn lock_unscoped_peer_delivery(

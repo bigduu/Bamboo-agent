@@ -958,9 +958,15 @@ impl AgentRuntime {
             ))),
             None => None,
         };
-        let guidance_active_run_id = match self.activation_router.as_ref() {
-            Some(router) => router.current_run_id(&session.id).await,
-            None => None,
+        let guidance_active_run_id = if managed_root {
+            self.persistence
+                .root_actor_writer()
+                .map(|owner| owner.fence.run_id.clone())
+        } else {
+            match self.activation_router.as_ref() {
+                Some(router) => router.current_run_id(&session.id).await,
+                None => None,
+            }
         };
         if let Some(counted) = req.counted_loop.as_ref() {
             if !counted
@@ -1165,6 +1171,11 @@ impl AgentRuntime {
                 None
             } else {
                 self.session_inbox.clone()
+            },
+            work_peer_inbox: if managed_root {
+                self.session_inbox.clone()
+            } else {
+                None
             },
             mcp_task_messenger: if managed_root {
                 None

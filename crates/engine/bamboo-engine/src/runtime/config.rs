@@ -1061,6 +1061,8 @@ pub struct AgentLoopConfig {
     pub(crate) guidance_active_run_id: Option<String>,
     /// Durable logical-session inbox admitted at safe round boundaries.
     pub(crate) session_inbox: Option<Arc<dyn bamboo_domain::SessionInboxPort>>,
+    /// Restricted to the continuing Work owner at provider boundaries.
+    pub(crate) work_peer_inbox: Option<Arc<dyn bamboo_domain::SessionInboxPort>>,
     pub(crate) mcp_task_messenger: Option<Arc<crate::SessionMessenger>>,
     pub(crate) live_bootstrap_host: Option<Arc<dyn LiveBootstrapHost>>,
     pub(crate) interrupted_resume_context: bool,
@@ -1342,6 +1344,7 @@ impl Default for AgentLoopConfig {
             persistence: None,
             guidance_active_run_id: None,
             session_inbox: None,
+            work_peer_inbox: None,
             mcp_task_messenger: None,
             live_bootstrap_host: None,
             interrupted_resume_context: false,

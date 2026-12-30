@@ -93,25 +93,24 @@ impl LocalChildTools {
             legacy_allowed.retain(|name| SessionToolKind::from_execution_name(name).is_none());
         }
         allowed.retain(|name| SessionToolKind::from_execution_name(name).is_none());
-        let framework = if strict {
-            BTreeMap::new()
-        } else {
-            SessionToolKind::ALL
-                .into_iter()
-                .filter(|kind| !read_only || kind.is_reader())
-                .filter(|kind| !disabled_names.contains(kind.execution_name()))
-                .filter_map(|kind| {
-                    inner
-                        .framework_session_tool_for_exact(kind.execution_name())
-                        .filter(|proof| proof.kind() == kind && proof.is_current())
-                        // Keep every outer native permission restriction in the
-                        // current Host chain. The concrete instance remains the
-                        // same; its original factory chain is not a bypass.
-                        .and_then(|proof| proof.rebind(inner.clone()).ok())
-                        .map(|proof| (kind.execution_name().to_owned(), proof))
-                })
-                .collect()
-        };
+        // A peer channel is independent of native grants. Strict roles still
+        // have no framework history, delegation, board or coordination ports.
+        let framework = SessionToolKind::ALL
+            .into_iter()
+            .filter(|kind| !strict || *kind == SessionToolKind::Message)
+            .filter(|kind| !read_only || kind.is_reader())
+            .filter(|kind| !disabled_names.contains(kind.execution_name()))
+            .filter_map(|kind| {
+                inner
+                    .framework_session_tool_for_exact(kind.execution_name())
+                    .filter(|proof| proof.kind() == kind && proof.is_current())
+                    // Keep every outer native permission restriction in the
+                    // current Host chain. The concrete instance remains the
+                    // same; its original factory chain is not a bypass.
+                    .and_then(|proof| proof.rebind(inner.clone()).ok())
+                    .map(|proof| (kind.execution_name().to_owned(), proof))
+            })
+            .collect();
         Ok(Self {
             store,
             owner,

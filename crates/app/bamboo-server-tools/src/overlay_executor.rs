@@ -74,9 +74,9 @@ impl OverlayToolExecutor {
             );
         let outcome = if send_contract.is_some()
             && selected_contract == send_contract
-            && bamboo_tools::scoped_session_send_permission::is_framework_send(
+            && bamboo_tools::scoped_session_send_permission::requires_framework_send_check(
                 self.overlay.name(),
-                args.get("action").and_then(serde_json::Value::as_str),
+                args,
             ) {
             bamboo_tools::scoped_session_send_permission::with_framework_scoped_session_send_restriction(
                 call,

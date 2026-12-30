@@ -237,6 +237,8 @@ async fn native_bridge_requires_explicit_bounded_worker_catalog() {
         (vec!["Task", "Read", "Write"], 200),
         (vec!["Task", "Read", "Bash"], 403),
         (vec!["Task", "Read", "Write", "Bash"], 403),
+        (vec!["Task", "Read", "Write", "discover_capabilities"], 403),
+        (vec!["Task", "Read", "Write", "session_message"], 403),
         (vec!["Task", "Task", "Write"], 403),
         (vec!["work_overview", "work_update"], 200),
     ] {
@@ -317,8 +319,11 @@ impl LiveWork {
             .unwrap();
         let data = temp.join("host");
         std::fs::create_dir(&data).unwrap();
+        // This opt-in bridge only authorizes Task, Read and Write for Workers.
+        // Keep peer messaging out of this isolated provider trial.
         std::fs::write(data.join("config.json"), serde_json::to_vec(&json!({
             "provider":"openai","setup":{"completed":true},
+            "tools":{"disabled":["session_message"]},
             "features":{"provider_model_ref":true,"ticket_mutation":true,"ticket_dispatch":true},
             "providers":{"openai":{"api_key":HOST_CREDENTIAL,"base_url":bridge.base,
                 "model":bridge.model,"responses_only_models":bridge.responses_only_models}},

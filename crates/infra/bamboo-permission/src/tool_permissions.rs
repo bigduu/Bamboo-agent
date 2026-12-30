@@ -580,6 +580,32 @@ pub fn framework_scoped_session_send_restriction(
     Ok((legacy_args, context))
 }
 
+/// The recipient is checked against the canonical received message before
+/// delivery. Neither a peer send nor a followup restriction can authorize a reply.
+pub fn current_user_reply_restrictions(
+    args: &Value,
+) -> Result<Vec<(&'static str, Value, PermissionContext)>, PermissionError> {
+    if args["scope"] != "current_user" || args["action"] != "reply" {
+        return Err(PermissionError::InvalidArguments(
+            "invalid current-user reply".into(),
+        ));
+    }
+    required_string_arg(args, "reply_to")?;
+    let mut peer = args.clone();
+    peer["action"] = "send".into();
+    peer.as_object_mut()
+        .expect("reply object")
+        .remove("reply_to");
+    let (legacy, context) = framework_scoped_session_send_restriction(&peer)?;
+    let send = check_permissions("session_message", &peer)?
+        .and_then(|mut contexts| contexts.pop())
+        .ok_or_else(|| PermissionError::CheckFailed("missing peer permission".into()))?;
+    Ok(vec![
+        ("session_control", legacy, context),
+        ("session_message", peer, send),
+    ])
+}
+
 /// Every deliverable row narrows the single batch approval. Reuse the same
 /// decoder as the Host so malformed rows can only produce a local rejection.
 pub fn project_worker_restrictions(

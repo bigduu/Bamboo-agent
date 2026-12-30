@@ -332,3 +332,45 @@ fn worker_batch_restricts_each_peer_without_sharing_private_fields_or_approval()
         );
     }
 }
+
+#[test]
+fn current_user_reply_retains_its_own_approval_and_honors_send_and_followup_denials() {
+    let mut input = send();
+    input.tool_args["action"] = json!("reply");
+    input.tool_args["scope"] = json!("current_user");
+    input.tool_args["reply_to"] = json!("private-received-message");
+    input.resource = "session_message reply".into();
+    let config = PermissionConfig::new();
+    config.set_ask_rules(["session_control".into()]);
+    let PermissionOutcome::Ask(request) =
+        config.evaluate_framework_scoped_session_send(input.clone())
+    else {
+        panic!("legacy followup ask must narrow current-user replies");
+    };
+    assert_eq!(request.resource, "session_message reply");
+    assert_eq!(request.request_id, input.request_id);
+    assert!(!serde_json::to_string(&request)
+        .unwrap()
+        .contains("private-"));
+    input.auto_approve_requested = true;
+    for resource in [
+        "session_message send",
+        "session_control followup private-target",
+        "session_message reply",
+    ] {
+        let config = PermissionConfig::new();
+        config.deny_scoped_session_permission("sender", PermissionType::ExecuteCommand, resource);
+        assert!(
+            matches!(config.evaluate_framework_scoped_session_send(input.clone()),PermissionOutcome::Deny {reason,..} if reason.code == PermissionReasonCode::ExplicitDeny),
+            "{resource}"
+        );
+    }
+    for field in ["scope", "reply_to", "target_session_id"] {
+        let mut changed = input.clone();
+        changed.tool_args.as_object_mut().unwrap().remove(field);
+        assert!(
+            matches!(config.evaluate_framework_scoped_session_send(changed),PermissionOutcome::Deny {reason,..} if reason.code == PermissionReasonCode::PlatformHardDeny),
+            "{field}"
+        );
+    }
+}

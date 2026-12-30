@@ -1800,17 +1800,31 @@ impl PermissionConfig {
         &self,
         mut input: PermissionEvaluation,
     ) -> PermissionOutcome {
-        if input.tool_name == "project_manager_work" {
-            let rows = crate::tool_permissions::project_worker_restrictions(&input.tool_args);
+        let peer_reply =
+            input.tool_name == "session_message" && input.tool_args["action"] == "reply";
+        if input.tool_name == "project_manager_work" || peer_reply {
+            let (resource, rows, invalid) = if peer_reply {
+                (
+                    "session_message reply",
+                    crate::tool_permissions::current_user_reply_restrictions(&input.tool_args),
+                    "Invalid Session reply",
+                )
+            } else {
+                (
+                    "project_manager_work followup_sessions",
+                    crate::tool_permissions::project_worker_restrictions(&input.tool_args),
+                    "Invalid Project Worker batch",
+                )
+            };
             if input.permission_type != PermissionType::ExecuteCommand
-                || input.resource != "project_manager_work followup_sessions"
+                || input.resource != resource
                 || rows.is_err()
             {
-                input.platform_hard_deny = Some("Invalid Project Worker batch".into());
+                input.platform_hard_deny = Some(invalid.into());
                 return self.evaluate(input);
             }
             let restrictions: Vec<_> = rows
-                .expect("validated Worker batch")
+                .expect("validated restrictions")
                 .into_iter()
                 .map(|(name, args, context)| PermissionEvaluation {
                     tool_name: name.into(),

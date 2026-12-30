@@ -148,6 +148,14 @@ pub fn canonical_json_bytes(value: &serde_json::Value) -> Vec<u8> {
     serde_json::to_vec(&canonicalize(value)).unwrap_or_else(|_| b"null".to_vec())
 }
 
+/// Separate the supervisor's one reserved input from inert peer notes
+/// observed at a running Work Root's provider boundary.
+#[derive(Clone, Copy)]
+pub enum WorkRootInput<'a> {
+    Dispatch(&'a SessionMessageId),
+    Peer { binding: &'a str },
+}
+
 /// Maximum number of recently admitted ids retained in the session checkpoint.
 ///
 /// The transcript remains an additional, unbounded source of dedupe truth:
@@ -2217,6 +2225,20 @@ pub trait SessionInboxPort: Send + Sync {
         ))
     }
 
+    /// Filter before leasing. A neighboring message must neither block
+    /// dispatch nor become a second source of Work instructions.
+    async fn claim_work_root_input(
+        &self,
+        _target_session_id: &str,
+        _active_run_id: &str,
+        _selection: WorkRootInput<'_>,
+        _consumer: &SessionInboxConsumerId,
+    ) -> Result<Option<SessionInboxOwnedClaim>, SessionInboxError> {
+        Err(SessionInboxError::InvalidClaim(
+            "Work Root input claims unsupported".into(),
+        ))
+    }
+
     /// Claim only after-round user guidance under the bound Root writer.
     /// Never lease a different message while searching for an interjection.
     async fn claim_root_interjection(
@@ -2568,6 +2590,24 @@ pub trait SessionInboxPort: Send + Sync {
     ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
         Err(SessionInboxError::Storage(
             "explicit peer delivery intent is unsupported".into(),
+        ))
+    }
+
+    /// Deliver untrusted peer text within one local user namespace, including
+    /// across Projects and Session trees. A target snapshot is only a selector.
+    /// Revalidate both endpoints, scope absence and any reply proof under
+    /// retained writer guards. This confers no control or history access.
+    /// A Ticket-bound recipient accepts only QueueOnly at a safe point.
+    async fn deliver_current_user_peer_message(
+        &self,
+        _envelope: &SessionMessageEnvelope,
+        _caller: &super::SessionCallerReference,
+        _target: &super::Session,
+        _reply_to: Option<&SessionMessageEnvelope>,
+        _intent: SessionMessageDeliveryIntent,
+    ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
+        Err(SessionInboxError::Storage(
+            "current-user peer delivery is unsupported".into(),
         ))
     }
 

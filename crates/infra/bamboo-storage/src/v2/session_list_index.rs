@@ -591,6 +591,24 @@ impl SessionListIndex {
             .await
     }
 
+    /// Select a potential peer without materializing the full catalog.
+    /// The caller still verifies the Session against the live authority.
+    pub(super) async fn has_location(&self, id: &str) -> io::Result<bool> {
+        let id = id.to_owned();
+        self.database
+            .run(move |state| {
+                state
+                    .connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM index_entries WHERE id = ?1)",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .map_err(sql)
+            })
+            .await
+    }
+
     /// Read a small lexical range from the existing catalog key.
     pub(super) async fn ordered_ids_after(
         &self,

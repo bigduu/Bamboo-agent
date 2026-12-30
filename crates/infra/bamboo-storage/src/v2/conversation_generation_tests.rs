@@ -1472,3 +1472,40 @@ async fn observed_root_claim_accepts_one_same_project_revision_without_adopting_
         }
     }
 }
+
+#[tokio::test]
+async fn current_user_peer_reply_rechecks_original_message_against_in_place_reset() {
+    use bamboo_domain::{
+        SessionCallerReference, SessionMessageEnvelope, SessionMessageKind, SessionMessageSource,
+    };
+    let fixture = Fixture::new().await;
+    let target = &fixture.canonical;
+    let reset = target
+        .conversation_reset
+        .as_ref()
+        .unwrap()
+        .receipts
+        .last()
+        .unwrap()
+        .reset_at;
+    let mut source = Session::new("replying-peer", "model");
+    let caller = SessionCallerReference::from(&source);
+    let mut original = SessionMessageEnvelope::user_input(&source.id, "question");
+    original.kind = SessionMessageKind::PeerMessage;
+    original.source = SessionMessageSource::Session {
+        session_id: target.id.clone(),
+    };
+    original.thread_id = Some(original.id.to_string());
+    for delta in [-1, 0, 1] {
+        original.created_at = reset + chrono::Duration::milliseconds(delta);
+        source.messages.clear();
+        source.add_message(original.to_provider_message().unwrap());
+        fixture.store.save_session(&source).await.unwrap();
+        let admitted = fixture
+            .store
+            .lock_current_user_peer_delivery(&caller, target, Some(&original))
+            .await;
+        assert_eq!(admitted.is_ok(), delta > 0);
+    }
+    fixture.finish().await;
+}

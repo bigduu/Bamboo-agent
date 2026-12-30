@@ -125,7 +125,7 @@ impl SessionCapabilities {
 
     /// Only an eligible route can be blocked. Never turn an omitted tool into
     /// a discoverable candidate or infer eligibility from a role name.
-    pub fn delegation(&self, exposure: Availability) -> Availability {
+    pub fn writable(&self, exposure: Availability) -> Availability {
         if matches!(
             exposure,
             Availability::Unavailable | Availability::Blocked(_)
@@ -134,10 +134,20 @@ impl SessionCapabilities {
         }
         if self.permission == PermissionMode::Plan {
             Availability::Blocked(Blocker::ReadOnly)
-        } else if self.role == SessionRole::RestrictedChild {
-            Availability::Blocked(Blocker::RoleLimit)
         } else {
             exposure
+        }
+    }
+
+    /// A native leaf may exchange messages without creating or controlling workers.
+    pub fn delegation(&self, exposure: Availability) -> Availability {
+        match self.writable(exposure) {
+            Availability::Callable | Availability::Discoverable
+                if self.role == SessionRole::RestrictedChild =>
+            {
+                Availability::Blocked(Blocker::RoleLimit)
+            }
+            route => route,
         }
     }
 
@@ -372,6 +382,19 @@ mod role_tests {
                 role == RestrictedChild,
             );
             assert_eq!(policy.role, role);
+            for route in [
+                Availability::Callable,
+                Availability::Discoverable,
+                Availability::Unavailable,
+            ] {
+                assert_eq!(policy.writable(route), route);
+            }
+            if role == RestrictedChild {
+                assert_eq!(
+                    policy.delegation(Availability::Callable),
+                    Availability::Blocked(Blocker::RoleLimit)
+                );
+            }
             let targets = policy.wait_targets();
             assert_eq!(targets.contains(&"worker_changed"), role == ProjectManager);
             assert_eq!(

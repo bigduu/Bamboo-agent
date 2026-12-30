@@ -701,7 +701,14 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // removal under default config tests. Four contexts and 22 additive cases remain.
 // #5338 shares credential recovery across normal and fault-injection builds.
 // The four feature contexts and their 22 additive tests keep their owners.
-const FEATURE_SOURCE_SHA256 = "7db7f7dad0b9dd964b8b68b7ee425ff8602029cdae1f8298a0092b195ff6f029";
+// #5402 keeps peer messaging in default Storage and Permission (packages-0),
+// Domain and Tools (packages-2), Engine and Orchestration (packages-3),
+// and Server Tools (packages-4). The shared provider distinguishes local
+// discovery from the legacy bridge in ticket_runtime (agent-tests-3)
+// and ticket_runtime_files and publication (agent-tests-0). Managed Root
+// catalogs stay in server-tests-1. Existing test-utils gates, four feature
+// contexts and 22 additive cases retain their owners.
+const FEATURE_SOURCE_SHA256 = "9606501be24783dc7b5cda682000d97dacfe306d8cf7419bc354c572c1f90edd";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
