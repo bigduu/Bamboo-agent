@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 /// A thread alone says nothing about the sender's scope. Same-tree and
 /// current-user peers use the same envelope. Follow the receiver's actual port.
-fn reply_fields(params: &Value) -> Option<&'static str> {
+fn reply_fields(params: &Value) -> Option<(&'static str, &'static str)> {
     let props = &params["properties"];
     let required = params["required"].as_array()?;
     if required
@@ -24,7 +24,7 @@ fn reply_fields(params: &Value) -> Option<&'static str> {
     }
     let scoped = required.iter().any(|field| field == "scope");
     if props.get("scope").is_none() {
-        return (!scoped).then_some("");
+        return (!scoped).then_some(("", ""));
     }
     let offers = |key: &str, value: &str| {
         props[key]["type"] == "string"
@@ -38,11 +38,19 @@ fn reply_fields(params: &Value) -> Option<&'static str> {
     {
         return None;
     }
-    Some(if scoped {
-        " Include scope=current_user, target_session_id=source.session_id and delivery_intent."
+    let route = if scoped {
+        " Include scope=current_user and target_session_id=source.session_id."
     } else {
-        " For authorized local cross-tree replies include scope=current_user, target_session_id=source.session_id and delivery_intent."
-    })
+        " For authorized local cross-tree replies include scope=current_user and target_session_id=source.session_id."
+    };
+    // An admitted peer message does not tell us whether the other Session
+    // can be woken. Explain the choice without assuming its current state.
+    let delivery = if offers("delivery_intent", "trigger_turn") {
+        " For current_user use delivery_intent=trigger_turn for a requested answer needed now if allowed. Waits still apply. Use queue_only when required or for later (no idle wake)."
+    } else {
+        " For current_user use delivery_intent=queue_only (no idle wake)."
+    };
+    Some((route, delivery))
 }
 
 pub(crate) fn peer_reply_advisory(
@@ -88,7 +96,7 @@ pub(crate) fn peer_reply_advisory(
 
     let routes = RequestRoutes::new(session, config, eligible, wire, mode);
     let params = unique_parameters(eligible, "session_message")?;
-    let fields = reply_fields(params)?;
+    let (route, delivery) = reply_fields(params)?;
     let projected = unique_parameters(wire, "session_message") == Some(params);
     let discovery = match routes.route("session_message", Some("reply")) {
         Callable if projected => "",
@@ -99,6 +107,6 @@ pub(crate) fn peer_reply_advisory(
         _ => return None,
     };
     Some(format!(
-        "Final answers do not reply to peer messages. Only if useful and authorized, use session_message action=reply with reply_to=message_id, a new operation_id and message.{fields}{discovery} Avoid acknowledgment loops."
+        "Final answers do not reply to peer messages. Only if useful and authorized, use session_message action=reply with reply_to=message_id, a new operation_id and message.{route}{delivery}{discovery} Avoid acknowledgment loops."
     ))
 }
