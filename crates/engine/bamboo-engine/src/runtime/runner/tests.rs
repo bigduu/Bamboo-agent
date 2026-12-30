@@ -3919,26 +3919,58 @@ async fn observation_receipt_can_overlap_read_but_failure_blocks_the_next_reques
 
 #[tokio::test]
 async fn child_outcome_at_read_checkpoint_replans_before_the_next_dispatch() {
-    run_team_read_checkpoint(false).await;
+    run_read_checkpoint(ReadCheckpoint::Child).await;
 }
 
 #[tokio::test]
 async fn child_outcome_at_read_checkpoint_respects_cancellation() {
-    run_team_read_checkpoint(true).await;
+    run_read_checkpoint(ReadCheckpoint::CancelChild).await;
 }
 
-async fn run_team_read_checkpoint(cancel_during_save: bool) {
+#[tokio::test]
+async fn child_free_read_refits_after_checkpoint_without_publishing_speculation() {
+    run_read_checkpoint(ReadCheckpoint::Refit).await;
+}
+
+#[tokio::test]
+async fn child_free_read_discards_response_when_the_transcript_changes() {
+    run_read_checkpoint(ReadCheckpoint::Transcript).await;
+}
+
+#[tokio::test]
+async fn child_free_read_never_replaces_a_cancelled_request() {
+    run_read_checkpoint(ReadCheckpoint::CancelRefit).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ReadCheckpoint {
+    Child,
+    CancelChild,
+    Refit,
+    CancelRefit,
+    Transcript,
+}
+
+impl ReadCheckpoint {
+    fn child_free(self) -> bool {
+        matches!(self, Self::Refit | Self::CancelRefit | Self::Transcript)
+    }
+}
+
+async fn run_read_checkpoint(change: ReadCheckpoint) {
     use bamboo_domain::{
         RootActorRuntimeWrite, RuntimeSessionPersistence, SessionChildOutcome, SessionMessageBody,
         SessionMessageEnvelope, SessionMessageId, SessionMessageKind, SessionMessageSource,
+        Storage,
     };
-    struct ChildArrival {
+    struct ReadWriter {
+        change: ReadCheckpoint,
         inner: Arc<dyn RuntimeSessionPersistence>,
         delivered: std::sync::atomic::AtomicBool,
         stop: Option<CancellationToken>,
     }
     #[async_trait]
-    impl RuntimeSessionPersistence for ChildArrival {
+    impl RuntimeSessionPersistence for ReadWriter {
         fn root_actor_writer(&self) -> Option<RootActorRuntimeWrite> {
             self.inner.root_actor_writer()
         }
@@ -3955,6 +3987,30 @@ async fn run_team_read_checkpoint(cancel_during_save: bool) {
                     .delivered
                     .swap(true, std::sync::atomic::Ordering::SeqCst)
             {
+                if self.change.child_free() {
+                    self.inner.checkpoint_runtime_session(session).await?;
+                    // Let the provider return a private answer before the checkpoint completes.
+                    tokio::task::yield_now().await;
+                    if self.change == ReadCheckpoint::Transcript {
+                        session.add_message(Message::user("new input during read"));
+                    } else {
+                        session.set_task_list(bamboo_domain::TaskList::at(
+                            session.id.clone(),
+                            "Guide".into(),
+                            vec![bamboo_domain::TaskItem::new(
+                                "guide".into(),
+                                "Verify guide-context-5344".into(),
+                                bamboo_domain::TaskItemStatus::Pending,
+                            )],
+                            Utc::now(),
+                        ));
+                        session.set_task_list_version_meta("1");
+                    }
+                    if let Some(stop) = &self.stop {
+                        stop.cancel();
+                    }
+                    return Ok(());
+                }
                 let event = SessionMessageEnvelope {
                     id: SessionMessageId::new(),
                     source: SessionMessageSource::Runtime {
@@ -3985,7 +4041,15 @@ async fn run_team_read_checkpoint(cancel_during_save: bool) {
         }
     }
 
-    let mut session = Session::new("team-read-root", "test-model");
+    let solo = change.child_free();
+    let cancel_during_save = matches!(
+        change,
+        ReadCheckpoint::CancelChild | ReadCheckpoint::CancelRefit
+    );
+    let mut session = Session::new(
+        if solo { "guide-root" } else { "team-read-root" },
+        "test-model",
+    );
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().canonicalize().unwrap();
     session.set_workspace_path_meta(path.to_string_lossy().into_owned());
@@ -3994,24 +4058,27 @@ async fn run_team_read_checkpoint(cancel_during_save: bool) {
     let call = |id: &str, name: &str, args: serde_json::Value| {
         bamboo_agent_core::tools::ToolCall::function(id, name, args.to_string())
     };
-    session.add_message(Message::user("start a team"));
-    session.add_message(Message::assistant(
-        "",
-        Some(vec![call(
+    if !solo {
+        session.add_message(Message::user("start a team"));
+        session.add_message(Message::assistant(
+            "",
+            Some(vec![call(
+                "launch",
+                "SubAgent",
+                serde_json::json!({"intent":"chat","message":"check billing"}),
+            )]),
+        ));
+        let mut receipt = Message::tool_result(
             "launch",
-            "SubAgent",
-            serde_json::json!({"intent":"chat","message":"check billing"}),
-        )]),
-    ));
-    let mut receipt = Message::tool_result(
-        "launch",
-        r#"{"actor_id":"member","observed_status":"running_in_background"}"#,
-    );
-    receipt.metadata = Some(serde_json::json!({"tool_name":"SubAgent"}));
-    session.add_message(receipt);
+            r#"{"actor_id":"member","observed_status":"running_in_background"}"#,
+        );
+        receipt.metadata = Some(serde_json::json!({"tool_name":"SubAgent"}));
+        session.add_message(receipt);
+    }
     let root = PersistedUsageRoot::new(&session).await;
     let stop = CancellationToken::new();
-    let persistence = Arc::new(ChildArrival {
+    let persistence = Arc::new(ReadWriter {
+        change,
         inner: root.binding.persistence.clone(),
         delivered: Default::default(),
         stop: cancel_during_save.then(|| stop.clone()),
@@ -4027,7 +4094,18 @@ async fn run_team_read_checkpoint(cancel_during_save: bool) {
                 Ok(LLMChunk::Done),
             ],
             vec![
-                Ok(LLMChunk::Token("team answer".into())),
+                Ok(LLMChunk::Token(
+                    if solo {
+                        "obsolete-answer"
+                    } else {
+                        "team answer"
+                    }
+                    .into(),
+                )),
+                Ok(LLMChunk::Done),
+            ],
+            vec![
+                Ok(LLMChunk::Token("confirmed answer".into())),
                 Ok(LLMChunk::Done),
             ],
         ]),
@@ -4041,7 +4119,7 @@ async fn run_team_read_checkpoint(cancel_during_save: bool) {
         model_name: Some("test-model".into()),
         ..Default::default()
     };
-    let (events, _rx) = mpsc::channel(128);
+    let (events, mut rx) = mpsc::channel(128);
     let result = super::run_agent_loop_with_config(
         &mut session,
         "read and check".into(),
@@ -4056,6 +4134,77 @@ async fn run_team_read_checkpoint(cancel_during_save: bool) {
         .delivered
         .load(std::sync::atomic::Ordering::SeqCst));
     let requests = provider.requested_messages.lock().await;
+    if solo {
+        let mut reads = 0;
+        let mut completions = 0;
+        while let Ok(event) = rx.try_recv() {
+            assert!(!format!("{event:?}").contains("obsolete-answer"));
+            match event {
+                bamboo_agent_core::AgentEvent::ToolComplete {
+                    tool_call_id,
+                    result,
+                } if tool_call_id == "team-read" => {
+                    assert!(result.success);
+                    reads += 1;
+                }
+                bamboo_agent_core::AgentEvent::Complete { .. } => completions += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(reads, 1);
+        if cancel_during_save {
+            assert!(matches!(
+                result,
+                Err(bamboo_agent_core::AgentError::Cancelled)
+            ));
+            assert_eq!(completions, 0);
+            assert!(requests.len() <= 2);
+            return;
+        }
+        if change == ReadCheckpoint::Transcript {
+            assert!(matches!(
+                result,
+                Err(bamboo_agent_core::AgentError::LLMNonRetryable(_))
+            ));
+            assert_eq!(completions, 0);
+            assert!(requests.len() <= 2);
+            return;
+        }
+        result.expect("rebuild the answer from the confirmed Read");
+        assert_eq!(completions, 1);
+        assert_eq!(requests.len(), 3);
+        assert!(!requests[1]
+            .iter()
+            .any(|m| m.content.contains("guide-context-5344")));
+        assert!(requests[2]
+            .iter()
+            .any(|m| m.content.contains("guide-context-5344")));
+        // The host checkpoints the transcript after the lower-level loop returns.
+        persistence
+            .checkpoint_runtime_session(&mut session)
+            .await
+            .unwrap();
+        let durable = root.store.expect_session(&session.id).await;
+        for snapshot in [&session, &durable] {
+            assert_eq!(
+                snapshot
+                    .messages
+                    .iter()
+                    .filter(|m| m.tool_call_id.as_deref() == Some("team-read"))
+                    .count(),
+                1
+            );
+            assert!(!snapshot
+                .messages
+                .iter()
+                .any(|m| m.content.contains("obsolete-answer")));
+            assert!(snapshot
+                .messages
+                .iter()
+                .any(|m| m.content == "confirmed answer"));
+        }
+        return;
+    }
     if cancel_during_save {
         assert_eq!(requests.len(), 1);
         assert!(!session.messages.iter().any(|m| m.content == "team answer"));
