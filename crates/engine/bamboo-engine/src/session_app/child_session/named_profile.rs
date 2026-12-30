@@ -1028,11 +1028,11 @@ mod tests {
         )
         .unwrap();
         let parent = Session::new("parent", "model");
-        for replaced in [Session::new("parent", "model"), {
-            let mut changed = parent.clone();
-            changed.set_project_id_meta("different-project");
-            changed
-        }] {
+        let mut reborn = parent.clone();
+        reborn.created_at += chrono::Duration::nanoseconds(1);
+        let mut moved = parent.clone();
+        moved.set_project_id_meta("different-project");
+        for replaced in [reborn, moved] {
             let profile = selected(&home, "reviewer", &parent);
             let mut child = Session::new_child_of("child", &replaced, "model", "role");
             child
