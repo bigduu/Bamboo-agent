@@ -688,6 +688,8 @@ pub(super) mod read_adoption {
             "pending",
             "ambiguous",
             "line number",
+            "numeric stem",
+            "numeric filename",
             "claim about an import",
         ] {
             let (mut p, mut c) = (parent.clone(), child.clone());
@@ -713,6 +715,17 @@ pub(super) mod read_adoption {
                     c.messages[2].content = "     1\tmod policy; // cache T123".into();
                     c.messages.last_mut().unwrap().content = "cache=1".into();
                 }
+                "numeric stem" | "numeric filename" => {
+                    let link = if case == "numeric filename" {
+                        "include 2.rs"
+                    } else {
+                        "unrelated"
+                    };
+                    c.messages[2].content = format!("     1\tcache T123\n     2\t{link}");
+                    c.messages[3].tool_calls.as_mut().unwrap()[0]
+                        .function
+                        .arguments = json!({"file_path":"/src/2.rs"}).to_string();
+                }
                 "claim about an import" => {
                     c.messages.last_mut().unwrap().content = "cache=policy".into()
                 }
@@ -732,7 +745,7 @@ pub(super) mod read_adoption {
             .content;
             assert_eq!(
                 notice.contains(r#""linked_reads":true"#),
-                case == "linked",
+                matches!(case, "linked" | "numeric filename"),
                 "{case} {notice}"
             );
             assert!(notice.contains("unverified"), "{case}");

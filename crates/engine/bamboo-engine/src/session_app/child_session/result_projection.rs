@@ -379,15 +379,17 @@ impl ReadSeries<'_> {
             let Some((stem, extension)) = name.rsplit_once('.') else {
                 return false;
             };
-            let same_suffix = previous
-                .rsplit_once('.')
-                .is_some_and(|(_, ext)| ext == extension);
+            // A numeric stem alone can be a line number added by Read.
+            let allow_stem = stem.chars().any(char::is_alphabetic)
+                && previous
+                    .rsplit_once('.')
+                    .is_some_and(|(_, ext)| ext == extension);
             dir == next_dir
                 && !stem.is_empty()
                 && !extension.is_empty()
                 && ![key, field].contains(&stem)
                 && ![key, field].contains(&name)
-                && words(text).any(|token| token == name || (same_suffix && token == stem))
+                && words(text).any(|token| token == name || (allow_stem && token == stem))
         })
     }
 }
