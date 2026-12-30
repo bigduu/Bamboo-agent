@@ -58,6 +58,7 @@ struct PreparedChild {
     model_ref: Option<bamboo_domain::ProviderModelRef>,
     reasoning_effort: Option<ReasoningEffort>,
     packet_counts: Option<serde_json::Value>,
+    label_only: bool,
     reused: bool,
     wait: bool,
 }
@@ -75,10 +76,20 @@ impl PreparedChild {
             model_ref: child.model_ref,
             reasoning_effort: child.reasoning_effort,
             packet_counts,
+            label_only: false,
             reused,
             wait: false,
         })
     }
+}
+
+fn role_is_label_only(child: &Session, role: &str) -> bool {
+    // Use the creator's stored decision. Even an unreadable binding counts
+    // as present here, and the catalog may have changed since creation.
+    !role.is_empty()
+        && role != facade::DEFAULT_ROLE
+        && child.subagent_type().as_deref() == Some(role)
+        && !child_session::named_profile::has_named_profile(child)
 }
 
 type Draft<'a> = (
@@ -256,6 +267,8 @@ impl SubAgentTool {
         draft_call: Option<Draft<'_>>,
         launch: Launch,
     ) -> Result<PreparedChild, ToolError> {
+        let fresh_role = (call.compact && input.lifecycle.is_none() && draft_call.is_none())
+            .then(|| input.subagent_type.clone());
         let result = if call.compact {
             Box::pin(child_session::create_shared_child_action(
                 self.sessions.as_ref(),
@@ -300,7 +313,9 @@ impl SubAgentTool {
             .load_child_for_parent(&parent.id, &child_id)
             .await
             .map_err(tool_error_from_child_session)?;
+        let label_only = fresh_role.is_some_and(|role| role_is_label_only(&child, &role));
         let mut prepared = PreparedChild::recorded(child, false)?;
+        prepared.label_only = label_only;
         prepared.id = child_id;
         prepared.wait = launch == Launch::Wait;
         // Make completion reconciliation possible before a very short job runs.
@@ -405,7 +420,7 @@ impl SubAgentTool {
         let subagent_type = subagent_type
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "worker".to_string());
+            .unwrap_or_else(|| facade::DEFAULT_ROLE.to_string());
         let is_resident = lifecycle.as_deref().map(str::trim) == Some("resident");
         let resident_name = is_resident.then(|| {
             name.as_deref()
@@ -651,6 +666,7 @@ impl SubAgentTool {
                 reused: true,
                 wait: wait_armed,
                 packet_counts: None,
+                label_only: false,
             }
         } else {
             let child_id = draft_call.as_ref().map_or_else(
@@ -745,6 +761,7 @@ impl SubAgentTool {
             reasoning_effort: child_reasoning_effort,
             wait: should_wait,
             packet_counts,
+            label_only,
         } = prepared;
         // Synchronous launches were indexed before enqueue; retain the
         // original best-effort indexing for background creations too.
@@ -800,6 +817,9 @@ impl SubAgentTool {
         if let Some(status) = draft_observed_status {
             payload["observed_status"] = json!(status);
         }
+        if label_only {
+            payload["named_profile_applied"] = json!(false);
+        }
         if should_wait {
             waiting_for_children_tool_result(payload)
         } else {
@@ -811,6 +831,23 @@ impl SubAgentTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn label_only_requires_the_recorded_role_and_no_binding() {
+        let parent = Session::new("parent", "model");
+        let mut child = Session::new_child_of("child", &parent, "model", "task");
+        assert!(!role_is_label_only(&child, "auditor"));
+        child.set_subagent_type("worker");
+        assert!(!role_is_label_only(&child, "worker"));
+        assert!(!role_is_label_only(&child, "auditor"));
+        child.set_subagent_type("auditor");
+        assert!(role_is_label_only(&child, "auditor"));
+        child.metadata.insert(
+            child_session::named_profile::NAMED_PROFILE_BINDING_KEY.into(),
+            "unreadable".into(),
+        );
+        assert!(!role_is_label_only(&child, "auditor"));
+    }
 
     #[test]
     fn launch_defaults_and_parent_lock_are_independent_for_residents() {
