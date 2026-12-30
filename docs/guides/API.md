@@ -117,7 +117,7 @@ local or authenticated owner. Run credentials are denied. Responses use
 
 | Method and path under `/api/v1` | Result |
 | --- | --- |
-| `GET /projects/{project_id}/goals` | Active project's `project_id`, `revision`, `activity`, `dispatch_enabled`, nullable `goal` and recent `reports` |
+| `GET /projects/{project_id}/goals` | Active project's `project_id`, `revision`, `activity`, `monitoring`, `dispatch_enabled`, nullable `goal` and recent `reports` |
 | `POST /projects/{project_id}/goals/actions` | Apply one owner action and return the project snapshot |
 | `GET /personal/project-reports/status` | Only the aggregate `unread` count |
 | `GET /personal/project-reports` | Owner's `revision` and recent reports from active projects |
@@ -152,16 +152,33 @@ Keep the default `observe` unless the owner explicitly opts in.
 | `stop` | End or discard this goal by `id`. Already dispatched Workers keep running. |
 | `complete` | Confirm a goal in review by `id`. The Host checks the original acceptance evidence again. No Ticket is accepted by this action. |
 | `pause_activity`, `resume_activity` | No additional fields. Control this project's automatic Manager activity. |
+| `allow_monitoring_resume` | Current running goal `id` and a future RFC 3339 `expires_at` no later than the goal's own deadline. |
+| `revoke_monitoring_resume` | Goal `id`. Cancel any recovered check and disable future recovery. An independently started manual run continues. |
 | `ack` | Array of visible report `ids`. Supported by both actions endpoints. |
 
 `activity` exposes `paused`, `needs_resume` and the separate `scan_enabled`
 switch. After restart a previously active goal can still have status
-`active` while `activity.paused` is true. There is no check timer until owner
-resume. Paused goals stay paused. A goal includes `steps`, `progress`,
+`active` while `activity.paused` is true. Checks require manual resume by
+default. Paused goals stay paused. A goal includes `steps`, `progress`,
 `blocker`, `last_check_at`, `next_check_at`, `next_reason` and `expires_at`.
+When present, `last_check_result` describes the attempt at `last_check_at`.
+Values are `checking`, `checked`, `deferred`, `blocked` and `interrupted`.
 An active goal with `reason: "changes"` and a null `next_check_at` is watching
 for relevant evidence changes. No periodic inference runs during this wait.
-The project pause switch still takes precedence. Treat model output as
+The project pause switch still takes precedence.
+
+For a standalone `bamboo serve` restart, `monitoring.expires_at` and
+`monitoring.state` describe the separate read-only permission. States are
+`manual` (default), `armed` (next restart), `resumed` (checking in observe
+mode), `held` (requires owner attention) and `expired`. During `resumed`,
+`activity.needs_resume` stays true for ordinary Manager activity. Even a
+`manage` goal cannot dispatch, resume a Worker, approve a plan or start a
+scan this way. Pending Manager work, unresolved assignments, lost permission
+or an incomplete update handoff prevent recovery. Existing cooldowns and
+daily limits still apply. Read a fresh snapshot on reconnect. Never repeat
+an uncertain action with an old revision.
+
+Treat model output as
 untrusted text. A report has an `origin` of `manager`
 or `host`. Optional `evidence` on reports and goals contains Host counts,
 pending and attention flags and a timestamp. Timestamps use RFC 3339.

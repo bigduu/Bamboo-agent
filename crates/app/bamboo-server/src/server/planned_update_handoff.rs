@@ -305,6 +305,48 @@ async fn observe_root(state: &crate::app_state::AppState, root: &ParkedUpdateRoo
     RootReplay::Pending
 }
 
+// A standalone server can reopen a profile previously used by a managed
+// desktop. An unconfirmed handoff must not become a shortcut around Resume.
+// Reuse the handoff reader and original checkpoint proof, never replay roots.
+async fn updates_settled(state: &crate::app_state::AppState) -> io::Result<bool> {
+    let profile = &state.app_data_dir;
+    let path = match directory(profile, false) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    let mut files = tokio::fs::read_dir(path).await?;
+    while let Some(file) = files.next_entry().await? {
+        let path = file.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let request = path
+            .file_stem()
+            .and_then(|id| id.to_str())
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let root = profile.clone();
+        let handoff = tokio::task::spawn_blocking(move || read(&root, request))
+            .await
+            .map_err(io::Error::other)??;
+        for root in &handoff.roots {
+            if !matches!(observe_root(state, root).await, RootReplay::Advanced) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+impl crate::app_state::AppState {
+    pub(crate) async fn resume_standalone_monitoring(&self) {
+        self.tickets
+            .resume_project_monitoring(async { updates_settled(self).await.unwrap_or(false) })
+            .await;
+    }
+}
+
 /// Called after the desktop has verified its replacement runtime. Only durable
 /// progress by the authorized continuation completes a recorded member.
 pub(super) async fn resume(

@@ -98,6 +98,22 @@ pub(super) async fn observe(
     project: &ProjectManifest,
     work_ids: &[String],
 ) -> Result<Observation> {
+    observe_for_check(app, project, work_ids, false).await
+}
+
+fn assignments_settled(board: &Snapshot, project: &bamboo_domain::ProjectId) -> bool {
+    board
+        .assignments
+        .values()
+        .all(|a| board.project.links.get(&a.work_id) != Some(project) || a.resources_settled())
+}
+
+pub(super) async fn observe_for_check(
+    app: &TicketApplication,
+    project: &ProjectManifest,
+    work_ids: &[String],
+    monitor_only: bool,
+) -> Result<Observation> {
     let host = app.project_work_host()?;
     let verify = || {
         let current = project_manager::active_project(&host.creator.projects, &project.id)?;
@@ -132,7 +148,20 @@ pub(super) async fn observe(
         _ => Workers::default(),
     };
     let board = current_board(app).await?;
-    let dispatch = app.require_managed_work_enabled().await.is_ok();
+    if monitor_only {
+        // Inspect the whole Project, even for a single-Ticket goal. Neither
+        // missing scope authority nor an unconfirmed stop proves quiescence.
+        let settled = match &board {
+            Some(board) => assignments_settled(board, &project.id),
+            None => super::super::initialization::scope_is_empty(&app.root.join("tickets"))?,
+        };
+        if !settled {
+            return Err(Error::denied(
+                "Outstanding Project work requires owner review",
+            ));
+        }
+    }
+    let dispatch = !monitor_only && app.require_managed_work_enabled().await.is_ok();
     let observation = project_view(
         project,
         manager.as_ref(),

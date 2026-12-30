@@ -1,4 +1,5 @@
 use super::*;
+mod monitoring;
 use crate::app_state::ticket_application::project_manager::{
     ManagerRequest, SupervisorProjectRequest,
 };
@@ -88,7 +89,10 @@ impl Host {
     }
 
     async fn new_host(slow: bool) -> Self {
-        let home = tempfile::tempdir().unwrap();
+        Self::reopen(tempfile::tempdir().unwrap(), slow).await
+    }
+
+    async fn reopen(home: tempfile::TempDir, slow: bool) -> Self {
         let mut config = Config::from_data_dir(Some(home.path().into()));
         config.provider = PROVIDER.into();
         config.features.ticket_mutation = false;
@@ -568,6 +572,11 @@ async fn owner_routes_are_uncached_and_deny_work_credentials() {
             format!("{uri}/actions"),
             Method::POST,
             json!({"action":"pause_activity","expected_revision":"old"}),
+        ),
+        (
+            format!("{uri}/actions"),
+            Method::POST,
+            json!({"action":"allow_monitoring_resume","id":Uuid::new_v4(),"expires_at":Utc::now(),"expected_revision":"old"}),
         ),
         (REPORTS.into(), Method::GET, json!({})),
         (format!("{REPORTS}/status"), Method::GET, json!({})),

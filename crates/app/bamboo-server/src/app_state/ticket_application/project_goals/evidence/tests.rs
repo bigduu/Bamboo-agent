@@ -57,6 +57,32 @@ fn submit(board: &mut Snapshot, id: &str) {
 }
 
 #[test]
+fn recovered_monitor_fences_unsettled_assignments_and_cannot_select_ready_work() {
+    let (project, manager, mut board) = fixture();
+    add(&mut board, &project.id, "submitted");
+    add(&mut board, &project.id, "ready");
+    submit(&mut board, "submitted");
+    assert!(assignments_settled(&board, &project.id));
+    let view = project_view(
+        &project,
+        Some(&manager),
+        Some(&board),
+        &[],
+        Workers::default(),
+        false,
+    )
+    .unwrap();
+    assert!(view.candidates.is_empty() && view.origin.is_none());
+    board
+        .assignments
+        .get_mut("attempt")
+        .unwrap()
+        .process_stopped = false;
+    assert!(!assignments_settled(&board, &project.id));
+    assert!(assignments_settled(&board, &ProjectId::new()));
+}
+
+#[test]
 fn uninitialized_or_empty_is_not_delivery_and_explicit_ids_fail_closed() {
     let (project, manager, mut board) = fixture();
     let view = |board: Option<&Snapshot>, ids: &[String]| {

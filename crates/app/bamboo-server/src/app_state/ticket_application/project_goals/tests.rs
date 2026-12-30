@@ -258,6 +258,10 @@ async fn a_second_host_cannot_claim_or_replay_a_live_reservation() {
     let guard = other.access().await.unwrap();
     let reloaded = &guard.as_ref().unwrap().book;
     assert_eq!(reloaded.attempts.len(), 1);
+    assert!(matches!(
+        reloaded.projects[&project.id].goal.last_check_result,
+        Some(CheckResult::Interrupted)
+    ));
     assert!(!reloaded.projects[&project.id].running());
     let base = ProjectActivity {
         paused: false,
@@ -272,6 +276,26 @@ async fn a_second_host_cannot_claim_or_replay_a_live_reservation() {
         .snapshot(Utc::now())
         .next_check_at
         .is_none());
+}
+
+#[test]
+fn recovery_only_observes_and_cannot_extend_either_deadline() {
+    let (project, mut book, _token) = fixture();
+    let entry = book.projects.get_mut(&project.id).unwrap();
+    let now = Utc::now();
+    assert!(!entry.can_recover(now));
+    entry.goal.mode = Mode::Manage;
+    entry.monitor_only = true;
+    let end = now + Duration::minutes(2);
+    entry.resume_until = Some(end);
+    assert!(entry.can_recover(now));
+    assert_eq!(entry.check_mode(), Mode::Observe);
+    assert_eq!(entry.check_deadline(), Some(end));
+    assert!(!entry.can_recover(end));
+    entry.goal.expires_at = Some(now);
+    assert!(!entry.can_recover(now));
+    assert_eq!(entry.check_deadline(), Some(now));
+    assert!(!entry.running());
 }
 
 #[test]
