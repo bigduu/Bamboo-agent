@@ -84,9 +84,9 @@ async fn peer_reply_appears_only_on_the_inbound_request() {
     admit(&mut child, 2, None);
     let tools = [reply()];
     send(&mut child, &provider, &tools).await;
-    assert!(!serde_json::to_string(&child)
-        .unwrap()
-        .contains("acknowledgment loops"));
+    let saved = serde_json::to_string(&child).unwrap();
+    assert!(!saved.contains("acknowledgment loops"));
+    assert!(!saved.contains("no idle wake"));
     record_discovery(&mut child, &tools);
     send(&mut child, &provider, &tools).await;
     let requests = capture(&server).await;
@@ -96,10 +96,42 @@ async fn peer_reply_appears_only_on_the_inbound_request() {
     assert_eq!(tool_names(inbound), ["discover_capabilities"]);
     let text = inbound.to_string();
     assert_eq!(text.matches("query=session_message").count(), 1);
+    assert_eq!(text.matches("delivery_intent=trigger_turn").count(), 1);
     assert!(text.contains("target_session_id=source.session_id"));
     assert_eq!(text.matches("PRIVATE-body").count(), 2);
     assert!(tool_names(after).contains(&"session_message"));
     assert!(!after.to_string().contains("acknowledgment loops"));
+    assert!(!after.to_string().contains("no idle wake"));
+}
+
+#[test]
+fn peer_reply_explains_only_available_local_delivery_choices() {
+    let child = received();
+    let hint = |tool: &ToolSchema| {
+        let tools = std::slice::from_ref(tool);
+        peer_reply_advisory(
+            &child,
+            &AgentLoopConfig::default(),
+            child.messages.last(),
+            tools,
+            tools,
+            LegacyFullCatalog,
+        )
+    };
+    for required in [json!(["action", "scope"]), json!(["action"])] {
+        let mut tool = reply();
+        tool.function.parameters["required"] = required;
+        let both = hint(&tool).unwrap();
+        assert!(both.contains("delivery_intent=trigger_turn"));
+        assert!(both.contains("if allowed") && both.contains("Waits still apply"));
+        assert!(both.contains("queue_only when required") && both.contains("no idle wake"));
+        tool.function.parameters["properties"]["delivery_intent"]["enum"] = json!(["queue_only"]);
+        let queued = hint(&tool).unwrap();
+        assert!(queued.contains("delivery_intent=queue_only"));
+        assert!(!queued.contains("trigger_turn"));
+        tool.function.parameters["properties"]["delivery_intent"]["enum"] = json!(["trigger_turn"]);
+        assert!(hint(&tool).is_none());
+    }
 }
 
 #[test]
@@ -153,6 +185,7 @@ fn peer_reply_preserves_same_tree_and_read_only_limits() {
         .remove("scope");
     let text = hint(&ordinary, &config, &tools).unwrap();
     assert!(!text.contains("current_user") && !text.contains("target_session_id"));
+    assert!(!text.contains("trigger_turn") && !text.contains("queue_only"));
     ordinary
         .agent_runtime_state
         .get_or_insert_default()
