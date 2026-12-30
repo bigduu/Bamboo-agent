@@ -224,8 +224,8 @@ fn select_managed_root(
     no_required_files: bool,
 ) -> Result<ManagedWorkRoot> {
     if spec.contract.allowed_tools.contains("Write") && no_required_files {
-        return Err(Error::denied(
-            "Managed Write requires explicit required_new_files on this Ticket",
+        return Err(Error::ScopeDenied(
+            "Managed Write requires explicit required_new_files on this Ticket".into(),
         ));
     }
     let target = select_root(spec)?;

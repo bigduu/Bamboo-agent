@@ -104,12 +104,19 @@ async fn dispatch_and_admitted_report_reach_only_the_next_provider_request() {
             &provider,
             &prepared,
             &tools,
-            &LlmStreamFrame::test(
-                &event_tx,
-                &CancellationToken::new(),
-                "parent",
-                &TokenBudget::new(400_000, 128, Default::default()),
-            ),
+            &LlmStreamFrame {
+                event_tx: &event_tx,
+                cancel_token: &CancellationToken::new(),
+                session_id: "parent",
+                model: "test-model",
+                provider_name: None,
+                provider_type: None,
+                reasoning_effort: None,
+                output_limit_recovery: None,
+                budget: &TokenBudget::new(400_000, 128, Default::default()),
+                observation_progress_hint: None,
+                prompt_memory_exposure: None,
+            },
         )
         .await
         .unwrap();

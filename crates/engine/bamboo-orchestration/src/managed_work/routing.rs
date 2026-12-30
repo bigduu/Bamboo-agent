@@ -120,7 +120,7 @@ fn match_tools(work: &Ticket, has_workspace: bool, needs: Option<&Requirements>)
         if needs.execute.contains(&Execution::EditExisting)
             || needs.execute.contains(&Execution::RunCommand)
         {
-            return Err(Error::denied("Ticket execution cannot edit existing files or run commands. Replan with a separately authorized Session, preserving Ticket ownership."));
+            return Err(Error::ScopeDenied("Ticket execution cannot edit existing files or run commands. Replan with a separately authorized Session, preserving Ticket ownership.".into()));
         }
         if needs.execute.contains(&Execution::CreateFiles) && !tools.contains("Write") {
             return Err(Error::denied(
@@ -128,7 +128,7 @@ fn match_tools(work: &Ticket, has_workspace: bool, needs: Option<&Requirements>)
             ));
         }
         if needs.verify.contains(&Verification::RunTests) {
-            return Err(Error::denied("Ticket verification cannot run tests. Arrange a separately authorized check of the exact revision before accepting."));
+            return Err(Error::ScopeDenied("Ticket verification cannot run tests. Arrange a separately authorized check of the exact revision before accepting.".into()));
         }
         if needs.verify.contains(&Verification::Artifact) && !artifact {
             return Err(Error::denied(
