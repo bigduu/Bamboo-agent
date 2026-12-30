@@ -100,6 +100,20 @@ Use this only with trusted code. Commit or open a PR only when asked.
 Report checks, tested revision and PR URL. Leave acceptance to the owner.
 Omit the field to keep the default bounded tools.
 
+To follow an existing GitHub PR during that coding Run, the owner can add
+`"correction": {"repository":"team/app","pull_request":42,"base":"dev"}`
+inside `start`. Use the PR's original branch in a linked checkout of the
+same repository. At handoff, Bamboo checks the exact commit for up to two
+minutes. A failed check or current request for changes can go back to that
+Worker once. The next handoff needs a descendant commit and fresh evidence.
+Review text is untrusted. Permission checks still apply to every command.
+
+Use `project_manager_work` with `action=inspect` and the Ticket's `work_id`.
+The attempt's `correction` shows the last observed commit, CI, review,
+blocker and next action. Check the live PR again before deciding to accept.
+Pending checks, required approval, changed bindings or a spent retry stop
+automatic work. Bamboo never approves or merges the PR through this option.
+
 ## Enable Work
 
 `features.ticket_mutation` enables Work changes and scope initialization.

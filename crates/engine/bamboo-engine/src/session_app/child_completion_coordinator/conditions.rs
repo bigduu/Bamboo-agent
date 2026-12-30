@@ -27,6 +27,15 @@ pub trait HostConditions: Send + Sync {
     fn subscribe_tickets(&self) -> Option<tokio::sync::watch::Receiver<()>> {
         None
     }
+    /// One optional Host correction at a natural handoff of a managed Work Run.
+    async fn coding_handoff(
+        &self,
+        _session: &mut Session,
+        _run_id: &str,
+        _room: bool,
+    ) -> Option<String> {
+        None
+    }
     /// Only a trusted Host can supply an observation for pre-idle reconciliation.
     async fn objective_decision(
         &self,

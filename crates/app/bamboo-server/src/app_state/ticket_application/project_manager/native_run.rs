@@ -24,6 +24,8 @@ enum CodingConsent {
 pub(in crate::app_state::ticket_application) struct Selection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     coding: Option<CodingConsent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    correction: Option<PullRequestCorrection>,
     project_revision: u64,
     section_id: Option<String>,
     worktree: String,
@@ -50,6 +52,15 @@ pub(in crate::app_state::ticket_application) enum Initiator<'a> {
 }
 
 impl Initiator<'_> {
+    pub(in crate::app_state::ticket_application) fn correction(
+        &self,
+    ) -> Option<&PullRequestCorrection> {
+        match self {
+            Self::Owner(_, selection) => selection.correction.as_ref(),
+            _ => None,
+        }
+    }
+
     pub(in crate::app_state::ticket_application) fn owner_coding_operation(
         &self,
     ) -> Option<uuid::Uuid> {
@@ -238,6 +249,12 @@ pub(crate) async fn run(
     let Request { target, start } = request.into_inner();
     let project = active_project(&state.project_store, &target.project_id)?;
     if let Some(selection) = start {
+        if let Some(change) = &selection.correction {
+            if selection.coding.is_none() {
+                return Err(Error::denied("PR correction requires explicit coding consent").into());
+            }
+            correction::plan(change, &selection.head)?;
+        }
         if selection.project_revision != project.revision || selection.operation_id.is_nil() {
             return Err(Error::RevisionConflict.into());
         }
