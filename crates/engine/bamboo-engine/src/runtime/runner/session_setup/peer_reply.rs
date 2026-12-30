@@ -1,12 +1,17 @@
-//! One request-local hint for a newly admitted, visible peer message.
+//! Request-local guidance and optional fallback loading for a visible peer message.
 use super::{
-    unique_parameters, AgentLoopConfig, Callable, CapabilityLoadingMode, Discoverable,
-    RequestRoutes, Session, ToolSchema, Value,
+    unique_parameters, unique_schema, AgentLoopConfig, Callable, CapabilityLoadingMode,
+    Discoverable, RequestRoutes, Session, SessionCallerReference, SessionKind, ToolSchema, Value,
+    DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
 };
+use crate::runtime::runner::round_lifecycle::uses_sticky_fallback;
 use bamboo_domain::{
-    Message, SessionMessageEnvelope, SessionMessageId, SessionMessageKind, SessionMessageSource,
+    Message, Role, SessionInboxReceipt, SessionMessageEnvelope, SessionMessageId,
+    SessionMessageKind, SessionMessageSource,
 };
 use serde::Deserialize;
+
+const TOOL: &str = "session_message";
 
 /// A thread alone says nothing about the sender's scope. Same-tree and
 /// current-user peers use the same envelope. Follow the receiver's actual port.
@@ -53,21 +58,17 @@ fn reply_fields(params: &Value) -> Option<(&'static str, &'static str)> {
     Some((route, delivery))
 }
 
-pub(crate) fn peer_reply_advisory(
+fn admitted_peer(
     session: &Session,
-    config: &AgentLoopConfig,
+    input: &Message,
     visible: Option<&Message>,
-    eligible: &[ToolSchema],
-    wire: &[ToolSchema],
-    mode: CapabilityLoadingMode,
-) -> Option<String> {
-    let input = session.messages.last()?;
+) -> Option<SessionInboxReceipt> {
     let cursor = session.session_inbox_admission()?;
     if cursor.latest_admitted_id()?.as_str() != input.id || visible? != input {
         return None;
     }
     // Legacy receipts with no durable generation cannot establish admission.
-    cursor.receipt_for(&input.id)?;
+    let receipt = cursor.receipt_for(&input.id)?;
     let marker = input.metadata_value("session_message")?;
     if !marker["thread_id"].is_string() {
         return None;
@@ -94,11 +95,23 @@ pub(crate) fn peer_reply_advisory(
         return None;
     }
 
+    Some(receipt)
+}
+
+pub(crate) fn peer_reply_advisory(
+    session: &Session,
+    config: &AgentLoopConfig,
+    visible: Option<&Message>,
+    eligible: &[ToolSchema],
+    wire: &[ToolSchema],
+    mode: CapabilityLoadingMode,
+) -> Option<String> {
+    admitted_peer(session, session.messages.last()?, visible)?;
     let routes = RequestRoutes::new(session, config, eligible, wire, mode);
-    let params = unique_parameters(eligible, "session_message")?;
+    let params = unique_parameters(eligible, TOOL)?;
     let (route, delivery) = reply_fields(params)?;
-    let projected = unique_parameters(wire, "session_message") == Some(params);
-    let discovery = match routes.route("session_message", Some("reply")) {
+    let projected = unique_parameters(wire, TOOL) == Some(params);
+    let discovery = match routes.route(TOOL, Some("reply")) {
         Callable if projected => "",
         Discoverable if routes.fallback => {
             " First call discover_capabilities alone with query=session_message."
@@ -109,4 +122,192 @@ pub(crate) fn peer_reply_advisory(
     Some(format!(
         "Final answers do not reply to peer messages. Only if useful and authorized, use session_message action=reply with reply_to=message_id, a new operation_id and message.{route}{delivery}{discovery} Avoid acknowledgment loops."
     ))
+}
+
+/// Only the authorized Child catalog can establish the concrete framework
+/// owner. Check the installed local surface too: a remote or legacy port may
+/// have the same name and even support replies, but no current-user channel.
+fn local_port<'a>(
+    session: &Session,
+    config: &AgentLoopConfig,
+    catalog: &'a [ToolSchema],
+) -> Option<&'a ToolSchema> {
+    let role = session.subagent_type();
+    let leaf = super::has_named_profile(session)
+        || session.metadata.contains_key(super::NATIVE_LEAF_ROLE_HINT);
+    if session.kind != SessionKind::Child
+        || config.compact_read_context
+        || config.ticket_worker_plan.is_some()
+        || config.capability_observations.project_worker
+        || session
+            .metadata
+            .contains_key(bamboo_domain::TICKET_DISPATCH_KEY)
+        || session
+            .metadata
+            .contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY)
+        || session
+            .metadata
+            .contains_key(bamboo_domain::CONNECT_SESSION_ORIGIN_KEY)
+        || session
+            .metadata
+            .get("external.agent_id")
+            .is_some_and(|id| id != crate::external_agents::config::LOCAL_ACTOR_AGENT_ID)
+        || role.as_deref() == Some(bamboo_domain::TICKET_CREATOR_ROLE)
+        || (!leaf && !matches!(role.as_deref(), None | Some("worker")))
+        || leaf != crate::session_app::peer_messages_only(session)
+    {
+        return None;
+    }
+    let tool = unique_schema(catalog, TOOL)?;
+    let params = &tool.function.parameters;
+    reply_fields(params)?;
+    let props = &params["properties"];
+    let required = params["required"].as_array()?;
+    let actions = props["action"]["enum"].as_array()?;
+    if tool.schema_type != "function"
+        || params["type"] != "object"
+        || params["additionalProperties"] != false
+        || !required.iter().any(|v| v == "action")
+        || required.iter().any(|v| v == "scope") != leaf
+        || !["scope", "peer_ref", "query", "cursor"]
+            .iter()
+            .all(|key| props[*key]["type"] == "string")
+        || props["limit"]["type"] != "integer"
+        || !["list_targets", "send", "reply"]
+            .iter()
+            .all(|&key| actions.iter().any(|v| v == key))
+        || (leaf
+            && (actions.len() != 3
+                || props.get("expected_run_id").is_some()
+                || props.get("target_ref").is_some()))
+        || (!leaf
+            && (actions.len() != 4
+                || !actions.iter().any(|v| v == "steer")
+                || props["expected_run_id"]["type"] != "string"
+                || props["target_ref"]["type"] != "object"))
+        || !props["delivery_intent"]["enum"]
+            .as_array()?
+            .iter()
+            .any(|v| v == "trigger_turn")
+    {
+        return None;
+    }
+    Some(tool)
+}
+
+/// This witness belongs to the winning provider request only. No discovery
+/// result, metadata or transcript grant is written. Keep its input private.
+pub(crate) struct PeerReplyOffer(Box<Offer>);
+
+struct Offer {
+    caller: SessionCallerReference,
+    project: Option<String>,
+    len: usize,
+    input: Message,
+    receipt: SessionInboxReceipt,
+    schema: ToolSchema,
+}
+
+// Invalid arguments on a sibling can insert one hidden User notice. It
+// belongs to this response only if both halves of the checkpoint agree.
+fn reply_checkpoint(messages: &[Message]) -> Option<(&[Message], &Message)> {
+    let (response, prefix) = messages.split_last()?;
+    let calls = response.tool_calls.as_deref()?;
+    if response.role != Role::Assistant
+        || response.compressed
+        || response.id.is_empty()
+        || !calls.iter().any(|call| call.function.name == TOOL)
+    {
+        return None;
+    }
+    let mut ids = std::collections::HashSet::new();
+    if calls
+        .iter()
+        .any(|call| call.id.is_empty() || !ids.insert(call.id.as_str()))
+    {
+        return None;
+    }
+    let before =
+        super::team_continuity::before_checkpoint(prefix, response, |id| ids.contains(id))?;
+    let notice = prefix.get(before.len());
+    if prefix.iter().any(|m| m.id == response.id)
+        || notice.is_some_and(|n| before.iter().any(|m| m.id == n.id))
+    {
+        return None;
+    }
+    let (input, history) = before.split_last()?;
+    Some((history, input))
+}
+
+impl PeerReplyOffer {
+    pub(crate) fn project(
+        session: &Session,
+        config: &AgentLoopConfig,
+        visible: Option<&Message>,
+        eligible: &[ToolSchema],
+        wire: &mut Vec<ToolSchema>,
+        mode: CapabilityLoadingMode,
+    ) -> Option<Self> {
+        if !uses_sticky_fallback(mode) || session.kind != SessionKind::Child {
+            return None;
+        }
+        let (input, history) = session.messages.split_last()?;
+        let receipt = admitted_peer(session, input, visible)?;
+        if history.iter().any(|item| item.id == input.id)
+            || wire.iter().any(|s| s.function.name == TOOL)
+            || unique_parameters(wire, DISCOVERY_CONTROL_FALLBACK_TOOL_NAME)?
+                != &bamboo_domain::discovery_control_fallback_schema()
+                    .function
+                    .parameters
+            || RequestRoutes::new(session, config, eligible, wire, mode).route(TOOL, Some("reply"))
+                != Discoverable
+        {
+            return None;
+        }
+        let tool = local_port(session, config, eligible)?;
+        wire.push(tool.clone());
+        Some(Self(Box::new(Offer {
+            caller: session.into(),
+            project: session.project_id_meta(),
+            len: session.messages.len(),
+            input: input.clone(),
+            receipt,
+            schema: tool.clone(),
+        })))
+    }
+
+    pub(crate) fn valid_after_response(
+        &self,
+        session: &Session,
+        config: &AgentLoopConfig,
+        offered: &[ToolSchema],
+        live: &[ToolSchema],
+    ) -> bool {
+        let offer = &self.0;
+        let Some((history, input)) = reply_checkpoint(&session.messages) else {
+            return false;
+        };
+        let unchanged = |tool: &ToolSchema| {
+            tool.schema_type == offer.schema.schema_type
+                && tool.function.name == offer.schema.function.name
+                && tool.function.description == offer.schema.function.description
+                && tool.function.parameters == offer.schema.function.parameters
+        };
+        history.len() + 1 == offer.len
+            && offer.caller.matches_session(session)
+            && offer.project == session.project_id_meta()
+            && !history.iter().any(|item| item.id == input.id)
+            && admitted_peer(session, input, Some(&offer.input)).as_ref() == Some(&offer.receipt)
+            && unique_schema(offered, TOOL).is_some_and(unchanged)
+            && local_port(session, config, live).is_some_and(unchanged)
+            && RequestRoutes::new(
+                session,
+                config,
+                live,
+                live,
+                CapabilityLoadingMode::StickyFallback,
+            )
+            .route(TOOL, Some("reply"))
+                == Callable
+    }
 }

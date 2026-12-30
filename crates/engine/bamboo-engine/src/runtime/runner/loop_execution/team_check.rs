@@ -421,6 +421,7 @@ pub(super) async fn host_tool(
             ..Default::default()
         },
         tool_dispatch: round::RoundToolDispatch {
+            peer_reply: None,
             host_tool_origin: Some(origin),
             desktop_error: None,
             reads: Vec::new(),

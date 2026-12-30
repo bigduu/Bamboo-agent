@@ -103,7 +103,7 @@ pub(in crate::runtime::runner) fn effective_callable_set_for_round(
     tool_schemas: &[bamboo_agent_core::tools::ToolSchema],
     capability_loading_mode: CapabilityLoadingMode,
 ) -> EffectiveCallableSet {
-    effective_callable_set_with_response(session, tool_schemas, capability_loading_mode, None)
+    effective_callable_set_with_response(session, tool_schemas, capability_loading_mode, None, None)
 }
 
 fn effective_callable_set_with_response(
@@ -111,6 +111,7 @@ fn effective_callable_set_with_response(
     tool_schemas: &[bamboo_agent_core::tools::ToolSchema],
     capability_loading_mode: CapabilityLoadingMode,
     hosted_response: Option<(&str, &[bamboo_agent_core::tools::ToolSchema])>,
+    peer_dispatch: Option<(&RoundToolDispatch, &AgentLoopConfig)>,
 ) -> EffectiveCallableSet {
     let catalog = tool_schemas
         .iter()
@@ -171,6 +172,23 @@ fn effective_callable_set_with_response(
     // must not load an unrelated registration through alias resolution.
     loaded_names.retain(|name| catalog.iter().any(|entry| entry.execution_name() == name));
     let mode = if uses_sticky_fallback(capability_loading_mode) {
+        // A reply definition offered on this response is not a discovery
+        // result. Recheck the receipt and both catalogs after the assistant
+        // checkpoint, without loading the tool for any later round.
+        if peer_dispatch.is_some_and(|(dispatch, config)| {
+            dispatch.mode == capability_loading_mode
+                && dispatch.fallback_discovery
+                && dispatch.host_tool_origin.is_none()
+                && matches!(
+                    dispatch.selection,
+                    bamboo_llm::provider::RequestToolSelection::Automatic
+                )
+                && dispatch.peer_reply.as_ref().is_some_and(|offer| {
+                    offer.valid_after_response(session, config, &dispatch.catalog, tool_schemas)
+                })
+        }) {
+            loaded_names.push("session_message".to_owned());
+        }
         loaded_names.extend(
             catalog
                 .iter()
@@ -3701,6 +3719,7 @@ async fn handle_tool_calls_path(
         hosted_anchor
             .as_deref()
             .map(|anchor| (anchor, tool_dispatch.catalog.as_slice())),
+        (!output_limit_recovery).then_some((tool_dispatch, frame.config)),
     );
     if !tool_dispatch.fallback_discovery {
         effective_callable_set.restrict_fallback_discovery();
@@ -9623,12 +9642,12 @@ mod tests {
         let offered = Some((anchor.as_str(), tools.as_slice()));
         let mut changed = tools.clone();
         changed[1].function.description = "Replacement".into();
-        assert!(
-            !super::effective_callable_set_with_response(&session, &changed, mode, offered)
-                .contains_execution_name("search_orders")
-        );
+        assert!(!super::effective_callable_set_with_response(
+            &session, &changed, mode, offered, None
+        )
+        .contains_execution_name("search_orders"));
         let effective =
-            super::effective_callable_set_with_response(&session, &tools, mode, offered);
+            super::effective_callable_set_with_response(&session, &tools, mode, offered, None);
         assert!(effective.contains_execution_name("exec_command"));
         assert!(effective.contains_execution_name("search_orders"));
         assert!(
@@ -16742,6 +16761,7 @@ mod tests {
             &CancellationToken::new(),
             false,
             &super::RoundToolDispatch {
+                peer_reply: None,
                 host_tool_origin: None,
                 desktop_error: None,
                 reads: early.completed,
@@ -16803,6 +16823,7 @@ mod tests {
         let mut task = None;
         let cancel = CancellationToken::new();
         let dispatch = super::RoundToolDispatch {
+            peer_reply: None,
             host_tool_origin: None,
             desktop_error: None,
             reads: Vec::new(),
@@ -16912,6 +16933,7 @@ mod tests {
                 &cancel_token,
                 false,
                 &super::RoundToolDispatch {
+                    peer_reply: None,
                     host_tool_origin: None,
                     desktop_error: None,
                     reads: Vec::new(),
@@ -17208,6 +17230,7 @@ mod tests {
                 &cancel_token,
                 false,
                 &super::RoundToolDispatch {
+                    peer_reply: None,
                     host_tool_origin: None,
                     desktop_error: None,
                     reads: Vec::new(),
@@ -20347,3 +20370,7 @@ mod exec_sessions_tests;
 #[cfg(test)]
 #[path = "pipeline_masking_tests.rs"]
 mod masking_tests;
+
+#[cfg(test)]
+#[path = "pipeline_peer_reply_tests.rs"]
+mod peer_reply_tests;
