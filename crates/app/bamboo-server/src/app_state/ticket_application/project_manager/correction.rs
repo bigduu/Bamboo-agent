@@ -248,20 +248,46 @@ async fn probe(
     delivery::observe_change(plan, branch).await
 }
 
+/// Borrow the original operation throughout polling. A wakeup cannot select
+/// a newer Worker or substitute a different dispatch.
+struct Attempt<'a> {
+    app: &'a TicketApplication,
+    project: &'a ProjectId,
+    session: &'a Session,
+    run_id: &'a str,
+    dispatch: &'a ticket_runtime::TicketDispatchBinding,
+}
+
+impl Attempt<'_> {
+    async fn check(&self) -> std::result::Result<(), Status> {
+        if self
+            .app
+            .project_activity(self.project)
+            .await
+            .map_err(|_| Status::AuthorityChanged)?
+            .paused
+        {
+            return Err(Status::ProjectPaused);
+        }
+        authorized(self.app, self.session, self.run_id, self.dispatch)
+            .await
+            .ok_or(Status::AuthorityChanged)
+    }
+}
+
 /// Pending checks consume no model turns. Recheck scope on wake, then
 /// verify the same checkout and Worker again after the network round trip.
 async fn observe(
     checkout: &ExecutionWorkspace,
     plan: &mut ConditionWait,
     report: &mut Report,
-    app: &TicketApplication,
-    live: impl AsyncFn() -> std::result::Result<(), Status>,
+    attempt: Attempt<'_>,
 ) -> std::result::Result<ChangeChecks, Status> {
     for delay in [0, 3, 6, 12, 24, 30, 30] {
         if delay > 0 {
             tokio::time::sleep(Duration::from_secs(delay)).await;
         }
-        live().await?;
+        attempt.check().await?;
         let head = delivery::correction_head(checkout, plan)
             .await
             .ok_or(Status::RevisionChanged)?;
@@ -270,7 +296,7 @@ async fn observe(
         }
         plan.head = Some(head.clone());
         report.head = Some(head);
-        match probe(app, plan, &checkout.branch).await {
+        match probe(attempt.app, plan, &checkout.branch).await {
             Ok(checks)
                 if checks.ci == Observation::Pending
                     && checks.review != Observation::Failed
@@ -287,7 +313,7 @@ async fn observe(
                 if delivery::correction_head(checkout, plan).await != report.head {
                     return Err(Status::RevisionChanged);
                 }
-                live().await?;
+                attempt.check().await?;
                 return Ok(checks);
             }
         }
@@ -343,19 +369,18 @@ pub(super) async fn handoff(
     } else {
         let observed = tokio::time::timeout(
             Duration::from_millis(plan.deadline_ms),
-            observe(&checkout, &mut plan, &mut report, app, async || {
-                if app
-                    .project_activity(&project)
-                    .await
-                    .map_err(|_| Status::AuthorityChanged)?
-                    .paused
-                {
-                    return Err(Status::ProjectPaused);
-                }
-                authorized(app, session, run_id, &dispatch)
-                    .await
-                    .ok_or(Status::AuthorityChanged)
-            }),
+            observe(
+                &checkout,
+                &mut plan,
+                &mut report,
+                Attempt {
+                    app,
+                    project: &project,
+                    session,
+                    run_id,
+                    dispatch: &dispatch,
+                },
+            ),
         )
         .await;
         match observed {
