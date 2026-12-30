@@ -2973,6 +2973,21 @@ pub trait SessionInboxPort: Send + Sync {
         policy: SessionActivationPolicy,
     ) -> Result<(), SessionInboxError>;
 
+    /// Allow an independently started turn to claim this staged coordinator
+    /// ChildOutcome without scheduling a wake. Never downgrade an existing
+    /// grant or change the producer's delivery intent. Only `true` confirms
+    /// deferral. Otherwise the coordinator uses normal message activation.
+    /// With `allow_new = false`, only recognize an existing pending deferral
+    /// for this exact receipt, e.g. on a callback replay without run evidence.
+    async fn defer_child_outcome(
+        &self,
+        _target_session_id: &str,
+        _receipt: &SessionInboxReceipt,
+        _allow_new: bool,
+    ) -> Result<bool, SessionInboxError> {
+        Ok(false)
+    }
+
     /// Grant execution permission to one exact admitted delivery without
     /// authorizing any other queue item or changing its original delivery
     /// intent. Grants are monotonic, durable and idempotent, including after

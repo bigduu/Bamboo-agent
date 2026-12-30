@@ -6,6 +6,7 @@ mod background_outcomes {
     use super::*;
     use crate::runtime::runner::state_bridge::refresh_turn_boundary_with_inbox_for_run;
     use bamboo_domain::RuntimeSessionPersistence;
+    include!("child_peer_completion_tests.rs");
 
     async fn active_parent(
         store: &bamboo_storage::SessionStoreV2,

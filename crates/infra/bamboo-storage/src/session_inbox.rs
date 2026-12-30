@@ -6281,21 +6281,33 @@ impl SessionInboxPort for FileSessionInbox {
         Ok(())
     }
 
+    async fn defer_child_outcome(
+        &self,
+        target_session_id: &str,
+        receipt: &SessionInboxReceipt,
+        allow_new: bool,
+    ) -> Result<bool, SessionInboxError> {
+        self.set_coordinator_grant(
+            target_session_id,
+            receipt,
+            owned::CoordinatorGrant::DeferChildOutcome { allow_new },
+        )
+        .await
+    }
+
     async fn mark_message_activation_eligible(
         &self,
         target_session_id: &str,
         receipt: &SessionInboxReceipt,
         policy: SessionActivationPolicy,
     ) -> Result<(), SessionInboxError> {
-        let inbox = self.clone();
-        let target = target_session_id.to_owned();
-        let receipt = receipt.clone();
-        owned::complete_owned(async move {
-            inbox
-                .mark_message_activation_eligible_impl(&target, &receipt, policy)
-                .await
-        })
+        self.set_coordinator_grant(
+            target_session_id,
+            receipt,
+            owned::CoordinatorGrant::Activate(policy),
+        )
         .await
+        .map(|_| ())
     }
 
     async fn coordinator_activation_generation(

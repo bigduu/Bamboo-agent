@@ -710,7 +710,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // contexts and 22 additive cases retain their owners.
 // #5370 adds an unconditional TicketApplication guard. Project plan tests
 // stay in server-app-state and server-tests-1. Additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "50e66bbc9789e4f5d15c51a0edc19caadcc2838dedd60cc7a32db1979490b1eb";
+// #5426 exercises outcome scheduling and restart in the default Storage
+// (packages-0) and Engine (packages-3) suites. Domain (packages-2) adds a
+// defaulted port. No changes to test-utils or the 22 additive cases.
+const FEATURE_SOURCE_SHA256 = "bc3238160d457e35f6a9c9419adc68e0e6bb3cbe602548e1de93778b320c9503";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

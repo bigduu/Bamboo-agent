@@ -840,7 +840,12 @@ async fn run_child_spawn_inner(
             runners
                 .get_mut(&session.id)
                 .filter(|runner| runner.run_id == activation_run_id)
-                .map(|runner| runner.retain_child_completion_publication(session.created_at))
+                .map(|runner| {
+                    if !local_backend {
+                        runner.inbox_predecessor = None;
+                    }
+                    runner.retain_child_completion_publication(session.created_at)
+                })
         };
         // Persist final session snapshot.
         session.set_last_run_status(status.clone());
