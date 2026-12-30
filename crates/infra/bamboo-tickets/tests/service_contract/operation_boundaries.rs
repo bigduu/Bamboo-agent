@@ -155,6 +155,17 @@ fn managed_admission_requires_the_exact_frozen_input_on_every_replay() {
             }],
         )
         .unwrap();
+    let mut unauthorized = root.clone();
+    unauthorized.correction = Some(PullRequestCorrection {
+        repository: "team/app".into(),
+        base: "dev".into(),
+        pull_request: 42,
+    });
+    assert!(matches!(
+        service.dispatch_managed_work(&host, &start, &|_| Ok(unauthorized.clone()), &|_| Ok(())),
+        Err(Error::ScopeDenied(_))
+    ));
+    assert!(service.published().unwrap().1.assignments.is_empty());
     let selected = service
         .dispatch_managed_work(&host, &start, &|_| Ok(root.clone()), &|_| Ok(()))
         .unwrap();

@@ -3040,17 +3040,7 @@ async fn handle_no_tool_calls_with_native(
         && !goal_no_progress_limit
         && config.paced_loop_turn.is_none()
         && config.run_deadline.is_none()
-        && (config.run_budget == Default::default()
-            || (coding_run.is_some()
-                && config
-                    .run_budget
-                    .max_rounds
-                    .is_none_or(|cap| iteration < cap)
-                && check_run_budget_exceeded(&runtime_state.round, &config.run_budget).is_none()
-                && config.run_budget.max_total_tokens.is_none_or(|cap| {
-                    run_tokens_used(&runtime_state.round).saturating_add(round_usage.total_tokens)
-                        < cap
-                })))
+        && (coding_run.is_some() || config.run_budget == Default::default())
         && runtime_state.suspension.is_none()
         && runtime_state.plan_mode.is_none()
         && !session.has_runtime_wait()
@@ -3067,11 +3057,24 @@ async fn handle_no_tool_calls_with_native(
             .and_then(|hook| hook.condition_host())
         {
             let next = if let Some(run_id) = coding_run {
+                // A final round can close a previous request, but cannot
+                // spend another model turn. Include this uncommitted usage.
+                let room = config
+                    .run_budget
+                    .max_rounds
+                    .is_none_or(|cap| iteration < cap)
+                    && check_run_budget_exceeded(&runtime_state.round, &config.run_budget)
+                        .is_none()
+                    && config.run_budget.max_total_tokens.is_none_or(|cap| {
+                        run_tokens_used(&runtime_state.round)
+                            .saturating_add(round_usage.total_tokens)
+                            < cap
+                    });
                 tokio::select! {
                     biased;
                     _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
-                    reason = host.coding_handoff(session, run_id) =>
-                        reason.map_or(Decision::Stop, Decision::Reconsider)
+                    reason = host.coding_handoff(session, run_id, room) =>
+                        reason.filter(|_| room).map_or(Decision::Stop, Decision::Reconsider)
                 }
             } else {
                 tokio::select! {

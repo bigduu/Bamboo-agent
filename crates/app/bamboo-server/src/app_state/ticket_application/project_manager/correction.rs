@@ -50,6 +50,7 @@ enum Status {
     Unavailable,
     RevisionChanged,
     AuthorityChanged,
+    ProjectPaused,
     UnchangedHead,
     RepeatedFailure,
     BudgetExhausted,
@@ -64,6 +65,7 @@ impl Status {
             Self::ChecksPending => "recheck_ci",
             Self::Unavailable => "check_forge_access_and_pr",
             Self::RevisionChanged => "verify_checkout_and_pr_revision",
+            Self::ProjectPaused => "resume_project_and_review",
             Self::AuthorityChanged => "inspect_ticket_and_permissions",
             Self::UnchangedHead | Self::RepeatedFailure | Self::BudgetExhausted => "owner_decision",
         }
@@ -151,10 +153,19 @@ pub(super) fn inspect(
             json!({"target":change, "status":"unverified", "next_action":"inspect_worker_handoff"}),
         );
     };
-    let report: Report = serde_json::from_str(raw).ok()?;
+    let mut report: Report = serde_json::from_str(raw).ok()?;
     if report.spec_hash != intent.spec_hash || report.run_id != assignment.runtime.as_ref()?.run_id
     {
         return None;
+    }
+    if report.status == Status::CorrectionRequested
+        && (assignment.process_stopped
+            || !matches!(
+                assignment.state,
+                AssignmentState::Admitted | AssignmentState::Running
+            ))
+    {
+        report.status = Status::AuthorityChanged;
     }
     let blocker = (!matches!(
         report.status,
@@ -221,21 +232,36 @@ async fn authorized(
     ticket_runtime::require_dispatch_permission(&service, dispatch).ok()
 }
 
+async fn probe(
+    _app: &TicketApplication,
+    plan: &ConditionWait,
+    branch: &str,
+) -> std::result::Result<ChangeChecks, Observation> {
+    #[cfg(test)]
+    if let Some(forge) = _app
+        .project_work_host()
+        .ok()
+        .and_then(|host| host.correction_forge.get())
+    {
+        return delivery::change_checks(plan, branch, &forge(plan, branch));
+    }
+    delivery::observe_change(plan, branch).await
+}
+
 /// Pending checks consume no model turns. Recheck scope on wake, then
 /// verify the same checkout and Worker again after the network round trip.
 async fn observe(
     checkout: &ExecutionWorkspace,
     plan: &mut ConditionWait,
     report: &mut Report,
-    live: impl AsyncFn() -> bool,
+    app: &TicketApplication,
+    live: impl AsyncFn() -> std::result::Result<(), Status>,
 ) -> std::result::Result<ChangeChecks, Status> {
     for delay in [0, 3, 6, 12, 24, 30, 30] {
         if delay > 0 {
             tokio::time::sleep(Duration::from_secs(delay)).await;
         }
-        if !live().await {
-            return Err(Status::AuthorityChanged);
-        }
+        live().await?;
         let head = delivery::correction_head(checkout, plan)
             .await
             .ok_or(Status::RevisionChanged)?;
@@ -244,8 +270,7 @@ async fn observe(
         }
         plan.head = Some(head.clone());
         report.head = Some(head);
-        let result = delivery::observe_change(plan, &checkout.branch).await;
-        match result {
+        match probe(app, plan, &checkout.branch).await {
             Ok(checks)
                 if checks.ci == Observation::Pending
                     && checks.review != Observation::Failed
@@ -262,9 +287,7 @@ async fn observe(
                 if delivery::correction_head(checkout, plan).await != report.head {
                     return Err(Status::RevisionChanged);
                 }
-                if !live().await {
-                    return Err(Status::AuthorityChanged);
-                }
+                live().await?;
                 return Ok(checks);
             }
         }
@@ -276,13 +299,16 @@ pub(super) async fn handoff(
     app: &TicketApplication,
     session: &mut Session,
     run_id: &str,
+    room: bool,
 ) -> Option<String> {
     let dispatch = ticket_runtime::read_dispatch(session).ok()??;
-    let (change, mut checkout) = {
+    let (project, change, mut checkout) = {
         let (_, snapshot) = app.service.get()?.published().ok()?;
         let spec = &snapshot.intents.get(&dispatch.dispatch_key)?.immutable_spec;
+        let root = spec.managed_root.as_ref()?;
         (
-            spec.managed_root.as_ref()?.correction.clone()?,
+            root.project_id.clone(),
+            root.correction.clone()?,
             spec.workspace.clone()?,
         )
     };
@@ -312,17 +338,31 @@ pub(super) async fn handoff(
         requested: previous.as_ref().and_then(|p| p.requested),
         status: Status::AuthorityChanged,
     };
-    let observed = tokio::time::timeout(
-        Duration::from_millis(plan.deadline_ms),
-        observe(&checkout, &mut plan, &mut report, async || {
-            authorized(app, session, run_id, &dispatch).await.is_some()
-        }),
-    )
-    .await;
-    match observed {
-        Ok(Ok(checks)) => report.evaluate(checks, previous.as_ref()),
-        Ok(Err(status)) => report.status = status,
-        Err(_) => report.status = Status::ChecksPending,
+    if !room {
+        report.status = Status::BudgetExhausted;
+    } else {
+        let observed = tokio::time::timeout(
+            Duration::from_millis(plan.deadline_ms),
+            observe(&checkout, &mut plan, &mut report, app, async || {
+                if app
+                    .project_activity(&project)
+                    .await
+                    .map_err(|_| Status::AuthorityChanged)?
+                    .paused
+                {
+                    return Err(Status::ProjectPaused);
+                }
+                authorized(app, session, run_id, &dispatch)
+                    .await
+                    .ok_or(Status::AuthorityChanged)
+            }),
+        )
+        .await;
+        match observed {
+            Ok(Ok(checks)) => report.evaluate(checks, previous.as_ref()),
+            Ok(Err(status)) => report.status = status,
+            Err(_) => report.status = Status::ChecksPending,
+        }
     }
     report.observed_at = chrono::Utc::now();
     session
@@ -330,6 +370,10 @@ pub(super) async fn handoff(
         .insert(REPORT.into(), serde_json::to_string(&report).ok()?);
     report.instruction(&change)
 }
+
+#[cfg(all(test, unix))]
+#[path = "correction_host.rs"]
+mod host_tests;
 
 #[cfg(test)]
 mod tests {
@@ -346,7 +390,7 @@ mod tests {
 
     // Only the GitHub transport is replaced. Feed raw responses through the
     // same revision, status and instruction filters as live delivery.
-    fn forge(head: &str, ci: &str, vote: Option<&str>) -> Value {
+    pub(super) fn forge(head: &str, ci: &str, vote: Option<&str>) -> Value {
         json!({"data":{"repository":{"nameWithOwner":"team/app","pr":{
             "number":42, "state":"OPEN", "isDraft":false,
             "headRepository":{"nameWithOwner":"team/app"}, "headRefName":"work",

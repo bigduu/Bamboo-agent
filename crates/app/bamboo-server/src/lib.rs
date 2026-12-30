@@ -104,6 +104,9 @@
 //!
 //! Google Gemini API compatible endpoints.
 
+// The native Work fixtures are shared by the in-process Host and API tests.
+#[cfg(test)]
+extern crate self as bamboo_server;
 #[cfg(test)]
 mod background_live_consumer_tests;
 #[cfg(all(test, unix))]

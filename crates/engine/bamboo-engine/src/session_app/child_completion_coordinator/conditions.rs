@@ -28,7 +28,12 @@ pub trait HostConditions: Send + Sync {
         None
     }
     /// One optional Host correction at a natural handoff of a managed Work Run.
-    async fn coding_handoff(&self, _session: &mut Session, _run_id: &str) -> Option<String> {
+    async fn coding_handoff(
+        &self,
+        _session: &mut Session,
+        _run_id: &str,
+        _room: bool,
+    ) -> Option<String> {
         None
     }
     /// Only a trusted Host can supply an observation for pre-idle reconciliation.
