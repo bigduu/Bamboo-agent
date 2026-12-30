@@ -2,6 +2,8 @@
 use super::*;
 use bamboo_infrastructure::test_support::await_within;
 
+#[path = "chat_read.rs"]
+mod chat_read;
 #[path = "ci_wait.rs"]
 mod ci_wait;
 #[path = "manager_decisions.rs"]

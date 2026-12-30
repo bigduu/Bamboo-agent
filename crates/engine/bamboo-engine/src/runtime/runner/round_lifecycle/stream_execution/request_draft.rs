@@ -72,7 +72,7 @@ pub(super) enum RequestChange {
 pub(super) enum CheckpointFit {
     Rebuild,
     Reusable,
-    TeamObservation,
+    PairedObservation,
 }
 
 fn same_observation_request(before: &Session, committed: &Session) -> bool {
@@ -106,12 +106,10 @@ impl RequestDraft<'_> {
     ) -> std::io::Result<RequestChange> {
         let mut candidate = Box::new(self.session.clone());
         writer.checkpoint_runtime_session(&mut candidate).await?;
-        if fit == CheckpointFit::TeamObservation
+        if fit == CheckpointFit::PairedObservation
             && !same_observation_request(self.session, &candidate)
         {
-            return Err(std::io::Error::other(
-                "team observation request was replaced",
-            ));
+            return Err(std::io::Error::other("observation request was replaced"));
         }
         let change = request_change(self.session, &candidate, fit != CheckpointFit::Rebuild);
         *self.session = *candidate;
@@ -218,12 +216,12 @@ mod tests {
         live.add_message(Message::user("original"));
         let mut draft = RequestDraft::begin(&mut live);
         let error = draft
-            .checkpoint(&Outcome::Commit, CheckpointFit::TeamObservation)
+            .checkpoint(&Outcome::Commit, CheckpointFit::PairedObservation)
             .await
             .unwrap_err();
         assert!(error
             .to_string()
-            .contains("team observation request was replaced"));
+            .contains("observation request was replaced"));
         assert_eq!(draft.session.messages[0].content, "original");
     }
 
