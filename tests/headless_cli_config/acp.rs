@@ -57,6 +57,118 @@ impl Client {
     }
 }
 
+async fn start_client(
+    workspace: &Path,
+    server: &MockServer,
+    artifacts: &Path,
+) -> (tokio::process::Child, Client) {
+    let mut command = bamboo(workspace);
+    gateway_environment(&mut command, "anthropic", &format!("{}/v1/", server.uri()));
+    let mut process = command
+        .args([
+            "acp",
+            "--provider",
+            "anthropic",
+            "--model",
+            MODEL,
+            "--artifacts-dir",
+        ])
+        .arg(artifacts)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut client = Client {
+        input: process.stdin.take().unwrap(),
+        output: BufReader::new(process.stdout.take().unwrap()).lines(),
+    };
+    let init = client
+        .request(
+            1,
+            "initialize",
+            json!({"protocolVersion":1,"clientCapabilities":{}}),
+        )
+        .await;
+    assert_eq!(init["protocolVersion"], 1);
+    (process, client)
+}
+
+#[tokio::test]
+async fn acp_prompt_results_separate_session_totals_and_report_only_the_final_stop() {
+    tokio::time::timeout(Duration::from_secs(90), prompt_results())
+        .await
+        .expect("ACP prompts must finish");
+}
+
+async fn prompt_results() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().canonicalize().unwrap();
+    let server = MockServer::start().await;
+    mount_anthropic_catalog(&server, "/v1").await;
+    let calls = AtomicUsize::new(0);
+    Mock::given(path("/v1/messages"))
+        .respond_with(move |_: &wiremock::Request| {
+            let reason = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                "max_tokens"
+            } else {
+                "end_turn"
+            };
+            anthropic_counted_stream(
+                12,
+                1,
+                reason,
+                json!({"type":"text","text":""}),
+                json!({"type":"text_delta","text":"one"}),
+            )
+        })
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let (mut process, mut client) =
+        start_client(&workspace, &server, &workspace.join("artifacts")).await;
+    let params = json!({"cwd":workspace,"mcpServers":[]});
+    let a = client.request(2, "session/new", params.clone()).await;
+    let b = client.request(3, "session/new", params).await;
+    let mut replies = Vec::new();
+    for (id, session, count) in [(4, &a, 1), (5, &b, 1), (6, &a, 2)] {
+        let session = &session["sessionId"];
+        client
+            .prompt(json!(id), session, "Write two numbers in words.")
+            .await;
+        let (reply, updates) = client.response(json!(id)).await;
+        assert!(updates.iter().all(|entry| entry["sessionId"] == *session));
+        let text: Vec<_> = updates
+            .iter()
+            .map(|entry| &entry["update"])
+            .filter(|update| update["sessionUpdate"] == "agent_message_chunk")
+            .map(|update| update["content"]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(text, ["one"]);
+        assert_eq!(reply["usage"]["totalTokens"], 13 * count);
+        assert_eq!(reply["usage"]["inputTokens"], 12 * count);
+        assert_eq!(reply["usage"]["outputTokens"], count);
+        replies.push(reply);
+    }
+    drop(client.input);
+    assert!(process.wait().await.unwrap().success());
+    assert!(client.output.next_line().await.unwrap().is_none());
+    assert_eq!(replies[0]["stopReason"], "max_tokens");
+    for reply in &replies[1..] {
+        assert_eq!(reply["stopReason"], "end_turn");
+    }
+    for reply in replies {
+        assert_eq!(
+            reply["_meta"]["bamboo/turnUsage"],
+            json!({
+                "totalTokens":13, "inputTokens":12, "outputTokens":1
+            })
+        );
+    }
+}
+
 #[tokio::test]
 async fn acp_v1_stdio_streams_usage_and_cancels_held_prompts() {
     tokio::time::timeout(Duration::from_secs(90), exercise_stdio())
@@ -108,34 +220,7 @@ async fn exercise_stdio() {
         .mount(&server)
         .await;
 
-    let mut command = bamboo(&workspace);
-    gateway_environment(&mut command, "anthropic", &format!("{}/v1/", server.uri()));
-    let mut process = command
-        .args([
-            "acp",
-            "--provider",
-            "anthropic",
-            "--model",
-            MODEL,
-            "--artifacts-dir",
-        ])
-        .arg(&artifacts)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut client = Client {
-        input: process.stdin.take().unwrap(),
-        output: BufReader::new(process.stdout.take().unwrap()).lines(),
-    };
-    let init = client
-        .request(
-            1,
-            "initialize",
-            json!({"protocolVersion":1,"clientCapabilities":{}}),
-        )
-        .await;
-    assert_eq!(init["protocolVersion"], 1);
+    let (mut process, mut client) = start_client(&workspace, &server, &artifacts).await;
     let params = json!({"cwd":workspace, "mcpServers":[]});
     let session = client.request(2, "session/new", params.clone()).await;
     let id = &session["sessionId"];
@@ -157,6 +242,7 @@ async fn exercise_stdio() {
     assert_eq!(reply["usage"]["inputTokens"], 312);
     assert_eq!(reply["usage"]["outputTokens"], 46);
     assert_eq!(reply["usage"]["totalTokens"], 358);
+    assert_eq!(reply["_meta"]["bamboo/turnUsage"], reply["usage"]);
     assert!(updates.iter().all(|entry| entry["sessionId"] == *id));
     let update = |kind| {
         &updates

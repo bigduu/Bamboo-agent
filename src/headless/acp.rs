@@ -551,7 +551,7 @@ impl Endpoint {
             forward(event);
         }
 
-        let usage = {
+        let session_usage = {
             let mut sessions = self.sessions.lock();
             sessions.active = None;
             let session = sessions
@@ -586,15 +586,45 @@ impl Endpoint {
                     reply.into(),
                 )))?;
             }
-            StopReason::EndTurn
+            if terminal.termination.is_none()
+                && terminal
+                    .last_response
+                    .is_some_and(|(reason, _)| bamboo_llm::provider::is_output_token_limit(reason))
+            {
+                StopReason::MaxTokens
+            } else {
+                StopReason::EndTurn
+            }
         };
-        Ok(PromptResponse::new(stop).usage(usage.map(|usage| {
-            Usage::new(
-                usage.total_tokens,
-                usage.prompt_tokens,
-                usage.completion_tokens,
-            )
-        })))
+        Ok(prompt_response(stop, session_usage, terminal.usage))
+    }
+}
+
+fn prompt_response(
+    stop: StopReason,
+    session_usage: Option<TokenUsage>,
+    turn_usage: Option<TokenUsage>,
+) -> PromptResponse {
+    let counts = |u: TokenUsage| Usage::new(u.total_tokens, u.prompt_tokens, u.completion_tokens);
+    // Keep the cumulative ACP field compatible. Only the current runner
+    // knows this prompt's usage, including all of its tool rounds.
+    let mut result = PromptResponse::new(stop).usage(session_usage.map(counts));
+    if let Some(turn) = turn_usage.filter(|_| stop != StopReason::Cancelled) {
+        result.meta = Some(serde_json::Map::from_iter([(
+            "bamboo/turnUsage".to_owned(),
+            json!(counts(turn)),
+        )]));
+    }
+    result
+}
+
+#[test]
+fn missing_or_cancelled_turn_does_not_inherit_the_session_usage() {
+    let total = Some(TokenUsage::from_counts(24, 2));
+    for (stop, turn) in [(StopReason::EndTurn, None), (StopReason::Cancelled, total)] {
+        let reply = prompt_response(stop, total, turn);
+        assert_eq!(reply.usage.unwrap().total_tokens, 26);
+        assert!(reply.meta.is_none());
     }
 }
 

@@ -1339,8 +1339,10 @@ async fn run_session(
         invocation.cancel();
     }
     let final_session = data.storage.load_session(&session_id).await.ok().flatten();
-    if matches!(output, OutputMode::Json | OutputMode::StreamJson) {
+    if output.is_machine() {
         terminal.last_response = invocation.last_model_response();
+    }
+    if matches!(output, OutputMode::Json | OutputMode::StreamJson) {
         terminal.tools = final_session
             .as_ref()
             .and_then(|s| prompt_tools(s, &prompt_id));
