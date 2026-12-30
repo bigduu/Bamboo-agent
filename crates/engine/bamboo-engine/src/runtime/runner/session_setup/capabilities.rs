@@ -23,6 +23,10 @@ use serde_json::{json, Value};
 #[path = "worker_assignment.rs"]
 mod worker_assignment;
 
+#[path = "peer_reply.rs"]
+mod peer_reply;
+pub(crate) use peer_reply::peer_reply_advisory;
+
 #[path = "project_assignment.rs"]
 mod assignment;
 pub(crate) use assignment::project_assignment;
@@ -306,7 +310,7 @@ impl<'a> RequestRoutes<'a> {
     fn route(&self, name: &str, action: Option<&str>) -> Availability {
         let exposure = self.exposure(name, action);
         match (name, action) {
-            ("session_message", Some("send")) => self.policy.writable(exposure),
+            ("session_message", Some("send" | "reply")) => self.policy.writable(exposure),
             ("work_update" | "work_dispatch", _) => self.policy.ticket_action(exposure, false),
             ("project_manager_work", Some(action)) => self.policy.manager_action(exposure, action),
             ("SubAgent", Some("chat")) => self.policy.create_child(exposure),
