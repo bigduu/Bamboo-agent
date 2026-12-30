@@ -348,50 +348,75 @@ async fn observe_root(state: &crate::app_state::AppState, root: &ParkedUpdateRoo
     RootReplay::Pending
 }
 
-// A standalone server can reopen a profile previously used by a managed
-// desktop. An unconfirmed handoff must not become a shortcut around Resume.
-// Reuse the handoff reader and original checkpoint proof, never replay roots.
-pub(super) async fn updates_settled(state: &crate::app_state::AppState) -> io::Result<bool> {
-    let profile = &state.app_data_dir;
-    let path = match directory(profile, false) {
+async fn confirm_previous(state: &crate::app_state::AppState, request: Uuid) -> io::Result<bool> {
+    let profile = state.app_data_dir.clone();
+    let unsealed = tokio::task::spawn_blocking(move || -> io::Result<_> {
+        let handoff = read(&profile, request)?;
+        Ok((!handoff.settled()?).then_some(handoff))
+    })
+    .await
+    .map_err(io::Error::other)??;
+    let Some(handoff) = unsealed else {
+        return Ok(true);
+    };
+    // Migrate only historical records with proof for every member. Never
+    // replay a parked Root while inspecting an unrelated update.
+    for root in &handoff.record.roots {
+        if !matches!(observe_root(state, root).await, RootReplay::Advanced) {
+            return Ok(false);
+        }
+    }
+    handoff.seal().await?;
+    Ok(true)
+}
+
+// An uncertain batch holds standalone monitoring but must not prevent us
+// from preserving the remaining proofs before another desktop continuation.
+pub(super) async fn updates_settled(
+    state: &crate::app_state::AppState,
+    current: Option<Uuid>,
+) -> io::Result<bool> {
+    let path = match directory(&state.app_data_dir, false) {
         Ok(path) => path,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
         Err(error) => return Err(error),
     };
     let mut files = tokio::fs::read_dir(path).await?;
+    let mut complete = true;
     while let Some(file) = files.next_entry().await? {
         let path = file.path();
         if path.extension().is_none_or(|ext| ext != "json") {
             continue;
         }
-        let request = path
+        let Some(request) = path
             .file_stem()
             .and_then(|id| id.to_str())
             .and_then(|id| Uuid::parse_str(id).ok())
-            .ok_or(io::ErrorKind::InvalidData)?;
-        let root = profile.clone();
-        let unsealed = tokio::task::spawn_blocking(move || -> io::Result<_> {
-            let handoff = read(&root, request)?;
-            Ok((!handoff.settled()?).then_some(handoff))
-        })
-        .await
-        .map_err(io::Error::other)??;
-        let Some(handoff) = unsealed else { continue };
-        // Migrate only historical records with proof for every member.
-        for root in &handoff.record.roots {
-            if !matches!(observe_root(state, root).await, RootReplay::Advanced) {
-                return Ok(false);
-            }
+        else {
+            complete = false;
+            continue;
+        };
+        if Some(request) == current {
+            continue;
         }
-        handoff.seal().await?;
+        // Desktop is only backfilling missing receipts. The standalone
+        // admission path always validates the intent, authorization and seal.
+        if current.is_some()
+            && tokio::fs::try_exists(path.with_extension("settled"))
+                .await
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        complete &= confirm_previous(state, request).await.unwrap_or(false);
     }
-    Ok(true)
+    Ok(complete)
 }
 
 impl crate::app_state::AppState {
     pub(crate) async fn resume_standalone_monitoring(&self) {
         self.tickets
-            .resume_project_monitoring(async { updates_settled(self).await.unwrap_or(false) })
+            .resume_project_monitoring(async { updates_settled(self, None).await.unwrap_or(false) })
             .await;
     }
 }
@@ -406,6 +431,10 @@ pub(super) async fn resume(
     let handoff = tokio::task::spawn_blocking(move || read(&profile, request))
         .await
         .map_err(io::Error::other)??;
+    // The first upgraded Host may itself be a managed replacement. Preserve
+    // earlier completions while their predecessor digests are still current.
+    // This is best effort and never gates the actual desktop resume.
+    let _ = updates_settled(state, Some(request)).await;
     let mut report = UpdateResumeReport::default();
     for root in &handoff.record.roots {
         match observe_root(state, root).await {
