@@ -558,9 +558,7 @@ pub(super) mod read_adoption {
         }
     }
 
-    #[test]
-    fn series_entry_needs_the_fresh_launch_and_exact_first_path() {
-        let task = "Read `private-1` and follow its references";
+    fn assigned_series(task: &str) -> (Session, Session) {
         let mut parent = Session::new("parent", "model");
         parent.add_message(Message::user("compare independent findings"));
         parent.add_message(Message::assistant(
@@ -596,6 +594,13 @@ pub(super) mod read_adoption {
         );
         receipt.metadata = Some(json!({"tool_name":"SubAgent"}));
         parent.add_message(receipt);
+        (parent, child)
+    }
+
+    #[test]
+    fn series_entry_needs_the_fresh_launch_and_exact_first_path() {
+        let task = "Read `private-1` and follow its references";
+        let (parent, child) = assigned_series(task);
         let present = |parent: &Session, mut child: Session, remaining| {
             ChildCompletionSource::prepare(&mut child, "current-run", &Default::default());
             let completion = typed_test_completion(&child);
@@ -655,8 +660,100 @@ pub(super) mod read_adoption {
     }
 
     #[test]
+    fn linked_reads_replay_keeps_the_same_reply_unverified() {
+        let task = "Trace `/src/entry.rs`";
+        let (parent, mut child) = assigned_series(task);
+        for (pair, (path, body)) in child.messages[1..9].chunks_exact_mut(2).zip([
+            ("/src/entry.rs", "mod policy; // cache T123 T456"),
+            ("/src/policy.rs", "mod limits;"),
+            ("/src/limits.rs", "include!(\"defaults.rs\");"),
+            ("/src/defaults.rs", "private-data"),
+        ]) {
+            pair[0].tool_calls.as_mut().unwrap()[0].function.arguments =
+                json!({"file_path":path}).to_string();
+            pair[1].content = body.into();
+        }
+        let reply = "cache=T123:451";
+        child.messages.last_mut().unwrap().content = reply.into();
+        for case in [
+            "linked",
+            "id substring",
+            "reused id",
+            "different path",
+            "stem substring",
+            "different extension",
+            "stale",
+            "failed",
+            "new input",
+            "pending",
+            "ambiguous",
+            "line number",
+            "claim about an import",
+        ] {
+            let (mut p, mut c) = (parent.clone(), child.clone());
+            match case {
+                "linked" | "pending" => (),
+                "reused id" => c.messages[2].content = "mod policy; // other T123".into(),
+                "id substring" => c.messages[2].content = "mod policy; // cache T1234".into(),
+                "different path" => {
+                    c.messages[5].tool_calls.as_mut().unwrap()[0]
+                        .function
+                        .arguments = json!({"file_path":"/other/limits.rs"}).to_string()
+                }
+                "stem substring" => c.messages[4].content = "mod limits_old;".into(),
+                "different extension" => c.messages[6].content = "defaults.toml".into(),
+                "stale" => {
+                    c.messages[4].metadata.as_mut().unwrap()["direct_read_activation"] =
+                        json!("old")
+                }
+                "failed" => c.messages[4].tool_success = Some(false),
+                "new input" => p.add_message(Message::user("new task")),
+                "ambiguous" => c.messages.last_mut().unwrap().content = "cache=T123 or T456".into(),
+                "line number" => {
+                    c.messages[2].content = "     1\tmod policy; // cache T123".into();
+                    c.messages.last_mut().unwrap().content = "cache=1".into();
+                }
+                "claim about an import" => {
+                    c.messages.last_mut().unwrap().content = "cache=policy".into()
+                }
+                _ => unreachable!(),
+            }
+            ChildCompletionSource::prepare(&mut c, "current-run", &Default::default());
+            let completion = typed_test_completion(&c);
+            let answer = completion.source.as_ref().unwrap().result(&c, &p);
+            let notice = completed_child_notice(
+                &p,
+                Some(&c),
+                &completion,
+                usize::from(case == "pending"),
+                answer.as_deref(),
+                None,
+            )
+            .content;
+            assert_eq!(
+                notice.contains(r#""linked_reads":true"#),
+                case == "linked",
+                "{case} {notice}"
+            );
+            assert!(notice.contains("unverified"), "{case}");
+            assert!(!notice.contains("report_validated"));
+            assert!(
+                !notice.contains("private-")
+                    && !notice.contains("/src/")
+                    && !notice.contains("limits")
+            );
+            assert_eq!(
+                notice
+                    .matches(c.messages.last().unwrap().content.as_str())
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
     fn default_explorer_entry_survives_a_bounded_typed_delivery() {
-        let task = "Trace `private-1`";
+        let task = "Trace `/private-dir/manifest.ini`";
         let mut parent = Session::new("parent", "model");
         parent.add_message(Message::user("compare independent findings"));
         parent.add_message(Message::assistant(
@@ -685,6 +782,15 @@ pub(super) mod read_adoption {
             .messages
             .extend_from_slice(&sample.messages[sample.messages.len() - 3..]);
         prepend_read(&mut child, 1);
+        let n = child.messages.len();
+        child.messages[n - 5].tool_calls.as_mut().unwrap()[0]
+            .function
+            .arguments = json!({"file_path":"/private-dir/manifest.ini"}).to_string();
+        child.messages[n - 4].content = "region = west\ninclude private-data.yaml".into();
+        child.messages[n - 3].tool_calls.as_mut().unwrap()[0]
+            .function
+            .arguments = json!({"file_path":"/private-dir/private-data.yaml"}).to_string();
+        child.messages[n - 1].content = "region: west".into();
         child.set_last_run_status("completed");
         ChildCompletionSource::prepare(&mut child, "current-run", &Default::default());
         let completion = typed_test_completion(&child);
@@ -711,7 +817,8 @@ pub(super) mod read_adoption {
         parent.session_inbox_admission_mut().record(envelope.id, 1);
         let text = compact_read_notice(&parent, parent.messages.last().unwrap()).unwrap();
         assert!(text.contains(r#""first_path_mentioned":true"#));
-        assert!(text.contains("Total is 451"));
+        assert!(text.contains(r#""linked_reads":true"#));
+        assert!(text.contains("region: west"));
         assert!(!text.contains("private-"));
     }
 
