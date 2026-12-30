@@ -18,15 +18,33 @@ fn truncate_after_last_user_removes_assistant_tail() {
 }
 
 #[test]
+fn replace_or_append_last_user_message_preserves_inbox_ids_even_without_metadata() {
+    let mut child = Session::new_child("child", "root", "model", "Child");
+    let original = bamboo_domain::Message::user("Original input");
+    child.session_inbox_admission_mut().record(
+        bamboo_domain::SessionMessageId::parse(original.id.clone()).unwrap(),
+        1,
+    );
+    child.add_message(original.clone());
+    let index = replace_or_append_last_user_message(&mut child, "New task".into());
+    assert_eq!(index, 1);
+    assert_eq!(child.messages[0], original);
+    assert_ne!(child.messages[index].id, original.id);
+}
+
+#[test]
 fn replace_or_append_last_user_message_replaces_existing() {
     let mut session = Session::new_child("child", "root", "test-model", "Child");
     session.add_message(bamboo_agent_core::Message::user("old"));
     session.add_message(bamboo_agent_core::Message::assistant("tail", None));
+    let original_id = session.messages[0].id.clone();
 
     let idx = replace_or_append_last_user_message(&mut session, "new".to_string());
 
     assert_eq!(idx, 0);
+    assert_eq!(session.messages[0].id, original_id);
     assert_eq!(session.messages[0].content, "new");
+    assert_eq!(session.messages[1].content, "tail");
     assert_eq!(session.messages.len(), 2);
 }
 
