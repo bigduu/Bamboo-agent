@@ -1,7 +1,10 @@
 //! Presentation of the first message in a local compact chat. The Host
 //! still owns the title, role, immutable packet and lifecycle.
 
-use bamboo_domain::Session;
+use bamboo_domain::{
+    ChildContextBinding, ChildContextPacket, ChildContextPacketError, Session,
+    MAX_CHILD_REQUIRED_BYTES,
+};
 
 use super::{helpers, named_profile::ResolvedChildProfile, CreateChildInput};
 
@@ -81,6 +84,29 @@ For a needed fact or handoff, use session_message if offered. For other projects
 {role}\n\
 Verify each criterion. On success return the requested fields alone in order, with exact delimiters. Otherwise report evidence, changes, uncertainty and blockers."
         ))
+    }
+
+    /// Resolve and budget the same opening that will be bound to this Child.
+    pub(super) fn bind_required(
+        self,
+        input: &CreateChildInput,
+        parent: &Session,
+        packet: &ChildContextPacket,
+    ) -> Result<ChildContextBinding, ChildContextPacketError> {
+        let resolved = packet.resolve(parent, &input.assignment_prompt)?;
+        // Member chat stores these fields for display and routing. Its title is
+        // already part of the task. Explicit packets always select Framed.
+        let extra = match self {
+            Self::Member => 0,
+            Self::Framed | Self::Worker => {
+                input.title.len() + input.responsibility.len() + input.subagent_type.len()
+            }
+        };
+        if resolved.required_input_bytes.saturating_add(extra) > MAX_CHILD_REQUIRED_BYTES {
+            return Err(ChildContextPacketError::Budget);
+        }
+        let assignment = self.render(input, &resolved.required_brief);
+        ChildContextBinding::new(parent, &input.child_id, assignment, resolved)
     }
 
     pub(super) fn render(self, input: &CreateChildInput, payload: &str) -> String {
@@ -248,6 +274,47 @@ mod tests {
         assert!(Opening::Framed
             .render(&input, &task)
             .contains(&input.responsibility));
+    }
+
+    #[test]
+    fn an_explicit_copy_of_the_default_packet_still_budgets_the_whole_frame() {
+        let packet = super::super::named_profile::default_context();
+        let mut input = chat(&"界".repeat(80));
+        input.subagent_type = "explorer".into();
+        let used = packet
+            .resolve(&input.parent_session, &input.assignment_prompt)
+            .unwrap()
+            .required_input_bytes;
+        let frame = input.title.len() + input.responsibility.len() + input.subagent_type.len();
+        input
+            .assignment_prompt
+            .push_str(&"x".repeat(MAX_CHILD_REQUIRED_BYTES - used - frame));
+        input.runtime_metadata.insert(
+            bamboo_domain::CHILD_PACKET_INPUT_KEY.into(),
+            serde_json::to_string(&packet).unwrap(),
+        );
+        let opening = Opening::select(&input, true, None);
+        assert_eq!(opening, Opening::Framed);
+        let bind = |kind: Opening, request: &CreateChildInput| {
+            kind.bind_required(request, &request.parent_session, &packet)
+        };
+        let original = bind(opening, &input).unwrap();
+        assert!(original
+            .payload
+            .required_assignment
+            .contains(&input.responsibility));
+        input.assignment_prompt.push('x');
+        assert!(matches!(
+            bind(opening, &input),
+            Err(ChildContextPacketError::Budget)
+        ));
+        input.runtime_metadata.clear();
+        let compact = bind(Opening::Member, &input).unwrap();
+        assert!(!compact
+            .payload
+            .required_assignment
+            .contains(&input.responsibility));
+        compact.validate(&input.child_id).unwrap();
     }
 
     #[test]

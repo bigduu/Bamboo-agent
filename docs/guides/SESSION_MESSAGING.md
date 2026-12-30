@@ -18,12 +18,19 @@ keeps the parent's existing wait, cancellation and budget responsibilities.
 ### Initial assignment size
 
 A new named Child receives the complete `SubAgent` chat message as its task
-brief. A long single line, including UTF-8 text, is valid. The brief shares
-16 KiB with the required context, title, responsibility and role. Structured
-entries and selected source text retain their 2,048-byte line limit. The
-rendered assignment and included background must fit in 24 KiB. An oversized
-required assignment fails before launch without truncation. For example,
-a single line of 683 Chinese characters fits with the default Explorer context.
+brief. A long single line, including UTF-8 text, is valid. The brief and
+required context share 16 KiB. In a new local chat with a built-in
+`explorer`, `reviewer` or `implementer`, the generated title, responsibility
+and role stay in metadata. Changing the first line while keeping the same
+UTF-8 byte count therefore leaves the same input budget. The current
+default context takes 132 bytes, leaving up to 16,252 bytes for the task.
+
+Explicit context packets, custom profiles and legacy assignments still
+count the title, responsibility and role in the 16 KiB limit. Structured
+entries and selected source text keep their 2,048-byte line limit. The
+rendered assignment including JSON escaping and background must also fit
+in 24 KiB. Oversized required assignments fail before launch without
+truncation. The model's context limit applies separately.
 
 ### Send and reply
 
