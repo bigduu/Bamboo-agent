@@ -81,6 +81,16 @@ Ask the Supervisor to create a draft or explicitly ask it to start a ready Work.
 Dispatch starts a separate execution attempt. The owner accepts the specific
 submitted result after verifying it.
 
+For coding, the owner can inspect `POST /api/v1/tickets/project-run` and
+review the exact Ticket revision, checkout, branch and HEAD. When
+`coding_available` is true, explicitly setting `start.coding` to
+`allow_host_commands` authorizes native Edit and command tools for that Run.
+The usual Host permissions still apply. Shell commands start in the checkout
+and have the Host user's access. A worktree is not a security sandbox.
+Use this only with trusted code. Commit or open a PR only when asked.
+Report checks, tested revision and PR URL. Leave acceptance to the owner.
+Omit the field to keep the default bounded tools.
+
 ## Enable Work
 
 `features.ticket_mutation` enables Work changes and scope initialization.
@@ -110,3 +120,15 @@ message to use. The Supervisor can select the exact `message_id` in
 `work_overview`, then call `work_update` with that ID and its proposal. A
 chat-only proposal has `{"groups":[]}`. Saved proposals retain their original
 identity and results.
+
+### Create an isolated checkout for a Ticket
+
+After the owner requests a new checkout, the default Supervisor can use
+`work_project_manager` with `action=allocate_worktree`, `project_id`,
+`work_id`, the current `expected_record_revision` and the canonical source
+`repo`. Set a persistent worktree root first. The Host creates a branch from
+HEAD and binds one dedicated checkout to an unstarted top-level Ticket.
+This does not start a Worker. Reuse the returned workspace for dispatch.
+Retry the same request after a lost response. If creation was interrupted
+before binding, inspect the checkout and use `prepare_worktree` explicitly.
+Never reset or delete a conflicting directory to retry allocation.

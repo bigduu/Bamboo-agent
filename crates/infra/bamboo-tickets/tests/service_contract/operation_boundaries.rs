@@ -126,6 +126,7 @@ fn managed_admission_requires_the_exact_frozen_input_on_every_replay() {
         SessionCallerReference::from(&Session::new(DEFAULT_SUPERVISOR_SESSION_ID, "model"));
     caller.authority_identity = SessionAuthorityIdentity::Supervisor { incarnation_id };
     let root = ManagedWorkRoot {
+        owner_coding_operation: None,
         operation_id: uuid::Uuid::new_v4(),
         caller,
         scope_revision: 1,

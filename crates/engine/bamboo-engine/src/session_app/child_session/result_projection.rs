@@ -291,7 +291,7 @@ pub(in crate::session_app) fn coordinator_read_count(
 
 pub(in crate::session_app) const MAX_CONSECUTIVE_READS: usize = 8;
 
-fn mentions_path(assignment: &str, path: &str) -> bool {
+pub(crate) fn mentions_path(assignment: &str, path: &str) -> bool {
     assignment
         .split(|c: char| c.is_whitespace() || "'\"`，、：；。".contains(c))
         .any(|token| token == path)
@@ -299,8 +299,9 @@ fn mentions_path(assignment: &str, path: &str) -> bool {
 
 struct ReadSeries<'a> {
     before: &'a [Message],
-    first_path: String,
-    count: usize,
+    // Chronological, bounded by MAX_CONSECUTIVE_READS and MAX_READ_RECEIPT_BYTES.
+    reads: Vec<(String, &'a str)>,
+    answer: &'a str,
 }
 
 impl ReadSeries<'_> {
@@ -330,7 +331,66 @@ impl ReadSeries<'_> {
                     child.metadata.get("assignment_prompt")?,
                 ))
             })?;
-        mentions_path(&assignment.message, &self.first_path).then_some(())
+        mentions_path(&assignment.message, &self.reads.first()?.0).then_some(())
+    }
+
+    /// A lexical witness only. A name can appear in a comment and an answer
+    /// can cite a real identifier while getting the corresponding values wrong.
+    /// Do not return the tokens, resolve the paths or validate the report.
+    fn linked_reads(&self) -> bool {
+        fn words(text: &str) -> impl Iterator<Item = &str> {
+            text.split(|c: char| !c.is_alphanumeric() && !"_-.\\/".contains(c))
+        }
+
+        let [(_, entry), _, ..] = self.reads.as_slice() else {
+            return false;
+        };
+        // Single-line key=value or key: value, optionally followed by
+        // colon-delimited fields. Require both the label and first field
+        // in the entry result, since unrelated inputs may reuse a value.
+        // Bare numbers could match line numbers added by Read.
+        let Some((key, rest)) = self.answer.split_once(['=', ':']) else {
+            return false;
+        };
+        let atom =
+            |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || "_-.".contains(c));
+        let field = rest.split(':').next().unwrap_or_default().trim();
+        let key = key.trim();
+        if self.answer.contains(['\n', '\r'])
+            || !atom(key)
+            || !rest.split(':').all(|v| atom(v.trim()))
+            || key == field
+            || ![key, field].iter().all(|&term| {
+                term.chars().any(char::is_alphabetic) && words(entry).any(|word| word == term)
+            })
+        {
+            return false;
+        }
+        // For each adjacent pair, require a literal sibling filename, or
+        // the exact module stem when the two files have the same suffix.
+        self.reads.windows(2).all(|pair| {
+            let (from, text) = &pair[0];
+            let to = &pair[1].0;
+            let (Some((dir, previous)), Some((next_dir, name))) =
+                (from.rsplit_once(['/', '\\']), to.rsplit_once(['/', '\\']))
+            else {
+                return false;
+            };
+            let Some((stem, extension)) = name.rsplit_once('.') else {
+                return false;
+            };
+            // A numeric stem alone can be a line number added by Read.
+            let allow_stem = stem.chars().any(char::is_alphabetic)
+                && previous
+                    .rsplit_once('.')
+                    .is_some_and(|(_, ext)| ext == extension);
+            dir == next_dir
+                && !stem.is_empty()
+                && !extension.is_empty()
+                && ![key, field].contains(&stem)
+                && ![key, field].contains(&name)
+                && words(text).any(|token| token == name || (allow_stem && token == stem))
+        })
     }
 }
 
@@ -351,7 +411,7 @@ fn consecutive_reads<'a>(child: &'a Session, run: &str, last_path: &str) -> Opti
         return None;
     }
     let mut ids = vec![receipt.tool_call_id.as_deref()?];
-    let mut paths = vec![last_path.to_owned()];
+    let mut reads = vec![(last_path.to_owned(), receipt.content.as_str())];
     let mut next = request.created_at;
     let mut before = history;
     while let [rest @ .., call, result] = before {
@@ -371,18 +431,19 @@ fn consecutive_reads<'a>(child: &'a Session, run: &str, last_path: &str) -> Opti
             return None;
         }
         let path = successful_read(tool, result, run)?;
-        if paths.contains(&path) {
+        if reads.iter().any(|(p, _)| *p == path) {
             return None;
         }
-        paths.push(path);
+        reads.push((path, &result.content));
         ids.push(&tool.id);
         next = call.created_at;
         before = rest;
     }
-    (ids.len() > 1).then_some(ReadSeries {
+    reads.reverse();
+    (reads.len() > 1).then_some(ReadSeries {
         before,
-        first_path: paths.pop()?,
-        count: ids.len(),
+        reads,
+        answer: &answer.content,
     })
 }
 
@@ -403,9 +464,12 @@ pub(crate) fn read_observation(
         )
     {
         if let Some(series) = consecutive_reads(child, &source.activation_run_id, &path) {
-            evidence["consecutive_reads"] = json!(series.count);
+            evidence["consecutive_reads"] = json!(series.reads.len());
             if series.starts_at_mentioned_path(parent, child).is_some() {
                 evidence["first_path_mentioned"] = json!(true);
+                if series.linked_reads() {
+                    evidence["linked_reads"] = json!(true);
+                }
             }
         }
     }

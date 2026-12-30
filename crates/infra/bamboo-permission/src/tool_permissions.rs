@@ -935,6 +935,16 @@ pub fn check_permissions(
             }
         }
         "session_control" => checks::session_control(args),
+        "work_project_manager" if required_string_arg(args, "action")? == "allocate_worktree" => {
+            let ticket = required_string_arg(args, "work_id")?;
+            let repo = required_string_arg(args, "repo")?;
+            let digest = Sha256::digest(args.to_string().as_bytes());
+            Ok(Some(vec![PermissionContext::new(
+                PermissionType::ExecuteCommand,
+                format!("work_project_manager allocate_worktree {digest:x}"),
+                format!("Create a Git branch and worktree from {repo} for Ticket {ticket} under the configured root"),
+            )]))
+        }
         "project_manager_work" if required_string_arg(args, "action")? == "manage" => {
             let op = required_string_arg(&args["change"], "op")?;
             Ok(Some(vec![PermissionContext::new(
