@@ -18,6 +18,9 @@ use super::{cold_main, compact_main};
 
 const CACHE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONTROL_BYTES: usize = 256 * 1024;
+// A personal Supervisor also keeps management records and long-lived task
+// state. Limit its projection to one quarter of the existing shared budget.
+const MAX_SUPERVISOR_CHECK_BYTES: usize = CACHE_BYTES / 4;
 
 // A control reader can ignore malformed message payloads. Never grant a
 // token proof from such a projection, even for exactly the same inode.
@@ -296,19 +299,32 @@ fn project_for(full: &[u8], reader: Reader) -> io::Result<Option<Vec<u8>>> {
         return Ok(projection(full));
     }
     // Check the original typed payload before dropping any transcript fields.
-    // Keep legacy files, special authorities and pending responses on full reads.
+    // Keep legacy files and pending responses on full reads.
     if compact_main::section_length(full).is_err() {
         return Ok(None);
     }
     let session: bamboo_domain::Session = serde_json::from_slice(full)?;
-    Ok(typed_projection(&session))
+    Ok(typed_projection(&session, ProofView::CheckOnly))
 }
 
-fn typed_projection(session: &bamboo_domain::Session) -> Option<Vec<u8>> {
-    if !session.authority_identity.is_ordinary() || session.pending_question.is_some() {
+fn typed_projection(session: &bamboo_domain::Session, view: ProofView) -> Option<Vec<u8>> {
+    if session.pending_question.is_some() {
         return None;
     }
-    let mut control = super::recent_history::BoundedBytes::new(MAX_CONTROL_BYTES);
+    let limit = if session.authority_identity.is_ordinary() {
+        MAX_CONTROL_BYTES
+    } else {
+        // Only a Child checking its ancestry can use a reduced Supervisor.
+        // The full Main has already passed framing and typed decoding. Keep
+        // incarnation, management, generation and all other control fields
+        // for validate_pair to compare against the live sidecar at each sink.
+        if !matches!(view, ProofView::CheckOnly) || session.supervisor_incarnation_id().is_none() {
+            return None;
+        }
+        super::supervisor::validate_identity(session).ok()?;
+        MAX_SUPERVISOR_CHECK_BYTES
+    };
+    let mut control = super::recent_history::BoundedBytes::new(limit);
     if serde_json::to_writer(&mut control, &session.clone_without_transcript()).is_err() {
         return None;
     }
@@ -327,6 +343,7 @@ pub(super) struct CheckedMain {
     logs: Vec<super::history_log::CheckedLog>,
     bytes: Vec<u8>,
     fields: Vec<u8>,
+    supervisor_ancestor: bool,
     framed: bool,
     snapshot: Snapshot,
     _budget: SemaphorePermit<'static>,
@@ -458,6 +475,7 @@ impl ProofCache {
         let prior = self.0.load_full().filter(|e| e.path == path);
         if let Some(entry) = prior.as_ref() {
             let bytes = match view {
+                ProofView::Fields if entry.supervisor_ancestor => None,
                 ProofView::Fields | ProofView::CheckOnly => Some(entry.fields.as_slice()),
                 ProofView::Snapshot => entry.snapshot(),
             };
@@ -502,7 +520,7 @@ impl ProofCache {
         if (!framed && full.len() < 64 * 1024) || compact_main::section_length(full).is_err() {
             return Ok(session);
         }
-        let Some(fields) = typed_projection(&session) else {
+        let Some(fields) = typed_projection(&session, view) else {
             return Ok(session);
         };
         let base = std::mem::size_of::<CheckedMain>()
@@ -543,6 +561,7 @@ impl ProofCache {
             logs,
             bytes: raw,
             fields,
+            supervisor_ancestor: !session.authority_identity.is_ordinary(),
             framed,
             snapshot,
             _budget: permit,
