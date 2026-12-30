@@ -120,7 +120,7 @@ fn match_tools(work: &Ticket, has_workspace: bool, needs: Option<&Requirements>)
         if needs.execute.contains(&Execution::EditExisting)
             || needs.execute.contains(&Execution::RunCommand)
         {
-            return Err(Error::ScopeDenied("Ticket execution cannot edit existing files or run commands. Replan with a separately authorized Session, preserving Ticket ownership.".into()));
+            return Err(Error::ScopeDenied("Standard Ticket execution cannot edit existing files or run commands. Ask the owner to authorize a coding Run on the exact Project checkout.".into()));
         }
         if needs.execute.contains(&Execution::CreateFiles) && !tools.contains("Write") {
             return Err(Error::ScopeDenied(
@@ -128,7 +128,7 @@ fn match_tools(work: &Ticket, has_workspace: bool, needs: Option<&Requirements>)
             ));
         }
         if needs.verify.contains(&Verification::RunTests) {
-            return Err(Error::ScopeDenied("Ticket verification cannot run tests. Arrange a separately authorized check of the exact revision before accepting.".into()));
+            return Err(Error::ScopeDenied("Standard Ticket verification cannot run tests. Ask the owner to authorize a coding Run and check the exact revision before accepting.".into()));
         }
         if needs.verify.contains(&Verification::Artifact) && !artifact {
             return Err(Error::ScopeDenied(

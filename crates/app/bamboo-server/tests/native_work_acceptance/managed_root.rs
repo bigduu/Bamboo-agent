@@ -5,6 +5,9 @@ use super::*;
 mod ci_wait;
 #[path = "manager_decisions.rs"]
 mod manager_decisions;
+#[cfg(unix)]
+#[path = "owner_coding.rs"]
+mod owner_coding;
 #[path = "parallel_children.rs"]
 mod parallel_children;
 #[path = "project_dispatch.rs"]
@@ -3468,10 +3471,19 @@ async fn native_board_run_is_revision_bound_and_returns_the_exact_submission_for
     let uri = "/api/v1/tickets/project-run";
     let options = owner_post!(app, uri, &json!({"target":target}), StatusCode::OK);
     assert_eq!(options["target"], target);
+    assert_eq!(options["coding_available"], false);
     let mut run = options["worktrees"][0].clone();
     assert_eq!(run["worktree"], workspace.worktree, "{options}");
     run["operation_id"] = json!(uuid::Uuid::new_v4());
     run["project_revision"] = options["project_revision"].clone();
+    let mut forged = run.clone();
+    forged["coding"] = json!("allow_host_commands");
+    owner_post!(
+        app,
+        uri,
+        &json!({"target":target,"start":forged}),
+        StatusCode::FORBIDDEN
+    );
     let mut wrong = run.clone();
     wrong["head"] = json!("0".repeat(40));
     owner_post!(
