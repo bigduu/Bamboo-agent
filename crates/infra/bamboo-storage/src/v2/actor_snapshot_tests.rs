@@ -963,6 +963,59 @@ async fn presentation_commits_reject_unrelated_changes_without_publication() {
 }
 
 #[tokio::test]
+async fn pin_retry_after_reopening_with_a_failed_search_rebuild() -> io::Result<()> {
+    let f = Fixture::new().await;
+    let mut cases = Vec::new();
+    for id in ["first-pin", "second-pin"] {
+        let mut root = Session::new(id, "model");
+        root.add_message(bamboo_domain::Message::user("Retainedneedle"));
+        f.store.save_session(&root).await?;
+        f.store.flush_search_index().await;
+        let marker = f
+            .home
+            .join("sessions")
+            .join(id)
+            .join(SEARCH_INDEX_REVISION_FILE);
+        let backup = marker.with_extension("previous");
+        let previous = fs::read(&marker).await?;
+        fs::rename(&marker, &backup).await?;
+        fs::create_dir(&marker).await?;
+        let pin = SessionPresentationMutation::Pinned;
+        let candidate = change_presentation(f.store.load_session(id).await?.unwrap(), pin);
+        assert!(f
+            .store
+            .save_presentation_metadata_committed(&candidate, pin)
+            .await
+            .is_err());
+        cases.push((id, marker, backup, previous));
+    }
+    let hits = f.store.search_index().search("Retainedneedle", 10).await?;
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().all(|hit| !hit.pinned));
+    drop(f.store);
+
+    let store = SessionStoreV2::new(f.home.clone()).await?;
+    assert!(store.rebuild_search_index().await.is_err());
+    for (id, marker, backup, previous) in cases {
+        let saved = store.load_session(id).await?.unwrap();
+        assert!(saved.pinned && store.get_index_entry(id).await.unwrap().pinned);
+        assert!(store.confirm_unchanged_pin(&saved).await.is_err(), "{id}");
+        fs::remove_dir(&marker).await?;
+        fs::rename(&backup, &marker).await?;
+        store.confirm_unchanged_pin(&saved).await?;
+        store.flush_search_index().await;
+        let hits = store.search_index().search("Retainedneedle", 10).await?;
+        assert!(hits.iter().any(|hit| hit.session_id == id && hit.pinned));
+        let repaired = fs::read(&marker).await?;
+        assert_ne!(repaired, previous);
+        store.confirm_unchanged_pin(&saved).await?;
+        assert_eq!(fs::read(&marker).await?, repaired);
+        assert_eq!(store.load_session(id).await?.unwrap().metadata_version, 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn pinned_observations_report_partial_io_and_reject_incomplete_noop() {
     use super::default_actor_context_tests::DefaultWriteHook;
 
@@ -992,6 +1045,7 @@ async fn pinned_observations_report_partial_io_and_reject_incomplete_noop() {
         .validate_presentation_metadata_observations(&current)
         .await
         .is_err());
+    assert!(f.store.confirm_unchanged_pin(&current).await.is_err());
     assert_eq!(durable_tree(&f.home), durable);
 }
 

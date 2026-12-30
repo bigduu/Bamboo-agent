@@ -450,6 +450,13 @@ pub trait Storage: Send + Sync {
         self.validate_title_observations(expected).await
     }
 
+    /// Confirm an idempotent pin under the same observation checks as a write.
+    /// A store can finish a previously interrupted index publication here.
+    async fn confirm_unchanged_pin(&self, expected: &Session) -> std::io::Result<()> {
+        self.validate_presentation_metadata_observations(expected)
+            .await
+    }
+
     /// Persist an explicit manual-title mutation. Actor-aware backends must
     /// compare it with current canonical state under the full writer guards,
     /// allowing only the title fields and exact version advances. Generic
