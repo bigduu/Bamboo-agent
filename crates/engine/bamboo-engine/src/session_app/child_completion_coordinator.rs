@@ -998,6 +998,9 @@ fn read_guidance(host: &serde_json::Value, remaining: usize) -> String {
     // covers background delivery without a tracked wait. A reply may cover
     // just one part of a split with the parent and remains unverified.
     if remaining == 0 && host["first_path_mentioned"] == true {
+        if host["linked_reads"] == true {
+            return format!("{order}Names & 2 terms match. Reply unverified. Check gaps, conflicts, changes or mandates.");
+        }
         // The receipt already states that the Read succeeded. Use those bytes
         // for the entry observation without increasing the delivery budget.
         return format!("{order}Merge only supported fields from this unverified reply. Reread only for gaps, conflicts, changes or required checks.");
