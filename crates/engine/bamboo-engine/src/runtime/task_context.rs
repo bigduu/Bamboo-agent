@@ -172,11 +172,12 @@ impl TaskLoopContext {
         round: Option<u32>,
     ) -> bool {
         let reason = reason.and_then(bamboo_domain::trim_nonempty);
+        let resolved = status.resolve_tool_failures(&mut item.blockers);
         if item.status == status {
             if let Some(reason) = reason {
                 Self::append_item_notes(item, reason);
             }
-            return false;
+            return resolved;
         }
 
         let transition = TaskTransition {
