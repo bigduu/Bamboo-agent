@@ -303,6 +303,12 @@ fn git_text(bytes: &[u8]) -> Result<&str, &'static str> {
         .map_err(|_| "remote_environment_git_inspection_failed")
 }
 
+/// Check local eligibility at enrollment. Every run still validates the
+/// actual Host environment lease against the then-current checkout.
+pub async fn validate_checkout(workspace: &str) -> Result<(), &'static str> {
+    inspect(workspace).await.map(|_| ())
+}
+
 async fn inspect(workspace: &str) -> Result<Snapshot, &'static str> {
     if !Path::new(workspace).is_absolute() {
         return Err("remote_environment_workspace_unavailable");

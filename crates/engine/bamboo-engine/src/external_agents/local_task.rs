@@ -330,6 +330,7 @@ pub struct LocalTaskChildRunner {
     ceiling: Option<Arc<dyn NativeToolCeilingSource>>,
     permission: Option<Arc<bamboo_tools::permission::PermissionConfig>>,
     remote_roles: Vec<String>,
+    paired_routes: Option<Arc<super::paired_routes::PairedRoutes>>,
     approval_registry: Option<super::approval_registry::SharedApprovalRegistry>,
     approval_reviewer: Option<Arc<dyn super::actor_adapter::ChildApprovalReviewer>>,
 }
@@ -571,6 +572,7 @@ impl LocalTaskChildRunner {
             permission,
             approval_registry: None,
             approval_reviewer: None,
+            paired_routes: None,
             remote_roles: config
                 .subagents()
                 .remote_placements
@@ -586,6 +588,24 @@ impl LocalTaskChildRunner {
                 .collect(),
         }
     }
+    pub(super) fn with_paired_routes(
+        mut self,
+        routes: Option<Arc<super::paired_routes::PairedRoutes>>,
+    ) -> Self {
+        self.paired_routes = routes;
+        self
+    }
+
+    fn is_remote_role(&self, session: &Session) -> bool {
+        session.metadata.get("subagent_type").is_some_and(|role| {
+            self.remote_roles.contains(role)
+                || self
+                    .paired_routes
+                    .as_ref()
+                    .is_some_and(|routes| routes.owns(role))
+        })
+    }
+
     pub fn with_approval(
         mut self,
         registry: Option<super::approval_registry::SharedApprovalRegistry>,
@@ -884,10 +904,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
                 .metadata
                 .get("external.agent_id")
                 .is_none_or(|id| id == super::config::LOCAL_ACTOR_AGENT_ID)
-            && !self
-                .remote_roles
-                .iter()
-                .any(|role| session.metadata.get("subagent_type") == Some(role))
+            && !self.is_remote_role(session)
     }
     async fn validate_required_child_context_route(&self, session: &Session) -> Result<(), String> {
         // Admission probes use a synthetic Child before its durable birth.
@@ -897,10 +914,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
             .metadata
             .get("external.agent_id")
             .is_some_and(|id| id != super::config::LOCAL_ACTOR_AGENT_ID)
-            || self
-                .remote_roles
-                .iter()
-                .any(|role| session.metadata.get("subagent_type") == Some(role))
+            || self.is_remote_role(session)
             || self.ceiling.is_none()
         {
             return Err(
@@ -948,6 +962,11 @@ impl ExternalChildRunner for LocalTaskChildRunner {
             .clone()
             .try_acquire_owned()
             .map_err(|_| "local Child preparation capacity exhausted")?;
+        // The Host can bind a formerly native role between selection and
+        // preparation. First binding holds all preparation permits.
+        if self.is_remote_role(session) {
+            return Err("Child role requires remote placement".into());
+        }
         if self.closed.is_cancelled() {
             return Err("local task backend is shutting down".into());
         }

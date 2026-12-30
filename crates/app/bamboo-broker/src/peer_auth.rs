@@ -3,8 +3,12 @@ use bamboo_domain::{WorkerHostCapabilities, MAX_WORKER_HOST_SLOTS};
 use bamboo_subagent::{ActorEventBatch, ActorEventQos, AgentRef, InboxKind};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{Arc, RwLock},
+};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::core::{is_unfenced_execution, requires_fenced_execution, AuthenticatedHost};
 use crate::{BrokerError, BrokerResult, ClientFrame};
@@ -14,7 +18,64 @@ const DENIED: &str = "scoped peer admission denied";
 
 /// Constructed only by bounded, closed parsing. Credentials have no Debug or
 /// serialization implementation and never leave this private lookup table.
-pub struct PeerPolicy(Vec<Arc<Peer>>);
+pub struct PeerPolicy(Arc<RwLock<Vec<Arc<Peer>>>>);
+
+/// Held only by the local owner of an opt-in pairing listener. Existing
+/// broker listeners never expose a way to change their startup policy.
+pub struct PairedWorkers(Arc<RwLock<Vec<Arc<Peer>>>>);
+
+// Shutdown must also fence connections already accepted by the listener.
+impl Drop for PairedWorkers {
+    fn drop(&mut self) {
+        if let Ok(peers) = self.0.read() {
+            for peer in peers.iter() {
+                peer.revoked.cancel();
+            }
+        }
+    }
+}
+
+impl PairedWorkers {
+    /// Add one independently authenticated serial worker. Never reassign a
+    /// retired host or mailbox: delayed frames can still address either one.
+    pub fn register(&self, policy: &[u8]) -> BrokerResult<()> {
+        let mut input = PeerPolicy::validated(policy)?;
+        let peer = input.pop().ok_or_else(denied)?;
+        if !input.is_empty()
+            || peer.max_slots != Some(1)
+            || peer
+                .host_capabilities
+                .as_ref()
+                .and_then(|c| c.allowed_permission_modes.as_ref())
+                .is_none_or(|m| m.len() != 1)
+            || !peer.presence.is_empty()
+            || !peer.cancel.is_empty()
+        {
+            return Err(denied());
+        }
+        let mut peers = self.0.write().map_err(|_| denied())?;
+        if peers.len() >= 64
+            || peers.iter().any(|p| {
+                p.host == peer.host || p.mailbox == peer.mailbox || p.credential == peer.credential
+            })
+        {
+            return Err(denied());
+        }
+        peers.push(Arc::new(peer));
+        Ok(())
+    }
+
+    pub fn revoke(&self, host: &str) {
+        if let Ok(peers) = self.0.read() {
+            for p in peers
+                .iter()
+                .filter(|p| p.max_slots.is_some() && p.host == host)
+            {
+                p.revoked.cancel();
+            }
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +85,8 @@ struct PolicyInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Peer {
+    #[serde(skip)]
+    revoked: CancellationToken,
     credential: String,
     host: String,
     mailbox: String,
@@ -74,12 +137,26 @@ impl PeerPolicy {
     /// mode restriction, including while that worker has no live subscription.
     pub(crate) fn denies_unfenced_execution(&self, to: &str, kind: InboxKind) -> bool {
         is_unfenced_execution(kind)
-            && self.0.iter().any(|peer| {
-                peer.mailbox == to && requires_fenced_execution(peer.host_capabilities.as_ref())
+            && self.0.read().map_or(true, |peers| {
+                peers.iter().any(|peer| {
+                    peer.mailbox == to && requires_fenced_execution(peer.host_capabilities.as_ref())
+                })
             })
     }
 
     pub fn from_json(bytes: &[u8]) -> BrokerResult<Self> {
+        Ok(Self(Arc::new(RwLock::new(
+            Self::validated(bytes)?.into_iter().map(Arc::new).collect(),
+        ))))
+    }
+
+    pub fn with_pairing(bytes: &[u8]) -> BrokerResult<(Self, PairedWorkers)> {
+        let policy = Self::from_json(bytes)?;
+        let workers = PairedWorkers(policy.0.clone());
+        Ok((policy, workers))
+    }
+
+    fn validated(bytes: &[u8]) -> BrokerResult<Vec<Peer>> {
         let input: PolicyInput = if bytes.len() <= MAX_PEER_POLICY_BYTES {
             serde_json::from_slice(bytes).map_err(|_| denied())?
         } else {
@@ -127,12 +204,12 @@ impl PeerPolicy {
                 return Err(denied());
             }
         }
-        Ok(Self(input.peers.into_iter().map(Arc::new).collect()))
+        Ok(input.peers)
     }
 
     pub(crate) fn capture(&self, agent: &AgentRef, token: &str) -> BrokerResult<CapturedPeer> {
-        let peer = self
-            .0
+        let peers = self.0.read().map_err(|_| denied())?;
+        let peer = peers
             .iter()
             .find(|p| p.credential == token)
             .ok_or_else(denied)?;
@@ -157,6 +234,12 @@ pub(crate) struct CapturedPeer {
     pub(crate) deadline: Instant,
 }
 impl CapturedPeer {
+    pub(crate) async fn expired(&self) {
+        tokio::select! {
+            _ = self.peer.revoked.cancelled() => (),
+            _ = tokio::time::sleep_until(self.deadline) => (),
+        }
+    }
     pub(crate) fn authenticated_host(&self) -> AuthenticatedHost {
         AuthenticatedHost {
             host_ref: self.peer.host.clone(),
@@ -167,7 +250,10 @@ impl CapturedPeer {
     }
 
     pub(crate) fn live(&self) -> BrokerResult<()> {
-        if Utc::now() >= self.peer.expires_at || Instant::now() >= self.deadline {
+        if self.peer.revoked.is_cancelled()
+            || Utc::now() >= self.peer.expires_at
+            || Instant::now() >= self.deadline
+        {
             Err(denied())
         } else {
             Ok(())
@@ -368,6 +454,48 @@ mod tests {
         assert!(captured.admit(&observe("other", "worker", false)).is_err());
         assert!(captured.admit(&observe("worker", "other", false)).is_err());
         assert!(captured.admit(&observe("worker", "worker", true)).is_err());
+    }
+
+    #[test]
+    fn paired_worker_revocation_is_permanent_and_scoped() {
+        let expiry = Utc::now() + chrono::Duration::minutes(5);
+        let root = "paired-parent-fixture-00000000000000001";
+        let worker = "paired-worker-fixture-00000000000000001";
+        let parent = json!({"peers":[{"credential":root,"mailbox":"host","host":"host","expires_at":expiry,"destinations":[]}]});
+        let (policy, authority) = PeerPolicy::with_pairing(parent.to_string().as_bytes()).unwrap();
+        let host = policy
+            .capture(
+                &AgentRef {
+                    session_id: "host".into(),
+                    role: None,
+                },
+                root,
+            )
+            .unwrap();
+        let mut registration = json!({"peers":[{
+            "credential":worker,"mailbox":"paired-1","role":"worker","host":"worker-1",
+            "expires_at":expiry,"destinations":[],"max_slots":1,
+            "host_capabilities":{"placement_class":"remote","project_ids":[],"allow_unscoped_project":true,
+              "trust_zone":"paired","workspace_labels":["dedicated"],"executors":["bamboo-runtime"],"tools":[],
+              "network_zones":["private"],"network_isolation":false,"allowed_permission_modes":["plan","default"]}
+        }]});
+        let add = |value: &serde_json::Value| authority.register(value.to_string().as_bytes());
+        assert!(add(&registration).is_err());
+        registration["peers"][0]["host_capabilities"]["allowed_permission_modes"] = json!(["plan"]);
+        add(&registration).unwrap();
+        let agent = AgentRef {
+            session_id: "paired-1".into(),
+            role: Some("worker".into()),
+        };
+        let active = policy.capture(&agent, worker).unwrap();
+        assert!(active.live().is_ok());
+        authority.revoke("worker-1");
+        assert!(active.live().is_err());
+        assert!(policy.capture(&agent, worker).is_err());
+        assert!(add(&registration).is_err());
+        assert!(host.live().is_ok());
+        drop(authority);
+        assert!(host.live().is_err());
     }
 
     #[test]

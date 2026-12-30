@@ -1807,6 +1807,7 @@ impl AppState {
             credential_store,
             fabric_deployer,
             cluster_runtime,
+            pairing: Default::default(),
             provider: provider_lock,
             provider_handle,
             initial_injected_provider,

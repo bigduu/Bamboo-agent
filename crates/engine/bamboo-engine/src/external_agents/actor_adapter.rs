@@ -493,7 +493,7 @@ impl std::fmt::Debug for ResolvedRemotePlacement {
 /// scheduling candidates — the runner picks one via the bus presence query
 /// (`BrokerClient::list_fenced_run_destinations`). Phase 3 retired the old HTTP registry, so a
 /// pool is now just a role on the bus.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct ResolvedSchedulablePlacement {
     pub pool: String,
     /// Legacy configuration field. Role membership cannot identify a host.
@@ -503,6 +503,14 @@ pub struct ResolvedSchedulablePlacement {
     pub ca_cert_file: Option<PathBuf>,
     pub broker_parent: Option<bamboo_config::SchedulableBrokerParent>,
     pub requirements: Option<bamboo_config::OperatorPlacementRequirements>,
+}
+
+impl std::fmt::Debug for ResolvedSchedulablePlacement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedSchedulablePlacement")
+            .field("broker_parent", &self.broker_parent.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 type SubscriptionReaders = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
@@ -522,17 +530,19 @@ impl RemoteSubscriptions {
     ) -> Result<Arc<tokio::sync::Mutex<()>>, AgentError> {
         let broker = url::Url::parse(endpoint).map_err(|_| remote_broker_unavailable())?;
         let key = (broker.origin().ascii_serialization(), parent.to_owned());
-        // The runner's fixed configuration bounds the number of keys.
         let mut readers = self
             .readers
             .lock()
             .map_err(|_| remote_broker_unavailable())?;
+        // Paired mailboxes may change during this Host's lifetime.
+        readers.retain(|_, reader| Arc::strong_count(reader) > 1);
         Ok(readers.entry(key).or_default().clone())
     }
 }
 
 #[derive(Clone)]
 struct ScopedPlacementRoute {
+    paired: Option<super::paired_routes::PairedRun>,
     endpoint: String,
     token: String,
     ca_cert_file: PathBuf,
@@ -541,6 +551,35 @@ struct ScopedPlacementRoute {
     cluster: Option<String>,
     pinned_mailbox: Option<String>,
     requirements: bamboo_config::OperatorPlacementRequirements,
+}
+
+enum AdmissionInventory<'a> {
+    Host(tokio::sync::RwLockReadGuard<'a, bamboo_config::Config>),
+    Paired(tokio::sync::RwLockReadGuard<'a, super::paired_routes::Snapshot>),
+}
+
+impl AdmissionInventory<'_> {
+    fn inventory(&self, route: &ScopedPlacementRoute) -> super::pool_decision::PoolInventory {
+        match self {
+            Self::Host(config) => route.inventory(config),
+            Self::Paired(snapshot) => {
+                snapshot.inventory(route.cluster.as_deref().unwrap_or_default())
+            }
+        }
+    }
+
+    fn label(&self, lease: &ActivePlacementLease) -> Option<String> {
+        match self {
+            Self::Paired(snapshot) => snapshot.label(&lease.host_ref, &lease.mailbox),
+            Self::Host(config) => {
+                // A matching mailbox on another broker cannot prove an alias.
+                if config.subagents().broker.as_ref()?.endpoint != lease.route.endpoint {
+                    return None;
+                }
+                super::pool_decision::worker_label(&config.cluster_fabric.nodes, &lease.mailbox)
+            }
+        }
+    }
 }
 
 impl ScopedPlacementRoute {
@@ -1633,6 +1672,7 @@ pub struct ActorChildRunner {
     /// and NO local-subprocess fallback (no live worker ⇒ a clear error). Empty
     /// (the default) = all-local behavior.
     schedulable_placements: HashMap<String, ResolvedSchedulablePlacement>,
+    paired_routes: Option<Arc<super::paired_routes::PairedRoutes>>,
     pool_decisions: super::pool_decision::Decisions,
     /// Optional server authority used only by `Codex` in `bamboo` auth mode.
     codex_run_tokens: Option<Arc<dyn CodexRunTokenAuthority>>,
@@ -1652,6 +1692,7 @@ pub struct ActorChildRunner {
 
 struct PendingDurableChildLink {
     link: Box<dyn bamboo_subagent::ChildLink>,
+    _paired_activity: Option<Arc<()>>,
     /// Captured from this Host frame pump after canonical nested-wait checks.
     /// The map key binds it to the exact Child birth and activation Run.
     host_nested_wait_handoff: bool,
@@ -1888,6 +1929,7 @@ impl ActorChildRunner {
             remote_placements: HashMap::new(),
             remote_subscriptions: RemoteSubscriptions::default(),
             schedulable_placements: HashMap::new(),
+            paired_routes: None,
             pool_decisions: Default::default(),
             codex_run_tokens: None,
             session_inbox_runtime: Arc::new(std::sync::Mutex::new(None)),
@@ -2008,6 +2050,20 @@ impl ActorChildRunner {
     ) -> Self {
         self.schedulable_placements = placements;
         self
+    }
+
+    pub(super) fn with_paired_routes(
+        mut self,
+        paired_routes: Option<Arc<super::paired_routes::PairedRoutes>>,
+    ) -> Self {
+        self.paired_routes = paired_routes;
+        self
+    }
+
+    fn paired_role(&self, role: &str) -> bool {
+        self.paired_routes
+            .as_ref()
+            .is_some_and(|routes| routes.owns(role))
     }
 
     /// Reuse fingerprint: two children are interchangeable on one warm worker iff
@@ -2498,6 +2554,10 @@ impl ActorChildRunner {
             spec.placement = Placement::Schedulable {
                 pool: placement.pool.clone(),
             };
+        } else if self.paired_role(&spec.identity.role) {
+            spec.placement = Placement::Schedulable {
+                pool: super::paired_routes::POOL.to_owned(),
+            };
         }
         spec
     }
@@ -2548,7 +2608,7 @@ impl ActorChildRunner {
         placement_metadata(&spec.placement, host_label)
     }
 
-    fn scoped_placement_route(
+    async fn scoped_placement_route(
         &self,
         spec: &ProvisionSpec,
     ) -> Result<Option<ScopedPlacementRoute>, AgentError> {
@@ -2569,6 +2629,7 @@ impl ActorChildRunner {
                     .clone()
                     .ok_or_else(remote_broker_unavailable)?;
                 Ok(Some(ScopedPlacementRoute {
+                    paired: None,
                     endpoint: placement.endpoint.clone(),
                     token: placement
                         .token
@@ -2592,11 +2653,20 @@ impl ActorChildRunner {
                 }))
             }
             Placement::Schedulable { .. } => {
-                let placement = self
-                    .schedulable_placements
-                    .get(&spec.identity.role)
+                if let Some(placement) = self.schedulable_placements.get(&spec.identity.role) {
+                    return Self::pool_route(placement).map(Some);
+                }
+                let routes = self
+                    .paired_routes
+                    .as_ref()
                     .ok_or_else(remote_broker_unavailable)?;
-                Self::pool_route(placement).map(Some)
+                let run = routes
+                    .begin(&spec.identity.role)
+                    .await
+                    .ok_or_else(remote_broker_unavailable)?;
+                let mut route = Self::pool_route(&run.grant)?;
+                route.paired = Some(run);
+                Ok(Some(route))
             }
         }
     }
@@ -2609,6 +2679,7 @@ impl ActorChildRunner {
             .as_ref()
             .ok_or_else(remote_broker_unavailable)?;
         Ok(ScopedPlacementRoute {
+            paired: None,
             endpoint: placement.endpoint.clone(),
             token: placement
                 .token
@@ -2632,6 +2703,34 @@ impl ActorChildRunner {
         })
     }
 
+    async fn admission_inventory(
+        &self,
+        route: &ScopedPlacementRoute,
+        cancel: &CancellationToken,
+    ) -> Result<Option<AdmissionInventory<'_>>, AgentError> {
+        if let Some(run) = &route.paired {
+            let routes = self
+                .paired_routes
+                .as_ref()
+                .ok_or_else(remote_broker_unavailable)?;
+            let snapshot = tokio::select! { biased;
+                _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+                current = routes.current.read() => current,
+            };
+            if !snapshot.admits(&run.grant) {
+                return Err(remote_broker_unavailable());
+            }
+            Ok(Some(AdmissionInventory::Paired(snapshot)))
+        } else if let Some(config) = &self.live_provider_config {
+            tokio::select! { biased;
+                _ = cancel.cancelled() => Err(AgentError::Cancelled),
+                current = config.read() => Ok(Some(AdmissionInventory::Host(current))),
+            }
+        } else {
+            Ok(None)
+        }
+    }
+
     async fn reserve_scoped_worker(
         &self,
         route: &ScopedPlacementRoute,
@@ -2640,12 +2739,15 @@ impl ActorChildRunner {
         attempt: &mut super::pool_decision::Attempt<'_>,
         cancel: &CancellationToken,
     ) -> Result<PendingPoolSlot, AgentError> {
-        if let Some(config) = &self.live_provider_config {
-            let current = tokio::select! { biased;
-                _ = cancel.cancelled() => return Err(AgentError::Cancelled),
-                guard = config.read() => guard,
-            };
-            attempt.set_inventory(route.inventory(&current));
+        if let Some(current) = self.admission_inventory(route, cancel).await? {
+            let inventory = current.inventory(route);
+            let empty = route.paired.is_some() && inventory.empty_cluster();
+            attempt.set_inventory(inventory);
+            // Broker discovery cannot supply missing pairing approvals.
+            if empty {
+                attempt.reject(bamboo_domain::PlacementBlocker::ClusterMembership);
+                return Err(remote_broker_unavailable());
+            }
         } else if route.cluster.is_some() {
             // A startup snapshot cannot enforce a subsequent operator removal.
             attempt.reject(bamboo_domain::PlacementBlocker::ClusterMembership);
@@ -2665,33 +2767,55 @@ impl ActorChildRunner {
                 _ => remote_broker_unavailable(),
             })
     }
+
+    async fn observes_worker(placement: &ResolvedSchedulablePlacement, id: &str) -> Option<String> {
+        let route = Self::pool_route(placement).ok()?;
+        let mut query = route.query().await.ok()?;
+        let pool = placement.pool.as_str();
+        for mailbox in query.list_connected(pool).await.ok()? {
+            if let Ok(Some(host)) = query.observe_host_capacity(&mailbox, pool).await {
+                if host.host_ref == id {
+                    return Some(mailbox);
+                }
+            }
+        }
+        None
+    }
 }
 
 #[async_trait]
 impl ExternalChildRunner for ActorChildRunner {
     async fn observes_pool_worker(&self, id: &str, pool: &str) -> bool {
         for (role, placement) in &self.schedulable_placements {
-            if placement.pool != pool || self.remote_placements.contains_key(role) {
-                continue;
-            }
-            let Ok(route) = Self::pool_route(placement) else {
-                continue;
-            };
-            let Ok(mut query) = route.query().await else {
-                continue;
-            };
-            let Ok(mailboxes) = query.list_connected(pool).await else {
-                continue;
-            };
-            for mailbox in mailboxes {
-                if let Ok(Some(host)) = query.observe_host_capacity(&mailbox, pool).await {
-                    if host.host_ref == id {
-                        return true;
-                    }
-                }
+            if placement.pool == pool
+                && !self.remote_placements.contains_key(role)
+                && Self::observes_worker(placement, id).await.is_some()
+            {
+                return true;
             }
         }
-        false
+        let Some(routes) = self
+            .paired_routes
+            .as_ref()
+            .filter(|_| pool == super::paired_routes::POOL)
+        else {
+            return false;
+        };
+        // All paired parents observe the same broker and pool. Release the
+        // snapshot before network I/O and verify the grant again afterwards.
+        let Some(route) = routes.current.read().await.routes.values().next().cloned() else {
+            return false;
+        };
+        let Some(mailbox) = Self::observes_worker(&route, id).await else {
+            return false;
+        };
+        let current = routes.current.read().await;
+        let cluster = route
+            .broker_parent
+            .as_ref()
+            .and_then(|parent| parent.cluster.as_deref());
+        current.admits(&route)
+            && cluster.is_some_and(|name| current.inventory(name).blocker(id, &mailbox).is_none())
     }
 
     fn pool_bindings(&self) -> Option<std::collections::BTreeMap<String, String>> {
@@ -2709,6 +2833,15 @@ impl ExternalChildRunner for ActorChildRunner {
                 return None;
             }
             bindings.insert(role.clone(), route.pool.clone());
+        }
+        if let Some(routes) = &self.paired_routes {
+            for (role, route) in &routes.current.try_read().ok()?.routes {
+                if bindings.len() == super::pool_decision::MAX_BINDINGS
+                    || bindings.insert(role.clone(), route.pool.clone()).is_some()
+                {
+                    return None;
+                }
+            }
         }
         Some(bindings)
     }
@@ -2736,6 +2869,7 @@ impl ExternalChildRunner for ActorChildRunner {
             || self.bus.is_none()
             || self.remote_placements.contains_key(role)
             || self.schedulable_placements.contains_key(role)
+            || self.paired_role(role)
         {
             return Err(
                 "required_child_context_unsupported: built-in fresh local Bamboo worker required"
@@ -2774,6 +2908,13 @@ impl ExternalChildRunner for ActorChildRunner {
         session.metadata.get("runtime.kind") == Some(&"external".to_string())
             && session.metadata.get("external.protocol") == Some(&"actor".to_string())
             && session.metadata.get("external.agent_id") == Some(&self.agent_id)
+            && self.paired_routes.as_ref().is_none_or(|routes| {
+                !routes.paired_only
+                    || session
+                        .metadata
+                        .get("subagent_type")
+                        .is_some_and(|role| routes.owns(role))
+            })
     }
 
     fn set_escalation_bridge(&self, bridge: Option<bamboo_subagent::executor::HostBridge>) {
@@ -2793,6 +2934,15 @@ impl ExternalChildRunner for ActorChildRunner {
     }
 
     fn set_ticket_service(&self, service: Option<Arc<bamboo_tickets::TicketService>>) {
+        // A pairing-only actor cannot run Tickets. Only the native runner
+        // owns this writer and releases it after its confirmed shutdown.
+        if self
+            .paired_routes
+            .as_ref()
+            .is_some_and(|routes| routes.paired_only)
+        {
+            return;
+        }
         *self.ticket_service.lock().recover_poison() = service;
     }
 
@@ -3174,7 +3324,7 @@ impl ExternalChildRunner for ActorChildRunner {
         } else {
             None
         };
-        let scoped_route = self.scoped_placement_route(&spec)?;
+        let scoped_route = self.scoped_placement_route(&spec).await?;
         let strict_remote = scoped_route.as_ref();
         if strict_remote.is_some() && !matches!(spec.executor, ExecutorSpec::BambooRuntime) {
             return Err(remote_broker_unavailable());
@@ -3382,7 +3532,12 @@ impl ExternalChildRunner for ActorChildRunner {
                 config.mode(),
                 read_only_overlay,
             );
-            let policy = serde_json::to_value(config.to_serializable()).map_err(|error| {
+            let mut policy = config.to_serializable();
+            if strict_remote.is_some_and(|route| route.paired.is_some()) {
+                policy = super::paired_routes::run_policy(policy, session.workspace.as_deref())
+                    .map_err(|code| AgentError::LLM(code.into()))?;
+            }
+            let policy = serde_json::to_value(policy).map_err(|error| {
                 AgentError::LLM(format!(
                     "failed to serialize permission policy for external executor: {error}"
                 ))
@@ -4118,24 +4273,25 @@ impl ExternalChildRunner for ActorChildRunner {
                 }
             }
             let mut run_send_invoked = false;
+            let mut worker_label = None;
             let dispatch = async {
-                // Serialize final admission with publication of a new live config.
+                // Serialize final admission with publication of live membership.
                 // The guard covers only the delivery receipt, never execution.
-                let _publication = if let (Some(config), Some(attempt), Some(lease)) = (
-                    &self.live_provider_config,
-                    decision.as_mut(),
-                    active_lease.as_ref(),
-                ) {
-                    let current = tokio::select! { biased;
-                        _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
-                        guard = config.read() => guard,
-                    };
-                    let inventory = lease.route.inventory(&current);
-                    if let Some(reason) = inventory.blocker(&lease.host_ref, &lease.mailbox) {
-                        attempt.reject(reason);
-                        return Err(remote_broker_unavailable());
+                let _publication = if let (Some(attempt), Some(lease)) =
+                    (decision.as_mut(), active_lease.as_ref())
+                {
+                    let current = self
+                        .admission_inventory(&lease.route, &cancel_token)
+                        .await?;
+                    if let Some(guard) = &current {
+                        let inventory = guard.inventory(&lease.route);
+                        if let Some(reason) = inventory.blocker(&lease.host_ref, &lease.mailbox) {
+                            attempt.reject(reason);
+                            return Err(remote_broker_unavailable());
+                        }
+                        worker_label = guard.label(lease);
                     }
-                    Some(current)
+                    current
                 } else {
                     None
                 };
@@ -4184,17 +4340,8 @@ impl ExternalChildRunner for ActorChildRunner {
 
             // A slot lease alone does not prove broker admission. Only the
             // FencedRun delivery receipt below this failure boundary does.
-            if let (Some(decision), Some(lease)) = (decision.take(), active_lease.as_ref()) {
-                let label = self.live_provider_config.as_ref().and_then(|config| {
-                    let config = config.try_read().ok()?;
-                    // Mailbox names are scoped to a broker. A matching name on
-                    // a separate inventory cannot establish this worker's alias.
-                    if config.subagents().broker.as_ref()?.endpoint != lease.route.endpoint {
-                        return None;
-                    }
-                    super::pool_decision::worker_label(&config.cluster_fabric.nodes, &lease.mailbox)
-                });
-                decision.dispatched(session, label);
+            if let (Some(decision), Some(_)) = (decision.take(), active_lease.as_ref()) {
+                decision.dispatched(session, worker_label);
             }
 
             // Register as a live actor so send_message (running, no interrupt) can
@@ -4381,6 +4528,9 @@ impl ExternalChildRunner for ActorChildRunner {
                         key,
                         PendingDurableChildLink {
                             link: client,
+                            _paired_activity: strict_remote
+                                .and_then(|route| route.paired.as_ref())
+                                .map(|run| run.activity.clone()),
                             host_nested_wait_handoff,
                             strict_history,
                             strict_history_required: local_history_tools.is_some(),
@@ -10652,6 +10802,7 @@ mod tests {
                 .unwrap(),
             actor_store: store.clone(),
             route: ScopedPlacementRoute {
+                paired: None,
                 endpoint: String::new(),
                 token: String::new(),
                 ca_cert_file: PathBuf::new(),
@@ -10893,6 +11044,7 @@ mod tests {
         runner.pending_durable_links.lock().await.insert(
             (session.id.clone(), session.created_at, "run-1".into()),
             PendingDurableChildLink {
+                _paired_activity: None,
                 link: Box::new(DurableAckProbe {
                     calls: calls.clone(),
                     fail: false,
@@ -11284,6 +11436,7 @@ mod tests {
             runner.pending_durable_links.lock().await.insert(
                 (child.id.clone(), child.created_at, "run-1".into()),
                 PendingDurableChildLink {
+                    _paired_activity: None,
                     link: Box::new(DurableAckProbe {
                         calls: calls.clone(),
                         fail: true,
@@ -19579,6 +19732,111 @@ mod tests {
             requirements: None,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn paired_routes_do_not_retry_locally_when_membership_or_broker_is_lost() {
+        use crate::external_agents::paired_routes::{tests::fixture, PairedRoutes, POOL};
+        use bamboo_domain::PlacementBlocker;
+
+        let config = bamboo_config::Config::default();
+        let native =
+            crate::external_agents::local_task::LocalTaskChildRunner::new(&config, None, None);
+        let routes = Arc::new(PairedRoutes::new(&config, true));
+        let actor = bogus_sched_runner(Default::default(), Default::default())
+            .with_paired_routes(Some(routes.clone()));
+        let (_cert, mut grant, members) = fixture();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        grant.0.registry_url = format!("wss://{}", listener.local_addr().unwrap());
+        routes
+            .replace(vec![grant.clone()], members, &native)
+            .await
+            .unwrap();
+        let session = session_of_role(&grant.0.role, "run");
+        let spec = actor.build_spec(&session, &job_for(&session.id));
+        assert!(matches!(spec.placement, Placement::Schedulable { .. }));
+        let route = actor.scoped_placement_route(&spec).await.unwrap().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let registry = bamboo_storage::v2::FileHostRegistry::new(temp.path().join("home"))
+            .await
+            .unwrap();
+        let now = chrono::Utc::now();
+        let request = HostPlacementRequest {
+            intent: HostPlacementIntent::Pool {
+                pool_id: POOL.into(),
+            },
+            actor_id: session.id.clone(),
+            run_id: "run".into(),
+            project_id: None,
+            trust_zone: "trusted".into(),
+            workspace_label: None,
+            executor: "bamboo-runtime".into(),
+            required_tools: Default::default(),
+            effective_permission_mode: bamboo_domain::PermissionMode::Default,
+            network_zone: None,
+            require_network_isolation: false,
+            preferred_host_ref: None,
+            now,
+            lease_expires_at: now + chrono::Duration::seconds(30),
+        };
+        drop(listener);
+        let cancel = CancellationToken::new();
+        for blocker in [
+            PlacementBlocker::RouteUnavailable,
+            PlacementBlocker::ClusterMembership,
+        ] {
+            if blocker == PlacementBlocker::ClusterMembership {
+                routes
+                    .replace(vec![grant.clone()], Default::default(), &native)
+                    .await
+                    .unwrap();
+            }
+            let mut attempt = actor.pool_decisions.begin(&grant.0.role, POOL);
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                actor.reserve_scoped_worker(
+                    &route,
+                    &registry,
+                    request.clone(),
+                    &mut attempt,
+                    &cancel,
+                ),
+            )
+            .await
+            .expect("an absent local broker must not stall admission");
+            assert!(result.is_err());
+            drop(attempt);
+            let decision = actor.last_pool_decision().unwrap();
+            assert!(!decision.dispatched);
+            assert!(decision.blockers.contains(&blocker));
+        }
+        routes
+            .replace(vec![], Default::default(), &native)
+            .await
+            .unwrap();
+        assert!(actor.admission_inventory(&route, &cancel).await.is_err());
+        assert!(!routes.dormant(), "the revoked Run is still draining");
+        let calls = Arc::new(AtomicUsize::new(0));
+        insert_ack_probe(&actor, &session, &calls, TerminalStatus::Completed).await;
+        let key = (session.id.clone(), session.created_at, "run-1".to_string());
+        actor
+            .pending_durable_links
+            .lock()
+            .await
+            .get_mut(&key)
+            .unwrap()
+            ._paired_activity = Some(route.paired.as_ref().unwrap().activity.clone());
+        drop(route);
+        assert!(!routes.dormant(), "a broker checkpoint is still pending");
+        actor
+            .confirm_durable_child_delivery(&session, "run-1", false)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(routes.dormant());
+        let revoked = actor.build_spec(&session, &job_for(&session.id));
+        assert!(matches!(revoked.placement, Placement::Schedulable { .. }));
+        assert!(actor.scoped_placement_route(&revoked).await.is_err());
     }
 
     #[test]

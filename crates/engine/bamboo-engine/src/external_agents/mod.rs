@@ -9,6 +9,7 @@ pub mod config;
 pub mod live;
 pub mod local_task;
 pub mod mapping;
+mod paired_routes;
 pub mod pool_decision;
 pub mod runtime;
 

@@ -311,6 +311,14 @@ fn cluster_routes(cfg: &mut web::ServiceConfig) {
     const NODE: &str = "/bamboo/settings/nodes/{id}";
     const CLUSTER: &str = "/bamboo/settings/clusters/{name}";
     cfg.route(
+        "/bamboo/settings/pairing",
+        web::get().to(crate::pairing::status),
+    )
+    .route(
+        "/bamboo/settings/pairing/{action}",
+        web::post().to(crate::pairing::action),
+    )
+    .route(
         "/bamboo/settings/placement-decision",
         get().to(settings::pool_decision),
     )

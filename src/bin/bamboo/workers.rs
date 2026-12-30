@@ -153,6 +153,31 @@ pub(super) async fn broker(command: BrokerCommands, telemetry: &mut TelemetryGua
     }
 }
 
+// A scoped pairing grant travels only over the supervisor pipe. Closing
+// the pipe also retires the executor if its local Host exits unexpectedly.
+fn paired_token(telemetry: &mut TelemetryGuard) -> String {
+    use std::io::{BufRead, Read};
+    let mut line = String::new();
+    if std::io::stdin()
+        .lock()
+        .take(66)
+        .read_line(&mut line)
+        .is_err()
+        || line.len() != 65
+        || !line.ends_with('\n')
+        || !line[..64].bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        eprintln!("paired worker bootstrap failed");
+        exit_after_telemetry(telemetry, 1);
+    }
+    std::thread::spawn(|| {
+        let _ = std::io::stdin().read(&mut [0u8]);
+        std::process::exit(0);
+    });
+    line.truncate(64);
+    line
+}
+
 pub(super) async fn broker_agent(command: BrokerAgentCommands, telemetry: &mut TelemetryGuard) {
     let BrokerAgentCommands::Serve {
         broker,
@@ -165,6 +190,7 @@ pub(super) async fn broker_agent(command: BrokerAgentCommands, telemetry: &mut T
         mcp_proxy,
         spec_stdin,
         scoped_worker,
+        paired_mode,
         print_capabilities,
         spec_file,
         tls_ca_cert,
@@ -179,21 +205,31 @@ pub(super) async fn broker_agent(command: BrokerAgentCommands, telemetry: &mut T
 
         return print_worker_capabilities();
     }
-    let token = broker_token(token, "broker-agent", telemetry);
-    let result = bamboo_agent::broker_agent::run(bamboo_agent::broker_agent::BrokerAgentArgs {
-        broker,
-        token,
-        id,
-        role,
-        model,
-        workspace,
-        echo,
-        mcp_proxy,
-        spec_stdin,
-        scoped_worker,
-        spec_file,
-        tls_ca_cert,
-    })
+    let paired_mode = paired_mode
+        .as_deref()
+        .and_then(bamboo_domain::PermissionMode::from_audit_str);
+    let token = if paired_mode.is_some() {
+        paired_token(telemetry)
+    } else {
+        broker_token(token, "broker-agent", telemetry)
+    };
+    let result = bamboo_agent::broker_agent::run_with_admission(
+        bamboo_agent::broker_agent::BrokerAgentArgs {
+            broker,
+            token,
+            id,
+            role,
+            model,
+            workspace,
+            echo,
+            mcp_proxy,
+            spec_stdin,
+            scoped_worker,
+            spec_file,
+            tls_ca_cert,
+        },
+        paired_mode,
+    )
     .await;
     if let Err(e) = result {
         eprintln!("broker-agent failed: {e}");

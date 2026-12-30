@@ -1210,6 +1210,12 @@ enum BrokerAgentCommands {
         #[arg(long, requires_all = ["workspace", "role"], conflicts_with_all = ["echo","spec_stdin","spec_file","mcp_proxy"])]
         scoped_worker: bool,
 
+        /// Internal owner-supervised pairing. The credential arrives over
+        /// stdin; losing the supervisor ends this worker's authority.
+        #[arg(long, hide = true, requires = "scoped_worker", conflicts_with = "token",
+            value_parser = ["plan", "default", "accept_edits", "bypass"])]
+        paired_mode: Option<String>,
+
         /// Print the non-secret worker capability document and exit before
         /// reading a provision spec or connecting to the broker.
         #[arg(long, hide = true)]
