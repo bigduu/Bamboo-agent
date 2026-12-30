@@ -125,19 +125,31 @@ async fn exercise_coding(publish: bool) {
     let board = service.published().unwrap().1;
     let assignment = &board.assignments[first["assignment_id"].as_str().unwrap()];
     let session = &assignment.runtime.as_ref().unwrap().session_id;
-    let tools: BTreeSet<_> = request
-        .tools
-        .iter()
-        .map(|tool| tool.function.name.as_str())
-        .collect();
-    assert_eq!(
-        tools,
-        BTreeSet::from(["Task", "Read", "Edit", "exec_command", "write_stdin"])
+    assert_local_worker_tools(
+        &request.tools,
+        &["Task", "Read", "Edit", "exec_command", "write_stdin"],
     );
-    assert!(!board.tickets[&id]
-        .contract
-        .allowed_tools
-        .contains("exec_command"));
+    assert_eq!(
+        board.tickets[&id].contract.allowed_tools,
+        BTreeSet::from(["Task".into(), "Read".into()])
+    );
+    model_tool(
+        request,
+        "peers",
+        "session_message",
+        json!({"action":"list_targets","scope":"current_user","limit":1}),
+    );
+    let request = receive!();
+    assert!(
+        request
+            .messages
+            .iter()
+            .any(|m| m.tool_call_id.as_deref() == Some("peers")
+                && m.tool_success == Some(true)
+                && m.content.contains("targets")),
+        "{:?}",
+        request.messages.last()
+    );
     let checkout = Path::new(&workspace.worktree);
     let file = checkout.join("fixture.txt");
     let permissions = state.permission_checker.permission_config().unwrap();

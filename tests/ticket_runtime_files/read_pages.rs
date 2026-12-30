@@ -5,12 +5,7 @@ use bamboo_engine::ticket_worker_plan::tickets::{content_hash, FileReply};
 use serde_json::Value;
 
 fn response(body: &Value, probe: &fixture::Probe) -> Option<(Value, &'static str)> {
-    let tools = body["tools"].as_array()?;
-    if tools.len() != 2
-        || !tools
-            .iter()
-            .all(|t| matches!(t["function"]["name"].as_str(), Some("Read" | "Task")))
-    {
+    if !probe.worker_tools(body, &["Task", "Read"]) {
         return None;
     }
     probe.calls.fetch_add(1, Ordering::SeqCst);

@@ -117,11 +117,12 @@ pub const TICKET_CREATOR_ROLE: &str = "ticket-creator";
 /// Project workspace directly. Delegation stays available but auxiliary — the
 /// facade, not a narrow allow-list, decides which child roles are admitted, so
 /// an exposed `SubAgent` can never become a tool that is shown but unusable.
-pub const PROJECT_MANAGER_TOOLS: [&str; 16] = [
+pub const PROJECT_MANAGER_TOOLS: [&str; 17] = [
     "project_manager_work",
     "SubAgent",
     "session_history_current",
     "session_history",
+    "session_message",
     "Read",
     "Grep",
     "Glob",
@@ -802,6 +803,7 @@ mod tests {
             "exec_command",
             "write_stdin",
             "session_history_current",
+            "session_message",
         ] {
             assert!(
                 manager.allows_model_tool_execution(name),

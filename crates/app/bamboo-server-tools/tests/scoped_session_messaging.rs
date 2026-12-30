@@ -1,5 +1,7 @@
 //! Supported complete-send routes over temporary canonical Inbox data only.
 
+#[path = "scoped_session_messaging/current_user.rs"]
+mod current_user;
 #[path = "scoped_session_messaging/host_scope.rs"]
 mod host_scope;
 
@@ -909,6 +911,22 @@ async fn scoped_sender_configless_and_opaque_permission_bases_fail_without_deliv
         Arc::new(OpaqueAllow),
     ];
     for base in bases {
+        let peer_tools = OverlayToolExecutor::new(base.clone(), Arc::new(fixture.tool()));
+        let reply = send_call(
+            "configless-reply",
+            &json!({
+                "action":"reply", "scope":"current_user", "target_session_id":fixture.recipient.id,
+                "reply_to":"peer-message", "operation_id":"peer-answer", "message":"reviewed",
+                "delivery_intent":"queue_only"
+            }),
+        );
+        let mut ctx = ToolExecutionContext::none(&reply.id);
+        ctx.session_id = Some(&fixture.sender.id);
+        let error = peer_tools
+            .execute_with_context(&reply, ctx)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("permission_config_unsupported"));
         let tools = OverlayToolExecutor::new(
             base,
             Arc::new(

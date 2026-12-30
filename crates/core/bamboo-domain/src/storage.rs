@@ -5,6 +5,9 @@
 
 use std::collections::HashSet;
 
+mod peer_directory;
+pub use peer_directory::{SessionPeerEntry, SessionPeerPage};
+
 use crate::session::types::Session;
 use crate::session::{RootModeOperationDecision, RootModeOperationRequest};
 use crate::{
@@ -990,6 +993,21 @@ pub trait Storage: Send + Sync {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "storage backend does not support trusted Supervisor bootstrap",
+        ))
+    }
+
+    /// Metadata for direct contact in the Host's current-user namespace.
+    /// This is not a history, control, or delivery grant.
+    async fn list_current_user_peers(
+        &self,
+        _caller: &crate::SessionCallerReference,
+        _query: Option<&str>,
+        _after: Option<&str>,
+        _limit: usize,
+    ) -> std::io::Result<SessionPeerPage> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "current_user_peer_directory_unsupported",
         ))
     }
 

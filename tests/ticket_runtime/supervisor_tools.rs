@@ -8,7 +8,7 @@ use std::{sync::atomic::Ordering, time::Duration};
 #[actix_web::test]
 async fn actual_supervisor_work_tools_return_before_held_native_worker_finishes() {
     let f = Fixture::new().await;
-    *f.probe.controlled_response.lock().unwrap() = Some(|body, _| {
+    *f.probe.controlled_response.lock().unwrap() = Some(|body, probe| {
         let tools = body["tools"].as_array().unwrap();
         let description = |name: &str| {
             tools
@@ -34,7 +34,8 @@ async fn actual_supervisor_work_tools_return_before_held_native_worker_finishes(
                 .unwrap()
                 .contains("Match each acceptance item to a performed check and evidence"));
             assert!(!messages.contains(handoff));
-        } else if tools.len() == 1 && description("Task").is_some() {
+        } else if probe.worker_tools(body, &["Task"]) {
+            assert!(description("Task").is_some());
             assert!(messages.contains("Exact output"));
             assert!(messages.contains("passed, failed, or unverified"));
             assert!(messages.contains(handoff));

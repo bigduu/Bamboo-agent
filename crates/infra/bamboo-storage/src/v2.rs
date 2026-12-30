@@ -206,6 +206,7 @@ mod root_context_tests;
 mod root_lifetime;
 mod session_list_index;
 mod session_metadata;
+mod session_peer_directory;
 mod session_projection_changes;
 use session_list_index::{SessionListIndex, Write as IndexWrite};
 use session_projection_changes::ProjectionChanges;
@@ -645,6 +646,7 @@ pub(crate) struct PeerDeliveryGuard {
     sessions: Vec<SessionWriteGuard>,
     _task: RuntimeTaskTransactionReadGuard,
     _lifecycle: SessionLifecycleReadGuard,
+    _reply_scope: Option<crate::host_session_scope::HostSessionScopeAbsence>,
 }
 
 impl Drop for PeerDeliveryGuard {
@@ -3888,6 +3890,17 @@ impl SessionStoreV2 {
         for id in [&source.actor_id, &target.actor_id, &source.root_actor_id] {
             validate_session_id(id)?;
         }
+        // A same-tree reply may reference a message delivered via another
+        // channel. Receiving one never bypasses a Host grant or revocation.
+        let reply_scope = if reply_to.is_some() {
+            Some(
+                self.host_scope_registry
+                    .retain_never_installed(&source.actor_id)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let matches = |current: &bamboo_domain::ActorSession,
                        expected: &bamboo_domain::ActorSession| {
             current.schema_version == expected.schema_version
@@ -3937,6 +3950,7 @@ impl SessionStoreV2 {
             sessions,
             _task: task,
             _lifecycle: lifecycle,
+            _reply_scope: reply_scope,
         };
         for expected in [source, target] {
             let mut current = {
@@ -3946,6 +3960,15 @@ impl SessionStoreV2 {
                 // A Child may observe its parent before the owner binds a
                 // Ticket. Use the target read protected through Inbox commit.
                 if expected.actor_id == target.actor_id {
+                    if reply_to.is_some_and(|proof| {
+                        session
+                            .conversation_reset
+                            .as_ref()
+                            .and_then(|reset| reset.receipts.last())
+                            .is_some_and(|receipt| proof.created_at <= receipt.reset_at)
+                    }) {
+                        return Err(denied());
+                    }
                     guard.ticket_bound = session
                         .metadata
                         .contains_key(bamboo_domain::session::inbox::TICKET_DISPATCH_KEY);
@@ -3982,22 +4005,31 @@ impl SessionStoreV2 {
             }
         }
         if let Some(proof) = reply_to {
-            // Use a private canonical read while the source Session writer and
-            // lifecycle locks are retained. Reentering the public loader could
-            // deadlock behind a queued lifecycle writer. The same guard keeps
-            // this received proof present through the physical Inbox commit.
-            let current = self
-                .peer_delivery_session(&source.actor_id, &source.root_actor_id)
+            self.check_peer_reply_proof(&source.actor_id, &source.root_actor_id, proof)
                 .await?;
-            if !current
-                .messages
-                .iter()
-                .any(|message| is_matching_session_message(message, proof))
-            {
-                return Err(other_io_error("peer reply proof changed before admission"));
-            }
         }
         Ok(guard)
+    }
+
+    async fn check_peer_reply_proof(
+        &self,
+        source: &str,
+        root: &str,
+        proof: &bamboo_domain::SessionMessageEnvelope,
+    ) -> io::Result<()> {
+        // Use a private canonical read while the source Session writer and
+        // lifecycle locks are retained. Reentering the public loader could
+        // deadlock behind a queued lifecycle writer. The same guard keeps
+        // this received proof present through the physical Inbox commit.
+        let current = self.peer_delivery_session(source, root).await?;
+        if !current
+            .messages
+            .iter()
+            .any(|message| is_matching_session_message(message, proof))
+        {
+            return Err(other_io_error("peer reply proof changed before admission"));
+        }
+        Ok(())
     }
 
     pub(crate) async fn lock_child_steering_delivery(
@@ -11411,6 +11443,17 @@ impl Storage for SessionStoreV2 {
         supervisor: &bamboo_domain::SupervisorReference,
     ) -> io::Result<bamboo_domain::SupervisorCurrentUserScope> {
         self.current_user_supervisor_scope(supervisor).await
+    }
+
+    async fn list_current_user_peers(
+        &self,
+        caller: &bamboo_domain::SessionCallerReference,
+        query: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> io::Result<bamboo_domain::SessionPeerPage> {
+        self.current_user_peer_page(caller, query, after, limit)
+            .await
     }
 
     async fn list_supervisor_current_user_targets(

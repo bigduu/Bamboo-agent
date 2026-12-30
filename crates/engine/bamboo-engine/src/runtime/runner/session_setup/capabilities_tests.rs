@@ -409,6 +409,32 @@ fn fallback_and_native_use_exact_eligible_tools_and_current_loading_state() {
 }
 
 #[test]
+fn supervisor_peer_channel_explains_discovery_without_other_deferred_tools() {
+    let mut session = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
+    session.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
+        incarnation_id: uuid::Uuid::new_v4(),
+    };
+    let tools = [schema(
+        "session_message",
+        &["list_targets", "send", "reply"],
+    )];
+    let mode = CapabilityLoadingMode::StickyFallback;
+    let wire = crate::runtime::runner::round_lifecycle::request_tool_schemas_for_loading_mode(
+        &session, &tools, mode, true,
+    );
+    let view = guidance(&session, &config(2), &tools, &wire, mode);
+    assert_eq!(
+        facts(&view)["main_execution"]["session_message.send"],
+        "discoverable"
+    );
+    assert!(view
+        .routes
+        .unwrap()
+        .content
+        .contains("discover_capabilities"));
+}
+
+#[test]
 fn supervisor_personal_ledger_follows_live_tool_exposure_in_both_modes() {
     let mut session = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
     session.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
@@ -626,18 +652,21 @@ fn only_observed_manager_actions_are_recommended_and_plan_wins_over_auto() {
         .agent_runtime_state
         .get_or_insert_default()
         .set_permission_mode(SessionPermissionMode::Auto);
-    let tools = [schema(
-        "project_manager_work",
-        &[
-            "list",
-            "start",
-            "create_session",
-            "manage",
-            "replan",
-            "goal",
-            "propose_goal",
-        ],
-    )];
+    let tools = [
+        schema(
+            "project_manager_work",
+            &[
+                "list",
+                "start",
+                "create_session",
+                "manage",
+                "replan",
+                "goal",
+                "propose_goal",
+            ],
+        ),
+        schema("session_message", &["list_targets", "send", "reply"]),
+    ];
     let view = |config: &AgentLoopConfig| {
         guidance(
             &session,
@@ -689,6 +718,7 @@ fn only_observed_manager_actions_are_recommended_and_plan_wins_over_auto() {
     config.capability_observations.manager_scope = Some(ManagerScope::Workspace);
     let current = view(&config);
     assert_eq!(facts(&current)["role"], "project_manager");
+    assert_eq!(facts(&current)["session_message.send"], "callable");
     assert_eq!(facts(&current)["actions"]["start"], "callable");
     assert_eq!(
         facts(&current)["actions"]["followup_sessions"],
@@ -702,7 +732,43 @@ fn only_observed_manager_actions_are_recommended_and_plan_wins_over_auto() {
     let plan = view(&config);
     assert_eq!(facts(&plan)["permission"], "plan");
     assert_eq!(facts(&plan)["project_manager_work"]["blocked"], "read_only");
+    assert_eq!(facts(&plan)["session_message.send"]["blocked"], "read_only");
     assert!(plan.project.is_none());
+}
+
+#[test]
+fn native_leaf_can_exchange_messages_without_delegation() {
+    let parent = Session::new("root", "model");
+    let mut child = Session::new_child_of("child", &parent, "model", "Review");
+    let tools = [
+        schema("SubAgent", &["chat"]),
+        schema("session_message", &["list_targets", "send", "reply"]),
+    ];
+    let config = config(2);
+    for role in [
+        "explorer",
+        "reviewer",
+        "independent-reviewer",
+        "implementer",
+    ] {
+        child
+            .metadata
+            .insert(NATIVE_LEAF_ROLE_HINT.into(), role.into());
+        let view = |wire: &[ToolSchema]| {
+            facts(&guidance(
+                &child,
+                &config,
+                &tools,
+                wire,
+                CapabilityLoadingMode::StickyFallback,
+            ))
+        };
+        assert_eq!(view(&tools)["session_message.send"], "callable");
+        assert!(view(&tools[..1]).get("session_message.send").is_none());
+        let discovery = [schema(DISCOVERY_CONTROL_FALLBACK_TOOL_NAME, &[])];
+        assert_eq!(view(&discovery)["session_message.send"], "discoverable");
+        assert_eq!(view(&tools)["SubAgent.create"]["blocked"], "role_limit");
+    }
 }
 
 #[test]

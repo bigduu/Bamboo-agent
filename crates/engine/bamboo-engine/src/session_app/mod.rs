@@ -29,3 +29,24 @@ pub mod supervisor;
 pub mod system_prompt;
 pub mod truncation;
 pub mod types;
+
+/// Roles gaining a peer channel do not gain control of another run. Use the
+/// same restriction for model schemas and the canonical sender at dispatch.
+pub fn peer_messages_only(session: &bamboo_domain::Session) -> bool {
+    use child_session::named_profile::{has_named_profile, NATIVE_LEAF_ROLE_HINT};
+
+    session.is_project_manager_session()
+        || crate::ticket_runtime::is_managed_work_root(session)
+        || (session.kind == bamboo_domain::SessionKind::Child
+            && (has_named_profile(session)
+                || session.metadata.contains_key(NATIVE_LEAF_ROLE_HINT)
+                || session
+                    .metadata
+                    .contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY)
+                || session
+                    .metadata
+                    .contains_key(bamboo_domain::CHILD_PACKET_BINDING_KEY)
+                || session
+                    .metadata
+                    .contains_key(bamboo_domain::CHILD_PACKET_REQUIRED_KEY)))
+}

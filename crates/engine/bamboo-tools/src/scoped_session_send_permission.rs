@@ -19,6 +19,15 @@ pub fn is_framework_send(execution_name: &str, action: Option<&str>) -> bool {
     }
 }
 
+/// A local current-user reply crosses the same boundaries as a send. Keep
+/// legacy tree-only replies on their existing permission contract.
+pub fn requires_framework_send_check(execution_name: &str, args: &Value) -> bool {
+    is_framework_send(execution_name, args.get("action").and_then(Value::as_str))
+        || (execution_name == "session_message"
+            && args["action"] == "reply"
+            && args["scope"] == "current_user")
+}
+
 pub fn framework_session_send_contract(execution_name: &str) -> Option<&'static str> {
     match execution_name {
         "project_manager_work" => Some(PROJECT_WORKER_SEND_CONTRACT),
@@ -131,6 +140,28 @@ mod tests {
                 arguments: r#"{"action":"send","target_session_id":"private"}"#.into(),
             },
         }
+    }
+
+    #[test]
+    fn only_current_user_peer_replies_add_the_framework_send_check() {
+        let args = json!({"action":"reply", "scope":"current_user"});
+        assert!(requires_framework_send_check("session_message", &args));
+        assert!(!requires_framework_send_check(
+            "custom::session_message",
+            &args
+        ));
+        assert!(!requires_framework_send_check(
+            "session_coordination",
+            &args
+        ));
+        assert!(!requires_framework_send_check(
+            "session_message",
+            &json!({"action":"reply"})
+        ));
+        assert!(!requires_framework_send_check(
+            "session_message",
+            &json!({"action":"list_targets","scope":"current_user"})
+        ));
     }
 
     #[tokio::test]

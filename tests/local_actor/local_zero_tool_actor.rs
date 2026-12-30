@@ -3741,7 +3741,9 @@ async fn message_only_fixture(
         assert!(subagents.get("worker_bin").is_none());
         assert!(subagents.get("worker_args").is_none());
     }
-    std::fs::write(data.join("config.json"), serde_json::to_vec(&json!({"provider":"openai","features":{"provider_model_ref":true},"providers":{"openai":{"api_key":format!("fixture-{}", uuid::Uuid::new_v4()),"base_url":provider_url,"model":"plain-root","runtime_models":["plain-root","plain-child"]}},"defaults":{"chat":{"provider":"openai","model":"plain-root"}},"subagents":subagents})).unwrap()).unwrap();
+    // This fixture needs a genuinely tool-free Child. The role's native
+    // deny list does not cover the independent Host messaging channel.
+    std::fs::write(data.join("config.json"), serde_json::to_vec(&json!({"provider":"openai","tools":{"disabled":["session_message"]},"features":{"provider_model_ref":true},"providers":{"openai":{"api_key":format!("fixture-{}", uuid::Uuid::new_v4()),"base_url":provider_url,"model":"plain-root","runtime_models":["plain-root","plain-child"]}},"defaults":{"chat":{"provider":"openai","model":"plain-root"}},"subagents":subagents})).unwrap()).unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()

@@ -47,6 +47,20 @@ pub struct SessionPeerTargets {
     pub truncated: bool,
 }
 
+/// A direct contact must select a specific observed lifetime. A reply derives
+/// both its recipient and its thread exclusively from the received message.
+pub enum CurrentUserPeer<'a> {
+    Target {
+        session_id: &'a str,
+        peer_ref: &'a str,
+    },
+    Reply {
+        /// The peer seen by the permission gate. Never used as an address.
+        expected_sender: &'a str,
+        message_id: &'a str,
+    },
+}
+
 struct PeerTreePort<'a>(&'a dyn Storage);
 
 #[async_trait::async_trait]
@@ -347,6 +361,30 @@ impl SessionMessenger {
         caller_session_id: &str,
     ) -> Result<SessionPeerTargets, SessionMessengerError> {
         let caller = self.peer_member(caller_session_id, true).await?;
+        self.list_tree_members(caller).await
+    }
+
+    /// The local model tool has a narrower legacy surface than the Host
+    /// directory. A peer-only role must use the current-user directory.
+    pub async fn list_legacy_local_targets(
+        &self,
+        caller_session_id: &str,
+    ) -> Result<SessionPeerTargets, SessionMessengerError> {
+        let caller = self.peer_member(caller_session_id, true).await?;
+        if crate::session_app::peer_messages_only(&caller) {
+            return Err(SessionMessengerError::Unauthorized {
+                source_session_id: caller.id,
+                target: caller.root_session_id,
+            });
+        }
+        self.list_tree_members(caller).await
+    }
+
+    async fn list_tree_members(
+        &self,
+        caller: Session,
+    ) -> Result<SessionPeerTargets, SessionMessengerError> {
+        let caller_session_id = caller.id.as_str();
         let mut pending = VecDeque::from([(caller.root_session_id.clone(), None)]);
         let mut seen = HashSet::new();
         let mut result = SessionPeerTargets {
@@ -913,6 +951,12 @@ impl SessionMessenger {
     ) -> Result<bamboo_domain::SessionInboxSteerReceipt, SessionMessengerError> {
         Self::validate_run_peer_input(operation_id, message, expected_run_id)?;
         let (caller, target) = self.peer_pair(caller_session_id, target_session_id).await?;
+        if crate::session_app::peer_messages_only(&caller) {
+            return Err(SessionMessengerError::Unauthorized {
+                source_session_id: caller.id,
+                target: target.id,
+            });
+        }
         let id = Self::peer_message_id(&caller, &target, operation_id);
         let envelope = Self::peer_envelope(
             &caller,
@@ -1129,6 +1173,31 @@ impl SessionMessenger {
         intent: Option<SessionMessageDeliveryIntent>,
     ) -> Result<SessionPeerDeliveryReceipt, SessionMessengerError> {
         Self::validate_peer_input(operation_id, message)?;
+        let original = self
+            .received_peer(caller_session_id, received_message_id)
+            .await?;
+        let target_id = Self::reply_target(&original)?;
+        let (caller, target) = self.peer_pair(caller_session_id, target_id).await?;
+        let thread =
+            Self::reply_thread(&original, &SessionCallerReference::from(&caller), &target)?;
+        let envelope = Self::peer_envelope(
+            &caller,
+            &target,
+            operation_id,
+            message,
+            Self::peer_message_id(&caller, &target, operation_id),
+            thread,
+            Some(original.id.clone()),
+        );
+        self.send_peer_envelope(envelope, &caller, &target, Some(&original), intent, None)
+            .await
+    }
+
+    async fn received_peer(
+        &self,
+        caller_session_id: &str,
+        received_message_id: &str,
+    ) -> Result<SessionMessageEnvelope, SessionMessengerError> {
         Self::validate_peer_session_id(caller_session_id)?;
         let received_id = SessionMessageId::parse(received_message_id)
             .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
@@ -1156,6 +1225,10 @@ impl SessionMessenger {
                     "reply requires a canonical received peer message".into(),
                 )
             })?;
+        Ok(original)
+    }
+
+    fn reply_target(original: &SessionMessageEnvelope) -> Result<&str, SessionMessengerError> {
         let SessionMessageSource::Session {
             session_id: target_id,
         } = &original.source
@@ -1164,7 +1237,14 @@ impl SessionMessenger {
                 "reply has no logical sender".into(),
             ));
         };
-        let (caller, target) = self.peer_pair(caller_session_id, target_id).await?;
+        Ok(target_id)
+    }
+
+    fn reply_thread(
+        original: &SessionMessageEnvelope,
+        caller: &SessionCallerReference,
+        target: &Session,
+    ) -> Result<String, SessionMessengerError> {
         let thread = original.thread_id.clone().ok_or_else(|| {
             SessionMessengerError::InvalidEnvelope("reply requires a threaded peer message".into())
         })?;
@@ -1173,23 +1253,110 @@ impl SessionMessenger {
                 "reply requires a peer operation identity".into(),
             )
         })?;
-        if original.id != Self::peer_message_id(&target, &caller, original_operation) {
+        if original.id
+            != bamboo_domain::session_peer_message_id(
+                &target.id,
+                target.created_at,
+                &caller.session_id,
+                caller.created_at,
+                original_operation,
+            )
+        {
             return Err(SessionMessengerError::InvalidEnvelope(
                 "received peer message belongs to a different session lifetime".into(),
             ));
         }
         SessionMessageId::parse(&thread)
             .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
-        let envelope = Self::peer_envelope(
-            &caller,
-            &target,
+        Ok(thread)
+    }
+
+    /// Local current-user messaging is independent of task-tree membership.
+    /// Only the canonical Inbox may attest both identities and the absence of
+    /// an explicit Host scope. No management or run-control operation is used.
+    pub async fn send_current_user_peer(
+        &self,
+        caller: &SessionCallerReference,
+        recipient: CurrentUserPeer<'_>,
+        operation_id: &str,
+        message: &str,
+        intent: SessionMessageDeliveryIntent,
+    ) -> Result<SessionPeerDeliveryReceipt, SessionMessengerError> {
+        Self::validate_peer_input(operation_id, message)?;
+        Self::validate_peer_session_id(&caller.session_id)?;
+        let original;
+        let (target_id, peer_ref, reply_to) = match recipient {
+            CurrentUserPeer::Target {
+                session_id,
+                peer_ref,
+            } => (session_id, Some(peer_ref), None),
+            CurrentUserPeer::Reply {
+                message_id,
+                expected_sender,
+            } => {
+                original = self.received_peer(&caller.session_id, message_id).await?;
+                let sender = Self::reply_target(&original)?;
+                if sender != expected_sender {
+                    return Err(SessionMessengerError::InvalidEnvelope(
+                        "reply target must match the received peer sender".into(),
+                    ));
+                }
+                (sender, None, Some(&original))
+            }
+        };
+        Self::validate_peer_session_id(target_id)?;
+        let unavailable = || SessionMessengerError::Unauthorized {
+            source_session_id: caller.session_id.clone(),
+            target: target_id.to_owned(),
+        };
+        let target = self
+            .sessions
+            .load_runtime_control_plane(target_id)
+            .await
+            .map_err(|_| unavailable())?
+            .ok_or_else(unavailable)?;
+        if target.id != target_id
+            || target.id == caller.session_id
+            || target.check_execution_compatibility().is_err()
+        {
+            return Err(unavailable());
+        }
+        let observed =
+            bamboo_domain::SessionPeerEntry::reference(&target).map_err(|_| unavailable())?;
+        if peer_ref.is_some_and(|reference| reference != observed) {
+            return Err(unavailable());
+        }
+        let id = bamboo_domain::session_peer_message_id(
+            &caller.session_id,
+            caller.created_at,
+            target_id,
+            target.created_at,
+            operation_id,
+        );
+        let thread = match reply_to {
+            Some(received) => Self::reply_thread(received, caller, &target)?,
+            None => id.to_string(),
+        };
+        let envelope = Self::peer_envelope_for_ids(
+            &caller.session_id,
+            target_id,
             operation_id,
             message,
-            Self::peer_message_id(&caller, &target, operation_id),
-            thread,
-            Some(original.id.clone()),
+            id,
+            Some(thread),
+            reply_to.map(|received| received.id.clone()),
         );
-        self.send_peer_envelope(envelope, &caller, &target, Some(&original), intent, None)
+        let started = Instant::now();
+        let delivery = self
+            .inbox
+            .deliver_current_user_peer_message(&envelope, caller, &target, reply_to, intent)
+            .await
+            .map_err(|error| {
+                let error = SessionMessengerError::Inbox(error);
+                self.record_rejection(&error);
+                error
+            })?;
+        self.finish_peer_delivery(envelope, delivery, started, Some(intent))
             .await
     }
 
@@ -1349,6 +1516,15 @@ impl SessionMessenger {
         intent: Option<SessionMessageDeliveryIntent>,
         original_caller: Option<&SessionCallerReference>,
     ) -> Result<SessionPeerDeliveryReceipt, SessionMessengerError> {
+        // The legacy local routes can interrupt waits and lack an explicit
+        // scope. A role that only gained peer messaging must use the bounded
+        // current-user path. Remote parent delivery has a separate contract.
+        if crate::session_app::peer_messages_only(caller) {
+            return Err(SessionMessengerError::Unauthorized {
+                source_session_id: caller.id.clone(),
+                target: target.id.clone(),
+            });
+        }
         let started = Instant::now();
         let source = ActorSession::from_session(caller)
             .map_err(|error| SessionMessengerError::InvalidEnvelope(error.to_string()))?;
@@ -3052,6 +3228,59 @@ mod tests {
         store.save_session(&session).await.unwrap();
         inbox.ack(target, claim).await.unwrap();
         claim.envelope.clone()
+    }
+
+    #[tokio::test]
+    async fn peer_only_roles_cannot_use_legacy_sends_replies_or_steer() {
+        let (_temp, store, _, messenger) = fixture().await;
+        let mut manager = Session::new("peer-manager", "model");
+        manager.set_project_id_meta("peer-project");
+        manager.metadata.insert(
+            bamboo_domain::PROJECT_MANAGER_SESSION_HINT.into(),
+            manager.id.clone(),
+        );
+        let mut child = Session::new_child_of("peer-worker", &manager, "model", "Worker");
+        child.set_project_id_meta("peer-project");
+        child.metadata.insert(
+            crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY.into(),
+            "assignment".into(),
+        );
+        for session in [&manager, &child] {
+            store.save_session(session).await.unwrap();
+        }
+        for (caller, target) in [(&manager, &child), (&child, &manager)] {
+            assert!(matches!(
+                messenger
+                    .send_peer(&caller.id, &target.id, "send", "check")
+                    .await,
+                Err(SessionMessengerError::Unauthorized { .. })
+            ));
+            let id = SessionMessenger::peer_message_id(target, caller, "request");
+            let request = SessionMessenger::peer_envelope(
+                target,
+                caller,
+                "request",
+                "check",
+                id.clone(),
+                id.to_string(),
+                None,
+            );
+            let mut received = caller.clone();
+            received.add_message(request.to_provider_message().unwrap());
+            store.save_session(&received).await.unwrap();
+            assert!(matches!(
+                messenger
+                    .reply_peer(&caller.id, id.as_str(), "reply", "done")
+                    .await,
+                Err(SessionMessengerError::Unauthorized { .. })
+            ));
+            assert!(matches!(
+                messenger
+                    .steer_peer(&caller.id, &target.id, "steer", "check", "active")
+                    .await,
+                Err(SessionMessengerError::Unauthorized { .. })
+            ));
+        }
     }
 
     #[tokio::test]

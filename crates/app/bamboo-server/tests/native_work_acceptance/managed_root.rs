@@ -397,17 +397,11 @@ async fn managed_work_root_submits_owned_result(ultra: bool) {
     assert_eq!(root.project_id_meta().as_deref(), Some(project.id.as_str()));
     assert_eq!(root.parent_session_id, None);
     assert_eq!(root.root_session_id, root.id);
-    assert_eq!(
-        request
-            .tools
-            .iter()
-            .map(|tool| tool.function.name.as_str())
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from(["Read", "Task"])
-    );
+    assert_local_worker_tools(&request.tools, &["Read", "Task"]);
     let facts = capabilities(&request);
     assert_eq!(facts["role"], "ticket_worker");
     assert_eq!(facts["scope"], "ticket_assignment");
+    assert_eq!(facts["session_message.send"], "callable");
     assert_eq!(facts["thinking"], if ultra { "ultra" } else { "standard" });
     assert_eq!(facts["delegate_child"], "unavailable");
     assert!(facts.get("project_manager_work").is_none());
@@ -933,6 +927,42 @@ async fn invoke_project_tool(
         tools.execute_with_context_outcome(&call, ctx),
     )
     .await
+}
+
+/// The local gate sees the full catalog. The Host's peer channel does not
+/// widen the Assignment's native tools or grant Supervisor controls.
+fn assert_local_worker_tools(tools: &[ToolSchema], native: &[&str]) {
+    let names: BTreeSet<_> = tools
+        .iter()
+        .map(|tool| tool.function.name.as_str())
+        .collect();
+    assert_eq!(names.len(), tools.len(), "duplicate Worker tool");
+    let mut expected: BTreeSet<_> = native.iter().copied().collect();
+    expected.insert("session_message");
+    assert_eq!(names, expected);
+
+    let message = tools
+        .iter()
+        .find(|tool| tool.function.name == "session_message")
+        .unwrap();
+    let schema = &message.function.parameters;
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["required"], json!(["action", "scope"]));
+    let fields = &schema["properties"];
+    assert_eq!(
+        fields["action"]["enum"],
+        json!(["list_targets", "send", "reply"])
+    );
+    assert_eq!(fields["scope"]["enum"], json!(["current_user"]));
+    assert_eq!(
+        fields["delivery_intent"]["enum"],
+        json!(["queue_only", "trigger_turn"])
+    );
+    for name in ["target_session_id", "peer_ref", "reply_to"] {
+        assert_eq!(fields[name]["type"], "string", "{name}");
+    }
+    assert!(fields.get("expected_run_id").is_none());
+    assert!(fields.get("target_ref").is_none());
 }
 
 fn capabilities(request: &native_work::ModelRequest) -> Value {
@@ -2286,14 +2316,7 @@ async fn project_work_dispatch_after_restart(setup: ProjectWorktreeSetup) {
         })
         .await
         .unwrap();
-    assert_eq!(
-        worker
-            .tools
-            .iter()
-            .map(|tool| tool.function.name.as_str())
-            .collect::<Vec<_>>(),
-        ["Task"]
-    );
+    assert_local_worker_tools(&worker.tools, &["Task"]);
     assert!(!worker.messages.iter().any(|message| message
         .content
         .contains("You are this Project's Project Manager")));
@@ -3033,14 +3056,7 @@ async fn existing_session_work_runs_under_its_original_identity(
         .messages
         .iter()
         .any(|message| message.content.contains(&work_id)));
-    assert_eq!(
-        request
-            .tools
-            .iter()
-            .map(|tool| tool.function.name.as_str())
-            .collect::<Vec<_>>(),
-        vec!["Task"]
-    );
+    assert_local_worker_tools(&request.tools, &["Task"]);
     let snapshot = service.published().unwrap().1;
     let assignment = &snapshot.assignments[assignment_id];
     let receipt = assignment.runtime.clone().unwrap();

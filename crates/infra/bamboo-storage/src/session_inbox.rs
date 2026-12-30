@@ -37,6 +37,7 @@ const ACTIVATION_GENERATION_FILE: &str = "activation-generation";
 const INTERRUPT_GENERATION_FILE: &str = "interrupt-generation";
 const ADMITTED_DIR: &str = "admitted";
 const OPERATION_LOCK_FILE: &str = ".session-inbox.lock";
+const WORK_PEER_BINDING: &str = "session_inbox_work_peer_binding_sha256";
 const ACTIVATION_INTENT_KEY: &str = "session_inbox_activation_intent";
 const COORDINATOR_INTENT_KEY: &str = "session_inbox_coordinator_activation_intent";
 const MAX_INTENT_TRANSPORT_BYTES: usize = 32 * 1024 * 1024;
@@ -2664,6 +2665,10 @@ impl FileSessionInbox {
         Ok(oldest)
     }
 
+    pub(crate) fn work_peer_binding_digest(binding: &str) -> String {
+        hex::encode(Sha256::digest(binding.as_bytes()))
+    }
+
     fn wrapper(
         envelope: &SessionMessageEnvelope,
         generation: u64,
@@ -2977,6 +2982,15 @@ impl FileSessionInbox {
         target: &bamboo_domain::ActorSession,
         reply_to: Option<&SessionMessageEnvelope>,
     ) -> Result<(), SessionInboxError> {
+        Self::validate_peer_ids(envelope, &source.actor_id, &target.actor_id, reply_to)
+    }
+
+    fn validate_peer_ids(
+        envelope: &SessionMessageEnvelope,
+        source_id: &str,
+        target_id: &str,
+        reply_to: Option<&SessionMessageEnvelope>,
+    ) -> Result<(), SessionInboxError> {
         let reply_route_matches = match (&envelope.in_reply_to, reply_to) {
             (None, None) => true,
             (Some(id), Some(proof)) => {
@@ -2984,10 +2998,10 @@ impl FileSessionInbox {
                     && proof.kind == bamboo_domain::SessionMessageKind::PeerMessage
                     && proof.thread_id.is_some()
                     && proof.thread_id == envelope.thread_id
-                    && proof.target_session_id == source.actor_id
+                    && proof.target_session_id == source_id
                     && proof.source
                         == (SessionMessageSource::Session {
-                            session_id: target.actor_id.clone(),
+                            session_id: target_id.to_owned(),
                         })
             }
             _ => false,
@@ -2995,13 +3009,54 @@ impl FileSessionInbox {
         if !reply_route_matches
             || envelope.source
                 != (SessionMessageSource::Session {
-                    session_id: source.actor_id.clone(),
+                    session_id: source_id.to_owned(),
                 })
-            || envelope.target_session_id != target.actor_id
+            || envelope.target_session_id != target_id
             || envelope.kind != bamboo_domain::SessionMessageKind::PeerMessage
         {
             return Err(SessionInboxError::InvalidClaim(
                 "peer delivery identity differs from its observations".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_peer_text(
+        envelope: &SessionMessageEnvelope,
+        source_id: &str,
+        source_birth: chrono::DateTime<Utc>,
+        target_id: &str,
+        target_birth: chrono::DateTime<Utc>,
+    ) -> Result<(), SessionInboxError> {
+        let invalid = |message: &str| SessionInboxError::InvalidClaim(message.into());
+        envelope
+            .validate()
+            .map_err(|error| invalid(&error.to_string()))?;
+        let operation = envelope
+            .correlation_id
+            .as_deref()
+            .ok_or_else(|| invalid("peer message requires its stable operation id"))?;
+        SessionMessageId::parse(operation).map_err(|error| invalid(&error.to_string()))?;
+        let id = bamboo_domain::session_peer_message_id(
+            source_id,
+            source_birth,
+            target_id,
+            target_birth,
+            operation,
+        );
+        if envelope.id != id
+            || (envelope.in_reply_to.is_none()
+                && envelope.thread_id.as_deref() != Some(id.as_str()))
+            || envelope.attempt.is_some()
+            || !matches!(&envelope.body, bamboo_domain::SessionMessageBody::Content(content)
+                if content.parts.is_empty()
+                    && content.skill_request.is_none()
+                    && !content.text.trim().is_empty()
+                    && !content.text.contains('\0')
+                    && content.text.len() <= bamboo_domain::MAX_SESSION_PEER_MESSAGE_BYTES)
+        {
+            return Err(invalid(
+                "peer message must be bounded text with its canonical identity",
             ));
         }
         Ok(())
@@ -3769,9 +3824,17 @@ impl FileSessionInbox {
                 InboxAuthority::Peer { _guard } => _guard.child_steering_admission_matches,
                 _ => None,
             });
+        let work_peer_binding = match general_authority {
+            Some(InboxAuthority::Unscoped { _guard }) => _guard
+                .current_user_ticket_binding()
+                .map(Self::work_peer_binding_digest),
+            _ => None,
+        };
         let tracked_peer = match general_authority {
             Some(InboxAuthority::Peer { _guard }) => _guard.ticket_bound,
-            Some(InboxAuthority::Unscoped { _guard }) => _guard.peer_ticket_bound(),
+            Some(InboxAuthority::Unscoped { _guard }) => _guard.peer_requires_worker_gate(
+                expected.is_none() && intent.as_ref().is_some_and(|intent| intent.is_queue_only()),
+            ),
             Some(InboxAuthority::HostScoped { _guard }) => _guard.ticket_bound,
             Some(InboxAuthority::ProjectPeer { _guard }) => _guard
                 .target
@@ -4051,7 +4114,12 @@ impl FileSessionInbox {
         }
 
         let generation = Self::next_generation(&dir, &filesystem).await?;
-        let wrapper = Self::wrapper(envelope, generation, intent.clone());
+        let mut wrapper = Self::wrapper(envelope, generation, intent.clone());
+        if let Some(binding) = work_peer_binding {
+            // A transport-only observation from the guarded current-user writer.
+            // Preserve the existing QueueOnly contract and envelope identity.
+            wrapper.body[WORK_PEER_BINDING] = binding.into();
+        }
         if intent.is_some() {
             let bytes = serde_json::to_vec_pretty(&wrapper).map_err(|_| {
                 SessionInboxError::Storage("encode immediate inbox transport".into())
@@ -4813,7 +4881,7 @@ impl FileSessionInbox {
                             selected: receipt.is_none().then_some(&mut selected),
                         },
                         receipt,
-                        filter,
+                        filter.clone(),
                     )
                     .await
                     .map(|mut claims| claims.pop());
@@ -5028,6 +5096,24 @@ impl SessionInboxPort for FileSessionInbox {
         consumer: &bamboo_domain::SessionInboxConsumerId,
     ) -> Result<Option<bamboo_domain::SessionInboxOwnedClaim>, SessionInboxError> {
         self.claim_root_selected(target, run, receipt, consumer, owned::InputFilter::Ordinary)
+            .await
+    }
+
+    async fn claim_work_root_input(
+        &self,
+        target: &str,
+        run: &str,
+        selection: bamboo_domain::session::inbox::WorkRootInput<'_>,
+        consumer: &bamboo_domain::SessionInboxConsumerId,
+    ) -> Result<Option<bamboo_domain::SessionInboxOwnedClaim>, SessionInboxError> {
+        use bamboo_domain::session::inbox::WorkRootInput;
+        let filter = match selection {
+            WorkRootInput::Dispatch(id) => owned::InputFilter::WorkDispatch(id.clone()),
+            WorkRootInput::Peer { binding } => {
+                owned::InputFilter::WorkPeer(Self::work_peer_binding_digest(binding))
+            }
+        };
+        self.claim_root_selected(target, run, None, consumer, filter)
             .await
     }
 
@@ -5807,6 +5893,47 @@ impl SessionInboxPort for FileSessionInbox {
             .await
     }
 
+    async fn deliver_current_user_peer_message(
+        &self,
+        envelope: &SessionMessageEnvelope,
+        caller: &bamboo_domain::SessionCallerReference,
+        target: &bamboo_domain::Session,
+        reply_to: Option<&SessionMessageEnvelope>,
+        intent: SessionMessageDeliveryIntent,
+    ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
+        Self::validate_peer_ids(envelope, &caller.session_id, &target.id, reply_to)?;
+        Self::validate_peer_text(
+            envelope,
+            &caller.session_id,
+            caller.created_at,
+            &target.id,
+            target.created_at,
+        )?;
+        if let Some(proof) = reply_to {
+            // A received message from an earlier incarnation of this same
+            // logical address cannot authorize a reply to its replacement.
+            Self::validate_peer_text(
+                proof,
+                &target.id,
+                target.created_at,
+                &caller.session_id,
+                caller.created_at,
+            )?;
+        }
+        let authority = self
+            .sessions
+            .lock_current_user_peer_delivery(caller, target, reply_to)
+            .await
+            .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        self.deliver_with_lifecycle_held_state(
+            envelope,
+            InboxAuthority::Unscoped { _guard: authority },
+            None,
+            Some(SessionInboxActivationIntent::with_delivery(intent)),
+        )
+        .await
+    }
+
     async fn deliver_remote_peer_to_parent(
         &self,
         caller: &bamboo_domain::SessionCallerReference,
@@ -5816,34 +5943,14 @@ impl SessionInboxPort for FileSessionInbox {
         fence: &bamboo_domain::ActorActivationFence,
         placement: &bamboo_domain::ActorPlacementRef,
     ) -> Result<SessionInboxDeliveryReceipt, SessionInboxError> {
-        let invalid = |message: &str| SessionInboxError::InvalidClaim(message.into());
         Self::validate_peer_route(envelope, source, parent, None)?;
-        let operation = envelope
-            .correlation_id
-            .as_deref()
-            .ok_or_else(|| invalid("remote peer message requires its stable operation id"))?;
-        SessionMessageId::parse(operation).map_err(|error| invalid(&error.to_string()))?;
-        let id = bamboo_domain::session_peer_message_id(
+        Self::validate_peer_text(
+            envelope,
             &source.actor_id,
             source.session_created_at,
             &parent.actor_id,
             parent.session_created_at,
-            operation,
-        );
-        if envelope.id != id
-            || envelope.thread_id.as_deref() != Some(id.as_str())
-            || envelope.attempt.is_some()
-            || !matches!(&envelope.body, bamboo_domain::SessionMessageBody::Content(content)
-                if content.parts.is_empty()
-                    && content.skill_request.is_none()
-                    && !content.text.trim().is_empty()
-                    && !content.text.contains('\0')
-                    && content.text.len() <= bamboo_domain::MAX_SESSION_PEER_MESSAGE_BYTES)
-        {
-            return Err(invalid(
-                "remote peer message must be bounded text with its canonical identity",
-            ));
-        }
+        )?;
         let (authority, gate) = self
             .sessions
             .lock_remote_peer_to_parent(caller, source, parent, fence, placement)
@@ -6558,6 +6665,9 @@ mod owned_tests;
 #[path = "session_inbox_receipt_tests.rs"]
 mod receipt_tests;
 
+#[cfg(test)]
+#[path = "session_inbox_current_user_peer_tests.rs"]
+mod current_user_peer_tests;
 #[cfg(test)]
 #[path = "session_inbox_host_scope_tests.rs"]
 mod host_scope_tests;
