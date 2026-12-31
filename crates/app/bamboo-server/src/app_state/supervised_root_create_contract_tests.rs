@@ -2148,6 +2148,7 @@ async fn saved_goal_is_frozen_for_one_creation_and_only_sent_as_inbox_metadata()
     request.ready_from = Some(bamboo_domain::GoalTaskSource {
         task_version: 6,
         targets: vec!["G".into()],
+        verify_results: false,
     });
     assert!(f
         .creator

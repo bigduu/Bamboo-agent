@@ -16,10 +16,12 @@ use std::collections::{BTreeMap, HashSet};
 
 mod inbox;
 mod revisions;
+mod verification;
 use inbox::{fold, State};
 pub(super) use revisions::reopen_changed_results;
 use revisions::Revision;
 
+pub(crate) const VERIFICATION_ORIGIN: &str = "host_goal_verification";
 pub(crate) const ORIGIN: &str = "host_goal_dispatch";
 // Emitted only by Task validation, before any list or execution is committed.
 pub(super) const INVALID_PLAN: &str = "Ready dispatch requires a new managed read-only plan. Send Task alone, with 1-64 flat pending tasks with explicit IDs, exact dependsOn, and at most one rework per known ID. Otherwise use normal Task and SubAgent calls.";
@@ -196,7 +198,7 @@ pub(super) fn awaiting_snapshot(session: &Session) -> bool {
     session.task_list.is_none() && host_candidate(session)
 }
 
-fn snapshot_call(session: &Session) -> Option<ToolCall> {
+fn admitted_snapshot(session: &Session) -> Option<Box<bamboo_domain::GoalTaskSnapshot>> {
     use bamboo_domain::SupervisedRootOutcomeInputOrigin::LegacyOrCreatedRoot;
     let (input, row) = assignment(session)?;
     let origin = input.supervisor_origin.as_ref()?;
@@ -224,7 +226,12 @@ fn snapshot_call(session: &Session) -> Option<ToolCall> {
     let SessionMessageBody::Content(content) = peer.body else {
         return None;
     };
-    let snapshot = content.goal_tasks?;
+    content.goal_tasks
+}
+
+fn snapshot_call(session: &Session) -> Option<ToolCall> {
+    let id = &assignment(session)?.0.receipt_id;
+    let snapshot = admitted_snapshot(session)?;
     let key = Sha256::digest(serde_json::to_vec(&(&id, &snapshot)).ok()?);
     Some(ToolCall {
         id: format!("goal_plan_{}", hex::encode(&key[..10])),
@@ -313,8 +320,8 @@ impl Wave<'_> {
         self.ready()
     }
 
-    // This projection is temporary. The Manager alone may attest criteria
-    // and update the real Task statuses after reviewing the evidence.
+    // Dispatch readiness alone never completes a Task. Review must be
+    // committed separately with evidence through the native Task tool.
     fn ready(&self) -> Option<Vec<(usize, ToolCall)>> {
         let mut projected = self.plan.items.clone();
         // Saved status is the Manager's review of a particular revision.
@@ -517,12 +524,29 @@ pub(super) fn pending(
         .then_some(ids)
 }
 
+pub(super) enum Next {
+    Tools(Vec<ToolCall>),
+    Verified(String),
+}
+
+fn native_task(session: &Session, executor: &dyn ToolExecutor, schemas: &[ToolSchema]) -> bool {
+    session.root_thinking_mode() == bamboo_domain::RootThinkingMode::Ultra
+        && session.allows_model_tool_execution("Task")
+        && schemas.iter().any(|s| s.function.name == "Task")
+        && executor
+            .for_session(session)
+            .as_deref()
+            .unwrap_or(executor)
+            .exact_tool_owner("Task")
+            .is_some_and(|owner| owner.local_tool_is_native_builtin("Task"))
+}
+
 pub(super) async fn next(
     session: &Session,
     config: &AgentLoopConfig,
     executor: &dyn ToolExecutor,
     schemas: &[ToolSchema],
-) -> Option<Vec<ToolCall>> {
+) -> Option<Next> {
     if (session.task_list.is_none() && assignment(session).is_none())
         || !eligible(session, config, executor, schemas)
     {
@@ -533,18 +557,11 @@ pub(super) async fn next(
         let (first, _) = assignment(session)?;
         if session.messages.last()?.id != first.receipt_id.as_str()
             || !matches!(plan_history(session), Some((_, [])))
-            || session.root_thinking_mode() != bamboo_domain::RootThinkingMode::Ultra
-            || !session.allows_model_tool_execution("Task")
+            || !native_task(session, executor, schemas)
             || !schemas.iter().any(|s| {
                 s.function.name == "Task"
                     && s.function.parameters["properties"]["dispatch"].is_object()
             })
-            || !executor
-                .for_session(session)
-                .as_deref()
-                .unwrap_or(executor)
-                .exact_tool_owner("Task")?
-                .local_tool_is_native_builtin("Task")
         {
             return None;
         }
@@ -552,12 +569,29 @@ pub(super) async fn next(
         let args: Value = serde_json::from_str(&call.function.arguments).ok()?;
         let plan = bamboo_tools::TaskTool::task_list_from_args(&args, &session.id).ok()?;
         Dispatch::parse(&args, &plan)?;
-        return Some(vec![call]);
+        return Some(Next::Tools(vec![call]));
     }
-    let wave = replay(session)?;
+    let wave = match fold(session)? {
+        State::Ready(wave) => wave,
+        State::Verified(wave, report) if native_task(session, executor, schemas) => {
+            wave.verify_latest(config, session).await?;
+            return Some(Next::Verified(report));
+        }
+        _ => return None,
+    };
     let mut ready = wave.dispatch_ready()?;
     if ready.is_empty() {
-        return None;
+        if !native_task(session, executor, schemas)
+            || !schemas.iter().any(|s| {
+                s.function.name == "Task"
+                    && s.function.parameters["properties"]["updates"].is_object()
+            })
+        {
+            return None;
+        }
+        let check = verification::check(session, &wave, false)?;
+        wave.verify_latest(config, session).await?;
+        return Some(Next::Tools(vec![check.update]));
     }
     if let Some(settings) = &config.capability_settings {
         let live = settings.read().await;
@@ -572,7 +606,7 @@ pub(super) async fn next(
         ready.truncate(width);
     }
     wave.verify_latest(config, session).await?;
-    Some(ready.into_iter().map(|(_, c)| c).collect())
+    Some(Next::Tools(ready.into_iter().map(|(_, c)| c).collect()))
 }
 
 pub(crate) fn read_only_assignment(parent: &Session, prompt: &str) -> bool {
@@ -624,17 +658,25 @@ mod tests {
     }
 
     fn assigned_manager() -> Session {
+        assigned_with_verification(false)
+    }
+
+    fn assigned_with_verification(verify_results: bool) -> Session {
         use bamboo_domain::*;
         let mut source = Session::new(DEFAULT_SUPERVISOR_SESSION_ID, "model");
         let incarnation_id = uuid::Uuid::new_v4();
         source.authority_identity = SessionAuthorityIdentity::Supervisor { incarnation_id };
         let mut list = plan().1;
         list.session_id.clone_from(&source.id);
+        list.items[0].completion_criteria = vec!["exact=2".into()];
+        list.items[1].completion_criteria = vec!["exact=3".into()];
+        list.items[2].completion_criteria = vec!["sum_i64".into()];
         source.set_task_list(list);
         source.set_task_list_version_meta("3");
         let graph = GoalTaskSource {
             task_version: 3,
             targets: vec!["sum".into()],
+            verify_results,
         }
         .snapshot(&source)
         .unwrap();
@@ -756,6 +798,83 @@ mod tests {
             revision: Revision::default(),
             repair: None,
         }
+    }
+
+    #[test]
+    fn verification_needs_explicit_intent_current_inputs_and_a_confirmed_task_write() {
+        let manager = |verify| {
+            let root = assigned_with_verification(verify);
+            let call = snapshot_call(&root).unwrap();
+            let args = serde_json::from_str(&call.function.arguments).unwrap();
+            let plan = bamboo_tools::TaskTool::task_list_from_args(&args, &root.id).unwrap();
+            (root, plan)
+        };
+        let (root, plan) = manager(true);
+        let mut wave = Wave {
+            plan: &plan,
+            dispatch: Dispatch {
+                mode: "ready".into(),
+                rework: vec![],
+            },
+            key: "job".into(),
+            results: BTreeMap::new(),
+        };
+        wave.accept(0, result("child-a", "2", false)).unwrap();
+        wave.accept(1, result("child-b", "3", false)).unwrap();
+        assert!(verification::check(&root, &wave, false).is_none());
+        wave.accept(2, result("child-c", "5", false)).unwrap();
+        assert!(verification::check(&manager(false).0, &wave, false).is_none());
+        assert!(verification::check(&root, &wave, true).is_none());
+        let verified = verification::check(&root, &wave, false).unwrap();
+        let report: Value = serde_json::from_str(&verified.report).unwrap();
+        assert_eq!(report["target_results"], json!({"sum":"5"}));
+        assert_eq!(report["host_verified_tasks"], 3);
+
+        let updates = serde_json::from_str(&verified.update.function.arguments).unwrap();
+        let mut saved = bamboo_tools::TaskTool::task_list_from_args_with_existing(
+            &updates,
+            &root.id,
+            Some(&plan),
+            None,
+        )
+        .unwrap();
+        let mut after = Wave {
+            plan: &saved,
+            dispatch: Dispatch {
+                mode: "ready".into(),
+                rework: vec![],
+            },
+            key: wave.key.clone(),
+            results: std::mem::take(&mut wave.results),
+        };
+        assert!(verification::check(&root, &after, false).is_none());
+        let replay = verification::check(&root, &after, true).unwrap();
+        let mut receipt = Message::tool_result(
+            &verified.update.id,
+            "Task status updates saved. The plan contains 3 steps.",
+        );
+        receipt.metadata = Some(json!({"tool_name":"Task"}));
+        assert!(replay.confirmed(&verified.update, &receipt));
+        receipt.tool_success = Some(false);
+        assert!(!replay.confirmed(&verified.update, &receipt));
+        wave.results = std::mem::take(&mut after.results);
+        saved.items[0].evidence.clear();
+        wave.plan = &saved;
+        assert!(verification::check(&root, &wave, true).is_none());
+        wave.plan = &plan;
+
+        // A changed rule, wrong result or repeat delivery cannot be credited
+        // using the old, superficially identical response.
+        let mut edited = plan.clone();
+        edited.items[0].completion_criteria = vec!["exact=4".into()];
+        wave.plan = &edited;
+        assert!(verification::check(&root, &wave, false).is_none());
+        wave.plan = &plan;
+        wave.results.get_mut(&2).unwrap().text = "6".into();
+        assert!(verification::check(&root, &wave, false).is_none());
+        wave.results.get_mut(&2).unwrap().text = "5".into();
+        wave.amend(0, result("child-a", "2", true)).unwrap();
+        assert!(verification::check(&root, &wave, false).is_none());
     }
 
     #[test]

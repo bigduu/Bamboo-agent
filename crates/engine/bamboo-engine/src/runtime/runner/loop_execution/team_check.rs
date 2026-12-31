@@ -378,7 +378,7 @@ pub(super) async fn host_tool(
     }
     let selected = round::select_request_tool_schemas(session, schemas, &selection, mode).ok()?;
     let wire = round::request_tool_schemas_for_loading_mode(session, &selected, mode, true);
-    let (calls, origin) = if config.compact_read_context {
+    let (calls, origin, content) = if config.compact_read_context {
         let [schema] = schemas else {
             return None;
         };
@@ -417,17 +417,20 @@ pub(super) async fn host_tool(
                 crate::session_app::child_session::team_review::host_update(session, schema)?;
             (call, "host_review_update")
         };
-        (vec![call], origin)
+        (vec![call], origin, String::new())
     } else {
         use super::super::goal_dispatch;
-        (
-            goal_dispatch::next(session, config, executor, &wire).await?,
-            goal_dispatch::ORIGIN,
-        )
+        match goal_dispatch::next(session, config, executor, &wire).await? {
+            goal_dispatch::Next::Tools(calls) => (calls, goal_dispatch::ORIGIN, String::new()),
+            goal_dispatch::Next::Verified(report) => {
+                (Vec::new(), goal_dispatch::VERIFICATION_ORIGIN, report)
+            }
+        }
     };
     Some(round::RoundLlmExecutionOutput {
         stream_output: crate::runtime::stream::handler::StreamHandlingOutput {
             tool_calls: calls,
+            content,
             ..Default::default()
         },
         tool_dispatch: round::RoundToolDispatch {

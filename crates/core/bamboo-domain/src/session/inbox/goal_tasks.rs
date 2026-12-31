@@ -9,6 +9,10 @@ use std::collections::{HashMap, HashSet};
 pub struct GoalTaskSource {
     pub task_version: u64,
     pub targets: Vec<String>,
+    /// Only opt in when the saved criteria fully specify the requested review.
+    /// Omit the default so existing receipts and request fingerprints are stable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verify_results: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +170,22 @@ impl GoalTaskSnapshot {
         .validate()
     }
 
+    /// Check the immutable parts again when evaluating results. A mutable
+    /// status review cannot authorize changes to the saved criteria.
+    pub fn matches_plan(&self, plan: &crate::TaskList) -> bool {
+        self.tasks.len() == plan.items.len()
+            && self.tasks.iter().zip(&plan.items).all(|(saved, item)| {
+                saved.id == item.id
+                    && saved.content == item.description
+                    && saved.completion_criteria == item.completion_criteria
+                    && saved.depends_on == item.depends_on
+                    && saved.phase == item.phase
+                    && saved.priority == item.priority
+                    && item.parent_id.is_none()
+                    && item.blockers.is_empty()
+            })
+    }
+
     pub fn task_arguments(&self) -> serde_json::Value {
         let mut args = serde_json::json!({"tasks": self.tasks, "dispatch":{"mode":"ready"}});
         for task in args["tasks"]
@@ -218,6 +238,7 @@ mod tests {
             GoalTaskSource {
                 task_version: 4,
                 targets: vec!["join".into()],
+                verify_results: false,
             },
         )
     }
