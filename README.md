@@ -119,7 +119,7 @@ Run `bamboo tui` in a terminal. If the default local server is unavailable, Bamb
 
 | What you need | How to do it |
 | --- | --- |
-| A second opinion during one conversation | Ask an [Agent Team](./docs/guides/API.md#use-agent-team-across-batches) to split independent checks. The main session can call on the same members for follow-up batches and check a specific member’s report after a clarification. |
+| A second opinion during one conversation | Ask an [Agent Team](./docs/guides/API.md#use-agent-team-across-batches) to split independent checks. Send one complete message to start a member. Use the returned `actor_id` as `target` to continue with that member. |
 | Progress across separate sessions | Give [Supervisor](#supervisor) the goal. It can follow up on your work while each session keeps its own history. |
 | Delivery with dependencies | Organize [project work](./docs/guides/PROJECT_WORK_BOARD.md) into tickets. Set dependencies, inspect artifacts and [review submissions](./docs/guides/TICKET_CONTROLS.md). Dispatch depends on the Host's policy and capacity. |
 

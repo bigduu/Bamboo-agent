@@ -33,15 +33,15 @@ pub fn parameters() -> Value {
 
 pub fn description() -> &'static str {
     concat!(
-        "Delegate bounded parallel or context-heavy work to durable children. ",
-        "Prefer matching reusable_targets for follow-ups. ",
-        "For new children use default workers (omit role) for subprojects needing a team or handoffs (fresh team_board key when authorized). Use role=explorer for independent read-only investigation. Pass assigned paths directly without directory probes or board setup. ",
+        "Send a complete message to delegate parallel or context-heavy work. ",
+        "Omit target to start a member. Prefer matching reusable_targets for follow-ups. ",
+        "For new children omit role for subprojects needing a team or handoffs (fresh team_board key when authorized). Use role=explorer for independent read-only checks. Pass paths directly without probes or board setup. ",
         "Ordinary Sessions handle simple work. Trusted Supervisors delegate all execution, keeping orchestration and necessary reads. ",
         "Supervisors lacking authorized workers report blockers without self-execution or unchanged retries. ",
         "Each child uses only tools and permissions exposed to it by the runtime. Explicitly authorize nested delegation within scope. ",
         "Shared worktree. Missing or policy-redirected workspaces block creation. ",
         "Other checkouts/Roots need separate Host authorization. Never pass host, physical worker or mailbox IDs. ",
-        "Check each assignment receipt and match follow-up actor_id to the intended Child. ",
+        "Check each receipt. Continue with target=actor_id of that Child. ",
         "Work first. Wait only for unfinished work. Completion resumes parent. ",
         "Untargeted waits may signal work_available/results_available once per ready Task/new result even without a plan. ",
         "Inspect failed_targets. Use assignments for distinct matches and another eligible Worker for null targets. ",
@@ -51,7 +51,7 @@ pub fn description() -> &'static str {
 }
 
 const READ_DESCRIPTION: &str = concat!(
-    "Delegate independent Reads in one parallel batch. New chat: send just message unless a profile is requested. ",
+    "Delegate independent Reads in parallel. Send message alone to start a member unless a profile is requested. ",
     "Use exact paths, no probes, writes or nested delegation. Check receipts. Reuse actor_id as target for follow-ups. ",
     "Only authorized tools and workspaces. Completions resume you. Wait only for unfinished work. ",
     "For missing replies inspect target with message=result unless Host handles redelivery. Never guess."
@@ -76,7 +76,7 @@ pub(crate) fn compact_read(schema: &mut ToolSchema) -> bool {
         ("target", "Child ActorId. Omit to start a new child. Never use Host or mailbox IDs."),
         ("role", "Omit for worker. Use reviewer for independent review. Unmatched names have no profile limits."),
         ("model", "New worker only. Copy provider:model from inspect models, omit target, role and reply_to."),
-        ("message", "Chat assignment or correction, inspect view, or control cancel/retry."),
+        ("message", "Complete assignment or correction, inspect view, or control cancel/retry."),
         ("reply_to", "Exact pending ParentRequest ID. Omit role and target. Host checks authority."),
         ("write_paths", "Omit for read-only tasks. No permission grant."),
     ] {
