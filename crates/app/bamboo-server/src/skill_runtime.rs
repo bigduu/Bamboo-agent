@@ -1078,13 +1078,20 @@ bamboo_server_tools::impl_skill_executor! {
         }
     }
     fn list_tools(&self) -> Vec<ToolSchema> {
+        // Present both readers from one current-input snapshot. Ownership
+        // stays registered so stale calls still reach the dispatch checks.
+        let offer_skills = !self.run.skills_revoked.load(Ordering::Acquire)
+            && self.run.check_live().is_ok_and(|epoch| {
+                self.run.current.try_read().is_ok_and(|current| {
+                    current.epoch == epoch && current.current_input_id.is_some()
+                })
+            });
         self.tools
             .list_tools()
             .into_iter()
             .filter(|tool| {
                 !is_legacy_skill_tool(&tool.function.name)
-                    && (!self.run.skills_revoked.load(Ordering::Acquire)
-                        || !is_scoped_skill_tool(&tool.function.name))
+                    && (offer_skills || !is_scoped_skill_tool(&tool.function.name))
             })
             .collect()
     }
