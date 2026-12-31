@@ -598,7 +598,7 @@ The flag enables delegation guidance. Dispatch still depends on the model, avail
 
 Give the default Worker its own responsibility and authorize specific subtasks within budget. For example, tell the Worker to coordinate two independent `explorer` checks and combine their reports. It should send each explorer its own check and keep the coordination work. Passing the entire brief to another Worker can repeat the same assignment down the tree.
 
-On its first decision, an eligible direct Worker gets a reminder to honor the named roles. Deeper Workers keep their assigned role and may split distinct, explicitly authorized subtasks. This advice requires a callable `SubAgent.create` route and room in the guide. The Host still checks permissions, capacity and depth. A named local profile such as `explorer` remains a leaf.
+On its first decision, an eligible direct Worker gets a reminder to honor the named roles. Deeper Workers keep their assigned role and may split distinct, explicitly authorized subtasks. This advice requires a callable `SubAgent.create` route and room in the guide. The Host still checks permissions, capacity and depth. Built-in roles such as `explorer` remain leaves. A [project or global coordinator](../config-reference.md#bounded-delegation-for-a-named-member) can opt into a single built-in inspection role with `delegate_to_builtin`. Start a fresh local assignment after configuring it.
 
 When splitting a review, have the Worker name one owner per input before reading. For example, keep the implementation review with the Worker and give the test audit to one authorized explorer. The Worker checks the delivered evidence first and opens delegated inputs only for missing, changed or conflicting information or a required check. This guidance in new Worker assignments leaves permissions and existing assignments unchanged.
 
@@ -675,7 +675,7 @@ See the [Chat API](#create-chat-message) and [event and history examples](GETTIN
 
 给默认 Worker 明确自己的职责、可转派的子任务和预算。例如，授权它协调两名 `explorer` 分别核查两个模块并汇总。它应自己负责协调，只给每位成员发送各自的核查任务。把整份任务原样交给另一名 Worker，可能造成逐层重复转派。
 
-如果 `SubAgent.create` 可调用且提示空间足够，新建的直属 Worker 在首次决策时会看到遵守指定角色的提醒。更深层的 Worker 会收到保留自身职责的提醒，仍可拆分已明确授权的独立子任务。Host 继续检查权限、容量和深度。`explorer` 等本地命名角色不能继续派工。
+如果 `SubAgent.create` 可调用且提示空间足够，新建的直属 Worker 在首次决策时会看到遵守指定角色的提醒。更深层的 Worker 会收到保留自身职责的提醒，仍可拆分已明确授权的独立子任务。Host 继续检查权限、容量和深度。内置的 `explorer` 等角色仍不能继续派工。如需让[项目或全局配置的协调员](../config-reference.md#bounded-delegation-for-a-named-member)分派只读核查，可用 `delegate_to_builtin` 指定一种内置核查角色，配置后新建本地任务。
 
 向内建 `explorer` 派工时，请逐项列出文件路径。如果它在同一批次完成一至四次完整读取并随即提交简短结论，Host 可以向派工的 Worker 提示实际读取次数。每条路径都必须与本次派工匹配，复用成员时也一样。计数不包含文件内容，不授予权限，结论仍需核验。
 

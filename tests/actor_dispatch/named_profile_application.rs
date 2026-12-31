@@ -2,6 +2,7 @@
 //! No fixture submits a resolved ceiling. Config and actual Project are inputs.
 
 use super::listener_discovery::ListenerDiscovery;
+mod bounded_delegation;
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent_core::storage::Storage;
 use bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME;

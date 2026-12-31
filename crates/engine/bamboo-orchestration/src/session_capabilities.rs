@@ -236,7 +236,24 @@ impl SessionCapabilities {
     }
 
     pub fn suspending_child_action(&self, exposure: Availability) -> Availability {
-        let route = self.delegation(exposure);
+        self.suspension_gate(self.delegation(exposure))
+    }
+
+    /// Only the scoped inspection port can supply these two routes to a
+    /// RestrictedChild. Other delegation and control surfaces remain blocked.
+    pub fn bounded_delegation(&self, exposure: Availability, create: bool) -> Availability {
+        if self.role != SessionRole::RestrictedChild {
+            return Availability::Unavailable;
+        }
+        let route = self.suspension_gate(self.writable(exposure));
+        if create {
+            self.depth_gate(route)
+        } else {
+            route
+        }
+    }
+
+    fn suspension_gate(&self, route: Availability) -> Availability {
         if matches!(route, Availability::Callable | Availability::Discoverable)
             && self.host.suspension_disabled
         {
@@ -267,7 +284,10 @@ impl SessionCapabilities {
 
     /// A creation limit does not prohibit waiting on an existing direct Child.
     pub fn create_child(&self, exposure: Availability) -> Availability {
-        let route = self.suspending_child_action(exposure);
+        self.depth_gate(self.suspending_child_action(exposure))
+    }
+
+    fn depth_gate(&self, route: Availability) -> Availability {
         if matches!(route, Availability::Callable | Availability::Discoverable)
             && self.max_depth.is_some_and(|max| self.depth >= max)
         {
@@ -307,6 +327,61 @@ mod role_tests {
         ProjectId, SessionAuthorityIdentity, DEFAULT_SUPERVISOR_SESSION_ID,
         PROJECT_MANAGER_SESSION_HINT,
     };
+
+    #[test]
+    fn bounded_delegation_preserves_the_role_and_separates_wait_from_depth() {
+        use Availability::*;
+        let root = Session::new("root", "model");
+        let child = Session::new_child_of("member", &root, "model", "member");
+        let observe = |max_spawn_depth, suspension_disabled, permission| {
+            SessionCapabilities::observe(
+                &child,
+                HostObservations {
+                    max_spawn_depth,
+                    suspension_disabled,
+                    ..Default::default()
+                },
+                permission,
+                None,
+                false,
+                true,
+            )
+        };
+        let policy = observe(None, false, PermissionMode::default());
+        for route in [Callable, Discoverable] {
+            assert_eq!(policy.bounded_delegation(route, true), route);
+            assert_eq!(policy.create_child(route), Blocked(Blocker::RoleLimit));
+            assert_eq!(policy.delegation(route), Blocked(Blocker::RoleLimit));
+            assert_eq!(
+                policy.ask_parent(&child, route),
+                Blocked(Blocker::RoleLimit)
+            );
+        }
+        assert_eq!(policy.bounded_delegation(Unavailable, true), Unavailable);
+        let limit = Some(child.spawn_depth);
+        let at_limit = observe(limit, false, PermissionMode::default());
+        let no_wait = observe(limit, true, PermissionMode::default());
+        let plan = observe(limit, true, PermissionMode::Plan);
+        for route in [Callable, Discoverable] {
+            assert_eq!(
+                at_limit.bounded_delegation(route, true),
+                Blocked(Blocker::DepthLimit)
+            );
+            assert_eq!(at_limit.bounded_delegation(route, false), route);
+            assert_eq!(
+                no_wait.bounded_delegation(route, false),
+                Blocked(Blocker::SuspensionDisabled)
+            );
+            assert_eq!(
+                plan.bounded_delegation(route, true),
+                Blocked(Blocker::ReadOnly)
+            );
+            assert_eq!(
+                plan.bounded_delegation(route, false),
+                Blocked(Blocker::ReadOnly)
+            );
+        }
+    }
 
     #[test]
     fn parent_question_slot_survives_reuse_without_blocking_other_routes() {
