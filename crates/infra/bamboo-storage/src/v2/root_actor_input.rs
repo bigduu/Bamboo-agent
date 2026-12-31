@@ -467,7 +467,26 @@ impl RootActorInputProof {
                         self.claim.claim.generation,
                     )
                     .map_err(conflict)?;
-            if !resumed_exec {
+            // Partial results can interrupt an All wait. The final result and
+            // the committed expiry use RespectSpecificWait. Both still require
+            // the per-message grant and the exact suspended membership.
+            let resumed_child = !resumed_exec
+                && intent.is_none()
+                && message_policy.is_some()
+                && !std::iter::once(durable).chain(runtime).any(|s| {
+                    s.has_pending_question()
+                        || s.metadata
+                            .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY)
+                })
+                && outcomes
+                    .reserve_child_wait_resume(
+                        &owner.fence,
+                        durable,
+                        envelope,
+                        self.claim.claim.generation,
+                    )
+                    .map_err(conflict)?;
+            if !resumed_exec && !resumed_child {
                 if outcomes
                     .facts
                     .last()

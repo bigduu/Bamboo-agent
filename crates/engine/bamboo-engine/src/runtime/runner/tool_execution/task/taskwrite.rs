@@ -96,9 +96,19 @@ pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
         list.session_id.clone_from(&session.id);
         (list, feedback)
     });
-    let (task_list, feedback) = match candidate {
+    let (mut task_list, feedback) = match candidate {
         Ok(pair) => pair,
         Err(error) => return Some(ToolResult::text(false, error.to_string())),
+    };
+    use bamboo_orchestration::managed_session::goal;
+    let reopened = match (
+        args["updates"].as_array(),
+        tracked_plan.as_ref().or(existing_task_list),
+    ) {
+        (Some(updates), Some(before)) if !revision && goal::active(session) => {
+            goal::invalidate(before, &mut task_list, updates)
+        }
+        _ => Vec::new(),
     };
     if let Err(error) = crate::runtime::runner::task_lifecycle::validate_task_progress(&task_list) {
         return Some(ToolResult::text(false, error));
@@ -119,6 +129,10 @@ pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
             Ok(total) if revision => format!(
                 "Replanned {total} steps. Current version {}.",
                 session.task_list_version_meta().unwrap_or_default()
+            ),
+            Ok(_) if !reopened.is_empty() => format!(
+                "Task updates saved. Recheck invalidated dependents before accepting them. {}",
+                serde_json::json!(reopened)
             ),
             Ok(total) => format!("Task status updates saved. The plan contains {total} steps."),
             Err(message) => message,

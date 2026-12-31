@@ -1811,7 +1811,7 @@ async fn maybe_suspend_for_children(
         session.id,
         active.len(),
     );
-    if inspected_targets.is_some() {
+    if let Some(ids) = inspected_targets {
         let persistence = config.persistence.as_ref().ok_or_else(|| {
             AgentError::Tool("unchanged child inspections require a durable wait owner".into())
         })?;
@@ -1827,12 +1827,16 @@ async fn maybe_suspend_for_children(
             ChildWaitPolicy::All,
         )
         .await;
+        // Main tool rows are append-only. Stamp the same candidate that
+        // commits the wait while still holding the resume lock.
+        use bamboo_orchestration::managed_session::goal;
+        if goal::active(&candidate) && goal::last_dispatch(&candidate).as_deref() == Some(ids) {
+            goal::mark_join(&mut candidate, &candidate_runtime, ids);
+        }
         persistence
             .save_runtime_session(&mut candidate)
             .await
-            .map_err(|_| {
-                AgentError::Tool("unchanged child inspection wait could not be persisted".into())
-            })?;
+            .map_err(|_| AgentError::Tool("child wait could not be persisted".into()))?;
         *session = candidate;
         *runtime_state = candidate_runtime;
         return Ok(Some(outcome));
@@ -3849,8 +3853,8 @@ async fn handle_tool_calls_path(
         waiting_for_children = true;
     }
 
-    // A completed two-worker dispatch can register the same durable
-    // targeted wait as the end-of-turn gate without another model turn.
+    // A subscribed goal wave and an explicit team review use the same
+    // locked join and the same cancellation / suspension policy.
     if round_status == MetricsRoundStatus::Success
         && !awaiting_clarification
         && !waiting_for_children
@@ -3868,10 +3872,23 @@ async fn handle_tool_calls_path(
         && runtime_state.waiting_for_children.is_none()
         && runtime_state.waiting_for_bash.is_none()
     {
-        if let Some(targets) = crate::session_app::child_session::team_review::wait_targets(
+        use bamboo_orchestration::managed_session::goal;
+        let targets = crate::session_app::child_session::team_review::wait_targets(
             session,
             &stream_output.tool_calls,
-        ) {
+        )
+        .or_else(|| {
+            if runtime_state.plan_mode.is_some()
+                || runtime_state.has_background_wait()
+                || tool_execution.condition_wait.is_some()
+                || crate::ticket_runtime::is_managed_work_root(session)
+                || !goal::active(session)
+            {
+                return None;
+            }
+            goal::last_dispatch(session)
+        });
+        if let Some(targets) = targets {
             waiting_for_children =
                 maybe_suspend_for_children(session, frame.config, runtime_state, Some(&targets))
                     .await?
@@ -4209,6 +4226,7 @@ pub(super) async fn run_pipeline(
         && state.runtime_state.suspension.is_none()
         && !session.metadata.contains_key("runtime.suspend_reason");
     let final_delivery = delivery.private_reply && completed;
+    delivery.recover_goals(session);
     if let Some(mut reply) = delivery.into_message() {
         session.metadata.remove("responses.previous_response_id");
         if !final_delivery {

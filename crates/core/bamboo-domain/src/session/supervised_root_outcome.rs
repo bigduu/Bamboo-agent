@@ -4,6 +4,9 @@
 //! the retained Actor fence and owned Inbox claim before applying a transition.
 //! No transition silently removes a reserved, terminal, or decision fact.
 
+mod child_wait;
+pub use child_wait::SupervisedChildWait;
+
 use crate::is_lowercase_hex_64;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -668,6 +671,8 @@ pub struct SupervisedRootOutcomeFact {
     pub result: Option<SupervisedRootOutcomeResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_message: Option<RootFinalMessageReference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_wait: Option<SupervisedChildWait>,
 }
 
 /// Main metadata occupied by the owned managed input writer.
@@ -1154,11 +1159,27 @@ impl SupervisedRootOutcomes {
             {
                 return Err("invalid Root outcome identity or order");
             }
+            if let Some(wait) = &fact.child_wait {
+                if !matches!(
+                    fact.result,
+                    Some(
+                        SupervisedRootOutcomeResult::Suspended
+                            | SupervisedRootOutcomeResult::Completed
+                    )
+                ) || fact.final_message.is_some()
+                    || !fact.questions.is_empty()
+                    || !wait.valid()
+                {
+                    return Err("invalid supervised child wait");
+                }
+            }
             if let Some(resumed_from) = fact.resumed_from {
                 if !index.checked_sub(1).is_some_and(|prior| {
                     let predecessor = &self.facts[prior];
                     predecessor.sequence == resumed_from
-                        && predecessor.result == Some(SupervisedRootOutcomeResult::Suspended)
+                        && (predecessor.result == Some(SupervisedRootOutcomeResult::Suspended)
+                            || (predecessor.result == Some(SupervisedRootOutcomeResult::Completed)
+                                && predecessor.child_wait.is_some()))
                         && predecessor.conversation_reset_sha256 == fact.conversation_reset_sha256
                         && previous_notifying
                 }) {
@@ -1629,6 +1650,7 @@ impl SupervisedRootOutcomes {
             inputs: Vec::new(),
             questions: Vec::new(),
             result: None,
+            child_wait: None,
             final_message: None,
         });
         candidate.validate_with_terminal_headroom(resumed_from.is_some())?;
@@ -1793,7 +1815,10 @@ impl SupervisedRootOutcomes {
                 let ordinary_body = matches!(&envelope.body, SessionMessageBody::Content(content)
                     if content.parts.is_empty() && !content.text.trim().is_empty());
                 if !ordinary_kind || !ordinary_body {
-                    if input.supervisor_origin.is_none() && envelope.is_exact_runtime_startup() {
+                    if input.supervisor_origin.is_none()
+                        && (envelope.is_exact_runtime_startup()
+                            || child_wait::coordinator_child(&envelope).is_some())
+                    {
                         if !main.session_inbox_admission().is_some_and(|cursor| {
                             cursor.contains_at_sequence(&input.receipt_id, input.generation)
                         }) {
@@ -1836,7 +1861,7 @@ impl SupervisedRootOutcomes {
         fence: &ActorActivationFence,
         result: SupervisedRootOutcomeResult,
     ) -> Result<bool, &'static str> {
-        self.finalize_with_reference(fence, result, None)
+        self.finalize_with_reference(fence, result, None, None)
     }
 
     /// Run under the owned final writer, after reconciling Main's input
@@ -1868,7 +1893,25 @@ impl SupervisedRootOutcomes {
                     })
             })
             .map(|candidate| candidate.message.clone());
-        self.finalize_with_reference(fence, result, reference)
+        let child_wait = (main.id == self.root_session_id
+            && main.created_at == self.root_created_at
+            && self.facts.last().is_some_and(|fact| {
+                fact_matches_fence(fact, fence)
+                    && fact.questions.is_empty()
+                    && self.material_inputs(fact).next().is_some()
+            }))
+        .then(|| match result {
+            SupervisedRootOutcomeResult::Suspended => SupervisedChildWait::capture(main, fence)
+                .or_else(|| SupervisedChildWait::released(main, fence)),
+            // The Actor may have exited normally with the next Inbox input
+            // already committed. That is not an empty Manager report.
+            SupervisedRootOutcomeResult::Completed if reference.is_none() => {
+                SupervisedChildWait::released(main, fence)
+            }
+            _ => None,
+        })
+        .flatten();
+        self.finalize_with_reference(fence, result, reference, child_wait)
     }
 
     fn finalize_with_reference(
@@ -1876,6 +1919,7 @@ impl SupervisedRootOutcomes {
         fence: &ActorActivationFence,
         result: SupervisedRootOutcomeResult,
         reference: Option<RootFinalMessageReference>,
+        child_wait: Option<SupervisedChildWait>,
     ) -> Result<bool, &'static str> {
         self.validate()?;
         if result == SupervisedRootOutcomeResult::InterruptedUnknown {
@@ -1901,15 +1945,18 @@ impl SupervisedRootOutcomes {
         let fact = candidate.current_mut(fence)?;
         fact.result = Some(result);
         fact.final_message = reference;
+        fact.child_wait = child_wait;
         // A pending fact written by an older binary reserved only the result
         // status. It can still finalize if its legacy byte budget is full.
-        if fact.final_message.is_some()
+        if (fact.final_message.is_some() || fact.child_wait.is_some())
             && serde_json::to_vec(&candidate)
                 .map_err(|_| "Root outcome facts cannot be encoded")?
                 .len()
                 > MAX_SUPERVISED_ROOT_OUTCOMES_BYTES
         {
-            candidate.current_mut(fence)?.final_message = None;
+            let fact = candidate.current_mut(fence)?;
+            fact.final_message = None;
+            fact.child_wait = None;
         }
         candidate.validate()?;
         *self = candidate;
@@ -2080,15 +2127,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn background_exec_resume_binds_the_latest_wait_and_its_original_run() {
-        let mut root = Session::new("test-root", "model");
+    fn managed_root() -> (Session, SupervisedRootOutcomes, SupervisedRootOutcomeInput) {
+        let root = Session::new("test-root", "model");
         let target = SupervisorCurrentUserTarget::capture(&root).unwrap();
         let supervisor = SupervisorReference {
             session_id: crate::DEFAULT_SUPERVISOR_SESSION_ID.into(),
             incarnation_id: uuid::Uuid::new_v4(),
         };
-        let operation_id = SessionMessageId::parse("background-exec-operation").unwrap();
+        let operation_id = SessionMessageId::parse("managed-operation").unwrap();
         let receipt_id =
             crate::supervisor_current_user_message_id(&supervisor, &target, operation_id.as_str());
         let subscribed = SupervisedRootOutcomeInput {
@@ -2109,6 +2155,396 @@ mod tests {
         outcomes
             .record_input(&fence(1), subscribed.clone())
             .unwrap();
+        (root, outcomes, subscribed)
+    }
+
+    fn child_event(child: &str) -> SessionMessageEnvelope {
+        SessionMessageEnvelope {
+            id: SessionMessageId::stable(
+                "session_child_completion",
+                &serde_json::json!({"child":child}),
+            ),
+            source: SessionMessageSource::Runtime {
+                subsystem: "child_completion_coordinator".into(),
+            },
+            target_session_id: "test-root".into(),
+            kind: SessionMessageKind::ChildOutcome,
+            body: SessionMessageBody::ChildOutcome(crate::SessionChildOutcome {
+                child_session_id: child.into(),
+                status: "completed".into(),
+                result: Some("result".into()),
+                error: None,
+                provider_message: Some(crate::SessionProviderMessage {
+                    content: crate::SessionMessageContent::text("Child report"),
+                    metadata: serde_json::Map::from_iter([
+                        ("runtime_kind".into(), "child_completion_resume".into()),
+                        ("child_session_id".into(), child.into()),
+                        ("child_status".into(), "completed".into()),
+                    ]),
+                    never_compress: false,
+                }),
+            }),
+            created_at: Utc::now(),
+            thread_id: None,
+            in_reply_to: None,
+            attempt: None,
+            correlation_id: Some(format!("child_completion:{child}")),
+        }
+    }
+
+    fn park(root: &mut Session, outcomes: &mut SupervisedRootOutcomes, attempt: u64) {
+        let owner = fence(attempt);
+        let mut runtime = crate::AgentRuntimeState::new(&root.id);
+        runtime.status = crate::AgentStatusState::Suspended;
+        runtime.waiting_for_children = Some(crate::WaitingForChildrenState {
+            child_session_ids: vec!["worker".into()],
+            wait_for: Default::default(),
+            registered_at: Utc::now(),
+            timeout_at: None,
+            registered_by_tool_call_id: Some("call".into()),
+            provisional_deliveries: Default::default(),
+        });
+        root.agent_runtime_state = Some(runtime);
+        outcomes
+            .finalize_from_main(&owner, SupervisedRootOutcomeResult::Suspended, root)
+            .unwrap();
+        assert!(outcomes.facts.last().unwrap().child_wait.is_some());
+    }
+
+    #[test]
+    fn child_wait_survives_reload_and_only_the_admitted_successor_inherits() {
+        let (mut root, mut outcomes, subscribed) = managed_root();
+        root.session_inbox_admission_mut()
+            .record(subscribed.receipt_id.clone(), 1);
+        park(&mut root, &mut outcomes, 1);
+        let mut outcomes: SupervisedRootOutcomes =
+            serde_json::from_slice(&serde_json::to_vec(&outcomes).unwrap()).unwrap();
+        let mut completion = child_event("worker");
+        let mut stale = completion.clone();
+        stale.created_at = root.created_at - chrono::Duration::seconds(1);
+        let mut foreign = completion.clone();
+        foreign.correlation_id = Some("child_completion_after_run:old".into());
+        let mut forged = completion.clone();
+        forged.source = SessionMessageSource::User;
+        for event in [
+            child_event("other"),
+            stale,
+            foreign,
+            forged,
+            SessionMessageEnvelope::user_input(&root.id, "continue"),
+        ] {
+            assert!(!outcomes
+                .reserve_child_wait_resume(&fence(2), &root, &event, 2)
+                .unwrap());
+        }
+        assert!(!outcomes
+            .reserve_child_wait_resume(&fence(2), &root, &completion, 1)
+            .unwrap());
+        assert!(!outcomes
+            .reserve_child_wait_resume(&fence(3), &root, &completion, 2)
+            .unwrap());
+        let mut changed = root.clone();
+        changed.created_at += chrono::Duration::seconds(1);
+        assert!(!outcomes
+            .reserve_child_wait_resume(&fence(2), &changed, &completion, 2)
+            .unwrap());
+        let mut changed = root.clone();
+        changed
+            .session_inbox_admission_mut()
+            .record(input("steering", 2).receipt_id, 2);
+        assert!(!outcomes
+            .reserve_child_wait_resume(&fence(2), &changed, &completion, 3)
+            .unwrap());
+        assert!(outcomes
+            .clone()
+            .reserve_child_wait_resume(&fence(2), &root, &completion, 2)
+            .unwrap());
+        completion.correlation_id = Some("child_completion_after_run:run-1".into());
+        assert!(outcomes
+            .reserve_child_wait_resume(&fence(2), &root, &completion, 2)
+            .unwrap());
+        assert!(!outcomes
+            .reserve_child_wait_resume(&fence(2), &root, &completion, 2)
+            .unwrap());
+        let resumed = &outcomes.facts[1];
+        assert_eq!(resumed.resumed_from, Some(1));
+        assert_eq!(
+            outcomes.material_inputs(resumed).collect::<Vec<_>>(),
+            vec![&subscribed]
+        );
+        outcomes
+            .record_input(&fence(2), input(completion.id.as_str(), 2))
+            .unwrap();
+        root.session_inbox_admission_mut()
+            .record(completion.id.clone(), 2);
+        root.add_message(completion.to_provider_message().unwrap());
+        park(&mut root, &mut outcomes, 2);
+        assert!(!outcomes
+            .reserve_child_wait_resume(&fence(3), &root, &completion, 3)
+            .unwrap());
+        let expiry = crate::ChildWaitExpiry::observe(
+            &root,
+            root.agent_runtime_state.as_ref().unwrap(),
+            fence(2).activation_id,
+            root.agent_runtime_state
+                .as_ref()
+                .unwrap()
+                .waiting_for_children
+                .clone()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(outcomes
+            .reserve_child_wait_resume(&fence(3), &root, &expiry.envelope(&root.id).unwrap(), 3)
+            .unwrap());
+        assert_eq!(
+            outcomes
+                .material_inputs(&outcomes.facts[2])
+                .collect::<Vec<_>>(),
+            vec![&subscribed]
+        );
+    }
+
+    #[test]
+    fn a_fenced_sibling_can_arrive_between_partial_review_and_rework() {
+        let (mut root, mut ledger, subscribed) = managed_root();
+        root.session_inbox_admission_mut()
+            .record(subscribed.receipt_id.clone(), 1);
+        let mut runtime = crate::AgentRuntimeState::new(&root.id);
+        runtime.status = crate::AgentStatusState::Suspended;
+        runtime.waiting_for_children = Some(crate::WaitingForChildrenState::for_children(
+            vec!["counter".into(), "late".into()],
+            crate::ChildWaitPolicy::All,
+            Utc::now(),
+        ));
+        root.agent_runtime_state = Some(runtime);
+        ledger
+            .finalize_from_main(&fence(1), SupervisedRootOutcomeResult::Suspended, &root)
+            .unwrap();
+        let first = child_event("counter");
+        assert!(ledger
+            .reserve_child_wait_resume(&fence(2), &root, &first, 2)
+            .unwrap());
+        ledger
+            .record_input(&fence(2), input(first.id.as_str(), 2))
+            .unwrap();
+        root.session_inbox_admission_mut()
+            .record(first.id.clone(), 2);
+        root.add_message(first.to_provider_message().unwrap());
+        let mut late = child_event("late");
+        let mut other = child_event("stray");
+        let mut duplicate = child_event("counter");
+        duplicate.id = SessionMessageId::stable("another", &serde_json::json!("old"));
+        park(&mut root, &mut ledger, 2);
+        assert!(!ledger
+            .reserve_child_wait_resume(&fence(3), &root, &late, 3)
+            .unwrap());
+        for event in [&mut late, &mut other, &mut duplicate] {
+            event.correlation_id = Some("child_completion_after_run:run-2".into());
+        }
+        for negative in [&other, &duplicate] {
+            assert!(!ledger
+                .reserve_child_wait_resume(&fence(3), &root, negative, 3)
+                .unwrap());
+        }
+        let mut reset = root.clone();
+        reset.messages.clear();
+        assert!(!ledger
+            .reserve_child_wait_resume(&fence(3), &reset, &late, 3)
+            .unwrap());
+        let mut restored: SupervisedRootOutcomes =
+            serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+        assert!(restored
+            .reserve_child_wait_resume(&fence(3), &root, &late, 3)
+            .unwrap());
+        assert_eq!(
+            restored.material_inputs(&restored.facts[2]).next(),
+            Some(&subscribed)
+        );
+    }
+
+    #[test]
+    fn fast_goal_sibling_requires_a_bound_create_in_the_same_batch() {
+        let (mut root, mut ledger, subscribed) = managed_root();
+        root.session_inbox_admission_mut()
+            .record(subscribed.receipt_id.clone(), 1);
+        let mut trigger = Message::user("goal");
+        trigger.id = subscribed.receipt_id.to_string();
+        root.add_message(trigger);
+        root.add_message(Message::assistant(
+            "",
+            Some(vec![crate::ToolCall {
+                id: "launch".into(),
+                tool_type: "function".into(),
+                function: crate::FunctionCall {
+                    name: "SubAgent".into(),
+                    arguments: r#"{"message":"read only"}"#.into(),
+                },
+            }]),
+        ));
+        let mut receipt = Message::tool_result(
+            "launch",
+            r#"{"actor_id":"fast","observed_status":"running_in_background"}"#,
+        );
+        let event = child_event("fast");
+        let registered = Utc::now();
+        receipt.metadata = Some(
+            serde_json::json!({"tool_name":"SubAgent",(SupervisedChildWait::JOIN):{
+                "run_id":"run-1","admitted_through":1,"targets":["worker"],"registered_at":registered
+            }}),
+        );
+        root.add_message(receipt);
+        let mut runtime = crate::AgentRuntimeState::new(&root.id);
+        runtime.status = crate::AgentStatusState::Suspended;
+        runtime.waiting_for_children = Some(crate::WaitingForChildrenState::for_children(
+            vec!["worker".into()],
+            crate::ChildWaitPolicy::All,
+            registered,
+        ));
+        root.agent_runtime_state = Some(runtime);
+        ledger
+            .finalize_from_main(&fence(1), SupervisedRootOutcomeResult::Suspended, &root)
+            .unwrap();
+        let mut wrong = root.clone();
+        wrong.messages[1].tool_calls.as_mut().unwrap()[0]
+            .function
+            .arguments = r#"{"target":"fast","message":"correct"}"#.into();
+        assert!(!ledger
+            .reserve_child_wait_resume(&fence(2), &wrong, &event, 2)
+            .unwrap());
+        assert!(ledger
+            .reserve_child_wait_resume(&fence(2), &root, &event, 2)
+            .unwrap());
+    }
+
+    #[test]
+    fn released_goal_wait_survives_restart_without_accepting_an_unrelated_successor() {
+        let (mut root, reserved, subscribed) = managed_root();
+        root.session_inbox_admission_mut()
+            .record(subscribed.receipt_id.clone(), 1);
+        let mut runtime = crate::AgentRuntimeState::new(&root.id);
+        runtime.status = crate::AgentStatusState::Idle;
+        root.agent_runtime_state = Some(runtime);
+        let mut receipt = Message::tool_result("launch", "queued");
+        receipt.metadata = Some(serde_json::json!({
+            "tool_name":"SubAgent", (SupervisedChildWait::JOIN): {
+                "run_id": fence(1).run_id, "admitted_through": 1,
+                "targets":["worker"], "registered_at":Utc::now()
+            }
+        }));
+        root.add_message(receipt);
+        let finalize = |s: &Session| {
+            let mut facts = reserved.clone();
+            facts
+                .finalize_from_main(&fence(1), SupervisedRootOutcomeResult::Completed, s)
+                .unwrap();
+            serde_json::from_slice::<SupervisedRootOutcomes>(&serde_json::to_vec(&facts).unwrap())
+                .unwrap()
+        };
+        let mut ledger = finalize(&root);
+        assert!(ledger.facts[0].child_wait.is_some());
+        assert!(!ledger
+            .reserve_child_wait_resume(&fence(2), &root, &child_event("stray"), 2)
+            .unwrap());
+        assert!(ledger
+            .reserve_child_wait_resume(&fence(2), &root, &child_event("worker"), 2)
+            .unwrap());
+        assert_eq!(
+            ledger.material_inputs(&ledger.facts[1]).next(),
+            Some(&subscribed)
+        );
+        root.messages.last_mut().unwrap().metadata.as_mut().unwrap()[SupervisedChildWait::JOIN]
+            ["run_id"] = "older".into();
+        assert!(finalize(&root).facts[0].child_wait.is_none());
+    }
+
+    #[test]
+    fn wait_all_accepts_a_fenced_launch_that_finished_before_registration() {
+        let (mut root, mut outcomes, subscribed) = managed_root();
+        root.session_inbox_admission_mut()
+            .record(subscribed.receipt_id.clone(), 1);
+        let mut trigger = Message::user("review each fixture");
+        trigger.id = subscribed.receipt_id.to_string();
+        root.add_message(trigger);
+        let mut launch = Message::tool_result(
+            "launch",
+            r#"{"actor_id":"early","observed_status":"running_in_background"}"#,
+        );
+        launch.metadata = Some(serde_json::json!({"tool_name":"SubAgent"}));
+        root.add_message(launch);
+        let mut early = child_event("early");
+        let mut wait = Message::tool_result("call", r#"{"status":"waiting"}"#);
+        wait.metadata = Some(serde_json::json!({"tool_name":"SubAgent","subagent_wait_all":true}));
+        root.add_message(wait);
+        park(&mut root, &mut outcomes, 1);
+        assert!(!outcomes
+            .reserve_child_wait_resume(&fence(2), &root, &early, 2)
+            .unwrap());
+        early.correlation_id = Some("child_completion_after_run:run-1".to_owned());
+        let mut unrelated = root.clone();
+        unrelated.messages.remove(1);
+        assert!(!outcomes
+            .reserve_child_wait_resume(&fence(2), &unrelated, &early, 2)
+            .unwrap());
+        let mut targeted = root.clone();
+        targeted
+            .messages
+            .last_mut()
+            .unwrap()
+            .metadata
+            .as_mut()
+            .unwrap()["subagent_wait_all"] = false.into();
+        assert!(!outcomes
+            .reserve_child_wait_resume(&fence(2), &targeted, &early, 2)
+            .unwrap());
+        assert!(outcomes
+            .reserve_child_wait_resume(&fence(2), &root, &early, 2)
+            .unwrap());
+    }
+
+    #[test]
+    fn child_result_closure_requires_the_coordinator_and_exact_owned_receipt() {
+        let (mut root, mut outcomes, _) = managed_root();
+        // Model a resumed run so only the child outcome needs a new admission.
+        root.session_inbox_admission_mut().last_admitted_sequence = 1;
+        park(&mut root, &mut outcomes, 1);
+        let event = child_event("worker");
+        let owner = fence(2);
+        assert!(outcomes
+            .reserve_child_wait_resume(&owner, &root, &event, 2)
+            .unwrap());
+        outcomes
+            .record_input(&owner, input(event.id.as_str(), 2))
+            .unwrap();
+        outcomes
+            .finalize(&owner, SupervisedRootOutcomeResult::Failed)
+            .unwrap();
+        root.runtime_metadata
+            .get_or_insert_with(Default::default)
+            .supervised_root_outcomes = Some(outcomes.clone());
+        root.add_message(event.to_provider_message().unwrap());
+        assert!(outcomes.finalized_for_fence(&root, &owner).is_err());
+        root.session_inbox_admission_mut()
+            .record(event.id.clone(), 2);
+        assert_eq!(
+            outcomes.finalized_for_fence(&root, &owner),
+            Ok(Some(SupervisedRootOutcomeResult::Failed))
+        );
+        let mut altered = event.clone();
+        altered.source = SessionMessageSource::Runtime {
+            subsystem: "other".into(),
+        };
+        root.messages = vec![altered.to_provider_message().unwrap()];
+        assert!(outcomes.finalized_for_fence(&root, &owner).is_err());
+        let mut altered = event.to_provider_message().unwrap();
+        altered.content.push_str(" forged");
+        root.messages = vec![altered];
+        assert!(outcomes.finalized_for_fence(&root, &owner).is_err());
+    }
+
+    #[test]
+    fn background_exec_resume_binds_the_latest_wait_and_its_original_run() {
+        let (mut root, mut outcomes, subscribed) = managed_root();
         outcomes
             .finalize(&fence(1), SupervisedRootOutcomeResult::Suspended)
             .unwrap();
@@ -3217,6 +3653,7 @@ mod tests {
                 inputs,
                 questions: Vec::new(),
                 result: Some(SupervisedRootOutcomeResult::Completed),
+                child_wait: None,
                 final_message: None,
             });
         }

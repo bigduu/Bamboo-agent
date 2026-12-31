@@ -331,6 +331,51 @@ async fn prepare_session_inbox_activation(
     Ok(saved.map(|session| (session, eligible)))
 }
 
+/// A subscribed Manager explicitly parked on its whole batch. Successful
+/// siblings keep their individual Inbox receipts while the parent is asleep.
+/// A failure, missing result or targeted wait still interrupts immediately.
+fn parked_manager_wait_all(parent: &Session, wait: &WaitingForChildrenState) -> bool {
+    let Some(fact) = parent
+        .runtime_metadata
+        .as_ref()
+        .and_then(|meta| meta.supervised_root_outcomes.as_ref())
+        .and_then(|outcomes| outcomes.facts.last())
+    else {
+        return false;
+    };
+    fact.child_wait.is_some()
+        && parent.last_run_status().as_deref() == Some("suspended")
+        && !parent.has_pending_injected_messages()
+        && parent.agent_runtime_state.as_ref().is_some_and(|runtime| {
+            runtime.status == AgentStatusState::Suspended && runtime.plan_mode.is_none()
+        })
+        && parent
+            .session_inbox_admission()
+            .and_then(|cursor| cursor.latest_admitted_id())
+            .is_some_and(|id| {
+                fact.inputs
+                    .last()
+                    .is_some_and(|input| &input.receipt_id == id)
+            })
+        && parent.messages.last().is_some_and(|row| {
+            row.role == Role::Tool
+                && row.tool_success == Some(true)
+                && row.metadata.as_ref().is_some_and(|m| {
+                    (row.created_at >= wait.registered_at
+                        && m["tool_name"] == "SubAgent"
+                        && m[parent_work::PARENT_WAIT_ALL] == true
+                        && m[parent_work::PARENT_WORK_CONSIDERED] == true)
+                        || bamboo_orchestration::managed_session::goal::owns_join(m, wait)
+                        // A tool checkpoint can precede the wait snapshot.
+                        // Recover only an exact, all-success launch set from
+                        // that same batch, never a targeted wait or a subset.
+                        || (row.created_at <= wait.registered_at
+                            && bamboo_orchestration::managed_session::goal::last_dispatch(parent)
+                                .is_some_and(|ids| ids == wait.child_session_ids))
+                })
+        })
+}
+
 fn is_error_like(status: &str) -> bool {
     matches!(status, "error" | "timeout" | "cancelled")
 }
@@ -2910,9 +2955,9 @@ impl ChildCompletionCoordinator {
             // but let the last sibling upgrade and activate the entire batch.
             // Recovery can re-observe this same durable wait. Unrelated
             // controllers, incomplete results and failures interrupt normally.
-            let defer_pair = ordinary_all
+            let defer_batch = ordinary_all
                 && !should_resume
-                && remaining_children == 1
+                && remaining_children > 0
                 && !recovering_released_wait
                 && !crate::ticket_runtime::is_managed_work_root(&parent)
                 && loaded_child.as_ref().is_some_and(|child| {
@@ -2926,12 +2971,14 @@ impl ChildCompletionCoordinator {
                         && m["child_output_truncated"] != true
                 })
                 && active_wait.as_ref().is_some_and(|wait| {
-                    super::child_session::team_review::join_read_pair(&parent, wait)
+                    (remaining_children == 1
+                        && super::child_session::team_review::join_read_pair(&parent, wait))
+                        || parked_manager_wait_all(&parent, wait)
                 });
             let activation_policy = if should_resume
                 || guardian_control_changed
                 || recovering_released_wait
-                || defer_pair
+                || defer_batch
             {
                 SessionActivationPolicy::RespectSpecificWait
             } else {
@@ -3495,7 +3542,7 @@ impl ChildCompletionCoordinator {
             if !should_resume && !guardian_control_changed && child_admission.is_some() {
                 break (
                     parent,
-                    !defer_pair,
+                    !defer_batch,
                     messenger,
                     child_admission,
                     child_admissions,
