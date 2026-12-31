@@ -220,7 +220,7 @@ pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
     Some(resolved)
 }
 
-async fn apply_status_updates(
+pub(in crate::runtime::runner) async fn apply_status_updates(
     config: &AgentLoopConfig,
     session: &mut Session,
     task_list: TaskList,

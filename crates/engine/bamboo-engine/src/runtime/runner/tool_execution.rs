@@ -111,6 +111,7 @@ mod read_snapshot_feedback;
 #[cfg(test)]
 mod supervisor_dispatch_tests;
 mod task;
+pub(super) use task::apply_status_updates;
 #[cfg(test)]
 pub(super) use task::maybe_handle_taskwrite;
 pub(crate) mod tool_error_collector;
