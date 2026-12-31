@@ -104,7 +104,7 @@ thread_local! {
 /// An explicit environment key or existing key file must decode successfully.
 /// Unconfigured installations use the legacy bootstrap and persist its result.
 pub fn get_encryption_key() -> Result<MasterKey, MasterKeyError> {
-    let data_dir = crate::paths::bamboo_dir();
+    let data_dir = crate::paths::settings_dir();
     #[cfg(not(any(test, feature = "test-utils")))]
     {
         let directory = legacy_cache_path(&data_dir);
@@ -608,7 +608,7 @@ fn initialized_key() -> Result<MasterKey, MasterKeyError> {
     let key = LEGACY_KEYS
         .lock()
         .map_err(|_| MasterKeyError::KeyUnavailable)?
-        .get(&legacy_cache_path(&crate::paths::bamboo_dir()))
+        .get(&legacy_cache_path(&crate::paths::settings_dir()))
         .cloned();
     key.ok_or(MasterKeyError::KeyMissing)
 }

@@ -2,7 +2,7 @@
 
 use bamboo_domain::ResultContext;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -76,9 +76,12 @@ async fn eof_signals_disconnect_independently_of_the_response_stream() {
 
 #[derive(clap::Args)]
 pub struct AcpArgs {
-    /// Bamboo settings and session data directory.
+    /// Bamboo settings directory. Also stores sessions unless --isolated is set.
     #[arg(long)]
     pub data_dir: Option<PathBuf>,
+    /// Use fresh temporary session storage for this connection with the selected Bamboo settings.
+    #[arg(long, conflicts_with = "protect_workspace_originals")]
+    isolated: bool,
     /// Model ID, optionally prefixed with its Bamboo provider and a colon.
     #[arg(long)]
     model: Option<String>,
@@ -146,22 +149,42 @@ struct Prompt {
 
 struct Endpoint {
     state: web::Data<AppState>,
+    settings_root: Option<PathBuf>,
     args: AcpArgs,
     target: ProviderModelRef,
     sessions: Mutex<Sessions>,
     diagnostics: Diagnostics,
 }
 
-async fn startup(args: &AcpArgs, data_dir: PathBuf) -> Result<web::Data<AppState>, String> {
+async fn startup(
+    args: &AcpArgs,
+    data_dir: PathBuf,
+    bind: fn(&Path),
+) -> Result<(Option<tempfile::TempDir>, web::Data<AppState>), String> {
     super::validate_timeout_secs(args.timeout)?;
     if let Some(permission_mode) = args.permission_mode.as_deref() {
         super::parse_permission_mode(permission_mode)?;
     }
-    Ok(web::Data::new(
-        AppState::new(data_dir)
+    if args.isolated {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("bamboo-acp-");
+        #[cfg(unix)]
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        let runtime = builder
+            .tempdir()
+            .error_context("create isolated ACP storage")?;
+        bind(runtime.path());
+        let state = AppState::new_for_isolated_acp(data_dir, &runtime)
             .await
-            .error_context("boot app state")?,
-    ))
+            .error_context("boot app state")?;
+        Ok((Some(runtime), web::Data::new(state)))
+    } else {
+        bind(&data_dir);
+        let state = AppState::new(data_dir)
+            .await
+            .error_context("boot app state")?;
+        Ok((None, web::Data::new(state)))
+    }
 }
 
 async fn resolve_target(args: &AcpArgs, state: &AppState) -> Result<ProviderModelRef, String> {
@@ -192,9 +215,20 @@ async fn resolve_target(args: &AcpArgs, state: &AppState) -> Result<ProviderMode
 }
 
 pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
+    serve_with_data_binding(args, data_dir, |_| {}).await
+}
+
+/// The CLI binds the environment inherited by child processes before Host
+/// startup. Keep the directory alive through shutdown.
+pub async fn serve_with_data_binding(
+    args: AcpArgs,
+    data_dir: PathBuf,
+    bind: fn(&Path),
+) -> Result<(), String> {
+    let settings_root = args.isolated.then(|| data_dir.clone());
     let diagnostics = Diagnostics::open(args.artifacts_dir.as_deref());
-    let state = diagnostics
-        .track(Stage::Startup, startup(&args, data_dir))
+    let (_runtime, state) = diagnostics
+        .track(Stage::Startup, startup(&args, data_dir, bind))
         .await?;
     if let Some(root) = args.protect_workspace_originals.as_deref() {
         // The host exports the entire ACP artifact root, not only the
@@ -214,6 +248,7 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
     bamboo_server::handlers::agent::plugin::start_official_plugins(&state).await;
     let endpoint = Arc::new(Endpoint {
         state: state.clone(),
+        settings_root,
         args,
         target,
         sessions: Mutex::default(),
@@ -518,6 +553,7 @@ impl Endpoint {
         let control = RunControl {
             events: Some(sender),
             artifact_root: self.args.artifacts_dir.clone(),
+            settings_root: self.settings_root.clone(),
             cancellation: prompt.cancellation,
         };
         let execute = super::execute(

@@ -34,6 +34,7 @@ mod account_journal_tests;
 #[derive(Clone, Copy)]
 enum HostStartup {
     Normal,
+    IsolatedAcp,
     ManagedUpdate,
     #[cfg(test)]
     LegacyIngress,
@@ -44,7 +45,7 @@ enum HostStartup {
 impl HostStartup {
     fn start_inbox_reconciler(self) -> bool {
         match self {
-            Self::Normal | Self::ManagedUpdate => true,
+            Self::Normal | Self::ManagedUpdate | Self::IsolatedAcp => true,
             #[cfg(test)]
             Self::LegacyIngress => false,
             #[cfg(test)]
@@ -148,6 +149,9 @@ async fn resume_children(child_adapter: &crate::tools::ChildSessionAdapter) {
 
 struct HostInputs {
     bamboo_home_dir: PathBuf,
+    // Normal hosts colocate configuration and durable state. An isolated ACP
+    // connection supplies a fresh root before any session store is opened.
+    data_dir: PathBuf,
     config: Config,
     provider: Arc<dyn LLMProvider>,
     boot_provider_handle_available: bool,
@@ -166,6 +170,7 @@ impl HostInputs {
         memory_store: bamboo_memory::memory_store::MemoryStore,
     ) -> Self {
         Self {
+            data_dir: bamboo_home_dir.clone(),
             bamboo_home_dir,
             config,
             provider,
@@ -253,6 +258,32 @@ impl AppState {
         Self::new_with_memory_store(bamboo_home_dir, memory_store).await
     }
 
+    /// Load provider, permissions and settings from the selected home while
+    /// keeping sessions, their indexes, recovery and memory connection-local.
+    /// The ACP owner must retain the temporary directory through shutdown.
+    pub async fn new_for_isolated_acp(
+        bamboo_home_dir: PathBuf,
+        runtime: &tempfile::TempDir,
+    ) -> Result<Self, AppError> {
+        let bamboo_home_dir = std::path::absolute(bamboo_home_dir)
+            .map_err(|error| AppError::InternalError(error.into()))?;
+        let root = runtime
+            .path()
+            .canonicalize()
+            .map_err(|error| AppError::InternalError(error.into()))?;
+        bamboo_config::paths::init_isolated_dirs(root.clone(), bamboo_home_dir.clone())
+            .map_err(|error| AppError::InternalError(error.into()))?;
+        let memory = bamboo_memory::memory_store::MemoryStore::new(root.join("jiandu"));
+        Self::new_with_runtime_root(
+            bamboo_home_dir,
+            Some(root),
+            memory,
+            HostStartup::IsolatedAcp,
+            None,
+        )
+        .await
+    }
+
     /// Only the owner of a one-shot CLI may overlap read-only npm discovery
     /// with local startup. Dropping the returned work cancels pending lookups.
     pub async fn new_for_headless(
@@ -326,8 +357,18 @@ impl AppState {
         .await
     }
 
-    async fn new_with_memory_store_and_startup(
+    fn new_with_memory_store_and_startup(
         bamboo_home_dir: PathBuf,
+        memory_store: bamboo_memory::memory_store::MemoryStore,
+        startup: HostStartup,
+        discovery: Option<&mut HeadlessDiscovery>,
+    ) -> impl std::future::Future<Output = Result<Self, AppError>> + '_ {
+        Self::new_with_runtime_root(bamboo_home_dir, None, memory_store, startup, discovery)
+    }
+
+    async fn new_with_runtime_root(
+        bamboo_home_dir: PathBuf,
+        runtime_dir: Option<PathBuf>,
         memory_store: bamboo_memory::memory_store::MemoryStore,
         startup: HostStartup,
         discovery: Option<&mut HeadlessDiscovery>,
@@ -338,7 +379,8 @@ impl AppState {
             .map_err(|error| AppError::InternalError(error.into()))?;
         // Ensure all helpers that rely on `core::paths::bamboo_dir()` see the same
         // directory as the server runtime.
-        bamboo_config::paths::init_bamboo_dir(bamboo_home_dir.clone());
+        let data_dir = runtime_dir.unwrap_or_else(|| bamboo_home_dir.clone());
+        bamboo_config::paths::init_bamboo_dir(data_dir.clone());
 
         // Complete the recoverable legacy split before any runtime component
         // reads configuration, then keep this facade as the process authority.
@@ -418,6 +460,7 @@ impl AppState {
 
         HostInputs {
             bamboo_home_dir,
+            data_dir,
             config,
             provider,
             boot_provider_handle_available,
@@ -567,7 +610,7 @@ impl AppState {
         };
         let storage_started = std::time::Instant::now();
         let (session_store, storage) =
-            init_storage_with_root_child_budget(&inputs.bamboo_home_dir, root_child_budget).await?;
+            init_storage_with_root_child_budget(&inputs.data_dir, root_child_budget).await?;
         tracing::debug!(target: "bamboo.team_timing", phase = "host_storage",
             elapsed_us = storage_started.elapsed().as_micros() as u64, "Session storage ready");
         Self::start_assembly(StorageReady {
@@ -597,6 +640,7 @@ impl AppState {
         } = ready;
         let HostInputs {
             bamboo_home_dir,
+            data_dir,
             config,
             provider,
             boot_provider_handle_available,
@@ -606,7 +650,6 @@ impl AppState {
             memory_store,
             startup,
         } = *inputs;
-        let data_dir = bamboo_home_dir.clone();
         let session_create_operations =
             Arc::new(super::session_create_operations::SessionCreateOperationStore::new(&data_dir));
         let mutation_idempotency =
@@ -662,11 +705,20 @@ impl AppState {
         // Only existing explicit process/remote configuration enables the legacy
         // mailbox bus; a stale broker.json or fabric directory does not opt in.
         let mut config = config;
-        let embedded_broker = maybe_embed_broker(&mut config, &data_dir).await;
+        // A disposable connection must never take over another Host's
+        // receivers or reconcile its live deployment records on startup.
+        let isolated = matches!(startup, HostStartup::IsolatedAcp);
+        let embedded_broker = if isolated {
+            config.subagents_mut().broker = None;
+            config.connect.platforms.clear();
+            None
+        } else {
+            maybe_embed_broker(&mut config, &data_dir).await
+        };
 
         let config = Arc::new(RwLock::new(config));
         let memory_store = memory_store
-            .with_plugin_home(bamboo_home_dir.clone(), config.clone())
+            .with_plugin_home(data_dir.clone(), config.clone())
             .with_plugin_authority(config_facade.clone());
         let tickets = Arc::new(
             super::ticket_application::TicketApplication::open(
@@ -744,7 +796,7 @@ impl AppState {
         // Both consumers need the configured paths and neither depends on
         // the other's store. Join them before starting metrics recovery.
         let (skill_manager, metrics_service) = tokio::join!(
-            init_skill_manager(&data_dir),
+            init_skill_manager(&bamboo_home_dir),
             init_metrics_service(&data_dir),
         );
         let metrics_service = metrics_service?;
@@ -896,7 +948,7 @@ impl AppState {
                 .with_actor_directory(session_store.clone()),
         );
         let discussions = crate::discussions::Discussions::new(
-            &bamboo_home_dir,
+            &data_dir,
             storage.clone(),
             session_inbox.clone(),
             session_activation_router.clone(),
@@ -910,7 +962,7 @@ impl AppState {
             session_repo.clone(),
             session_store.clone(),
             storage.clone(),
-            bamboo_home_dir.clone(),
+            data_dir.clone(),
             notification_service.clone(),
             session_event_senders.clone(),
             session_watchers.clone(),
@@ -1392,7 +1444,7 @@ impl AppState {
                 }),
             );
         }
-        if !config_snapshot.cluster_fabric.nodes.is_empty() {
+        if !isolated && !config_snapshot.cluster_fabric.nodes.is_empty() {
             if let Err(error) = fabric_deployer.reconcile_stale_nodes_on_boot().await {
                 tracing::warn!(
                     error = %error,
@@ -1407,7 +1459,9 @@ impl AppState {
             fabric_deployer.clone(),
             mcp_proxy_shutdown.clone(),
         );
-        cluster_runtime.start_services(&config_snapshot).await;
+        if !isolated {
+            cluster_runtime.start_services(&config_snapshot).await;
+        }
         let cluster_runtime = Arc::new(tokio::sync::Mutex::new(cluster_runtime));
 
         let browser = Arc::new(startup.browser_manager(data_dir.join("browser-profiles")));
@@ -1741,7 +1795,7 @@ impl AppState {
         let boot_reconcile_services_handle = {
             let service_manager = service_manager.clone();
             let tool_event_router = tool_event_router.clone();
-            let app_data_dir = bamboo_home_dir.clone();
+            let app_data_dir = data_dir.clone();
             tokio::spawn(async move {
                 crate::plugin_installer::boot_reconcile_services(
                     &app_data_dir,
@@ -1752,8 +1806,7 @@ impl AppState {
             })
         };
 
-        let local_chats =
-            crate::handlers::agent::local_chat::LocalChats::new(&bamboo_home_dir).await;
+        let local_chats = crate::handlers::agent::local_chat::LocalChats::new(&data_dir).await;
 
         // Publish the persisted retry policy before the watcher starts, so the
         // first request already uses the operator's values rather than the
@@ -1785,7 +1838,7 @@ impl AppState {
             browser,
             local_chats,
             child_adapter,
-            app_data_dir: bamboo_home_dir,
+            app_data_dir: data_dir,
             discussions,
             official_plugins,
             memory_store,

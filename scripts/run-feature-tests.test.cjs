@@ -38,7 +38,7 @@ test("feature shards partition package targets and additive owners exactly once"
   const agent = packages.find(item => item.name === "bamboo-agent");
   const agentShards = [
     ["ticket_runtime_files", "ticket_runtime_publication"],
-    ["actor_recovery", "local_actor"],
+    ["actor_recovery", "headless_cli_config", "local_actor"],
     ["actor_dispatch"],
     ["project_shell_server", "ticket_runtime"],
   ];
@@ -46,6 +46,13 @@ test("feature shards partition package targets and additive owners exactly once"
     const targets = integrationTargets(agent, "agent-tests-" + index);
     for (const name of names) assert.ok(targets.includes(name), name + " must belong to agent-tests-" + index);
   });
+  assert.equal(packageShard("bamboo-config"), "packages-4");
+  assert.ok(agent.dependencies.some(dep =>
+    dep.name === "bamboo-config" && dep.kind === "dev" && dep.features.includes("test-utils")),
+  "The default ACP harness needs the scoped credential key fixture");
+  assert.ok(!FEATURE_CONTEXTS.some(context =>
+    context.package === agent.name && context.targets.some(target => target.name === "headless_cli_config")),
+  "ACP isolation belongs only to the default integration harness");
   const server = packages.find(item => item.name === "bamboo-server");
   const recorder = packages.find(item => item.name === "bamboo-tool-event-recorder-example");
   assert.equal(packageShard(recorder.name), "packages-0");

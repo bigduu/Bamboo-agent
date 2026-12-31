@@ -136,6 +136,7 @@ mod tests {
         let artifacts = root.path().join("diagnostics");
         let args = AcpArgs {
             data_dir: None,
+            isolated: false,
             model: None,
             provider: None,
             permission_mode: Some("private-token".into()),

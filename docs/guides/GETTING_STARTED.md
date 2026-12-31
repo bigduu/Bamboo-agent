@@ -724,6 +724,34 @@ and MCP.
 
 [Harbor ACP documentation](https://docs.harborframework.com/agents/acp)
 
+#### Isolate an ACP job
+
+For a scheduler or evaluation harness, start one process per independent job.
+Use the first command with your usual Bamboo home. The second selects an
+existing home explicitly, which also works when a scheduler sets a fresh
+`HOME` for each job.
+
+```sh
+bamboo acp --isolated
+bamboo acp --isolated --data-dir /path/to/configured-bamboo-home
+```
+
+The usual `--data-dir` and `BAMBOO_DATA_DIR` precedence selects the provider,
+credentials, permissions, skills and MCP settings. Bamboo opens them in place.
+Each connection gets its own private temporary directory for sessions,
+search indexes, startup recovery and local memory. Consecutive prompts in
+one ACP session retain context. The next process starts with empty history.
+Plain `bamboo acp` continues to use the configured home for sessions.
+
+Bamboo removes temporary state on normal shutdown. A forced kill can leave
+a `bamboo-acp-*` directory under the operating system's temporary directory.
+Use a private temporary root managed by your scheduler if you need cleanup
+after a crash. The flag does not restrict workspace file access, undo tool
+actions or remove explicitly exported artifacts and recovery files. Keep
+`--artifacts-dir` and `--recovery-dir` outside both the workspace and the
+Bamboo home. The CLI rejects `--protect-workspace-originals` with
+`--isolated` because the input backup requires durable storage.
+
 #### Read the ACP prompt result
 
 Keep the streamed text when `session/prompt` returns `stopReason: "max_tokens"`.

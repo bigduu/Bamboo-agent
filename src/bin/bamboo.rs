@@ -1485,8 +1485,13 @@ async fn run(telemetry: &mut TelemetryGuard) {
                 .clone()
                 .unwrap_or_else(bamboo_config::paths::resolve_bamboo_dir);
 
-            startup::bind_data_dir(&data_dir);
-            if let Err(error) = bamboo_agent::headless::acp::serve(args, data_dir).await {
+            if let Err(error) = bamboo_agent::headless::acp::serve_with_data_binding(
+                args,
+                data_dir,
+                startup::bind_data_env,
+            )
+            .await
+            {
                 eprintln!("ACP failed: {error}");
                 exit_after_telemetry(telemetry, 1);
             }
