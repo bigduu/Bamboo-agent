@@ -117,6 +117,25 @@ impl SessionActivationRouter {
         ))
     }
 
+    /// Capture the CLI invocation before spawning a decision or tool replay.
+    /// The receipt can outlive the caller, and replay runs before agent startup.
+    /// Ordinary server requests have no bound invocation.
+    pub fn scope_headless_approval<F: std::future::Future>(
+        &self,
+        session_id: &str,
+        cancel: &CancellationToken,
+        work: F,
+    ) -> impl std::future::Future<Output = F::Output> {
+        let binding = self.register_headless_runner(session_id, session_id, cancel);
+        async move {
+            let (_guard, commands) = binding.unzip();
+            match commands {
+                Some(commands) => commands.scope(work).await,
+                None => work.await,
+            }
+        }
+    }
+
     pub(crate) fn register_headless_launch(
         &self,
         parent_id: &str,
@@ -234,6 +253,31 @@ impl HeadlessRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn queued_approval_keeps_the_original_root_and_cancellation() {
+        let router = SessionActivationRouter::new();
+        let run = router.bind_headless_run("root".into());
+        let token = CancellationToken::new();
+        let work = router.scope_headless_approval("root", &token, async {
+            ExecCommandScope::current().unwrap()
+        });
+        assert!(run.active());
+        let newer = router.bind_headless_run("root".into());
+        run.cancel();
+        assert!(token.is_cancelled());
+        assert!(Arc::ptr_eq(&work.await, &run.commands));
+        assert!(!run.active());
+        assert!(!newer.active());
+        let other = CancellationToken::new();
+        router
+            .scope_headless_approval("other", &other, async {
+                assert!(ExecCommandScope::current().is_none());
+                newer.cancel();
+                assert!(!other.is_cancelled());
+            })
+            .await;
+    }
 
     #[tokio::test]
     async fn last_model_response_belongs_to_the_current_root_round_only() {
