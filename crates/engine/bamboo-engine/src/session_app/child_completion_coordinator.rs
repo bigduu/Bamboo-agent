@@ -705,6 +705,7 @@ fn session_provider_message(message: &Message) -> SessionProviderMessage {
             parts: message.content_parts.clone().unwrap_or_default(),
             skill_request: None,
             root_orchestration_prompt: None,
+            goal_tasks: None,
         },
         metadata: message
             .metadata

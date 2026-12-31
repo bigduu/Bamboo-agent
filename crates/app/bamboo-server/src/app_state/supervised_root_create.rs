@@ -417,6 +417,51 @@ impl SupervisedRootCreator {
             operation
         });
         let id = operation.session_id.clone();
+        if !replayed {
+            if let Some(selector) = &request.ready_from {
+                let CreationAuthority::Supervisor {
+                    original_caller: Some(caller),
+                    ..
+                } = authority
+                else {
+                    return Err(ToolError::InvalidArguments(
+                        "ready_from requires an observed Supervisor".into(),
+                    ));
+                };
+                if managed.is_some() {
+                    return Err(ToolError::InvalidArguments(
+                        "ready_from cannot replace managed Work".into(),
+                    ));
+                }
+                let source = self
+                    .store
+                    .load_task_control_plane(&caller.session_id)
+                    .await
+                    .map_err(|error| {
+                        ToolError::Execution(format!("Task source read failed: {error}"))
+                    })?
+                    .filter(|session| caller.matches_session(session))
+                    .ok_or_else(|| ToolError::Execution("Task source caller changed".into()))?;
+                operation.goal_tasks =
+                    Some(Box::new(selector.snapshot(&source).map_err(|error| {
+                        ToolError::InvalidArguments(error.into())
+                    })?));
+            }
+        }
+        if operation.goal_tasks.as_ref().map(|graph| &graph.source) != request.ready_from.as_ref()
+            || operation
+                .goal_tasks
+                .as_ref()
+                .is_some_and(|graph| graph.validate().is_err())
+        {
+            return Ok(blocked(
+                operation_id,
+                Some(&id),
+                "receipt",
+                "invalid_task_snapshot",
+                "The reserved Task snapshot is missing or invalid",
+            ));
+        }
         let workspace = if let Some(path) = request.workspace_path.as_deref() {
             match crate::project_context::validate_explicit_session_workspace_with_resolver(
                 &self.projects,
@@ -648,7 +693,9 @@ impl SupervisedRootCreator {
             ticket_runtime::require_dispatch_permission(&managed.service, &managed.dispatch)
                 .map_err(ToolError::execution)?;
         }
-        let result = authority.first_input(self, &request, &candidate).await;
+        let result = authority
+            .first_input(self, &request, &candidate, operation.goal_tasks.as_deref())
+            .await;
         let (receipt, activation) = match result {
             Ok(receipt) => (
                 receipt.delivery,

@@ -1,0 +1,319 @@
+//! A selector is relative to the observed Supervisor. Only its immutable
+//! projection travels with the first input. It grants no tool permissions.
+use crate::{Session, TaskGraph, TaskItemStatus, TaskNode, TaskPhase, TaskPriority};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalTaskSource {
+    pub task_version: u64,
+    pub targets: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalTaskSnapshot {
+    pub source: GoalTaskSource,
+    tasks: Vec<Assignment>,
+}
+
+// An allowlist, not a serialized TaskList. Never carry notes, evidence,
+// transitions, previous decisions or arbitrary tool arguments across Sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Assignment {
+    id: String,
+    content: String,
+    depends_on: Vec<String>,
+    completion_criteria: Vec<String>,
+    priority: TaskPriority,
+    phase: TaskPhase,
+}
+
+fn text(value: &str, limit: usize) -> bool {
+    !value.is_empty() && value.trim() == value && value.len() <= limit && !value.contains('\0')
+}
+
+fn unique(values: &[String], limit: usize) -> bool {
+    let mut seen = HashSet::new();
+    values.iter().all(|s| text(s, limit) && seen.insert(s))
+}
+
+impl GoalTaskSource {
+    pub const MAX_TASKS: usize = 64;
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.task_version == 0
+            || !(1..=Self::MAX_TASKS).contains(&self.targets.len())
+            || !unique(&self.targets, 128)
+        {
+            return Err("ready_from needs a positive Task version and 1-64 distinct target IDs");
+        }
+        Ok(())
+    }
+
+    fn closure<'a>(
+        &'a self,
+        items: impl Iterator<Item = (&'a str, &'a [String])>,
+    ) -> Result<HashSet<&'a str>, &'static str> {
+        self.validate()?;
+        let mut index = HashMap::new();
+        for (id, deps) in items {
+            if index.insert(id, deps).is_some() {
+                return Err("duplicate source Task ID");
+            }
+        }
+        let mut pending: Vec<_> = self.targets.iter().map(String::as_str).collect();
+        let mut selected = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !selected.insert(id) {
+                continue;
+            }
+            let deps = index
+                .get(id)
+                .ok_or("unknown target or missing prerequisite")?;
+            if selected.len() > Self::MAX_TASKS
+                || deps.len() >= Self::MAX_TASKS
+                || !unique(deps, 128)
+            {
+                return Err("invalid dependencies or more than 64 selected Tasks");
+            }
+            pending.extend(deps.iter().map(String::as_str));
+        }
+        Ok(selected)
+    }
+
+    pub fn snapshot(&self, caller: &Session) -> Result<GoalTaskSnapshot, &'static str> {
+        let list = caller
+            .task_list
+            .as_ref()
+            .filter(|list| list.session_id == caller.id)
+            .ok_or("no saved Task graph for this caller")?;
+        if caller.task_list_version_meta().as_deref()
+            != Some(self.task_version.to_string().as_str())
+        {
+            return Err("Task version changed. Reload the source plan before delegating");
+        }
+        let selected = self.closure(
+            list.items
+                .iter()
+                .map(|t| (t.id.as_str(), t.depends_on.as_slice())),
+        )?;
+        let mut tasks = Vec::with_capacity(selected.len());
+        for item in &list.items {
+            if item
+                .parent_id
+                .as_deref()
+                .is_some_and(|id| selected.contains(id))
+            {
+                return Err("Task groups cannot be dispatched as individual assignments");
+            }
+            if !selected.contains(item.id.as_str()) {
+                continue;
+            }
+            if item.status != TaskItemStatus::Pending
+                || item.parent_id.is_some()
+                || !item.blockers.is_empty()
+            {
+                return Err("ready_from requires flat pending Tasks without blockers");
+            }
+            tasks.push(Assignment {
+                id: item.id.clone(),
+                content: item.description.clone(),
+                depends_on: item.depends_on.clone(),
+                completion_criteria: item.completion_criteria.clone(),
+                priority: item.priority.clone(),
+                phase: item.phase.clone(),
+            });
+        }
+        let snapshot = GoalTaskSnapshot {
+            source: self.clone(),
+            tasks,
+        };
+        snapshot.validate()?;
+        Ok(snapshot)
+    }
+}
+
+impl GoalTaskSnapshot {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.tasks.len() > GoalTaskSource::MAX_TASKS
+            || super::validate_compact_json_size(self, 16 * 1024).is_err()
+        {
+            return Err("ready_from exceeds 64 Tasks or 16384 UTF-8 bytes");
+        }
+        let selected = self.source.closure(
+            self.tasks
+                .iter()
+                .map(|t| (t.id.as_str(), t.depends_on.as_slice())),
+        )?;
+        if selected.len() != self.tasks.len()
+            || self
+                .tasks
+                .iter()
+                .any(|t| !text(&t.content, 4096) || !unique(&t.completion_criteria, 4096))
+        {
+            return Err("invalid or unrelated Task in ready_from");
+        }
+        TaskGraph::from_nodes(self.tasks.iter().map(|task| TaskNode {
+            id: &task.id,
+            parent: None,
+            prerequisites: &task.depends_on,
+            status: &TaskItemStatus::Pending,
+            blockers: &[],
+        }))
+        .validate()
+    }
+
+    pub fn task_arguments(&self) -> serde_json::Value {
+        let mut args = serde_json::json!({"tasks": self.tasks, "dispatch":{"mode":"ready"}});
+        for task in args["tasks"]
+            .as_array_mut()
+            .expect("serialized assignments")
+        {
+            task["status"] = "pending".into();
+        }
+        args
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        SessionMessageBody, SessionMessageEnvelope, SessionMessageKind, SessionMessageSource,
+        TaskItem, TaskList,
+    };
+    use serde_json::json;
+
+    fn source() -> (Session, GoalTaskSource) {
+        let mut session = Session::new("supervisor", "model");
+        session.set_task_list_version_meta("4");
+        let now = chrono::Utc::now();
+        session.set_task_list(TaskList {
+            session_id: session.id.clone(),
+            title: "do not send".into(),
+            created_at: now,
+            updated_at: now,
+            items: [
+                ("join", vec!["b", "c"]),
+                ("a", vec![]),
+                ("b", vec!["a"]),
+                ("c", vec!["a"]),
+                ("unused", vec![]),
+            ]
+            .into_iter()
+            .map(|(id, deps)| TaskItem {
+                id: id.into(),
+                description: format!("compute {id}"),
+                depends_on: deps.into_iter().map(String::from).collect(),
+                notes: "secret".into(),
+                ..Default::default()
+            })
+            .collect(),
+        });
+        (
+            session,
+            GoalTaskSource {
+                task_version: 4,
+                targets: vec!["join".into()],
+            },
+        )
+    }
+
+    #[test]
+    fn snapshot_is_scoped_bounded_and_excludes_history() {
+        let (session, source) = source();
+        let snapshot = source.snapshot(&session).unwrap();
+        let wire = serde_json::to_string(&snapshot).unwrap();
+        assert!(
+            !wire.contains("unused") && !wire.contains("secret") && !wire.contains("do not send")
+        );
+        assert_eq!(
+            snapshot
+                .tasks
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["join", "a", "b", "c"]
+        );
+        assert_eq!(
+            snapshot.task_arguments()["tasks"][0]["dependsOn"],
+            json!(["b", "c"])
+        );
+        let mut other = snapshot.clone();
+        other.source.targets = vec!["a".into()];
+        assert!(other.validate().is_err());
+        let mut bad = serde_json::to_value(&snapshot).unwrap();
+        bad["tasks"][0]["notes"] = "smuggled".into();
+        assert!(serde_json::from_value::<GoalTaskSnapshot>(bad).is_err());
+        let mut large = snapshot;
+        for assignment in &mut large.tasks {
+            assignment.content = "x".repeat(4096);
+        }
+        assert!(large.validate().is_err());
+    }
+
+    #[test]
+    fn stale_missing_cyclic_ambiguous_or_ineligible_inputs_fail_closed() {
+        let (base, mut source) = source();
+        source.task_version += 1;
+        assert!(source.snapshot(&base).is_err());
+        source.task_version -= 1;
+        for case in [
+            "owner",
+            "duplicate",
+            "missing",
+            "cycle",
+            "repeated",
+            "nested",
+            "group",
+            "blocked",
+            "completed",
+            "active",
+            "oversized",
+        ] {
+            let mut copy = base.clone();
+            let list = copy.task_list.as_mut().unwrap();
+            match case {
+                "owner" => list.session_id = "other".into(),
+                "duplicate" => list.items[4].id = "a".into(),
+                "missing" => list.items[0].depends_on.push("missing".into()),
+                "cycle" => list.items[1].depends_on.push("join".into()),
+                "repeated" => list.items[0].depends_on.push("b".into()),
+                "nested" => list.items[2].parent_id = Some("unused".into()),
+                "group" => list.items[4].parent_id = Some("a".into()),
+                "blocked" => list.items[2].status = TaskItemStatus::Blocked,
+                "completed" => list.items[2].status = TaskItemStatus::Completed,
+                "active" => list.items[2].status = TaskItemStatus::InProgress,
+                _ => list.items[2].description = "界".repeat(1366),
+            }
+            assert!(source.snapshot(&copy).is_err(), "{case}");
+        }
+    }
+
+    #[test]
+    fn user_or_threaded_content_cannot_carry_a_first_input_snapshot() {
+        let (session, source) = source();
+        let mut envelope = SessionMessageEnvelope::user_input("target", "review");
+        let SessionMessageBody::Content(body) = &mut envelope.body else {
+            panic!()
+        };
+        body.goal_tasks = Some(Box::new(source.snapshot(&session).unwrap()));
+        assert!(envelope.validate().is_err());
+        envelope.kind = SessionMessageKind::PeerMessage;
+        envelope.source = SessionMessageSource::Session {
+            session_id: session.id,
+        };
+        assert_eq!(envelope.to_provider_message().unwrap().content, "review");
+        let original = envelope.idempotency_semantics();
+        let SessionMessageBody::Content(body) = &mut envelope.body else {
+            panic!()
+        };
+        body.goal_tasks.as_mut().unwrap().source.task_version += 1;
+        assert_ne!(original, envelope.idempotency_semantics());
+        envelope.thread_id = Some("not-first".into());
+        assert!(envelope.validate().is_err());
+    }
+}

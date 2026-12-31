@@ -89,6 +89,7 @@ pub(super) async fn construct_native_envelope(
             parts: user.content_parts.unwrap_or_default(),
             skill_request: data,
             root_orchestration_prompt: None,
+            goal_tasks: None,
         });
     envelope
         .validate()
