@@ -1269,3 +1269,6 @@ mod turn;
 
 #[path = "headless_cli_config/respond.rs"]
 mod respond;
+
+#[path = "headless_cli_config/submission.rs"]
+mod submission;

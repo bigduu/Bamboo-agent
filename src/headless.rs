@@ -30,6 +30,8 @@ use tokio_util::sync::CancellationToken;
 
 pub mod acp;
 mod artifacts;
+mod submission;
+pub use submission::run_with_request_id;
 mod originals;
 use artifacts::{RunArtifacts, RunStage, RunStatus};
 
@@ -320,6 +322,7 @@ struct RunControl {
 }
 
 struct StreamResult {
+    submission: Option<submission::Reservation>,
     recovery: Option<std::sync::Arc<bamboo_tools::tools::exec_command::OutputRecovery>>,
     session_id: Option<String>,
     run_id: Option<String>,
@@ -337,6 +340,7 @@ struct StreamResult {
 impl Default for StreamResult {
     fn default() -> Self {
         Self {
+            submission: None,
             session_id: None,
             run_id: None,
             reply: None,
@@ -479,6 +483,10 @@ impl StreamResult {
     }
 
     fn print(self, error: Option<&str>) -> std::io::Result<()> {
+        write_stdout(format_args!("{}\n", self.frame(error)))
+    }
+
+    fn frame(&self, error: Option<&str>) -> serde_json::Value {
         let reason = self
             .last_response
             .map(|(reason, _)| reason)
@@ -490,25 +498,22 @@ impl StreamResult {
                 "total_tokens": usage.total_tokens,
             })
         });
-        write_stdout(format_args!(
-            "{}\n",
-            serde_json::json!({
-                "type": "result",
-                "session_id": self.session_id,
-                "run_id": self.run_id,
-                "termination": self.termination.unwrap_or(RunStatus::Error),
-                "status": if error.is_some() { "error" } else { "finished" },
-                "result": self.reply,
-                "finish_reason": reason,
-                "truncated": reason.map(bamboo_llm::provider::is_output_token_limit),
-                "final_round_tool_call_count": self.last_response.map(|(_, count)| count),
-                "tool_call_count": self.tools.as_ref().map(|tools| tools.calls),
-                "pending_tool_calls": self.tools.as_ref().map(|tools| tools.pending),
-                "failed_tool_calls": self.tools.as_ref().and_then(|tools| tools.failed),
-                "error": error,
-                "usage": usage,
-            })
-        ))
+        serde_json::json!({
+            "type": "result",
+            "session_id": self.session_id,
+            "run_id": self.run_id,
+            "termination": self.termination.unwrap_or(RunStatus::Error),
+            "status": if error.is_some() { "error" } else { "finished" },
+            "result": self.reply,
+            "finish_reason": reason,
+            "truncated": reason.map(bamboo_llm::provider::is_output_token_limit),
+            "final_round_tool_call_count": self.last_response.map(|(_, count)| count),
+            "tool_call_count": self.tools.as_ref().map(|tools| tools.calls),
+            "pending_tool_calls": self.tools.as_ref().map(|tools| tools.pending),
+            "failed_tool_calls": self.tools.as_ref().and_then(|tools| tools.failed),
+            "error": error,
+            "usage": usage,
+        })
     }
 }
 
@@ -575,7 +580,16 @@ async fn execute(
     output: OutputMode,
     control: &RunControl,
 ) -> (StreamResult, Result<(), String>) {
-    let mut terminal = StreamResult::default();
+    execute_with_terminal(args, state, output, control, StreamResult::default()).await
+}
+
+async fn execute_with_terminal(
+    args: HeadlessArgs,
+    state: Option<web::Data<AppState>>,
+    output: OutputMode,
+    control: &RunControl,
+    mut terminal: StreamResult,
+) -> (StreamResult, Result<(), String>) {
     let exit = async {
         terminal.artifacts = args
             .artifacts_dir
@@ -1016,6 +1030,11 @@ async fn run_session(
                 "• permission mode: {}",
                 args.permission_mode.as_deref().unwrap_or_default()
             );
+        }
+
+        // Bind the resolved session before any prompt can enter the Inbox.
+        if let Some(request) = &terminal.submission {
+            request.bind(&args, &session, &config_snapshot, &state)?;
         }
 
         originals = originals::prepare(
