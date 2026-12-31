@@ -168,6 +168,13 @@ pub(super) async fn execute(
         }
         refresh(session, state, config, llm).await?;
         if let Some(executor) = direct_tool {
+            super::super::goal_dispatch::reopen_changed_results(
+                session,
+                config,
+                &mut state.task_context,
+                event_tx,
+            )
+            .await?;
             if let Some(output) = super::team_check::host_tool(
                 session,
                 config,
