@@ -751,6 +751,7 @@ async fn headless_machine_startup_errors_emit_one_result_without_a_session() {
             assert_eq!(output.status.code(), Some(exit_code));
             let result = single_json_result(&output);
             assert_eq!(result["status"], "error");
+            assert_eq!(result["termination"], "error");
             assert!(result["session_id"].is_null());
             assert!(result["result"].is_null());
             assert!(result["error"].as_str().unwrap().contains(error_text));
@@ -760,6 +761,8 @@ async fn headless_machine_startup_errors_emit_one_result_without_a_session() {
                 "truncated",
                 "tool_call_count",
                 "pending_tool_calls",
+                "failed_tool_calls",
+                "run_id",
                 "final_round_tool_call_count",
             ] {
                 assert_eq!(result.get(field), Some(&Value::Null));
@@ -808,6 +811,8 @@ async fn headless_machine_execute_rejection_returns_the_session_result() {
             .as_str()
             .unwrap()
             .starts_with("execute rejected: HTTP 400"));
+        assert_eq!(result["termination"], "error");
+        assert_eq!(result.get("run_id"), Some(&Value::Null));
         assert_eq!(result["usage"], terminal_usage(0, 0));
     }
 }
@@ -1255,3 +1260,6 @@ mod startup;
 
 #[path = "headless_cli_config/stdout.rs"]
 mod stdout;
+
+#[path = "headless_cli_config/turn.rs"]
+mod turn;
