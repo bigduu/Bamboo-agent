@@ -29,6 +29,10 @@ pub struct SupervisedRootCreateRequest {
         deserialize_with = "RootThinkingMode::deserialize_selection"
     )]
     pub thinking_mode: Option<RootThinkingMode>,
+    /// Only Goal::prepare can opt a tool request into automatic dispatch.
+    /// Serialize the selector for operation identity, never accept it on request.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub ready_from: Option<bamboo_domain::GoalTaskSource>,
 }
 
 /// One independent Manager per objective, even when every objective belongs
@@ -37,6 +41,8 @@ pub struct SupervisedRootCreateRequest {
 #[serde(deny_unknown_fields)]
 pub(super) struct Goal {
     scope: GoalScope,
+    #[serde(default, deserialize_with = "super::deserialize_present")]
+    ready_from: Option<bamboo_domain::GoalTaskSource>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -60,8 +66,15 @@ impl Goal {
         }
         // Keep this input stable across retries. The Host fingerprints these
         // bytes and checks the original caller, workspace and subscription.
-        use bamboo_orchestration::managed_session::goal::INSTRUCTION;
-        request.message.insert_str(0, INSTRUCTION);
+        use bamboo_orchestration::managed_session::goal;
+        let instruction = if let Some(source) = self.ready_from {
+            request.ready_from = Some(source);
+            request.thinking_mode.get_or_insert(RootThinkingMode::Ultra);
+            goal::READY_INSTRUCTION
+        } else {
+            goal::INSTRUCTION
+        };
+        request.message.insert_str(0, instruction);
         request.notify_on_material_event = true;
         request.validate()
     }
@@ -69,6 +82,21 @@ impl Goal {
 
 impl SupervisedRootCreateRequest {
     pub fn validate(&self) -> Result<(), ToolError> {
+        if let Some(source) = &self.ready_from {
+            if self.thinking_mode != Some(RootThinkingMode::Ultra)
+                || !self.notify_on_material_event
+                || !self
+                    .message
+                    .starts_with(bamboo_orchestration::managed_session::goal::READY_INSTRUCTION)
+            {
+                return Err(ToolError::InvalidArguments(
+                    "goal.ready_from requires an Ultra Manager with material notifications".into(),
+                ));
+            }
+            source
+                .validate()
+                .map_err(|error| ToolError::InvalidArguments(error.into()))?;
+        }
         if self.project_id.is_some() != self.workspace_path.is_some() {
             return Err(ToolError::invalid_arguments("provide both project_id and workspace_path for Project work, or omit both for a standalone Session"));
         }
@@ -249,6 +277,50 @@ mod tests {
         ] {
             assert!(prepare(invalid, request.clone()).is_err());
         }
+        let selector = json!({"task_version": 3, "targets":["G"]});
+        let snapshot = json!({"scope":"standalone","ready_from":selector});
+        let ready = prepare(snapshot.clone(), request.clone()).unwrap();
+        assert_eq!(ready.thinking_mode, Some(RootThinkingMode::Ultra));
+        assert!(ready.notify_on_material_event && !ready.message.contains("task_version"));
+        assert_eq!(
+            serde_json::to_value(&ready).unwrap()["ready_from"],
+            selector
+        );
+        let mut checked = snapshot.clone();
+        checked["ready_from"]["verify_results"] = json!(true);
+        let enabled = prepare(checked.clone(), request.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&enabled).unwrap()["ready_from"],
+            checked["ready_from"]
+        );
+        assert_eq!(ready.message, enabled.message);
+        checked["ready_from"]["verify_results"] = json!(false);
+        let disabled = prepare(checked, request.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&disabled).unwrap()["ready_from"],
+            selector
+        );
+        for bad in [
+            json!(null),
+            json!({"task_version":3,"targets":["G"],"verify_results":"true"}),
+            json!({"task_version":3,"targets":["G"],"verify_results":null}),
+            json!({"task_version":0,"targets":["G"]}),
+            json!({"task_version":3,"targets":[]}),
+            json!({"task_version":3,"targets":["G","G"]}),
+            json!({"task_version":3,"targets":["G"],"session_id":"foreign"}),
+        ] {
+            assert!(prepare(
+                json!({"scope":"standalone","ready_from":bad}),
+                request.clone()
+            )
+            .is_err());
+        }
+        let mut direct = request.clone();
+        direct["ready_from"] = selector;
+        assert!(serde_json::from_value::<SupervisedRootCreateRequest>(direct).is_err());
+        let mut standard = request.clone();
+        standard["thinking_mode"] = json!("standard");
+        assert!(prepare(snapshot, standard).is_err());
         let first = prepare(independent.clone(), request.clone()).unwrap();
         assert!(first.notify_on_material_event && first.project_id.is_none());
         assert!(first.message.contains("SubAgent intent=wait"));

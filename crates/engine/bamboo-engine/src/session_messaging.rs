@@ -848,8 +848,39 @@ impl SessionMessenger {
         message: &str,
         notify_on_material_event: bool,
     ) -> Result<SessionPeerDeliveryReceipt, SessionMessengerError> {
-        let envelope =
+        self.supervisor_root_first_input_with_tasks(
+            caller,
+            supervisor,
+            operation_id,
+            reserved_root,
+            message,
+            notify_on_material_event,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn supervisor_root_first_input_with_tasks(
+        &self,
+        caller: &SessionCallerReference,
+        supervisor: &SupervisorReference,
+        operation_id: uuid::Uuid,
+        reserved_root: &Session,
+        message: &str,
+        notify_on_material_event: bool,
+        goal_tasks: Option<&bamboo_domain::GoalTaskSnapshot>,
+    ) -> Result<SessionPeerDeliveryReceipt, SessionMessengerError> {
+        let mut envelope =
             Self::root_first_input_envelope(caller, operation_id, reserved_root, message)?;
+        if let Some(tasks) = goal_tasks {
+            let SessionMessageBody::Content(body) = &mut envelope.body else {
+                return Err(SessionMessengerError::InvalidEnvelope(
+                    "expected a first input".into(),
+                ));
+            };
+            body.goal_tasks = Some(Box::new(tasks.clone()));
+        }
         let started = Instant::now();
         let delivery = self
             .inbox

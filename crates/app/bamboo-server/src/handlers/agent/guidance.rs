@@ -140,6 +140,7 @@ pub async fn send(
                 parts,
                 skill_request: None,
                 root_orchestration_prompt: None,
+                goal_tasks: None,
             });
     }
     envelope.id = id;

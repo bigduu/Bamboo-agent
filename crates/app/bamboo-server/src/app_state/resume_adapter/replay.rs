@@ -353,26 +353,36 @@ impl Successor {
                     bash_completion_sink: None,
                     pre_parsed_args: None,
                 };
-                let invoke = bamboo_engine::runner::execute_approved_tool(
-                    executor.as_ref(),
-                    &self.session,
-                    Some(origin.live_config()),
-                    &self.config.disabled_tools,
-                    tool_call,
-                    replay_owner,
-                    context,
-                );
-                let exec_result = with_permission_replay_generation(
-                    &self.session.id,
-                    &call_id,
-                    generation.as_deref(),
-                    with_retained_tool_execution(
-                        execution,
-                        with_executing_session_caller(caller.map(Arc::new), invoke),
-                    ),
-                )
-                .await
-                .map(ToolOutcome::into_tool_result);
+                // A CLI deadline can expire while the durable response is
+                // being claimed. Resolve the call without starting late work.
+                let exec_result = if self.execution_reservation.cancel_token().is_cancelled()
+                    && bamboo_tools::tools::exec_command::ExecCommandScope::current().is_some()
+                {
+                    Err(bamboo_agent_core::ToolError::execution(
+                        "Command cancelled before approved tool dispatch",
+                    ))
+                } else {
+                    let invoke = bamboo_engine::runner::execute_approved_tool(
+                        executor.as_ref(),
+                        &self.session,
+                        Some(origin.live_config()),
+                        &self.config.disabled_tools,
+                        tool_call,
+                        replay_owner,
+                        context,
+                    );
+                    with_permission_replay_generation(
+                        &self.session.id,
+                        &call_id,
+                        generation.as_deref(),
+                        with_retained_tool_execution(
+                            execution,
+                            with_executing_session_caller(caller.map(Arc::new), invoke),
+                        ),
+                    )
+                    .await
+                    .map(ToolOutcome::into_tool_result)
+                };
                 match exec_result {
                     Ok(tool_result) => {
                         match repark_permission_replay(

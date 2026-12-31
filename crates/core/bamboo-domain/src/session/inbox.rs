@@ -13,6 +13,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod goal_tasks;
+pub use goal_tasks::{GoalTaskSnapshot, GoalTaskSource};
+
 use super::{Message, MessagePart, Role, Session, SessionConversationFence};
 
 /// A managed Ticket owns admission even after the Worker has stopped.
@@ -442,6 +445,9 @@ pub struct SessionMessageContent {
     /// checkpoint applies it. This field never selects tool authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_orchestration_prompt: Option<bool>,
+    /// Host-only, non-prompt metadata of a supervised Root first input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_tasks: Option<Box<GoalTaskSnapshot>>,
 }
 
 impl SessionMessageContent {
@@ -451,6 +457,7 @@ impl SessionMessageContent {
             parts: Vec::new(),
             skill_request: None,
             root_orchestration_prompt: None,
+            goal_tasks: None,
         }
     }
 
@@ -654,7 +661,7 @@ impl SessionMessageEnvelope {
         if self.source != SessionMessageSource::User || self.kind != SessionMessageKind::UserInput {
             return Err(SessionMessageValidationError::KindSourceBodyMismatch);
         }
-        if content.has_chat_options() {
+        if content.has_chat_options() || content.goal_tasks.is_some() {
             // New request data/placement must be bounded before either clone.
             self.validate()?;
         }
@@ -871,6 +878,17 @@ impl SessionMessageEnvelope {
         });
         match &self.body {
             SessionMessageBody::Content(content) => {
+                if let Some(snapshot) = &content.goal_tasks {
+                    if self.kind != SessionMessageKind::PeerMessage
+                        || self.thread_id.is_some()
+                        || self.in_reply_to.is_some()
+                        || self.attempt.is_some()
+                        || !content.parts.is_empty()
+                        || snapshot.validate().is_err()
+                    {
+                        return Err(invalid);
+                    }
+                }
                 if content.has_chat_options()
                     && (self.source != SessionMessageSource::User
                         || self.kind != SessionMessageKind::UserInput
@@ -883,11 +901,9 @@ impl SessionMessageEnvelope {
                 }
             }
             SessionMessageBody::ChildOutcome(outcome) => {
-                if outcome
-                    .provider_message
-                    .as_ref()
-                    .is_some_and(|message| message.content.has_chat_options())
-                {
+                if outcome.provider_message.as_ref().is_some_and(|message| {
+                    message.content.has_chat_options() || message.content.goal_tasks.is_some()
+                }) {
                     return Err(invalid);
                 }
             }
@@ -897,6 +913,13 @@ impl SessionMessageEnvelope {
                     .provider_message
                     .as_ref()
                     .map(|message| &message.content);
+                if canonical
+                    .into_iter()
+                    .chain(presentation)
+                    .any(|c| c.goal_tasks.is_some())
+                {
+                    return Err(invalid);
+                }
                 if !canonical.is_some_and(SessionMessageContent::has_chat_options)
                     && !presentation.is_some_and(SessionMessageContent::has_chat_options)
                 {
@@ -4004,6 +4027,7 @@ mod tests {
             body: SessionMessageBody::Content(SessionMessageContent {
                 skill_request: None,
                 root_orchestration_prompt: None,
+                goal_tasks: None,
                 text: "inspect this".to_string(),
                 parts: vec![
                     MessagePart::Text {
@@ -4079,6 +4103,7 @@ mod tests {
         envelope.body = SessionMessageBody::Content(SessionMessageContent {
             skill_request: None,
             root_orchestration_prompt: None,
+            goal_tasks: None,
             text: String::new(),
             parts: vec![MessagePart::Text {
                 text: String::new(),
@@ -4092,6 +4117,7 @@ mod tests {
         envelope.body = SessionMessageBody::Content(SessionMessageContent {
             skill_request: None,
             root_orchestration_prompt: None,
+            goal_tasks: None,
             text: String::new(),
             parts: vec![MessagePart::ImageUrl {
                 image_url: ImageUrlRef {
@@ -4230,6 +4256,7 @@ mod tests {
                     content: SessionMessageContent {
                         skill_request: None,
                         root_orchestration_prompt: None,
+                        goal_tasks: None,
                         text: "exact guardian resume".to_string(),
                         parts: vec![MessagePart::ImageUrl {
                             image_url: ImageUrlRef {

@@ -6,6 +6,7 @@ use bamboo_domain::{SessionMessageId, SessionMessageKind, SupervisedRootOutcomes
 
 pub(super) enum State<'a> {
     Ready(Wave<'a>),
+    Provisional(Wave<'a>, verification::Check),
     Pending(Vec<String>),
     Repairing(String),
 }
@@ -123,10 +124,11 @@ struct Admissions<'a> {
     parent: &'a Session,
     ledger: &'a SupervisedRootOutcomes,
     seen: HashSet<&'a str>,
+    runs: HashSet<(String, String)>,
 }
 
 impl<'a> Admissions<'a> {
-    fn read(&mut self, row: &'a Message, actor: &str, revised: bool) -> Option<Event> {
+    fn read(&mut self, row: &'a Message, actor: &str) -> Option<Event> {
         if !self.seen.insert(&row.id)
             || !self
                 .ledger
@@ -156,6 +158,9 @@ impl<'a> Admissions<'a> {
             || source.child_session_id != actor
             || source.parent_session_id != self.parent.id
             || source.activation_run_id.is_empty()
+            || !self
+                .runs
+                .insert((actor.to_owned(), source.activation_run_id.clone()))
             || body.status != source.status
             || meta["child_status"] != body.status
         {
@@ -173,7 +178,7 @@ impl<'a> Admissions<'a> {
                     actor: actor.to_owned(),
                     source,
                     text,
-                    revised,
+                    revision: Revision::default(),
                     repair: None,
                 }))
             }
@@ -227,6 +232,7 @@ pub(super) fn fold(session: &Session) -> Option<State<'_>> {
     };
     if request.role != Role::Assistant
         || call.function.name != "Task"
+        || !matches_assignment(session, request, call)
         || call.id.is_empty()
         || !paired(std::slice::from_ref(receipt), call)?
             .content
@@ -237,7 +243,7 @@ pub(super) fn fold(session: &Session) -> Option<State<'_>> {
     let args: Value = serde_json::from_str(&call.function.arguments).ok()?;
     let mut wave = Wave {
         plan,
-        dispatch: Dispatch::parse(&args, plan)?,
+        dispatch: Dispatch::saved(&args, plan)?,
         key: hex::encode(&Sha256::digest(request.id.as_bytes())[..10]),
         results: BTreeMap::new(),
     };
@@ -246,12 +252,61 @@ pub(super) fn fold(session: &Session) -> Option<State<'_>> {
         parent: session,
         ledger,
         seen: HashSet::new(),
+        runs: HashSet::new(),
     };
     while let Some((intent, tail)) = history.split_first() {
-        if intent.role != Role::Assistant || intent.metadata.as_ref()?["tool_origin"] != ORIGIN {
+        if intent.role != Role::Assistant {
             return None;
         }
+        if !intent
+            .metadata
+            .as_ref()
+            .is_some_and(|m| m["tool_origin"] == ORIGIN)
+        {
+            // A single targeted continuation of an existing assignment
+            // can supersede a successful receipt. Do not treat an arbitrary
+            // new user message or manual launch as a graph event.
+            let [call] = intent.tool_calls.as_deref()? else {
+                return None;
+            };
+            let (reply, rest) = tail.split_first()?;
+            if discovery(intent, reply) || wave.review_update(call, reply).is_some() {
+                history = rest;
+                if history.is_empty() {
+                    return None;
+                }
+                continue;
+            }
+            let args: Value = serde_json::from_str(&call.function.arguments).ok()?;
+            let actor = match call.function.name.as_str() {
+                "SubAgent" => args["target"].as_str()?,
+                "session_message" => args["target_session_id"].as_str()?,
+                _ => return None,
+            };
+            let (&index, prior) = wave.results.iter().find(|(_, r)| r.actor == actor)?;
+            let sent = Repair::sent(session, &prior.source, intent, reply)?;
+            let Some((row, more)) = rest.split_first() else {
+                return Some(State::Repairing(actor.to_owned()));
+            };
+            let Event::Completed(mut result) = admitted.read(row, actor)? else {
+                return None;
+            };
+            result.repair = Some(sent);
+            wave.amend(index, result)?;
+            history = more;
+            continue;
+        }
         let calls = intent.tool_calls.as_deref()?;
+        // Only a single successful, replayable Host status write can end
+        // the review. Any additional input gives control back to the Manager.
+        if let ([call], [receipt]) = (calls, tail) {
+            if call.function.name == "Task" {
+                let check = verification::check(session, &wave, true)?;
+                return check
+                    .confirmed(session, call, receipt)
+                    .then_some(State::Provisional(wave, check));
+            }
+        }
         let expected = wave.ready()?;
         let count = calls.len();
         if count == 0 || count > expected.len() || tail.len() < count {
@@ -296,7 +351,7 @@ pub(super) fn fold(session: &Session) -> Option<State<'_>> {
             };
             let actor = row.metadata.as_ref()?["child_session_id"].as_str()?;
             let (index, followup) = pending.remove(actor)?;
-            match admitted.read(row, actor, followup.is_some())? {
+            match admitted.read(row, actor)? {
                 Event::Completed(mut result) => {
                     result.repair = followup;
                     wave.accept(index, result)?
@@ -312,9 +367,7 @@ pub(super) fn fold(session: &Session) -> Option<State<'_>> {
             let Some((row, rest)) = tail.split_first() else {
                 return Some(State::Repairing(actor.clone()));
             };
-            let Event::Completed(mut result) =
-                admitted.read(row, actor, wave.results.contains_key(&index))?
-            else {
+            let Event::Completed(mut result) = admitted.read(row, actor)? else {
                 return None;
             };
             if failed.child_created_at != result.source.child_created_at

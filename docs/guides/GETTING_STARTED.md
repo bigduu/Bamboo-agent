@@ -82,8 +82,22 @@ bamboo -p "List the files here and tell me what this project does."
 ```
 
 The command starts the agent runtime, runs one turn, prints the result, and
-exits. Answer tool or clarification prompts in the same terminal. The
-`bamboo respond` command applies to separate runs owned by `bamboo serve`.
+exits. Answer tool or clarification prompts in the same terminal. Permission
+choices apply once. With piped input, Bamboo denies the request once if
+permitted. Otherwise it leaves the request pending. JSON modes pause for an
+operator without reading an answer.
+
+For a run owned by `bamboo serve`, review the current question first.
+
+```bash
+bamboo respond "$SID" --pending
+bamboo respond "$SID" Deny --request-generation "$GENERATION"
+```
+
+Use the generation shown by `--pending` for the exact operation you reviewed.
+Choose `Approve` or `Deny` only when offered. If the request changes, inspect
+it again before deciding. An ordinary clarification takes a text answer
+without `--request-generation`.
 
 For a conversation with follow-up questions, use the web interface from a build
 with the frontend. Run `bamboo serve` and open [localhost:9562](http://127.0.0.1:9562).
@@ -110,16 +124,34 @@ work and drains it. A completed run keeps its recorded outcome even when
 delivery of the final JSON fails. Check `run.json` in the run's
 `--artifacts-dir` before deciding whether to repeat a task.
 
-A run can finish with a partial answer. Check `finish_reason` for the last
-root model response and `truncated` for an explicit output limit. For example,
+Use `run_id` to match the root execution to `execution_started` and
+`run.json`, even when the same session has several turns. It is `null` if
+no run ID was obtained. The `termination` field reports how the run ended
+(`finished`, `error`, `timed_out`, `cancelled` or `paused`). The existing
+`status` field reports overall command success or error, including export
+errors. These fields are available without `--artifacts-dir`.
+
+With `-s`, a saved pending permission request pauses the command before it
+can queue a new prompt or change the session settings. Resolve that request
+before retrying. The blocked command reports `paused`, zero usage and a
+null `run_id`. A new prompt cannot grant permission.
+
+The answer in `result` comes from this prompt only. It is `null` when
+there is no current assistant text. An interrupted run can retain partial
+text even when the process exits with an error.
+
+Check `finish_reason` for how the last root model response ended and
+`truncated` for an explicit output limit. For example,
 `length` sets `truncated` to `true` even when the model returned text. Both
 fields are `null` when the reason is unavailable.
 
 `final_round_tool_call_count` counts calls in that response. For the current
-prompt, `tool_call_count` counts recorded calls across rounds and
-`pending_tool_calls` counts those without a matching result. A failed tool
-result also settles a call. A promise in text counts as zero calls. Counts
-are `null` when the corresponding response or prompt history is unavailable.
+prompt, `tool_call_count` counts calls across rounds. `pending_tool_calls`
+includes calls awaiting a result or permission. `failed_tool_calls` counts
+settled failures, including denials. A successful retry can finish the run
+with a nonzero failure count. Counts are `null` when the response or prompt
+history is unavailable. A missing tool outcome also makes the failure count
+`null`. A known absence of calls gives zero.
 
 After argument parsing, startup failures also produce a `result` with
 `status: "error"` and a null `session_id` when no session was opened. For success

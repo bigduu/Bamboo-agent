@@ -448,6 +448,22 @@ impl MetricsCollector {
         let _ = self.tx.send(CollectorCommand::Mutation(write));
     }
 
+    /// Record a decision separately from the executor's start/completion stream.
+    pub fn record_tool_decision(
+        &self,
+        round_id: &str,
+        tool_call_id: &str,
+        decision: crate::types::ToolDecision,
+    ) {
+        let _ = self
+            .tx
+            .send(CollectorCommand::ordinary(MetricsMutation::ToolDecision {
+                round_id: round_id.to_owned(),
+                tool_call_id: tool_call_id.to_owned(),
+                decision,
+            }));
+    }
+
     pub fn forward_started(
         &self,
         forward_id: impl Into<String>,

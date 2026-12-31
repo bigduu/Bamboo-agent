@@ -168,6 +168,13 @@ pub(super) async fn execute(
         }
         refresh(session, state, config, llm).await?;
         if let Some(executor) = direct_tool {
+            super::super::goal_dispatch::reopen_changed_results(
+                session,
+                config,
+                &mut state.task_context,
+                event_tx,
+            )
+            .await?;
             if let Some(output) = super::team_check::host_tool(
                 session,
                 config,
@@ -183,6 +190,16 @@ pub(super) async fn execute(
                 }
                 return Ok(output);
             }
+        }
+        super::super::goal_dispatch::retract_unreported(
+            session,
+            config,
+            &mut state.task_context,
+            event_tx,
+        )
+        .await?;
+        if super::super::goal_dispatch::awaiting_snapshot(session) {
+            return Err(AgentError::Tool("Host cannot safely initialize the saved Task graph. Check the first input, native Task and SubAgent availability and dispatch policy before retrying.".into()));
         }
         let launch = desktop
             .as_mut()

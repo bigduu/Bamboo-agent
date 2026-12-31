@@ -734,7 +734,12 @@ impl Tool for SessionControlTool {
                 "type":"object","additionalProperties":false,"required":["scope"],
                 "description":"create only. Delegate an independent assignment to a Manager with a Task graph and material notifications. Project scope binds a workspace only. Use work_project_manager for Project goals and approvals. Omit goal for a direct Worker.",
                 "properties":{"scope":{"type":"string","enum":["standalone","project"],
-                    "description":"standalone requires both location fields omitted. project requires both verified request.project_id and request.workspace_path, even with one Project."}}
+                    "description":"standalone requires both location fields omitted. project requires both verified request.project_id and request.workspace_path, even with one Project."},
+                    "ready_from":{"type":"object","additionalProperties":false,"required":["task_version","targets"],
+                    "description":"Read-only, no tools or approval gates. Use saved pending Task IDs in your own Session. Host sends the targets and prerequisites (up to 64 flat Tasks, 16 KiB) to an Ultra Manager. Do not repeat the graph in message.",
+                    "properties":{"task_version":{"type":"integer","minimum":1,"description":"Current Task.expected_version"},
+                    "verify_results":{"type":"boolean","description":"Optional. Only when saved criteria are the entire review, with no judgment or approval. Give every selected Task one completionCriteria entry: exact=<literal> for exact text or sum_i64 for the checked sum of direct integer inputs. Host reports only after all checks pass. Otherwise the Manager reviews."},
+                    "targets":{"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":128}}}}}
             });
             schema["properties"]["query"] = json!({"type": ["string", "null"], "maxLength": 128,
                 "description": "directory only: optional lexical filter over session_id/project_id/title."});

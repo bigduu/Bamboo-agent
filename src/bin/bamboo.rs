@@ -520,14 +520,16 @@ enum Commands {
     },
 
     /// Answer a session's pending question (permission gate / clarification)
-    /// from the terminal (POST /api/v1/respond/{id}). Answering resumes the
-    /// blocked run server-side — handy for a headless/scheduled run that is
-    /// waiting on input. Use --pending to view the question first.
+    /// on a running server. Inspect --pending first. For a permission, use
+    /// Approve or Deny with the displayed --request-generation. Both choices
+    /// apply only to the reviewed operation.
     #[command(after_help = "EXAMPLES:\n  \
         # See what a blocked session is asking\n  \
         bamboo respond <session-id> --pending\n\n  \
-        # Answer it (the run resumes server-side)\n  \
-        bamboo respond <session-id> \"Yes\"")]
+        # Answer an ordinary clarification\n  \
+        bamboo respond <session-id> \"Yes\"\n\n  \
+        # Deny only the permission you reviewed\n  \
+        bamboo respond <session-id> Deny --request-generation <generation>")]
     Respond {
         /// Session id with the pending question.
         session_id: String,
@@ -537,6 +539,10 @@ enum Commands {
         /// the question.
         #[arg(required_unless_present = "pending", conflicts_with = "pending")]
         answer: Option<String>,
+
+        /// Bind a permission answer to the operation shown by --pending.
+        #[arg(long, conflicts_with = "pending")]
+        request_generation: Option<String>,
 
         /// Show the pending question (text + options) instead of answering.
         #[arg(long)]
@@ -1690,6 +1696,7 @@ async fn run(telemetry: &mut TelemetryGuard) {
         Commands::Respond {
             session_id,
             answer,
+            request_generation,
             pending,
             json,
             conn,
@@ -1699,7 +1706,13 @@ async fn run(telemetry: &mut TelemetryGuard) {
             } else {
                 // clap enforces `answer` is present when --pending is absent.
                 let answer = answer.unwrap_or_default();
-                admin_cli::respond(conn.into(), &session_id, &answer).await
+                admin_cli::respond_checked(
+                    conn.into(),
+                    &session_id,
+                    &answer,
+                    request_generation.as_deref(),
+                )
+                .await
             };
 
             report(telemetry, result);

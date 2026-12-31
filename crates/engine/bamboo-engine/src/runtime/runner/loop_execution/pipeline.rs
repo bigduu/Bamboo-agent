@@ -52,6 +52,7 @@ use bamboo_domain::{
     STICKY_DISCOVERY_RUNTIME_KIND, STICKY_DISCOVERY_RUNTIME_VERSION,
 };
 use bamboo_llm::LLMProvider;
+use bamboo_metrics::types::ToolDecision;
 use bamboo_metrics::{
     MetricsCollector, RoundStatus as MetricsRoundStatus, SessionStatus as MetricsSessionStatus,
     TokenUsage as MetricsTokenUsage,
@@ -1097,6 +1098,7 @@ async fn commit_sticky_fallback_discovery_round(
     session: &mut Session,
     config: &AgentLoopConfig,
     tool_schemas: &[bamboo_agent_core::tools::ToolSchema],
+    metrics: Option<(&MetricsCollector, &str)>,
 ) -> Result<Option<[u8; 32]>, AgentError> {
     ensure_discovery_allowed(session, config).await?;
     let reasoning = (!stream_output.reasoning_content.trim().is_empty())
@@ -1127,7 +1129,9 @@ async fn commit_sticky_fallback_discovery_round(
     let discovery_is_alone = tool_calls.len() == 1
         && tool_calls[0].function.name == bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME;
     let mut fingerprint = None;
+    let decision;
     if !discovery_is_alone {
+        decision = ToolDecision::Skipped;
         const ERROR: &str = "No calls in this batch ran. Call discover_capabilities by itself, then make other tool calls in a later round.";
         for call in &tool_calls {
             session.add_message(sticky_fallback_tool_result(
@@ -1220,6 +1224,11 @@ async fn commit_sticky_fallback_discovery_round(
                     content.as_bytes(),
                 )
             });
+        decision = if success {
+            ToolDecision::DiscoverySucceeded
+        } else {
+            ToolDecision::DiscoveryFailed
+        };
         let mut result = sticky_fallback_tool_result(&call.id, content, success, &new_names);
         if let (Some(fingerprint), Some(metadata)) =
             (instruction_fingerprint, result.metadata.as_mut())
@@ -1235,6 +1244,11 @@ async fn commit_sticky_fallback_discovery_round(
     }
 
     persist_discovery_checkpoint(session, config, "sticky discovery result").await?;
+    if let Some((collector, round_id)) = metrics {
+        for call in &tool_calls {
+            collector.record_tool_decision(round_id, &call.id, decision);
+        }
+    }
     Ok(fingerprint)
 }
 
@@ -5072,8 +5086,7 @@ async fn run_pipeline_inner(
                     && report_retry.is_none() && !cancel_token.is_cancelled()
                     && ((delivery_eligible && !fresh_human_input && !resumed_progress_question
                             && !buffer_acceptance && !delivery.pending()
-                            && session.task_list.is_some()
-                            && bamboo_orchestration::managed_session::goal::active(session))
+                            && super::super::goal_dispatch::host_candidate(session))
                         || (turn_counter == 0 && matches!(&team_check, Some(TeamCheck::NeedRead { repeat: false })))
                         || (direct_dispatch && pending_review.is_some() && !fresh_human_input
                             && !resumed_progress_question)))
@@ -5952,8 +5965,13 @@ async fn run_pipeline_inner(
                 if !delivery.private_reply && llm_output.output_truncated {
                     assistant.metadata = Some(serde_json::json!({"output_truncated": true}));
                 }
-                if buffer_acceptance {
-                    // Completed review, or the draft itself entered the delivery reserve.
+                let verified = llm_output.tool_dispatch.host_tool_origin
+                    == Some(super::super::goal_dispatch::VERIFICATION_ORIGIN);
+                if verified {
+                    assistant.metadata = Some(serde_json::json!({"tool_origin": super::super::goal_dispatch::VERIFICATION_ORIGIN}));
+                }
+                if buffer_acceptance || (verified && !config.features_final_evidence_check && !delivery.private_reply) {
+                    // The Host has no provider stream to publish its verified report.
                     publish_buffered_message(event_tx, &assistant).await;
                 }
                 match boxed_for_debug(|| handle_no_tool_calls_with_native(
@@ -6016,6 +6034,7 @@ async fn run_pipeline_inner(
                     session,
                     config,
                     &llm_output.tool_dispatch.catalog,
+                    state.metrics_collector.as_ref().map(|metrics| (metrics, round_id.as_str())),
                 )
                 .await
                 {
@@ -7568,6 +7587,7 @@ mod tests {
             &mut first_chat,
             &AgentLoopConfig::default(),
             &tools,
+            None,
         )
         .await
         .unwrap();
@@ -7640,6 +7660,7 @@ mod tests {
             &mut second_chat,
             &AgentLoopConfig::default(),
             &tools,
+            None,
         )
         .await
         .unwrap();
@@ -7718,6 +7739,7 @@ mod tests {
             &mut session,
             &config,
             &tools,
+            None,
         )
         .await
         .unwrap();
@@ -8797,7 +8819,7 @@ mod tests {
             bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
             r#"{"query":"memory"}"#,
         ));
-        commit_sticky_fallback_discovery_round(sticky, &mut running, &config, &tools)
+        commit_sticky_fallback_discovery_round(sticky, &mut running, &config, &tools, None)
             .await
             .unwrap();
         assert!(running.root_orchestration_only_enabled());
@@ -8819,6 +8841,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn metrics_separate_failed_discovery_from_mixed_batch_skips() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = bamboo_metrics::MetricsService::new(directory.path().join("test.db"))
+            .await
+            .unwrap();
+        let collector = service.collector();
+        let now = chrono::Utc::now();
+        let config = AgentLoopConfig::default();
+        let mut session = Session::new("mixed-discovery", "model");
+        collector.session_started("mixed-discovery", "model", now);
+        for (round, mixed) in [("invalid", false), ("mixed", true)] {
+            collector.round_started(round, "mixed-discovery", "model", now);
+            let mut output = stream_output_with_tool_call(activation_call(
+                "search",
+                bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
+                "{",
+            ));
+            if mixed {
+                output
+                    .tool_calls
+                    .push(activation_call("other", "Read", "{}"));
+            }
+            commit_sticky_fallback_discovery_round(
+                output,
+                &mut session,
+                &config,
+                &[],
+                Some((&collector, round)),
+            )
+            .await
+            .unwrap();
+        }
+        service.shutdown().await.unwrap();
+        let summary = service.summary(None, None).await.unwrap();
+        assert_eq!(summary.total_tool_calls, 0);
+        let counts = summary.tool_decisions.unwrap().counts;
+        assert_eq!(counts.failed_discoveries, 1);
+        assert_eq!(counts.skipped, 2);
+        assert_eq!(counts.refused_before_dispatch, 0);
+    }
+
+    #[tokio::test]
     async fn sticky_discovery_persists_canonical_delta_and_resumes_callable_membership() {
         let mut deferred =
             loading_test_schema_with_description("ReadArchive", "Read archived repository files");
@@ -8834,6 +8898,14 @@ mod tests {
             loading_test_schema_with_description("Glob", "Match repository paths"),
         ];
         let config = AgentLoopConfig::default();
+        let directory = tempfile::tempdir().unwrap();
+        let service = bamboo_metrics::MetricsService::new(directory.path().join("test.db"))
+            .await
+            .unwrap();
+        let collector = service.collector();
+        let now = chrono::Utc::now();
+        collector.session_started("sticky-discovery", "chat-model", now);
+        collector.round_started("discovery", "sticky-discovery", "chat-model", now);
         let mut session = Session::new("sticky-discovery", "chat-model");
         let discovery_arguments = r#"{"query":"read","kinds":["tool"],"limit":1}"#;
 
@@ -8846,6 +8918,7 @@ mod tests {
             &mut session,
             &config,
             &tools,
+            Some((&collector, "discovery")),
         )
         .await
         .unwrap();
@@ -8857,6 +8930,13 @@ mod tests {
         assert!(matches!(result.role, bamboo_agent_core::Role::Tool));
         assert_eq!(result.tool_call_id.as_deref(), Some("sticky-search-1"));
         assert_eq!(result.tool_success, Some(true));
+        service.shutdown().await.unwrap();
+        let summary = service.summary(None, None).await.unwrap();
+        assert_eq!(summary.total_tool_calls, 0);
+        assert_eq!(
+            serde_json::to_value(summary).unwrap()["tool_decisions"]["successful_discoveries"],
+            1
+        );
         assert!(assistant.never_compress && result.never_compress);
 
         let definitions = sticky_result_definition_values(result).unwrap();
@@ -8927,6 +9007,7 @@ mod tests {
             &mut resumed,
             &config,
             &tools,
+            None,
         )
         .await
         .unwrap();
@@ -9102,6 +9183,7 @@ mod tests {
                 &mut session,
                 &config,
                 &tools,
+                None,
             )
             .await
             .unwrap();
@@ -9173,6 +9255,7 @@ mod tests {
             &mut session,
             &config,
             &tools,
+            None,
         )
         .await
         .unwrap();
@@ -9219,6 +9302,7 @@ mod tests {
             &mut session,
             &config,
             std::slice::from_ref(&old_schema),
+            None,
         )
         .await
         .unwrap();
@@ -9277,6 +9361,7 @@ mod tests {
             &mut restored,
             &config,
             changed_catalog,
+            None,
         )
         .await
         .unwrap();
@@ -9324,6 +9409,7 @@ mod tests {
             &mut restored,
             &config,
             old_catalog,
+            None,
         )
         .await
         .unwrap();
@@ -9456,6 +9542,7 @@ mod tests {
             &mut session,
             &config,
             &tools,
+            None,
         )
         .await
         .unwrap();

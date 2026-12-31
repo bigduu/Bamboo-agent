@@ -201,6 +201,7 @@ pub(super) async fn construct_user_envelope(
                 parts,
                 skill_request: None,
                 root_orchestration_prompt: None,
+                goal_tasks: None,
             });
     }
     if let bamboo_domain::SessionMessageBody::Content(content) = &mut envelope.body {

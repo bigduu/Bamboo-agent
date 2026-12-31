@@ -1,4 +1,4 @@
-//! Exercise progress over stdio and stderr without approving a write.
+//! Exercise tool progress and permission decisions over stdio and a terminal.
 use super::*;
 
 const PRINT: &[&str] = &["-p", "Run the fixture"];
@@ -14,7 +14,11 @@ async fn tool_fixture(
     let data = workspace.join("bamboo");
     std::fs::create_dir_all(&data).unwrap();
     let ask = if mode == "default" {
-        vec!["Write"]
+        if tool == "exec_command" {
+            vec!["Bash", "exec_command"]
+        } else {
+            vec!["Write"]
+        }
     } else {
         vec![]
     };
@@ -26,6 +30,8 @@ async fn tool_fixture(
         let file = workspace.join("fixture.txt");
         std::fs::write(&file, r#"{"status":"awaiting_permission_approval","display_preference":"request_permissions"}"#).unwrap();
         json!({"file_path":file})
+    } else if tool == "exec_command" {
+        json!({"cmd":r#"if [ -s "$BAMBOO_INPUT_COPY/source" ]; then echo copy-present; else echo copy-missing; fi"#, "yield_time_ms":5000})
     } else {
         json!({"file_path":workspace.join(TARGET),"content":MARKER})
     };
@@ -199,6 +205,8 @@ async fn text_progress_distinguishes_approval_denial_and_success() {
         } else if mode == "default" {
             pending_output(&workspace, &output);
             assert!(stderr.contains("auto-denying"));
+            assert!(output.status.success(), "{stderr}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains(ANSWER));
         } else {
             assert!(!stderr.contains("✔ tool done"));
             assert!(stderr.contains("✘ tool error"), "{stderr}");
@@ -212,6 +220,7 @@ async fn raw_progress_keeps_the_permission_events() {
     let workspace = dir.path().canonicalize().unwrap();
     let (_server, mut command) = tool_fixture(&workspace, "default", "Write", PRINT).await;
     let output = run_to_exit(command.arg("--stream-json")).await;
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("approve?"));
     let events = ndjson_events(&output);
     let find = |name: &str| events.iter().find(|e| e["type"] == name).unwrap();
     let approval = find("tool_approval_requested");
@@ -233,36 +242,114 @@ async fn raw_progress_keeps_the_permission_events() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[tokio::test]
-async fn terminal_progress_stays_pending_on_denial_and_timeout() {
+fn terminal_input(command: &mut Command, choice: Option<&str>) -> File {
     use std::io::Write;
     use std::os::fd::FromRawFd;
-    for deny in [true, false] {
+    let (mut master, terminal) = unsafe {
+        let (mut input, mut tty) = (-1, -1);
+        // SAFETY: openpty initializes both owned descriptors on success.
+        assert_eq!(
+            libc::openpty(
+                &mut input,
+                &mut tty,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            0
+        );
+        (File::from_raw_fd(input), File::from_raw_fd(tty))
+    };
+    if let Some(answer) = choice {
+        writeln!(master, "{answer}").unwrap();
+    }
+    command.stdin(terminal);
+    master
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn terminal_approval_applies_once_or_leaves_the_write_blocked() {
+    for choice in [Some("y"), Some("n"), None] {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().canonicalize().unwrap();
-        let (_server, mut command) = tool_fixture(&workspace, "default", "Write", PRINT).await;
-        let (mut master, terminal) = unsafe {
-            let (mut input, mut tty) = (-1, -1);
-            // SAFETY: openpty initializes both owned descriptors on success.
-            assert_eq!(
-                libc::openpty(
-                    &mut input,
-                    &mut tty,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut()
-                ),
-                0
-            );
-            (File::from_raw_fd(input), File::from_raw_fd(tty))
-        };
-        if deny {
-            master.write_all(b"n\n").unwrap();
-        }
-        let output = run_to_exit(command.stdin(terminal).args(["--timeout", "15"])).await;
-        pending_output(&workspace, &output);
+        let (server, mut command) = tool_fixture(&workspace, "default", "Write", PRINT).await;
+        let _master = terminal_input(&mut command, choice);
+        let report = workspace.join("report");
+        let output = run_to_exit(
+            command
+                .args(["--timeout", "15", "--artifacts-dir"])
+                .arg(&report),
+        )
+        .await;
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("approve?"));
-        assert_eq!(stderr.contains("timed out"), !deny);
+        assert!(stderr.contains("approve?"), "{stderr}");
+        let saved: Value =
+            serde_json::from_reader(File::open(report.join("run.json")).unwrap()).unwrap();
+        assert_eq!(output.status.success(), choice.is_some(), "{stderr}");
+        if choice == Some("y") {
+            assert_eq!(
+                std::fs::read_to_string(workspace.join(TARGET)).unwrap(),
+                MARKER
+            );
+        } else {
+            pending_output(&workspace, &output);
+        }
+        if choice.is_some() {
+            assert_eq!(saved["status"], "finished");
+            assert!(String::from_utf8_lossy(&output.stdout).contains(ANSWER));
+        } else {
+            assert_eq!(saved["status"], "timed_out");
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.url.path() == "/v1/messages")
+                .count(),
+            if choice.is_some() { 2 } else { 1 }
+        );
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn approved_command_uses_the_invocations_protected_copy_and_command_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("source"), "fixture").unwrap();
+    let (server, mut command) = tool_fixture(&root, "default", "exec_command", PRINT).await;
+    let _master = terminal_input(&mut command, Some("y"));
+    let output = run(command
+        .env("PATH", "/bin:/usr/bin")
+        .env("SHELL", "/bin/bash")
+        .current_dir(&workspace)
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--protect-workspace-originals")
+        .arg(&workspace)
+        .args(["--timeout", "18"]))
+    .await;
+    assert!(String::from_utf8_lossy(&output.stderr).contains("approve?"));
+    let requests = server.received_requests().await.unwrap();
+    let resumed: Value = requests
+        .iter()
+        .rev()
+        .find(|r| r.url.path() == "/v1/messages")
+        .unwrap()
+        .body_json()
+        .unwrap();
+    let result = resumed["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .find(|part| part["type"] == "tool_result" && part["tool_use_id"] == "toolu_fixture")
+        .expect("resumed with a tool receipt");
+    let receipt: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+    assert_eq!(receipt["output"].as_str().unwrap().trim(), "copy-present");
+    assert!(receipt["command_id"].is_number(), "{receipt}");
 }

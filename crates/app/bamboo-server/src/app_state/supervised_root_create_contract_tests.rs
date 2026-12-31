@@ -84,6 +84,7 @@ impl Fixture {
             title: Some("Independent task".into()),
             notify_on_material_event: false,
             thinking_mode: None,
+            ready_from: None,
         };
         Self {
             home,
@@ -266,6 +267,7 @@ fn historical_managed_work_input_requires_the_entire_receipt_fingerprint() {
         title: Some("Fixture".into()),
         notify_on_material_event: false,
         thinking_mode: None,
+        ready_from: None,
     };
     let old_message = message.replacen(
         "Finish with a handoff",
@@ -2106,3 +2108,143 @@ async fn role_neutral_root_creation_adapter_preserves_existing_host_scope_and_ca
 
 #[path = "host_root_create_app_tests.rs"]
 mod host_app;
+
+#[tokio::test]
+async fn saved_goal_is_frozen_for_one_creation_and_only_sent_as_inbox_metadata() {
+    use bamboo_domain::{RuntimeSessionPersistence, SessionCallerReference, SessionMessageBody};
+    let enable_notices = |inbox: &FileSessionInbox| {
+        inbox.enable_material_notifications(
+            bamboo_orchestration::managed_session::project_handoff_notice,
+            bamboo_orchestration::managed_session::project_managed_notice,
+        );
+    };
+    let f = Fixture::new().await;
+    enable_notices(&f.inbox);
+    let store = &f.creator.store;
+    let id = &f.supervisor.session_id;
+    let supervisor = store.load_session(id).await.unwrap().unwrap();
+    let caller = SessionCallerReference::from(&supervisor);
+    let mut plan = bamboo_tools::TaskTool::task_list_from_args(&json!({"tasks":[
+        {"id":"C","content":"count c","status":"pending"},
+        {"id":"D","content":"count d","status":"pending"},
+        {"id":"E","content":"unrelated","status":"pending"},
+        {"id":"F","content":"count f","status":"pending"},
+        {"id":"G","content":"sum cdf","status":"pending","dependsOn":["C","D","F"],"completionCriteria":["exact sum"]}
+    ]}),id).unwrap();
+    plan.items[0].notes = "private note".into();
+    assert!(f
+        .creator
+        .repo
+        .update_task_list_control_plane(id, &plan, "7")
+        .await
+        .unwrap());
+    let mut request = f.request.clone();
+    request.message.insert_str(
+        0,
+        bamboo_orchestration::managed_session::goal::READY_INSTRUCTION,
+    );
+    request.notify_on_material_event = true;
+    request.thinking_mode = Some(RootThinkingMode::Ultra);
+    request.ready_from = Some(bamboo_domain::GoalTaskSource {
+        task_version: 6,
+        targets: vec!["G".into()],
+        verify_results: false,
+    });
+    assert!(f
+        .creator
+        .create_observed(&caller, request.clone())
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("version changed"));
+    assert!(f
+        .creator
+        .operations
+        .load_for_status(&f.digest())
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(f.count().await, 1);
+    request.ready_from.as_mut().unwrap().task_version = 7;
+    let created = accepted(
+        f.creator
+            .create_observed(&caller, request.clone())
+            .await
+            .unwrap(),
+    );
+    let target = created["target_session_id"].as_str().unwrap();
+    let operation = f
+        .creator
+        .operations
+        .load_for_status(&f.digest())
+        .await
+        .unwrap()
+        .unwrap();
+    let frozen = operation.goal_tasks.as_ref().unwrap();
+    let args = frozen.task_arguments();
+    assert_eq!(args["tasks"].as_array().unwrap().len(), 4);
+    assert_eq!(args["tasks"][3]["dependsOn"], json!(["C", "D", "F"]));
+    assert_eq!(args["tasks"][3]["completionCriteria"], json!(["exact sum"]));
+    assert!(!args.to_string().contains("private note") && !args.to_string().contains("unrelated"));
+    plan.items[4].depends_on[2] = "E".into();
+    // A concurrent edit cannot slip between snapshot selection and
+    // reservation. After release a new selector sees the edit, but the
+    // admitted request below still replays the original operation.
+    let (started, held) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    let reserving = store.with_supervisor_dispatch_reservation(
+        &caller,
+        request.ready_from.as_ref(),
+        |_, snapshot| async move {
+            assert_eq!(snapshot.as_ref(), Some(frozen));
+            started.send(()).unwrap();
+            resume.await.unwrap();
+            Ok(())
+        },
+    );
+    let editing = async {
+        held.await.unwrap();
+        let edit = f
+            .creator
+            .repo
+            .update_task_list_control_plane(id, &plan, "8");
+        tokio::pin!(edit);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut edit)
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        assert!(edit.await.unwrap());
+    };
+    let (result, ()) = tokio::join!(reserving, editing);
+    result.unwrap();
+    let (restarted, inbox, activation) = Fixture::open(f.home.path()).await;
+    enable_notices(&inbox);
+    let again = accepted(
+        restarted
+            .create_observed(&caller, request.clone())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(again["receipt_id"], created["receipt_id"]);
+    assert_eq!(activation.calls.load(Ordering::SeqCst), 0);
+    request.ready_from.as_mut().unwrap().task_version = 8;
+    let conflict = restarted
+        .create_observed(&caller, request.clone())
+        .await
+        .unwrap();
+    assert!(!conflict.success && conflict.result.contains("idempotency_conflict"));
+    let envelope = inbox.claim(target, 1).await.unwrap().remove(0).envelope;
+    let SessionMessageBody::Content(body) = &envelope.body else {
+        panic!()
+    };
+    assert_eq!(body.goal_tasks.as_ref(), Some(frozen));
+    let rendered = envelope.to_provider_message().unwrap();
+    assert_eq!(rendered.content, request.message);
+    assert!(!rendered.content.contains("sum cdf"));
+    assert!(bamboo_domain::is_matching_session_message(
+        &rendered, &envelope
+    ));
+    assert_eq!(f.count().await, 2);
+}

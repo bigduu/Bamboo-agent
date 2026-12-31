@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use actix_web::{body, web};
 
+use crate::cli_approval::{Approval, UNAVAILABLE};
 use bamboo_agent_core::storage::Storage as _;
 use bamboo_agent_core::{AgentEvent, Message, Role, Session, SessionKind, TokenUsage};
 use bamboo_engine::config::RunDeadline;
@@ -19,7 +20,9 @@ use bamboo_engine::session_app::child_session::{review_delivery, ReviewDelivery}
 use bamboo_server::app_state::AppState;
 use bamboo_server::handlers::agent::execute::{handle_execute, ExecuteRequest, ExecuteResponse};
 use bamboo_server::handlers::agent::plugin::HeadlessDiscovery;
-use bamboo_server::handlers::agent::respond::{submit_response, RespondRequest};
+use bamboo_server::handlers::agent::respond::{
+    get_pending_question, submit_permission_decision, submit_response, RespondRequest,
+};
 use bamboo_tools::permission::PermissionMode;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -120,6 +123,54 @@ fn resolve_headless_permission(
             pending.question.trim()
         ),
     }
+}
+
+/// Re-read an approval through the Host's redacted pending view. The
+/// question shown and the subsequent one-shot decision must identify
+/// the operation that paused this session.
+async fn pending_for_cli(
+    data: &web::Data<AppState>,
+    session_id: &str,
+) -> Result<Option<(bamboo_agent_core::PendingQuestion, Option<Approval>)>, &'static str> {
+    let session = data
+        .storage
+        .load_session(session_id)
+        .await
+        .map_err(|_| "Could not check the saved question.")?
+        .ok_or("Saved session unavailable.")?;
+    let Some(pending) = session.pending_question.as_ref() else {
+        return Ok(None);
+    };
+    let Some(message) = saved_approval(&session) else {
+        return Ok(Some((pending.clone(), None)));
+    };
+    let generation = bamboo_domain::permission_request_generation(message).ok_or(UNAVAILABLE)?;
+    let response = get_pending_question(data.clone(), web::Path::from(session_id.to_owned()))
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    if !response.status().is_success() {
+        return Err(UNAVAILABLE);
+    }
+    let bytes = body::to_bytes(response.into_body())
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    let view: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)?;
+    let approval = Approval::pending(session_id, &view)?.ok_or(UNAVAILABLE)?;
+    if approval.generation() != generation || view["tool_call_id"] != pending.tool_call_id {
+        return Err("Permission request changed before review.");
+    }
+    let mut display = pending.clone();
+    display.question = view["question"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+        .ok_or(UNAVAILABLE)?
+        .to_owned();
+    display.options = approval.choices();
+    if display.options.is_empty() {
+        return Err(UNAVAILABLE);
+    }
+    display.allow_custom = false;
+    Ok(Some((display, Some(approval))))
 }
 
 /// Prompt the operator on the terminal for a parked pending question (typically a
@@ -270,6 +321,7 @@ struct RunControl {
 struct StreamResult {
     recovery: Option<std::sync::Arc<bamboo_tools::tools::exec_command::OutputRecovery>>,
     session_id: Option<String>,
+    run_id: Option<String>,
     reply: Option<String>,
     last_response: Option<(&'static str, usize)>,
     tools: Option<PromptTools>,
@@ -285,6 +337,7 @@ impl Default for StreamResult {
     fn default() -> Self {
         Self {
             session_id: None,
+            run_id: None,
             reply: None,
             last_response: None,
             tools: None,
@@ -303,26 +356,74 @@ impl Default for StreamResult {
 struct PromptTools {
     calls: usize,
     pending: usize,
+    failed: Option<usize>,
+}
+
+/// A missing prompt boundary cannot establish ownership of any saved reply.
+fn prompt_messages<'a>(session: &'a Session, prompt_id: &str) -> Option<&'a [Message]> {
+    let first = session
+        .messages
+        .iter()
+        .rposition(|m| m.role == Role::User && m.id == prompt_id)?;
+    let rest = &session.messages[first + 1..];
+    // An activation can append another request before the CLI reloads
+    // the transcript. Runtime continuations still belong to this turn.
+    let end = rest
+        .iter()
+        .position(bamboo_domain::is_new_user_request)
+        .unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+/// Older Hosts may have persisted only the waiting status, without a
+/// typed generation. Match the latest result for the parked question,
+/// just as the Host does for pending interactions. This is evidence to
+/// pause only. It never authorizes a decision or replays a tool.
+fn saved_approval(session: &Session) -> Option<&Message> {
+    let pending = session.pending_question.as_ref()?;
+    let message = session.messages.iter().rev().find(|message| {
+        message.role == Role::Tool
+            && message.tool_call_id.as_deref() == Some(pending.tool_call_id.as_str())
+    })?;
+    if bamboo_domain::permission_request_generation(message).is_some() {
+        return Some(message);
+    }
+    let payload = serde_json::from_str::<serde_json::Value>(&message.content).ok()?;
+    (payload["status"] == "awaiting_permission_approval").then_some(message)
 }
 
 /// Match calls to results after the exact prompt, even if the session was
 /// resumed. Prose about a future action is not evidence of a tool call.
 fn prompt_tools(session: &Session, prompt_id: &str) -> Option<PromptTools> {
-    let mut messages = session.messages.iter();
-    messages.find(|m| m.role == Role::User && m.id == prompt_id)?;
+    let messages = prompt_messages(session, prompt_id)?;
+    let approval = saved_approval(session);
     let mut calls = 0;
+    let mut failed = Some(0);
     let mut pending = std::collections::HashSet::new();
     for message in messages {
         match message.role {
             Role::Assistant => {
                 for call in message.tool_calls.iter().flatten() {
-                    calls += 1;
-                    pending.insert(call.id.as_str());
+                    // Providers can reuse a settled ID in a later round.
+                    if pending.insert(call.id.as_str()) {
+                        calls += 1;
+                    }
                 }
             }
             Role::Tool => {
-                if let Some(id) = message.tool_call_id.as_deref() {
-                    pending.remove(id);
+                // A parked approval has a placeholder tool response, but
+                // execution is still pending for that exact occurrence.
+                if approval.is_some_and(|a| std::ptr::eq(a, message)) {
+                    continue;
+                }
+                if message
+                    .tool_call_id
+                    .as_deref()
+                    .is_some_and(|id| pending.remove(id))
+                {
+                    failed = failed
+                        .zip(message.tool_success)
+                        .map(|(n, ok)| n + usize::from(!ok));
                 }
             }
             _ => {}
@@ -331,9 +432,11 @@ fn prompt_tools(session: &Session, prompt_id: &str) -> Option<PromptTools> {
     Some(PromptTools {
         calls,
         pending: pending.len(),
+        failed,
     })
 }
 
+const SAVED_PAUSE: &str = "run paused for input or approval in the saved session";
 const STDOUT_FAILURE: &str = "stdout delivery failed";
 
 fn write_stdout(args: std::fmt::Arguments<'_>) -> std::io::Result<()> {
@@ -348,6 +451,29 @@ impl StreamResult {
     fn enter(&mut self, stage: RunStage) {
         if let Some(artifacts) = self.artifacts.as_mut() {
             artifacts.enter(stage);
+        }
+    }
+
+    // A new -p prompt cannot answer an earlier approval. Check both
+    // the initial lookup and the snapshot used for prompt admission.
+    fn check_saved_approval(
+        &mut self,
+        session: &Session,
+        output: OutputMode,
+    ) -> Result<(), String> {
+        if output != OutputMode::Protocol && saved_approval(session).is_some() {
+            self.bind_session(&session.id);
+            self.termination = Some(RunStatus::Paused);
+            return Err(SAVED_PAUSE.into());
+        }
+        Ok(())
+    }
+
+    fn bind_session(&mut self, id: &str) {
+        self.session_id = Some(id.to_owned());
+        self.enter(RunStage::PromptAdmission);
+        if let Some(artifacts) = self.artifacts.as_mut() {
+            artifacts.bind_session(id);
         }
     }
 
@@ -368,6 +494,8 @@ impl StreamResult {
             serde_json::json!({
                 "type": "result",
                 "session_id": self.session_id,
+                "run_id": self.run_id,
+                "termination": self.termination.unwrap_or(RunStatus::Error),
                 "status": if error.is_some() { "error" } else { "finished" },
                 "result": self.reply,
                 "finish_reason": reason,
@@ -375,6 +503,7 @@ impl StreamResult {
                 "final_round_tool_call_count": self.last_response.map(|(_, count)| count),
                 "tool_call_count": self.tools.as_ref().map(|tools| tools.calls),
                 "pending_tool_calls": self.tools.as_ref().map(|tools| tools.pending),
+                "failed_tool_calls": self.tools.as_ref().and_then(|tools| tools.failed),
                 "error": error,
                 "usage": usage,
             })
@@ -502,12 +631,17 @@ async fn execute(
         result
     }
     .await;
+    // Freeze the run outcome before exporting. A later output error
+    // changes the process status but cannot change how the run ended.
+    let status = terminal.termination.unwrap_or(if exit.is_ok() {
+        RunStatus::Finished
+    } else {
+        RunStatus::Error
+    });
+    if matches!(output, OutputMode::Json | OutputMode::StreamJson) {
+        terminal.termination = Some(status);
+    }
     let exit = if let Some(artifacts) = terminal.artifacts.take() {
-        let status = terminal.termination.unwrap_or(if exit.is_ok() {
-            RunStatus::Finished
-        } else {
-            RunStatus::Error
-        });
         let export = artifacts
             .finish(
                 terminal.artifact_session.as_ref(),
@@ -658,6 +792,7 @@ async fn run_session(
                     ));
                 }
             }
+            terminal.check_saved_approval(&existing, output)?;
             if session_model_ref.is_none() {
                 // A saved target remains authoritative for this resumed run,
                 // even when the legacy model-ref feature is disabled. Re-admit
@@ -790,11 +925,7 @@ async fn run_session(
             id
         }
     };
-    terminal.session_id = Some(session_id.clone());
-    terminal.enter(RunStage::PromptAdmission);
-    if let Some(artifacts) = terminal.artifacts.as_mut() {
-        artifacts.bind_session(&session_id);
-    }
+    terminal.bind_session(&session_id);
     // An Inbox delivery can outlive this CLI process. Reject invalid turn
     // options before changing permissions, pinning a model or queuing input.
     let reasoning_effort = match args.reasoning_effort.as_deref() {
@@ -817,14 +948,6 @@ async fn run_session(
                 "invalid --skill-mode '{mode}' (expected non-empty [A-Za-z0-9-], e.g. `code` or `ask`)"
             ));
         }
-    }
-
-    if let Some(mode) = requested_permission_mode {
-        state.permission_checker.set_permission_mode(mode);
-        eprintln!(
-            "• permission mode: {}",
-            args.permission_mode.as_deref().unwrap_or_default()
-        );
     }
 
     // A protected prompt spends its run budget on inventory and capture too.
@@ -894,6 +1017,15 @@ async fn run_session(
                 .map_err(|e| format!("load session: {e}"))?
                 .ok_or_else(|| "session vanished".to_string())?,
         };
+        terminal.check_saved_approval(&session, output)?;
+        if let Some(mode) = requested_permission_mode {
+            state.permission_checker.set_permission_mode(mode);
+            eprintln!(
+                "• permission mode: {}",
+                args.permission_mode.as_deref().unwrap_or_default()
+            );
+        }
+
         originals = originals::prepare(
             &args,
             &session,
@@ -1133,6 +1265,7 @@ async fn run_session(
             .and_then(|bytes| serde_json::from_slice::<ExecuteResponse>(&bytes).ok())
             .filter(|response| response.status == "started" && response.session_id == session_id);
         let run_id = accepted.and_then(|response| response.run_id);
+        terminal.run_id = run_id.clone();
         if let Some(artifacts) = terminal.artifacts.as_mut() {
             artifacts.started(run_id.clone());
         }
@@ -1300,14 +1433,20 @@ async fn run_session(
         if cancelled || exit.is_err() || output.is_machine() || terminal.stdout_failed {
             break 'run;
         }
-        let pending = data
-            .storage
-            .load_session(&session_id)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|session| session.pending_question);
-        let Some(pending) = pending else { break 'run };
+        let (pending, approval) =
+            match before_stop(&mut stop, pending_for_cli(&data, &session_id)).await {
+                Ok(Ok(Some(question))) => question,
+                Ok(Ok(None)) => break 'run,
+                Ok(Err(error)) => {
+                    exit = Err(error.into());
+                    break 'run;
+                }
+                Err(expired) => {
+                    timed_out = expired;
+                    cancelled = true;
+                    break 'run;
+                }
+            };
 
         let response = match before_stop(&mut stop, prompt_pending_response(&pending)).await {
             Ok(response) => response,
@@ -1328,23 +1467,44 @@ async fn run_session(
         // Re-subscribe before resuming so no event of the resumed segment is lost.
         events = data.get_session_event_sender(&session_id).await.subscribe();
         terminal.enter(RunStage::Respond);
-        let respond = Box::pin(submit_response(
-            data.clone(),
-            web::Path::from(session_id.clone()),
-            web::Json(RespondRequest {
-                response,
-                expected_tool_call_id: Some(pending.tool_call_id.clone()),
-                model: model_selection.model.clone(),
-                provider: session_model_ref
-                    .as_ref()
-                    .map(|target| target.provider.clone())
-                    .or_else(|| model_selection.provider.clone()),
-                model_ref: session_model_ref
-                    .clone()
-                    .or_else(|| model_selection.model_ref.clone()),
-                reasoning_effort,
-            }),
-        ));
+        let decision = match approval.as_ref().map(|a| a.decision(&response)).transpose() {
+            Ok(decision) => decision,
+            Err(error) => {
+                exit = Err(error.into());
+                break 'run;
+            }
+        };
+        let respond = Box::pin(async {
+            if let Some(decision) = decision {
+                use actix_web::ResponseError;
+                let http = submit_permission_decision(
+                    data.clone(),
+                    web::Path::from(session_id.clone()),
+                    web::Json(decision),
+                )
+                .await
+                .unwrap_or_else(|error| error.error_response());
+                return Ok(http);
+            }
+            submit_response(
+                data.clone(),
+                web::Path::from(session_id.clone()),
+                web::Json(RespondRequest {
+                    response,
+                    expected_tool_call_id: Some(pending.tool_call_id.clone()),
+                    model: model_selection.model.clone(),
+                    provider: session_model_ref
+                        .as_ref()
+                        .map(|target| target.provider.clone())
+                        .or_else(|| model_selection.provider.clone()),
+                    model_ref: session_model_ref
+                        .clone()
+                        .or_else(|| model_selection.model_ref.clone()),
+                    reasoning_effort,
+                }),
+            )
+            .await
+        });
         let resp = match before_stop(&mut stop, respond).await {
             Ok(response) => response,
             Err(expired) => {
@@ -1354,12 +1514,38 @@ async fn run_session(
             }
         };
         match resp {
-            Ok(http) if http.status().is_success() => terminal.enter(RunStage::Agent),
+            Ok(http) if http.status().is_success() => {
+                if approval.is_some() {
+                    // A replay receipt can arrive after another surface
+                    // resolved the gate. Never wait for a nonexistent runner.
+                    let result = body::to_bytes(http.into_body())
+                        .await
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+                    match result
+                        .as_ref()
+                        .and_then(|r| r["auto_resume_status"].as_str())
+                    {
+                        Some("started" | "already_running") => {}
+                        Some("completed") => break 'run,
+                        _ => {
+                            exit=Err("Permission decision returned without a confirmed resume. Check the saved session.".into());
+                            break 'run;
+                        }
+                    }
+                }
+                terminal.enter(RunStage::Agent);
+            }
             Ok(http) => {
                 if let Some(artifacts) = terminal.artifacts.as_mut() {
                     artifacts.rejected(http.status().as_u16());
                 }
-                exit = Err(format!("respond rejected: HTTP {}", http.status()));
+                let action = if approval.is_some() {
+                    "Permission decision rejected. Check access and the current pending request"
+                } else {
+                    "respond rejected"
+                };
+                exit = Err(format!("{action}: HTTP {}", http.status()));
                 break 'run;
             }
             Err(error) => {
@@ -1387,7 +1573,7 @@ async fn run_session(
     cancelled |= matches!(saved, Some(RunStatus::Cancelled));
     let paused = !cancelled && exit.is_ok() && matches!(saved, Some(RunStatus::Paused));
     if paused {
-        exit = Err("run paused for input or approval in the saved session".into());
+        exit = Err(SAVED_PAUSE.into());
     }
 
     if builtin_team && exit.is_ok() && !paused && !cancelled {
@@ -1439,31 +1625,28 @@ async fn run_session(
         );
     }
     // ---- final output ----
-    let final_reply = final_session.as_ref().and_then(|session| {
-        session
-            .messages
-            .iter()
-            .rev()
-            .find(|message| matches!(message.role, Role::Assistant))
-            .map(|message| message.content.clone())
-    });
+    let final_reply = final_session
+        .as_ref()
+        .and_then(|session| prompt_messages(session, &prompt_id))
+        .and_then(|messages| {
+            messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Assistant && !m.content.is_empty())
+        })
+        .map(|message| message.content.clone());
 
-    if terminal.artifacts.is_some()
-        || terminal.recovery.is_some()
-        || matches!(output, OutputMode::Protocol)
-    {
-        terminal.termination = if timed_out {
-            Some(RunStatus::TimedOut)
-        } else if cancelled {
-            Some(RunStatus::Cancelled)
-        } else if paused {
-            Some(RunStatus::Paused)
-        } else {
-            None
-        };
-        if terminal.artifacts.is_some() {
-            terminal.artifact_session = final_session;
-        }
+    terminal.termination = if timed_out {
+        Some(RunStatus::TimedOut)
+    } else if cancelled {
+        Some(RunStatus::Cancelled)
+    } else if paused {
+        Some(RunStatus::Paused)
+    } else {
+        None
+    };
+    if terminal.artifacts.is_some() {
+        terminal.artifact_session = final_session;
     }
     if output.is_machine() || terminal.artifacts.is_some() {
         terminal.usage = runner.and_then(|runner| runner.terminal_usage());
@@ -1851,7 +2034,8 @@ mod tests {
             prompt_tools(&session, &id),
             Some(PromptTools {
                 calls: 2,
-                pending: 1
+                pending: 1,
+                failed: Some(1)
             })
         );
         session.add_message(Message::tool_result("a", "done"));
@@ -1859,10 +2043,77 @@ mod tests {
             prompt_tools(&session, &id),
             Some(PromptTools {
                 calls: 2,
-                pending: 0
+                pending: 0,
+                failed: Some(1)
             })
         );
+        // Duplicate results cannot double-count a failure. Legacy results
+        // without a status settle a call but cannot establish a failure count.
+        session.add_message(Message::tool_result_with_status("b", "duplicate", false));
+        assert_eq!(prompt_tools(&session, &id).unwrap().failed, Some(1));
+        session.add_message(Message::assistant("", Some(vec![call("b")])));
+        let mut unknown = Message::tool_result("b", "opaque");
+        unknown.tool_success = None;
+        session.add_message(unknown);
+        assert_eq!(
+            prompt_tools(&session, &id),
+            Some(PromptTools {
+                calls: 3,
+                pending: 0,
+                failed: None
+            })
+        );
+        session.add_message(Message::user("later request"));
+        session.add_message(Message::assistant("later reply", Some(vec![call("next")])));
+        assert_eq!(prompt_tools(&session, &id).unwrap().calls, 3);
+        assert_eq!(
+            prompt_messages(&session, &id)
+                .unwrap()
+                .last()
+                .unwrap()
+                .content,
+            "opaque"
+        );
         assert_eq!(prompt_tools(&session, "missing"), None);
+    }
+
+    #[test]
+    fn legacy_approval_blocks_only_the_current_parked_tool() {
+        use bamboo_agent_core::tools::ToolCall;
+        let mut session = Session::new("legacy", "model");
+        let prompt = Message::user("first");
+        let id = prompt.id.clone();
+        session.add_message(prompt);
+        let call = ToolCall::function("call-1", "Bash", "{}");
+        session.add_message(Message::assistant("", Some(vec![call])));
+        let marker = r#"{"status":"awaiting_permission_approval"}"#;
+        session.add_message(Message::tool_result("call-1", marker));
+        // An ordinary tool returning the same text is not a parked gate.
+        assert!(saved_approval(&session).is_none());
+        session.pending_question = Some(permission_gate());
+        let mut terminal = StreamResult::default();
+        assert_eq!(
+            terminal
+                .check_saved_approval(&session, OutputMode::Json)
+                .unwrap_err(),
+            SAVED_PAUSE
+        );
+        assert!(matches!(terminal.termination, Some(RunStatus::Paused)));
+        assert!(terminal.run_id.is_none());
+        assert_eq!(
+            prompt_tools(&session, &id),
+            Some(PromptTools {
+                calls: 1,
+                pending: 1,
+                failed: Some(0)
+            })
+        );
+        // A newer clarification reusing the ID wins. A marker on an
+        // unrelated call also cannot keep the old gate alive.
+        session.add_message(Message::tool_result("call-1", "clarify"));
+        session.add_message(Message::tool_result("other", marker));
+        assert!(saved_approval(&session).is_none());
+        assert_eq!(prompt_tools(&session, &id).unwrap().pending, 0);
     }
 
     #[test]

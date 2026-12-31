@@ -11,6 +11,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::cli_approval::Approval;
 use colored::Colorize;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -335,18 +336,73 @@ fn history_summary(session_id: &str, shown: usize, total: u64, truncated: bool) 
     }
 }
 
-/// `bamboo respond <id> <answer>` — answer a session's pending question
-/// (permission gate / clarification) out-of-band via
-/// `POST /api/v1/respond/{id}`. Answering resumes the blocked run server-side.
+/// Answer an ordinary clarification without approving a permission.
 pub async fn respond(conn: ConnArgs, session_id: &str, answer: &str) -> anyhow::Result<()> {
+    respond_checked(conn, session_id, answer, None).await
+}
+
+/// A permission answer must name the generation the operator reviewed.
+/// Checking the current view also binds ordinary replies to the tool call.
+pub async fn respond_checked(
+    conn: ConnArgs,
+    session_id: &str,
+    answer: &str,
+    generation: Option<&str>,
+) -> anyhow::Result<()> {
     guard_id_segment("session id", session_id)?;
     let base = conn.api_base();
     let url = format!("{base}/respond/{session_id}");
-
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let pending = read_json(
+        &client,
+        &base,
+        &format!("{url}/pending"),
+        Some(format!("session '{session_id}' not found")),
+    )
+    .await?;
+    let approval = Approval::pending(session_id, &pending).map_err(anyhow::Error::msg)?;
+    if let Some(approval) = approval {
+        let Some(reviewed) = generation else {
+            anyhow::bail!("Inspect bamboo respond {session_id} --pending and pass --request-generation with Approve or Deny.");
+        };
+        if reviewed != approval.generation() {
+            anyhow::bail!("Permission request changed. Inspect --pending again.");
+        }
+        let decision = approval.decision(answer).map_err(anyhow::Error::msg)?;
+        let request = client
+            .post(format!("{base}/sessions/{session_id}/permission-decisions"))
+            .json(&decision);
+        let (status, body) = send_json(&base, request, REQUEST_TIMEOUT).await?;
+        if !status.is_success() {
+            anyhow::bail!("Permission decision rejected (HTTP {status}). Check access and inspect --pending again.");
+        }
+        let receipt = &body["receipt"];
+        let recorded = serde_json::from_value::<bamboo_tools::permission::PermissionDecision>(
+            receipt["decision"].clone(),
+        )
+        .ok();
+        if body["success"] != true
+            || receipt["session_id"] != session_id
+            || recorded.as_ref() != Some(&decision)
+        {
+            anyhow::bail!("Permission decision unconfirmed. Inspect --pending before retrying.");
+        }
+        println!("Permission decision recorded for this request only.");
+        return Ok(());
+    }
+    if generation.is_some() {
+        anyhow::bail!("Permission request changed. Inspect --pending again.");
+    }
+    let call = pending["tool_call_id"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Pending question identity unavailable."))?;
     // Leave the optional model, provider and effort overrides unset.
-    let request = reqwest::Client::new()
+    let request = client
         .post(&url)
-        .json(&serde_json::json!({ "response": answer }));
+        .json(&serde_json::json!({ "response": answer, "expected_tool_call_id": call }));
     let (status, body) = send_json(&base, request, REQUEST_TIMEOUT).await?;
     if status.is_success() {
         let auto_resume = body
@@ -419,6 +475,25 @@ fn format_pending_question(session_id: &str, v: &serde_json::Value) -> Option<St
     }
     let question = v.get("question").and_then(|q| q.as_str()).unwrap_or("");
     let mut out = format!("session:  {session_id}\nquestion: {question}\n");
+    if v["interaction_kind"] == "permission" || !v["permission_request"].is_null() {
+        if let Ok(Some(approval)) = Approval::pending(session_id, v) {
+            let generation = approval.generation();
+            let choices = approval.choices();
+            if !choices.is_empty()
+                && generation
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                out.push_str(&format!(
+                    "For this request only, use {} with --request-generation {generation}.",
+                    choices.join(" or ")
+                ));
+                return Some(out);
+            }
+        }
+        out.push_str(crate::cli_approval::UNAVAILABLE);
+        return Some(out);
+    }
     if let Some(options) = v.get("options").and_then(|o| o.as_array()) {
         if !options.is_empty() {
             out.push_str("options:\n");

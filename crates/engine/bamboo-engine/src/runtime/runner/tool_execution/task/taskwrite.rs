@@ -138,7 +138,7 @@ pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
                 "Task updates saved. Recheck invalidated dependents before accepting them. {}",
                 serde_json::json!(reopened)
             ),
-            Ok(total) => format!("Task status updates saved. The plan contains {total} steps."),
+            Ok(total) => goal_dispatch::status_receipt(session, tool_call, total),
             Err(message) => message,
         };
         return Some(resolved);
@@ -220,7 +220,7 @@ pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
     Some(resolved)
 }
 
-async fn apply_status_updates(
+pub(in crate::runtime::runner) async fn apply_status_updates(
     config: &AgentLoopConfig,
     session: &mut Session,
     task_list: TaskList,

@@ -58,6 +58,105 @@ fn round(connection: &Connection, id: &str, session_id: &str, value: i64) {
     ).unwrap();
 }
 
+#[tokio::test]
+async fn tool_decisions_preserve_historical_gaps_filters_and_retention() {
+    let (dir, connection) = database().await;
+    session(&connection, "s");
+    round(&connection, "old", "s", 10);
+    connection
+        .execute_batch(
+            "DROP TABLE tool_decision_metrics;
+         DROP TABLE tool_decision_rounds;",
+        )
+        .unwrap();
+    let storage = SqliteMetricsStorage::new(dir.path().join("metrics.db"));
+    storage.init().await.unwrap();
+    let next = at() + chrono::Duration::days(1);
+    for (id, model, time) in [
+        ("old", "model", at()),
+        ("new", "model", next),
+        ("other", "other", next),
+    ] {
+        storage
+            .insert_round_start(id, "s", model, time)
+            .await
+            .unwrap();
+    }
+    for (round, call, decision) in [
+        ("new", "a", ToolDecision::DiscoveryFailed),
+        ("new", "b", ToolDecision::Skipped),
+        ("other", "a", ToolDecision::RefusedBeforeDispatch),
+    ] {
+        storage
+            .record_tool_decision(round, call, decision)
+            .await
+            .unwrap();
+    }
+    let all = storage.summary(MetricsDateFilter::default()).await.unwrap();
+    assert_eq!(all.total_tokens.total_tokens, 10);
+    let decisions = all.tool_decisions.unwrap();
+    assert_eq!(
+        (decisions.measured_rounds, decisions.unmeasured_rounds),
+        (2, 1)
+    );
+    assert_eq!(decisions.counts.refused_before_dispatch, 1);
+    let detail = storage.session_detail("s").await.unwrap().unwrap();
+    assert_eq!(
+        detail
+            .rounds
+            .iter()
+            .find(|r| r.round_id == "old")
+            .unwrap()
+            .tool_decisions,
+        None
+    );
+    let filtered = storage
+        .summary_filtered(ModelMetricsDateFilter {
+            model: Some("model".into()),
+            start_date: Some(next.date_naive()),
+            end_date: Some(next.date_naive()),
+        })
+        .await
+        .unwrap()
+        .tool_decisions
+        .unwrap();
+    assert_eq!(
+        (filtered.measured_rounds, filtered.unmeasured_rounds),
+        (1, 0)
+    );
+    assert_eq!(
+        filtered.counts,
+        ToolDecisionCounts {
+            failed_discoveries: 1,
+            skipped: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT group_concat(name) FROM pragma_table_info('tool_decision_metrics')",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+        "round_id,tool_call_id,decision"
+    );
+    storage
+        .prune_rounds_before(next + chrono::Duration::days(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        connection
+            .query_row("SELECT COUNT(*) FROM tool_decision_metrics", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+        0
+    );
+}
+
 fn rows(connection: &Connection, sql: &str) -> Vec<Vec<Value>> {
     let mut statement = connection.prepare(sql).unwrap();
     let columns = statement.column_count();

@@ -99,6 +99,14 @@ impl SessionStoreV2 {
             return Ok(None);
         }
         let _guard = self.acquire_session_maintenance_lock(id).await?;
+        self.load_scoped_task_session_locked(id).await
+    }
+
+    /// The caller already owns this Session's maintenance lock.
+    pub(super) async fn load_scoped_task_session_locked(
+        &self,
+        id: &str,
+    ) -> io::Result<Option<Session>> {
         self.ensure_task_target_available(id).await?;
         if self.pending_task_pair(id).await?.is_some() {
             return Err(Self::runtime_task_recovery_error());
