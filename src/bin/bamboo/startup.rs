@@ -227,7 +227,9 @@ pub(super) async fn quick(cli: Cli, headless_json_output: bool, telemetry: &mut 
         recovery_dir: cli.recovery_dir,
         recovery_roots: cli.recovery_root,
     };
-    let result = if cli.headless_json {
+    let result = if let Some(id) = cli.request_id {
+        bamboo_agent::headless::run_with_request_id(args, &id, cli.headless_json).await
+    } else if cli.headless_json {
         bamboo_agent::headless::run_json(args).await
     } else {
         bamboo_agent::headless::run(args).await

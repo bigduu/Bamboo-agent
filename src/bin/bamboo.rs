@@ -48,6 +48,12 @@ struct Cli {
     )]
     prompt: Option<String>,
 
+    /// With -p: submit once per local profile and ID. Retry with the same input
+    /// to recover the terminal result for seven days. IDs cannot be reused.
+    /// Replays omit intermediate events and do not export artifacts again.
+    #[arg(long, requires = "prompt", conflicts_with = "echo")]
+    request_id: Option<String>,
+
     /// With -p: continue this existing session instead of creating a new one.
     #[arg(short = 's', long)]
     session: Option<String>,
