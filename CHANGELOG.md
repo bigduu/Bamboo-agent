@@ -56,6 +56,7 @@ the SemVer sections below are retained for the historical `0.x` releases.
 - New OpenAI setups and the Docker example use `gpt-6.3-astra`. Unpinned
   OpenAI accounts use Responses for this model so agent tools work on the
   first request (#3918).
+- Help an ordinary coordinator distinguish repeated batches from a single lookup, reserve room for verification and avoid rereading a member’s inputs. Shorten confirmed read notices on the model request (#5498).
 - Raised the minimum supported Rust version from 1.84 to 1.95 to match the
   locked dependency graph, with an explicit MSRV CI lane and graph audit.
 - Local peer questions and replies can use `message_fields` to check the count

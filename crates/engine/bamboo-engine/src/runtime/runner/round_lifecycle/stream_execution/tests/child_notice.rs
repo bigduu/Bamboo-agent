@@ -119,6 +119,44 @@ fn compact_child_notice_only_projects_the_wire_and_accounts_for_each_request() {
 }
 
 #[test]
+fn coordinating_root_only_omits_redundant_parent_identity_on_the_wire() {
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    for remaining in [0, 1] {
+        let mut root = read_notice_parent("v2.1\n保留原始证据", true, remaining);
+        let original = root.messages.clone();
+        let (before, before_tokens, _) = request(&root, &browser_history_prepared(&root));
+        root.set_root_orchestration_prompt_enabled(true);
+        let prepared = browser_history_prepared(&root);
+        let (after, after_tokens, hash) = request(&root, &prepared);
+        let mut expected = projection(&before);
+        let observation = expected["host_observation"].as_object_mut().unwrap();
+        for key in [
+            "parent_session_id",
+            "parent_created_at",
+            "root_session_id",
+            "spawn_depth",
+            "current_project_id",
+        ] {
+            assert!(observation.remove(key).is_some());
+        }
+        assert_eq!(
+            after,
+            before.replacen(&projection(&before).to_string(), &expected.to_string(), 1)
+        );
+        assert_eq!(projection(&after)["child_text"], "v2.1\n保留原始证据");
+        assert!(after_tokens < before_tokens);
+        assert_eq!(request(&root, &prepared), (after, after_tokens, hash));
+        assert_eq!(root.messages, original);
+
+        let mut unproven = root.clone();
+        *unproven.session_inbox_admission_mut() = Default::default();
+        assert_eq!(request(&unproven, &prepared).0, original[1].content);
+        root.set_root_orchestration_prompt_enabled(false);
+        assert_eq!(request(&root, &browser_history_prepared(&root)).0, before);
+    }
+}
+
+#[test]
 fn compact_child_notice_skips_unproven_or_transformed_evidence() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     for case in [

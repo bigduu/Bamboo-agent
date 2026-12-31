@@ -6,7 +6,8 @@ use crate::runtime::managers::lifecycle::{
 use bamboo_domain::{CapabilityLoadingMode, RootActorRuntimeWrite, SessionMessageEnvelope};
 
 const MARKER: &str = "let each owner read their inputs first";
-const BRANCH: &str = "when savings exceed handoff and recheck costs";
+const BRANCH: &str = "[Work split]";
+const SERIAL: &str = "previous task took several local Read batches";
 const LOCAL: &str = "If you need every entry again";
 const ENTRIES: &str = "Trace both entry points.\nalpha /vault/src/a.rs\nbeta /vault/src/b.rs";
 
@@ -71,6 +72,27 @@ fn previous_turns(case: &str, generation: u64) -> Session {
             for result in results {
                 root.add_message(result);
             }
+            if matches!(
+                case,
+                "read_deep" | "read_retry" | "read_mixed" | "read_short"
+            ) {
+                for file in ["c.rs", "d.rs"] {
+                    let path = if case == "read_retry" { "c.rs" } else { file };
+                    let name = if case == "read_mixed" { "Bash" } else { "Read" };
+                    let id = format!("{i}-{file}");
+                    let args = serde_json::json!({"file_path":format!("/vault/src/{path}")});
+                    root.add_message(Message::assistant(
+                        "",
+                        Some(vec![ToolCall::function(&id, name, args.to_string())]),
+                    ));
+                    let mut receipt = Message::tool_result(&id, "data");
+                    receipt.metadata = Some(serde_json::json!({"tool_name":name,"success":true}));
+                    root.add_message(receipt);
+                    if case == "read_short" {
+                        break;
+                    }
+                }
+            }
         }
         root.add_message(Message::assistant("Complete", None));
     }
@@ -89,11 +111,19 @@ fn incomplete_or_ambiguous_history_cannot_select_local_allocation() {
         "read_mismatch",
         "read_duplicate",
         "read_old",
+        "read_deep",
+        "read_short",
+        "read_retry",
+        "read_mixed",
     ] {
         let root = previous_turns(case, 6);
         assert_eq!(
-            super::super::input_ownership::covered_locally(&root, &root.messages, 2),
-            case == "read_both",
+            super::super::input_ownership::recent_work(&root, &root.messages, 2),
+            match case {
+                "read_both" => Some(super::super::input_ownership::RecentWork::OneBatch),
+                "read_deep" => Some(super::super::input_ownership::RecentWork::RepeatedBatches),
+                _ => None,
+            },
             "{case}"
         );
     }
@@ -155,7 +185,17 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
             root.messages[0].metadata.as_mut().unwrap()["session_message"]["target_session_id"] =
                 "foreign".into()
         }
+        "archived" => {
+            // Legacy summaries have no exact-history source. Exercise a real
+            // summary session without disabling the retrieval-window guard.
+            config.context_management.strategy = bamboo_config::ContextManagementStrategy::Summary;
+            root.conversation_summary = Some(ConversationSummary::new("old context", 2, 100))
+        }
+        "archived_other" | "archived_current" | "archived_previous" => {}
         "no_capacity" => config.run_budget.max_subagents = Some(0),
+        "one_call_batch" => config.max_tool_calls_per_round = 1,
+        "low_calls" => config.run_budget.max_tool_calls = Some(2),
+        "low_rounds" => config.run_budget.max_rounds = Some(2),
         "task" => root.set_task_list(TaskList {
             session_id: root.id.clone(),
             created_at: Utc::now(),
@@ -216,6 +256,12 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
         messages: std::iter::once(Message::system("system"))
             .chain(root.messages.clone())
             .collect(),
+        compressed_message_ids: match case {
+            "archived_current" => vec![root.messages.last().unwrap().id.clone()],
+            "archived_previous" => vec![root.messages[root.messages.len() - 2].id.clone()],
+            "archived_other" => vec!["another-id".into()],
+            _ => vec![],
+        },
         ..workspace_prepared_context()
     };
     let mut expected = root.clone();
@@ -234,6 +280,13 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
         false,
         None,
     );
+    if !prepared.compressed_message_ids.is_empty() {
+        // These archive markers belong to the prepared view. Start from an
+        // already reconciled prefix, as a first checkpoint would rebuild the
+        // view from the fixture's intentionally uncompressed source messages.
+        root.model_context_state
+            .clone_from(&expected.model_context_state);
+    }
     let footprint = llm
         .provider_visible_tool_footprint(&baseline.ir, &tools, "test-model", None)
         .await
@@ -287,14 +340,27 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
             assert!(!note.content.contains("/vault/"));
             assert!(!wire.iter().any(|row| row.content.contains(BRANCH)));
         } else {
-            for condition in [
-                "Follow user limits and assignments. Keep one-batch Reads local.",
-                "authorized SubAgent chat within budget",
-                "one independent chain you can use without retracing",
+            let conditions = if marker == SERIAL {
+                [
+                    "If these chains are independent and costly",
+                    "authorized SubAgent chat within budget",
+                    "check gaps or conflicts",
+                    "exact reply fields",
+                ]
+            } else {
+                [
+                    "Keep one-batch Reads local.",
+                    "independent multi-step checks",
+                    "before reading it",
+                    "Read a different entry in parallel",
+                ]
+            };
+            for condition in conditions.into_iter().chain([
+                "Follow user limits and assignments",
                 "Reuse a suitable member",
-                "Give its entry and exact reply fields",
-                "when savings exceed handoff and recheck costs",
-            ] {
+                "within budget",
+                "exact reply fields",
+            ]) {
                 assert!(note.content.contains(condition), "{condition}");
             }
             assert!(!note.content.contains("batch parallel Reads locally"));
@@ -389,10 +455,42 @@ async fn allocation_follows_current_entry_shape_without_inferring_intent_from_wo
 }
 
 #[tokio::test]
+async fn visible_new_work_can_use_a_team_after_unrelated_archives() {
+    let _env = isolate_prompt_safe_env_cache().await;
+    for case in ["archived", "archived_other"] {
+        assert!(request(case, 4096, 6, ENTRIES, BRANCH).await, "{case}");
+        assert!(!request(case, 4096, 1, ENTRIES, BRANCH).await, "{case}");
+    }
+    for case in ["archived_current", "archived_previous"] {
+        assert!(!request(case, 4096, 6, ENTRIES, BRANCH).await, "{case}");
+    }
+    for list in [
+        "- Check billing\n- Trace startup",
+        "1. 核对上游接口\n2. 检查回归测试",
+    ] {
+        assert!(request("initial", 4096, 6, list, MARKER).await);
+        assert!(!request("initial", 4096, 6, list, BRANCH).await);
+        assert!(!request("no_capacity", 4096, 6, list, MARKER).await);
+    }
+    for text in ["- single", "- Same\n- Same", "```\n- a\n- b\n```"] {
+        assert!(!request("initial", 4096, 6, text, MARKER).await);
+    }
+}
+
+#[tokio::test]
 async fn consider_recent_local_coverage_without_assuming_the_new_inputs_are_the_same() {
     let _env = isolate_prompt_safe_env_cache().await;
     let next = "Follow imports\n/vault/new/c.rs\n/vault/new/d.rs";
     assert!(request("read_both", 4096, 2, next, LOCAL).await);
+    assert!(request("read_deep", 4096, 6, next, SERIAL).await);
+    assert!(!request("read_deep", 0, 6, next, SERIAL).await);
+    assert!(!request("read_deep", 4096, 6, next, LOCAL).await);
+    for case in ["read_retry", "read_mixed", "read_short"] {
+        assert!(!request(case, 4096, 2, next, SERIAL).await);
+    }
+    for case in ["low_calls", "low_rounds", "one_call_batch"] {
+        assert!(!request(case, 4096, 1, next, BRANCH).await);
+    }
     assert!(!request("read_both", 0, 2, next, LOCAL).await);
     assert!(!request("read_both", 4096, 2, "Single /vault/c.rs", LOCAL).await);
     let wider = format!("{next}\n/vault/new/e.rs");
