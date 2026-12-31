@@ -128,6 +128,20 @@ pub fn merge_session_inbox_admission(session: &mut Session, durable: &Session) {
 /// making a cursor/tombstone incapable of outliving its transcript entry.
 pub fn restore_missing_admitted_inbox_messages(session: &mut Session, durable: &Session) -> usize {
     let admission = durable.session_inbox_admission();
+    // When the runner still has every durable ID, no admitted message can be
+    // missing. Avoid scanning the cursor and transcript for each row. Leave
+    // histories without a cursor on the existing marker-only path.
+    if admission.is_some()
+        && session.messages.len() >= durable.messages.len()
+        && durable
+            .messages
+            .iter()
+            .zip(&session.messages)
+            .all(|(saved, current)| saved.id == current.id)
+    {
+        return 0;
+    }
+
     let mut restored = 0;
     for (durable_index, message) in durable.messages.iter().enumerate() {
         let typed_marker = message
@@ -1319,5 +1333,66 @@ impl<T: RuntimeSessionPersistence + ?Sized> RuntimeSessionPersistence for Arc<T>
         (**self)
             .append_token_usage_record(session_id, json_line)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Message, SessionMessageEnvelope};
+
+    fn durable_history() -> Session {
+        let mut durable = Session::new("root", "model");
+        let old = SessionMessageEnvelope::user_input(&durable.id, "outside the cursor");
+        let recent = SessionMessageEnvelope::user_input(&durable.id, "recent");
+        durable.messages = vec![
+            Message::system("start"),
+            old.to_provider_message().unwrap(),
+            recent.to_provider_message().unwrap(),
+        ];
+        durable.session_inbox_admission_mut().record(recent.id, 2);
+        durable
+    }
+
+    #[test]
+    fn matching_ids_keep_runner_edits_and_new_suffix() {
+        let durable = durable_history();
+        let mut runner = durable.clone();
+        runner.messages[1].content = "edited".into();
+        runner.messages.push(Message::assistant("reply", None));
+        let before = runner.messages.clone();
+        assert_eq!(
+            restore_missing_admitted_inbox_messages(&mut runner, &durable),
+            0
+        );
+        assert_eq!(runner.messages, before);
+    }
+
+    #[test]
+    fn shorter_prefix_restores_missing_admitted_tail() {
+        let durable = durable_history();
+        let mut runner = durable.clone();
+        runner.messages.pop();
+        assert_eq!(
+            restore_missing_admitted_inbox_messages(&mut runner, &durable),
+            1
+        );
+        assert_eq!(runner.messages, durable.messages);
+    }
+
+    #[test]
+    fn reordered_same_length_restores_evicted_marker_next_to_its_predecessor() {
+        let durable = durable_history();
+        let mut runner = durable.clone();
+        runner.messages.remove(1);
+        runner.messages.swap(0, 1);
+        let reply = Message::assistant("reply", None);
+        runner.messages.push(reply.clone());
+        assert_eq!(
+            restore_missing_admitted_inbox_messages(&mut runner, &durable),
+            1
+        );
+        let [start, old, recent]: [Message; 3] = durable.messages.try_into().unwrap();
+        assert_eq!(runner.messages, [recent, start, old, reply]);
     }
 }
