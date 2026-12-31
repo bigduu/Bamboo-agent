@@ -720,10 +720,8 @@ async fn session_affinity_reaches_each_provider_generation_endpoint() {
     }
     let requests = upstream.received_requests().await.unwrap();
     assert_eq!(requests.len(), cases.len() * 2);
-    for ((_, _, path), pair) in cases.into_iter().zip(requests.chunks_exact(2)) {
-        let [session, standalone] = pair else {
-            unreachable!()
-        };
+    for ((_, _, path), [session, standalone]) in cases.into_iter().zip(requests.as_chunks::<2>().0)
+    {
         assert_eq!(session.url.path(), path);
         assert_eq!(standalone.url.path(), path);
         let value = session

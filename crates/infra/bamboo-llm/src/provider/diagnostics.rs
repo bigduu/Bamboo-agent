@@ -51,7 +51,7 @@ struct CompletionDiagnosticState {
     finish_reason: Option<&'static str>,
     messages_stopped: bool,
     provider_tool_seen: bool,
-    replay: stream_retry::Replay,
+    replay: stream_retry::ReplayState,
     responses_incomplete_with_client_items_only: bool,
     response_progress_seen: bool,
     repeated_reasoning_tokens: u64,

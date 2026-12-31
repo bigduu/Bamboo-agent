@@ -8,6 +8,7 @@ use super::{ExecuteRequest, ExecuteSyncInfo, ExecuteSyncReason};
 use crate::app_state::{AgentStatus, AppState};
 use crate::handlers::agent::chat::{ChatAdmission, ChatResponse, HttpExecuteAdmission};
 use crate::handlers::agent::sessions::session_not_found;
+use crate::handlers::owner_access::require_supervisor_owner;
 use bamboo_domain::session::runtime_metadata_access::QUEUED_CHAT_INGRESS_KEY;
 use bamboo_domain::{SessionActivationPort, SessionMessageId};
 use bamboo_engine::execution::SessionExecutionReservation;
@@ -45,14 +46,8 @@ pub async fn handler(
     if state.local_chats.contains(&session_id).await {
         return bad_request_error_response("Send a message to start a local text chat turn");
     }
-    if let Err(error) = crate::handlers::agent::tickets::require_supervisor_owner(
-        &state,
-        &http_request,
-        &session_id,
-    )
-    .await
-    {
-        return crate::handlers::agent::tickets::TicketHttpError::from(error).error_response();
+    if let Err(error) = require_supervisor_owner(&state, &http_request, &session_id).await {
+        return error.error_response();
     }
     let selected = crate::error::or_respond!(direct: receipt::selection(&http_request));
     let continuation = match continuation_selector(&http_request, &req) {
@@ -170,10 +165,8 @@ pub async fn retry_waiting_handler(
     path: web::Path<String>,
 ) -> HttpResponse {
     let session_id = path.into_inner();
-    if let Err(error) =
-        crate::handlers::agent::tickets::require_supervisor_owner(&state, &http, &session_id).await
-    {
-        return crate::handlers::agent::tickets::TicketHttpError::from(error).error_response();
+    if let Err(error) = require_supervisor_owner(&state, &http, &session_id).await {
+        return error.error_response();
     }
     match state
         .live_retry

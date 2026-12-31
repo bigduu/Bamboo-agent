@@ -4,14 +4,16 @@ pub mod patrol;
 pub mod ready_policy;
 pub mod sprints;
 pub mod token_budget;
-use actix_web::{http::StatusCode, web, HttpMessage, HttpRequest, HttpResponse, ResponseError};
+#[cfg(test)]
+use actix_web::HttpMessage;
+use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse, ResponseError};
 use bamboo_engine::ticket_worker_plan::tickets::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
     app_state::{ticket_application::TicketApplication, AppState},
-    handlers::settings::{bootstrap_access_snapshot, BootstrapRequestState},
+    handlers::owner_access::{require_owner, OwnerAccessError, VerifiedOwner},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -27,43 +29,20 @@ impl ResponseError for TicketHttpError {
     }
 }
 
-pub(crate) async fn user(state: &AppState, req: &HttpRequest) -> Result<Principal> {
-    let config = state.config.read().await;
-    // A run-scoped Worker credential cannot be promoted to a User by reaching
-    // this endpoint. Remote open-instance traffic also needs verified access.
-    Error::deny_if(
-        req.extensions()
-            .get::<crate::codex_run_tokens::CodexRunAuthContext>()
-            .is_some()
-            || bootstrap_access_snapshot(&config, req).request_state
-                == BootstrapRequestState::Unauthenticated,
-        "verified owner access required",
-    )?;
-    Ok(Principal::User {
+pub(crate) fn owner_principal(_: VerifiedOwner) -> Principal {
+    Principal::User {
         user_id: "host-owner".into(),
-    })
+    }
 }
 
-/// Existing canonical Supervisor read access stays owner-only after mutation rollback.
-pub(crate) async fn require_supervisor_owner(
-    state: &AppState,
-    req: &HttpRequest,
-    session_id: &str,
-) -> Result<()> {
-    let authority = state
-        .storage
-        .load_root_authority(session_id)
+pub(crate) async fn user(state: &AppState, req: &HttpRequest) -> Result<Principal> {
+    require_owner(state, req)
         .await
-        .map_err(Error::unavailable)?;
-    if authority.is_some_and(|session| {
-        matches!(
-            session.authority_identity,
-            bamboo_domain::SessionAuthorityIdentity::Supervisor { .. }
-        )
-    }) {
-        user(state, req).await?;
-    }
-    Ok(())
+        .map(owner_principal)
+        .map_err(|error| match error {
+            OwnerAccessError::Denied(reason) => Error::denied(reason),
+            OwnerAccessError::Unavailable(reason) => Error::unavailable(reason),
+        })
 }
 
 pub async fn scope(

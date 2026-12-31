@@ -5,7 +5,8 @@ use std::sync::{Arc, OnceLock};
 
 use crate::{
     app_state::AppState,
-    handlers::agent::{execute, run_output::SELECTED_OUTPUT_ON_ADMISSION, tickets},
+    handlers::agent::{execute, run_output::SELECTED_OUTPUT_ON_ADMISSION},
+    handlers::owner_access::require_owner,
 };
 use actix_web::{
     body::to_bytes,
@@ -231,10 +232,8 @@ async fn activate_exact(
     };
     // A provider/Worker-scoped credential must never become a User execution
     // capability merely by reaching its allowed model-proxy endpoint.
-    if let Err(reason) = tickets::user(&state, &http).await {
-        return Err(Box::new(no_store(
-            tickets::TicketHttpError::from(reason).error_response(),
-        )));
+    if let Err(reason) = require_owner(&state, &http).await {
+        return Err(Box::new(no_store(reason.error_response())));
     }
     let activation = Box::pin(execute::handler(
         state,

@@ -432,9 +432,7 @@ pub async fn list_supervisor_approval_cards(
         MAX_APPROVAL_CANDIDATES, MAX_APPROVAL_CARDS,
     };
 
-    crate::handlers::agent::tickets::user(&state, &request)
-        .await
-        .map_err(crate::handlers::agent::tickets::TicketHttpError::from)?;
+    crate::handlers::owner_access::require_owner(&state, &request).await?;
     let supervisor = state
         .storage
         .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)

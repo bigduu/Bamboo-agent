@@ -24,6 +24,7 @@
 
 mod direct_loopback;
 pub(crate) mod minilm;
+pub(crate) mod owner_access;
 
 // Agent API handlers (core functionality)
 pub mod agent;

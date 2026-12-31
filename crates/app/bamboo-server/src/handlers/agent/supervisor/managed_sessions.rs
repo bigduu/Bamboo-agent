@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::project_scope::{canonical_reference, publication_error, storage_error};
-use crate::{app_state::AppState, handlers::agent::tickets};
+use crate::{app_state::AppState, handlers::owner_access::require_owner};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,9 +133,7 @@ pub async fn inspect_managed_sessions(
     state: web::Data<AppState>,
     request: HttpRequest,
 ) -> actix_web::Result<HttpResponse> {
-    tickets::user(&state, &request)
-        .await
-        .map_err(tickets::TicketHttpError::from)?;
+    require_owner(&state, &request).await?;
     let reference = or_respond!(canonical_reference(&state).await);
     let query = match web::Query::<CurrentUserDirectoryQuery>::from_query(request.query_string()) {
         Ok(query) => query.into_inner(),
@@ -241,9 +239,7 @@ pub async fn inspect_managed_history(
     path: web::Path<String>,
     body: web::Json<BoundHistoryRequest>,
 ) -> actix_web::Result<HttpResponse> {
-    tickets::user(&state, &request)
-        .await
-        .map_err(tickets::TicketHttpError::from)?;
+    require_owner(&state, &request).await?;
     let session_id = path.into_inner();
     if body.target.session_id != session_id {
         return Ok(history_error(
@@ -497,9 +493,7 @@ pub async fn configure_managed_session(
     target: web::Path<String>,
     body: web::Json<ManagedSessionUpdate>,
 ) -> actix_web::Result<HttpResponse> {
-    tickets::user(&state, &request)
-        .await
-        .map_err(tickets::TicketHttpError::from)?;
+    require_owner(&state, &request).await?;
     let target_id = target.into_inner();
     if let Err(failure) = bamboo_domain::validate_supervisor_target_id(&target_id) {
         return Ok(error(StatusCode::BAD_REQUEST, "target_invalid", failure));

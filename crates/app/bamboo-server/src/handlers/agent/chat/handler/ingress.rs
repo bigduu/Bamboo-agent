@@ -3,7 +3,7 @@ use crate::error::ResponseResult;
 use bamboo_domain::JsonFields;
 
 use super::{ChatRequest, SessionCreateOperationRecord};
-use crate::{app_state::AppState, handlers::agent::tickets};
+use crate::{app_state::AppState, handlers::agent::tickets, handlers::owner_access::require_owner};
 use actix_web::{http::StatusCode, HttpRequest, HttpResponse, ResponseError};
 use bamboo_domain::{
     RootChatModePrecondition, Session, SessionActivationPolicy, SessionInboxError,
@@ -229,9 +229,9 @@ pub(super) async fn queue_task_retry(
     http: &HttpRequest,
     retry: &bamboo_domain::TaskRequestGuard,
 ) -> ResponseResult<Option<SessionInboxReceipt>> {
-    tickets::user(state, http)
+    require_owner(state, http)
         .await
-        .map_err(|e| tickets::TicketHttpError::from(e).error_response())?;
+        .map_err(|e| e.error_response())?;
     let envelope =
         construct_user_envelope(state, session, request, effective_message, None).await?;
     match state
@@ -329,9 +329,9 @@ pub(super) async fn queue(
     if !ticket && !plain_standard && !has_input_references(request) {
         return Ok(None);
     }
-    let principal = tickets::user(state, http)
+    let owner = require_owner(state, http)
         .await
-        .map_err(|e| tickets::TicketHttpError::from(e).error_response())?;
+        .map_err(|e| e.error_response())?;
     if [
         &request.thread_id,
         &request.in_reply_to,
@@ -395,6 +395,7 @@ pub(super) async fn queue(
             .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     }
     if ticket {
+        let principal = tickets::owner_principal(owner);
         let Principal::User { user_id } = &principal else {
             unreachable!("verified owner")
         };
