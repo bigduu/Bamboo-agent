@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use bamboo_agent_core::{Tool, ToolCtx, ToolError, ToolOutcome};
+use bamboo_domain::ResultContext;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -36,13 +37,10 @@ impl WriteStdinTool {
 
 #[async_trait]
 impl Tool for WriteStdinTool {
-    fn name(&self) -> &str {
-        "write_stdin"
-    }
-
-    fn description(&self) -> &str {
-        "Use this session's exec_command session_id. Unread results expire 300s after completion. Host restarts invalidate handles. Omit chars or pass an empty string to wait up to yield_time_ms for new output and status. Silence and exit_observed are advisory. Verify terminal status and exit code before assuming completion. If running, decide whether to wait, investigate or stop. When stdin_writable=true, nonempty chars sends exact bytes and eof=true closes the input pipe. Polling remains available after EOF. A lone Ctrl-C (\\u0003) stops the process. For output_log, use output_offset with its session_id to read without advancing the regular output cursor."
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "write_stdin",
+        "Use this session's exec_command session_id. Unread results expire 300s after completion. Host restarts invalidate handles. Omit chars or pass an empty string to wait up to yield_time_ms for new output and status. Silence and exit_observed are advisory. Verify terminal status and exit code before assuming completion. If running, decide whether to wait, investigate or stop. When stdin_writable=true, nonempty chars sends exact bytes and eof=true closes the input pipe. Polling remains available after EOF. A lone Ctrl-C (\\u0003) stops the process. For output_log, use output_offset with its session_id to read without advancing the regular output cursor.",
+    );
 
     fn parameters_schema(&self) -> serde_json::Value {
         json!({"type":"object","properties":{
@@ -60,16 +58,14 @@ impl Tool for WriteStdinTool {
         args: serde_json::Value,
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
-        let parsed: WriteStdinArgs = serde_json::from_value(args).map_err(|error| {
-            ToolError::InvalidArguments(format!("Invalid write_stdin args: {error}"))
-        })?;
+        let parsed: WriteStdinArgs = serde_json::from_value(args)
+            .map_err_context("Invalid write_stdin args", ToolError::InvalidArguments)?;
         let owner = owner_session(&ctx)?;
         if let Some(offset) = parsed.output_offset {
-            if !parsed.chars.is_empty() || parsed.eof || parsed.yield_time_ms.is_some() {
-                return Err(ToolError::invalid_arguments(
-                    "output_offset cannot be combined with chars, eof, or yield_time_ms",
-                ));
-            }
+            ToolError::invalid_if(
+                !parsed.chars.is_empty() || parsed.eof || parsed.yield_time_ms.is_some(),
+                "output_offset cannot be combined with chars, eof, or yield_time_ms",
+            )?;
             return read_retained_output(
                 owner,
                 &parsed.session_id,
@@ -83,9 +79,10 @@ impl Tool for WriteStdinTool {
             .ok_or_else(|| {
                 ToolError::execution("Exec session not found or not owned by this session (unread completed results expire after five minutes; handles do not survive Host restart)")
             })?;
-        if parsed.chars.len() > MAX_INPUT_BYTES {
-            return Err(ToolError::invalid_arguments("chars exceeds 65536 bytes"));
-        }
+        ToolError::invalid_if(
+            parsed.chars.len() > MAX_INPUT_BYTES,
+            "chars exceeds 65536 bytes",
+        )?;
         let state = shell.polled.as_ref().expect("validated exec session");
         // Serialize writes and the implicit output cursor, including callers
         // that already obtained an Arc while another poll was completing.
@@ -98,9 +95,7 @@ impl Tool for WriteStdinTool {
         let mut wait_ms = yield_duration(parsed.yield_time_ms);
         if parsed.chars == "\u{3}" {
             if state.is_headless() {
-                if !shell.request_owned_exec_stop() {
-                    return Err(ToolError::execution("Could not confirm stop of this command group. Poll its exact handle to check the terminal result."));
-                }
+                ToolError::fail_if(!shell.request_owned_exec_stop(), "Could not confirm stop of this command group. Poll its exact handle to check the terminal result.")?;
             } else {
                 shell.kill().await.map_err(ToolError::Execution)?;
             }

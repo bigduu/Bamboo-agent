@@ -5,10 +5,7 @@ use std::collections::HashSet;
 /// Supports JSON array format (`["skill-a","skill-b"]`) and
 /// legacy comma-separated format (`skill-a,skill-b`).
 pub fn parse_selected_skill_ids_metadata(raw: &str) -> Option<Vec<String>> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
-    }
+    let raw = bamboo_domain::trim_nonempty(raw)?;
 
     let parsed_json = serde_json::from_str::<Vec<String>>(raw).ok();
     let values = match parsed_json {

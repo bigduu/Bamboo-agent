@@ -1,11 +1,10 @@
+use bamboo_domain::JsonFields;
 use std::collections::HashMap;
 
 use serde_json::Value;
 
 pub(crate) fn parse_parallel_tool_calls(parameters: &HashMap<String, Value>) -> Option<bool> {
-    parameters
-        .get("parallel_tool_calls")
-        .and_then(|value| value.as_bool())
+    parameters.bool_field("parallel_tool_calls")
 }
 
 #[cfg(test)]

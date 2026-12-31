@@ -44,7 +44,6 @@ pub(super) fn shared_v1_routes(cfg: &mut web::ServiceConfig) {
 }
 
 fn workflow_routes(cfg: &mut web::ServiceConfig) {
-    const WORKFLOW_RUNS: &str = "/sessions/{session_id}/workflow-runs";
     const WORKFLOW: &str = "/bamboo/workflows/{name}";
     cfg.route(
         "/bamboo/workflow-definitions/validate",
@@ -81,136 +80,105 @@ fn workflow_routes(cfg: &mut web::ServiceConfig) {
     .route(
         "/sessions/{session_id}/workflow-proposals/{run_id}",
         get().to(settings::get_workflow_proposal),
-    )
-    .route(WORKFLOW_RUNS, post().to(workflow_runs::start))
-    .route(WORKFLOW_RUNS, get().to(workflow_runs::list))
-    .route(
-        "/sessions/{session_id}/workflow-runs/{run_id}",
-        get().to(workflow_runs::get),
-    )
-    .route(
-        "/sessions/{session_id}/workflow-runs/{run_id}/events",
-        get().to(workflow_runs::events),
-    )
-    .route(
-        "/sessions/{session_id}/workflow-runs/{run_id}/cancel",
-        post().to(workflow_runs::cancel),
-    )
-    .route(
-        "/sessions/{session_id}/workflow-runs/{run_id}/restart",
-        post().to(workflow_runs::restart),
-    )
-    .route(
-        "/sessions/{session_id}/workflow-runs/{run_id}/continue",
-        post().to(workflow_runs::continue_completed_prefix),
-    )
-    .route("/bamboo/workflows", get().to(settings::list_workflows))
-    .route(WORKFLOW, get().to(settings::get_workflow))
-    .route("/bamboo/workflows", post().to(settings::save_workflow))
-    .route(WORKFLOW, delete().to(settings::delete_workflow));
+    );
+    {
+        let mut route = super::routes_under(cfg, "/sessions/{session_id}/workflow-runs");
+        route("", post().to(workflow_runs::start));
+        route("", get().to(workflow_runs::list));
+        route("/{run_id}", get().to(workflow_runs::get));
+        route("/{run_id}/events", get().to(workflow_runs::events));
+        route("/{run_id}/cancel", post().to(workflow_runs::cancel));
+        route("/{run_id}/restart", post().to(workflow_runs::restart));
+        route(
+            "/{run_id}/continue",
+            post().to(workflow_runs::continue_completed_prefix),
+        );
+    }
+    cfg.route("/bamboo/workflows", get().to(settings::list_workflows))
+        .route(WORKFLOW, get().to(settings::get_workflow))
+        .route("/bamboo/workflows", post().to(settings::save_workflow))
+        .route(WORKFLOW, delete().to(settings::delete_workflow));
 }
 
 fn setup_and_config_routes(cfg: &mut web::ServiceConfig) {
-    cfg.route("/bamboo/setup/status", get().to(settings::get_setup_status))
-        .route(
-            "/bamboo/setup/complete",
-            post().to(settings::mark_setup_complete),
-        )
-        .route(
-            "/bamboo/setup/incomplete",
-            post().to(settings::mark_setup_incomplete),
-        )
-        .route("/bamboo/config", get().to(settings::get_bamboo_config))
-        .route("/bamboo/config", post().to(settings::set_bamboo_config))
-        .route(
-            "/bamboo/access/status",
-            get().to(settings::get_access_status),
-        )
-        .route(
-            "/bamboo/access/verify",
-            post().to(settings::verify_access_password),
-        )
-        .route(
-            "/bamboo/access/password",
-            post().to(settings::update_access_password),
-        )
-        .route(
-            "/bamboo/model-limits/defaults",
-            get().to(settings::get_model_limit_defaults),
-        )
-        .route(
-            "/bamboo/model-limits/effective",
-            post().to(settings::resolve_model_limit_windows),
-        )
-        .route(
-            "/bamboo/config/validate",
-            post().to(settings::validate_bamboo_config_patch),
-        )
-        .route(
-            "/bamboo/config/codex/detect",
-            post().to(settings::detect_codex_cli),
-        )
-        .route(
-            "/bamboo/hooks/test",
-            post().to(settings::test_lifecycle_hook),
-        )
-        .route(
-            "/bamboo/config/reset",
-            post().to(settings::reset_bamboo_config),
-        )
-        .route(
-            "/bamboo/config/recovery-status",
-            get().to(settings::get_config_recovery_status),
-        )
-        .route(
-            "/bamboo/config/recovery/confirm",
-            post().to(settings::confirm_config_recovery),
-        )
-        .route(
-            "/bamboo/config/live-health",
-            get().to(settings::get_live_config_health),
-        )
-        .route(
-            "/bamboo/config/provider-settings",
-            get().to(settings::get_provider_settings_section),
-        )
-        .route(
-            "/bamboo/config/provider-settings",
-            put().to(settings::put_provider_settings_section),
-        );
+    let mut route = super::routes_under(cfg, "/bamboo");
+    route("/setup/status", get().to(settings::get_setup_status));
+    route("/setup/complete", post().to(settings::mark_setup_complete));
+    route(
+        "/setup/incomplete",
+        post().to(settings::mark_setup_incomplete),
+    );
+    route("/config", get().to(settings::get_bamboo_config));
+    route("/config", post().to(settings::set_bamboo_config));
+    route("/access/status", get().to(settings::get_access_status));
+    route(
+        "/access/verify",
+        post().to(settings::verify_access_password),
+    );
+    route(
+        "/access/password",
+        post().to(settings::update_access_password),
+    );
+    route(
+        "/model-limits/defaults",
+        get().to(settings::get_model_limit_defaults),
+    );
+    route(
+        "/model-limits/effective",
+        post().to(settings::resolve_model_limit_windows),
+    );
+    route(
+        "/config/validate",
+        post().to(settings::validate_bamboo_config_patch),
+    );
+    route(
+        "/config/codex/detect",
+        post().to(settings::detect_codex_cli),
+    );
+    route("/hooks/test", post().to(settings::test_lifecycle_hook));
+    route("/config/reset", post().to(settings::reset_bamboo_config));
+    route(
+        "/config/recovery-status",
+        get().to(settings::get_config_recovery_status),
+    );
+    route(
+        "/config/recovery/confirm",
+        post().to(settings::confirm_config_recovery),
+    );
+    route(
+        "/config/live-health",
+        get().to(settings::get_live_config_health),
+    );
+    route(
+        "/config/provider-settings",
+        get().to(settings::get_provider_settings_section),
+    );
+    route(
+        "/config/provider-settings",
+        put().to(settings::put_provider_settings_section),
+    );
 }
 
 fn magpie_routes(cfg: &mut web::ServiceConfig) {
-    cfg.route(
-        "/bamboo/settings/magpie/handoff",
-        get().to(settings::get_magpie_handoff),
-    )
-    .route(
-        "/bamboo/settings/magpie/handoff/apply",
-        post().to(settings::apply_magpie_handoff),
-    )
-    .route(
-        "/bamboo/settings/magpie/handoff/disconnect",
+    let mut route = super::routes_under(cfg, "/bamboo/settings/magpie");
+    route("/handoff", get().to(settings::get_magpie_handoff));
+    route("/handoff/apply", post().to(settings::apply_magpie_handoff));
+    route(
+        "/handoff/disconnect",
         post().to(settings::disconnect_magpie_handoff),
-    )
-    .route(
-        "/bamboo/settings/magpie/bound",
-        get().to(settings::get_bound_magpie_capability),
-    )
-    .route(
-        "/bamboo/settings/magpie/bound/connect",
+    );
+    route("/bound", get().to(settings::get_bound_magpie_capability));
+    route(
+        "/bound/connect",
         post().to(settings::connect_bound_magpie_provider),
-    )
-    .route(
-        "/bamboo/settings/magpie/bound/disconnect",
+    );
+    route(
+        "/bound/disconnect",
         post().to(settings::disconnect_bound_magpie_provider),
-    )
-    .route(
-        "/bamboo/settings/magpie/connect",
-        post().to(settings::connect_magpie_provider),
-    )
-    .route(
-        "/bamboo/settings/magpie/disconnect",
+    );
+    route("/connect", post().to(settings::connect_magpie_provider));
+    route(
+        "/disconnect",
         post().to(settings::disconnect_magpie_provider),
     );
 }
@@ -307,52 +275,23 @@ fn provider_routes(cfg: &mut web::ServiceConfig) {
 }
 
 fn cluster_routes(cfg: &mut web::ServiceConfig) {
-    const NODES: &str = "/bamboo/settings/nodes";
-    const NODE: &str = "/bamboo/settings/nodes/{id}";
-    const CLUSTER: &str = "/bamboo/settings/clusters/{name}";
-    cfg.route(
-        "/bamboo/settings/pairing",
-        web::get().to(crate::pairing::status),
-    )
-    .route(
-        "/bamboo/settings/pairing/{action}",
-        web::post().to(crate::pairing::action),
-    )
-    .route(
-        "/bamboo/settings/placement-decision",
-        get().to(settings::pool_decision),
-    )
-    .route(NODES, get().to(settings::list_nodes))
-    .route(NODES, post().to(settings::create_node))
-    .route(NODE, get().to(settings::get_node))
-    .route(NODE, put().to(settings::update_node))
-    .route(NODE, delete().to(settings::delete_node))
-    .route(
-        "/bamboo/settings/nodes/{id}/test",
-        post().to(settings::node_test),
-    )
-    .route(
-        "/bamboo/settings/nodes/{id}/deploy",
-        post().to(settings::node_deploy),
-    )
-    .route(
-        "/bamboo/settings/nodes/{id}/stop",
-        post().to(settings::node_stop),
-    )
-    .route(
-        "/bamboo/settings/nodes/{id}/status",
-        get().to(settings::node_status),
-    )
-    .route(
-        "/bamboo/settings/nodes/{id}/logs",
-        get().to(settings::node_logs),
-    )
-    .route(
-        "/bamboo/settings/clusters",
-        post().to(settings::create_cluster),
-    )
-    .route(CLUSTER, put().to(settings::update_cluster))
-    .route(CLUSTER, delete().to(settings::delete_cluster));
+    let mut route = super::routes_under(cfg, "/bamboo/settings");
+    route("/pairing", web::get().to(crate::pairing::status));
+    route("/pairing/{action}", web::post().to(crate::pairing::action));
+    route("/placement-decision", get().to(settings::pool_decision));
+    route("/nodes", get().to(settings::list_nodes));
+    route("/nodes", post().to(settings::create_node));
+    route("/nodes/{id}", get().to(settings::get_node));
+    route("/nodes/{id}", put().to(settings::update_node));
+    route("/nodes/{id}", delete().to(settings::delete_node));
+    route("/nodes/{id}/test", post().to(settings::node_test));
+    route("/nodes/{id}/deploy", post().to(settings::node_deploy));
+    route("/nodes/{id}/stop", post().to(settings::node_stop));
+    route("/nodes/{id}/status", get().to(settings::node_status));
+    route("/nodes/{id}/logs", get().to(settings::node_logs));
+    route("/clusters", post().to(settings::create_cluster));
+    route("/clusters/{name}", put().to(settings::update_cluster));
+    route("/clusters/{name}", delete().to(settings::delete_cluster));
 }
 
 fn permission_routes(cfg: &mut web::ServiceConfig) {

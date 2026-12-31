@@ -1,5 +1,6 @@
 //! Root-scoped admission based on the canonical Child directories and leases.
 
+use bamboo_domain::io_error::{already_exists, would_block};
 use std::io;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -56,10 +57,7 @@ impl SessionStoreV2 {
             .await?;
         let check_births = |retained: u64| {
             if births.is_some_and(|cap| retired.saturating_add(retained) >= u64::from(cap.get())) {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "root cumulative child birth budget exhausted",
-                ));
+                return Err(would_block("root cumulative child birth budget exhausted"));
             }
             Ok(())
         };
@@ -76,10 +74,9 @@ impl SessionStoreV2 {
             check_births(descendants)?;
             if let Some(limit) = limit {
                 if descendants >= u64::from(limit.get()) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        format!("root child descendant limit reached (limit {limit})"),
-                    ));
+                    return Err(would_block(format!(
+                        "root child descendant limit reached (limit {limit})"
+                    )));
                 }
             }
             if let Some(name) = resident_name {
@@ -106,10 +103,9 @@ impl SessionStoreV2 {
                         .is_none_or(|(prior, incoming)| prior == incoming)
                     && existing.metadata.get("resident_name") == Some(name)
                 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        format!("resident Child '{name}' already exists"),
-                    ));
+                    return Err(already_exists(format!(
+                        "resident Child '{name}' already exists"
+                    )));
                 }
             }
         }

@@ -261,7 +261,7 @@ fn claude_reasoning_matches_pinned_messages_transform() {
             .as_object_mut()
             .unwrap()
             .extend(expected_controls.as_object().unwrap().clone());
-        let request = messages_request(content(), model, max_tokens, true, effort).unwrap();
+        let request = messages_request(content(), model, max_tokens, effort).unwrap();
         let mut body = serde_json::to_value(request).unwrap();
         if let Some(budget) = body
             .pointer("/thinking/budget_tokens")
@@ -565,8 +565,8 @@ fn native_tool_search_declarations_preserve_bamboo_wire_shape() {
         }
         .prepare(false)
     };
-    let body = serde_json::to_value(messages_request(content(), MODEL, 4096, true, None).unwrap())
-        .unwrap();
+    let body =
+        serde_json::to_value(messages_request(content(), MODEL, 4096, None).unwrap()).unwrap();
     assert_eq!(
         body,
         serialize_anthropic_request(content(), MODEL, 4096, true, None)
@@ -605,7 +605,7 @@ fn messages_request_preserves_native_extensions_and_all_bamboo_efforts() {
         Some(ReasoningEffort::Xhigh),
         Some(ReasoningEffort::Max),
     ] {
-        let request = messages_request(content(), "deepseek-flash", 4096, true, effort).unwrap();
+        let request = messages_request(content(), "deepseek-flash", 4096, effort).unwrap();
         let body = serde_json::to_value(request).unwrap();
         assert_eq!(
             body,

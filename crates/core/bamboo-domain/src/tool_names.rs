@@ -150,6 +150,14 @@ pub const SESSION_LOOP_TOOL_NAME: &str = "session_loop";
 pub const PACED_LOOP_WAKEUP_TOOL_NAME: &str = "schedule_loop_wakeup";
 pub const SESSION_COORDINATION_TOOL_NAME: &str = "session_coordination";
 
+/// Raw segment after the final legacy namespace separator. Leaves whitespace,
+/// case and aliases alone. Resolve registrations before interpreting a suffix.
+pub fn tool_name_suffix(reference: &str) -> &str {
+    reference
+        .rsplit_once("::")
+        .map_or(reference, |(_, name)| name)
+}
+
 /// Resolve any model- or host-facing tool reference to one canonical identity.
 ///
 /// Legacy `namespace::tool` references use the executable name after the last
@@ -165,7 +173,7 @@ pub fn canonical_tool_name(value: &str) -> String {
         return String::new();
     }
 
-    let unqualified = trimmed.rsplit("::").next().unwrap_or(trimmed).trim();
+    let unqualified = tool_name_suffix(trimmed).trim();
     let normalized = normalize_builtin_alias(unqualified);
     let canonical = resolve_alias(normalized).unwrap_or(normalized);
 
@@ -177,8 +185,7 @@ pub fn canonical_tool_name(value: &str) -> String {
         .clone()
         .find(|known| *known == canonical)
         .or_else(|| names.find(|known| known.eq_ignore_ascii_case(canonical)))
-        .map(str::to_string)
-        .unwrap_or_else(|| canonical.to_string())
+        .map_or_else(|| canonical.to_string(), str::to_string)
 }
 
 /// Normalizes a tool reference to a standard tool name.
@@ -342,6 +349,19 @@ pub fn is_builtin_tool(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suffix_keeps_raw_spelling_for_context_specific_tool_matching() {
+        for (raw, expected) in [
+            ("", ""),
+            ("ns::", ""),
+            (" a::b:: Browser ", " Browser "),
+            ("ns:::Read", "Read"),
+            ("mcp__primary__Browser", "mcp__primary__Browser"),
+        ] {
+            assert_eq!(tool_name_suffix(raw), expected);
+        }
+    }
 
     #[test]
     fn retired_names_have_only_disabled_policy_replacements() {

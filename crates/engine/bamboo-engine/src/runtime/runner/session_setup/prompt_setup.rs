@@ -1,3 +1,12 @@
+use crate::runtime::context::{
+    instruction::{INSTRUCTION_CONTEXT_END_MARKER, INSTRUCTION_CONTEXT_START_MARKER},
+    legacy_unwrapped_workspace_context_bounds, prompt_block_range, remove_prompt_range,
+    strip_wrapped_sections, ENV_CONTEXT_END_MARKER, ENV_CONTEXT_START_MARKER,
+    EXTERNAL_MEMORY_END_MARKER, EXTERNAL_MEMORY_START_MARKER, PROJECT_CONTEXT_END_MARKER,
+    PROJECT_CONTEXT_START_MARKER, SKILL_CONTEXT_END_MARKER, SKILL_CONTEXT_START_MARKER,
+    TASK_LIST_END_MARKER, TASK_LIST_START_MARKER, TOOL_GUIDE_END_MARKER, TOOL_GUIDE_START_MARKER,
+    WORKSPACE_CONTEXT_END_MARKER, WORKSPACE_CONTEXT_PREFIX, WORKSPACE_CONTEXT_START_MARKER,
+};
 use std::collections::BTreeSet;
 
 use crate::runtime::config::AgentLoopConfig;
@@ -10,9 +19,10 @@ use bamboo_tools::guide::{context::GuideBuildContext, EnhancedPromptBuilder};
 
 use super::super::prompt_context::{
     append_core_agent_directives, merge_system_prompt_with_contexts,
-    strip_existing_core_directives, strip_existing_external_memory, strip_existing_goal,
-    strip_existing_plan_mode_instructions, strip_existing_plan_runtime_context,
-    strip_existing_skill_context, strip_existing_task_list, strip_existing_tool_guide_context,
+    strip_existing_core_directives, strip_existing_env_context, strip_existing_external_memory,
+    strip_existing_goal, strip_existing_plan_mode_instructions,
+    strip_existing_plan_runtime_context, strip_existing_skill_context, strip_existing_task_list,
+    strip_existing_tool_guide_context,
 };
 
 const RUNTIME_PROMPT_COMPOSER_VERSION: &str = "bamboo.runtime-system-prompt.v3";
@@ -31,19 +41,6 @@ const INSTRUCTION_CONTEXT_SECTION_ID: &str = "instruction_context";
 const ENV_CONTEXT_SECTION_ID: &str = "env_context";
 const SKILL_CONTEXT_SECTION_ID: &str = "skill_context";
 const TOOL_GUIDE_SECTION_ID: &str = "tool_guide_context";
-const WORKSPACE_CONTEXT_START_MARKER: &str =
-    crate::runtime::context::WORKSPACE_CONTEXT_START_MARKER;
-const WORKSPACE_CONTEXT_END_MARKER: &str = crate::runtime::context::WORKSPACE_CONTEXT_END_MARKER;
-const WORKSPACE_CONTEXT_PREFIX: &str = crate::runtime::context::WORKSPACE_CONTEXT_PREFIX;
-const PROJECT_CONTEXT_START_MARKER: &str = crate::runtime::context::PROJECT_CONTEXT_START_MARKER;
-const PROJECT_CONTEXT_END_MARKER: &str = crate::runtime::context::PROJECT_CONTEXT_END_MARKER;
-const ENV_CONTEXT_START_MARKER: &str = crate::runtime::context::ENV_CONTEXT_START_MARKER;
-const ENV_CONTEXT_END_MARKER: &str = crate::runtime::context::ENV_CONTEXT_END_MARKER;
-const INSTRUCTION_CONTEXT_START_MARKER: &str =
-    crate::runtime::context::instruction::INSTRUCTION_CONTEXT_START_MARKER;
-const INSTRUCTION_CONTEXT_END_MARKER: &str =
-    crate::runtime::context::instruction::INSTRUCTION_CONTEXT_END_MARKER;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PromptLayer {
     CoreStatic,
@@ -202,52 +199,43 @@ impl PromptAssemblyReport {
             self.sections
                 .iter()
                 .find(|section| section.id == id && section.enabled)
-                .map(|section| section.content.trim().to_string())
-                .filter(|value| !value.is_empty())
+                .and_then(|section| bamboo_domain::trim_nonempty_owned(&section.content))
         };
-        let base_system_prompt = section_content(BASE_PROMPT_SECTION_ID).unwrap_or_default();
-        let project_context = section_content(PROJECT_CONTEXT_SECTION_ID);
-        let workspace_context = section_content(WORKSPACE_CONTEXT_SECTION_ID);
-        let instruction_context = section_content(INSTRUCTION_CONTEXT_SECTION_ID);
-        let env_context = section_content(ENV_CONTEXT_SECTION_ID);
-        let skill_context = section_content(SKILL_CONTEXT_SECTION_ID);
-        let tool_guide_context = section_content(TOOL_GUIDE_SECTION_ID);
-        let enhancement_prompt = derive_enhancement_prompt(
-            &base_system_prompt,
-            effective_system_prompt,
-            project_context.as_deref(),
-            workspace_context.as_deref(),
-            instruction_context.as_deref(),
-            env_context.as_deref(),
-            skill_context.as_deref(),
-            tool_guide_context.as_deref(),
-            None,
-            None,
-        );
-
-        let external_memory_parts = parse_prompt_external_memory_sections(None);
-
-        PromptSnapshot {
-            base_system_prompt,
-            enhancement_prompt,
-            project_context,
-            workspace_context,
-            instruction_context,
-            env_context,
-            skill_context,
-            tool_guide_context,
-            dream_notebook: external_memory_parts.dream_notebook,
-            session_memory_note: external_memory_parts.session_memory_note,
-            project_memory_index: external_memory_parts.project_memory_index,
-            relevant_durable_memories: external_memory_parts.relevant_durable_memories,
-            project_dream: external_memory_parts.project_dream,
-            global_dream_fallback: external_memory_parts.global_dream_fallback,
-            prompt_memory_observability: None,
-            external_memory: None,
-            task_list: None,
+        let mut snapshot = PromptSnapshot {
+            base_system_prompt: section_content(BASE_PROMPT_SECTION_ID).unwrap_or_default(),
+            project_context: section_content(PROJECT_CONTEXT_SECTION_ID),
+            workspace_context: section_content(WORKSPACE_CONTEXT_SECTION_ID),
+            instruction_context: section_content(INSTRUCTION_CONTEXT_SECTION_ID),
+            env_context: section_content(ENV_CONTEXT_SECTION_ID),
+            skill_context: section_content(SKILL_CONTEXT_SECTION_ID),
+            tool_guide_context: section_content(TOOL_GUIDE_SECTION_ID),
             effective_system_prompt: effective_system_prompt.trim().to_string(),
-        }
+            ..PromptSnapshot::default()
+        };
+        snapshot.enhancement_prompt = derive_enhancement_prompt(&snapshot);
+        snapshot
     }
+}
+
+/// Only the first system message is authoritative, even if it is empty.
+pub(crate) fn first_system_prompt(session: &Session) -> Option<&str> {
+    session
+        .messages
+        .iter()
+        .find(|message| matches!(message.role, bamboo_agent_core::Role::System))
+        .map(|message| message.content.as_str())
+}
+
+/// Always refresh all six derived fields, including when the memory block disappears.
+pub(crate) fn set_snapshot_memory(snapshot: &mut PromptSnapshot, external_memory: Option<String>) {
+    let parts = parse_prompt_external_memory_sections(external_memory.as_deref());
+    snapshot.dream_notebook = parts.dream_notebook;
+    snapshot.session_memory_note = parts.session_memory_note;
+    snapshot.project_memory_index = parts.project_memory_index;
+    snapshot.relevant_durable_memories = parts.relevant_durable_memories;
+    snapshot.project_dream = parts.project_dream;
+    snapshot.global_dream_fallback = parts.global_dream_fallback;
+    snapshot.external_memory = external_memory;
 }
 
 pub(crate) fn resolve_base_prompt_for_language<'a>(
@@ -257,32 +245,17 @@ pub(crate) fn resolve_base_prompt_for_language<'a>(
     config
         .system_prompt
         .as_deref()
-        .or_else(|| {
-            session
-                .messages
-                .iter()
-                .find(|message| matches!(message.role, bamboo_agent_core::Role::System))
-                .map(|message| message.content.as_str())
-        })
+        .or_else(|| first_system_prompt(session))
         .unwrap_or_default()
 }
 
 pub(crate) fn workspace_context_from_session(session: &Session) -> Option<String> {
-    let workspace_path = session
-        .workspace_path_meta()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())?;
+    let workspace_path = bamboo_domain::trim_optional_string(session.workspace_path_meta())?;
     let source = crate::project_context::WorkspaceSource::from_metadata(
-        session
-            .metadata
-            .get(crate::project_context::WORKSPACE_SOURCE_METADATA_KEY)
-            .map(String::as_str),
+        session.raw_metadata(crate::project_context::WORKSPACE_SOURCE_METADATA_KEY),
     );
     let binding = crate::project_context::WorkspaceBindingStatus::from_metadata(
-        session
-            .metadata
-            .get(crate::project_context::WORKSPACE_BINDING_STATUS_METADATA_KEY)
-            .map(String::as_str),
+        session.raw_metadata(crate::project_context::WORKSPACE_BINDING_STATUS_METADATA_KEY),
     );
     crate::runtime::context::build_workspace_prompt_context_with_binding_and_source(
         &workspace_path,
@@ -293,9 +266,7 @@ pub(crate) fn workspace_context_from_session(session: &Session) -> Option<String
 
 fn project_context_from_session(session: &Session) -> Option<String> {
     session
-        .metadata
-        .get(crate::project_context::PROJECT_CONTEXT_RENDERED_KEY)
-        .map(String::as_str)
+        .raw_metadata(crate::project_context::PROJECT_CONTEXT_RENDERED_KEY)
         .and_then(bamboo_domain::trim_nonempty_owned)
 }
 
@@ -462,9 +433,7 @@ pub(crate) fn apply_system_prompt_contexts(
     if skill_context.trim().is_empty() {
         session.metadata.remove("skill.context");
     } else {
-        session
-            .metadata
-            .insert("skill.context".to_string(), skill_context.to_string());
+        session.set_raw_metadata("skill.context", skill_context.to_string());
     }
     let merged_prompt = base_prompt.clone();
     if let Some(system_message) = session
@@ -504,12 +473,10 @@ pub(crate) fn persist_prompt_snapshot_metadata(session: &mut Session, snapshot: 
 }
 
 pub fn read_prompt_snapshot_metadata(session: &Session) -> Option<PromptSnapshot> {
-    session.prompt_snapshot.clone().or_else(|| {
-        session
-            .metadata
-            .get(RUNTIME_PROMPT_SNAPSHOT_KEY)
-            .and_then(|raw| serde_json::from_str::<PromptSnapshot>(raw).ok())
-    })
+    session
+        .prompt_snapshot
+        .clone()
+        .or_else(|| session.metadata_json::<PromptSnapshot>(RUNTIME_PROMPT_SNAPSHOT_KEY))
 }
 
 fn read_prompt_memory_observability(session: &Session) -> Option<PromptMemoryObservability> {
@@ -519,22 +486,16 @@ fn read_prompt_memory_observability(session: &Session) -> Option<PromptMemoryObs
         .and_then(|snapshot| snapshot.prompt_memory_observability.clone())
         .or_else(|| {
             session
-                .metadata
-                .get(RUNTIME_PROMPT_MEMORY_OBSERVABILITY_KEY)
-                .and_then(|raw| serde_json::from_str::<PromptMemoryObservability>(raw).ok())
+                .metadata_json::<PromptMemoryObservability>(RUNTIME_PROMPT_MEMORY_OBSERVABILITY_KEY)
         })
 }
 
 pub fn refresh_prompt_snapshot_from_session(session: &mut Session) {
     migrate_legacy_workspace_prompt(session);
-    let effective_system_prompt = session
-        .messages
-        .iter()
-        .find(|message| matches!(message.role, bamboo_agent_core::Role::System))
-        .map(|message| message.content.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_default();
-
+    let effective_system_prompt = first_system_prompt(session)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
     let project_context = project_context_from_session(session);
     let workspace_context = workspace_context_from_session(session);
     let instruction_context = instruction_context_from_session(session);
@@ -542,18 +503,18 @@ pub fn refresh_prompt_snapshot_from_session(session: &mut Session) {
     let skill_context = session.metadata.get("skill.context").cloned();
     let tool_guide_context = extract_wrapped_section(
         &effective_system_prompt,
-        "<!-- BAMBOO_TOOL_GUIDE_START -->",
-        "<!-- BAMBOO_TOOL_GUIDE_END -->",
+        TOOL_GUIDE_START_MARKER,
+        TOOL_GUIDE_END_MARKER,
     );
     let external_memory = extract_wrapped_section(
         &effective_system_prompt,
-        "<!-- BAMBOO_EXTERNAL_MEMORY_START -->",
-        "<!-- BAMBOO_EXTERNAL_MEMORY_END -->",
+        EXTERNAL_MEMORY_START_MARKER,
+        EXTERNAL_MEMORY_END_MARKER,
     );
     let task_list = extract_wrapped_section(
         &effective_system_prompt,
-        "<!-- BAMBOO_TASK_LIST_START -->",
-        "<!-- BAMBOO_TASK_LIST_END -->",
+        TASK_LIST_START_MARKER,
+        TASK_LIST_END_MARKER,
     );
 
     let base_system_prompt = session
@@ -561,46 +522,24 @@ pub fn refresh_prompt_snapshot_from_session(session: &mut Session) {
         .get("base_system_prompt")
         .cloned()
         .unwrap_or_else(|| normalize_base_prompt(&effective_system_prompt));
-    let enhancement_prompt = session.enhance_prompt().or_else(|| {
-        derive_enhancement_prompt(
-            &base_system_prompt,
-            &effective_system_prompt,
-            project_context.as_deref(),
-            workspace_context.as_deref(),
-            instruction_context.as_deref(),
-            env_context.as_deref(),
-            skill_context.as_deref(),
-            tool_guide_context.as_deref(),
-            external_memory.as_deref(),
-            task_list.as_deref(),
-        )
-    });
-
-    let external_memory_parts = parse_prompt_external_memory_sections(external_memory.as_deref());
-
-    persist_prompt_snapshot_metadata(
-        session,
-        PromptSnapshot {
-            base_system_prompt,
-            enhancement_prompt,
-            project_context,
-            workspace_context,
-            instruction_context,
-            env_context,
-            skill_context,
-            tool_guide_context,
-            dream_notebook: external_memory_parts.dream_notebook,
-            session_memory_note: external_memory_parts.session_memory_note,
-            project_memory_index: external_memory_parts.project_memory_index,
-            relevant_durable_memories: external_memory_parts.relevant_durable_memories,
-            project_dream: external_memory_parts.project_dream,
-            global_dream_fallback: external_memory_parts.global_dream_fallback,
-            prompt_memory_observability: read_prompt_memory_observability(session),
-            external_memory,
-            task_list,
-            effective_system_prompt,
-        },
-    );
+    let mut snapshot = PromptSnapshot {
+        base_system_prompt,
+        project_context,
+        workspace_context,
+        instruction_context,
+        env_context,
+        skill_context,
+        tool_guide_context,
+        prompt_memory_observability: read_prompt_memory_observability(session),
+        task_list,
+        effective_system_prompt,
+        ..PromptSnapshot::default()
+    };
+    set_snapshot_memory(&mut snapshot, external_memory);
+    snapshot.enhancement_prompt = session
+        .enhance_prompt()
+        .or_else(|| derive_enhancement_prompt(&snapshot));
+    persist_prompt_snapshot_metadata(session, snapshot);
 }
 
 fn build_prompt_sections(
@@ -664,10 +603,7 @@ fn build_prompt_sections(
 /// Existing metadata always wins. Marker parsing exists only at this migration
 /// boundary and is never used by normal round assembly.
 pub(crate) fn migrate_legacy_workspace_prompt(session: &mut Session) -> bool {
-    let authoritative_path = session
-        .workspace_path_meta()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+    let authoritative_path = bamboo_domain::trim_optional_string(session.workspace_path_meta());
     let mut recovered_path = None;
     let mut changed = false;
 
@@ -688,19 +624,12 @@ pub(crate) fn migrate_legacy_workspace_prompt(session: &mut Session) -> bool {
                 INSTRUCTION_CONTEXT_END_MARKER,
             ),
             (ENV_CONTEXT_START_MARKER, ENV_CONTEXT_END_MARKER),
-            (
-                "<!-- BAMBOO_SKILL_CONTEXT_START -->",
-                "<!-- BAMBOO_SKILL_CONTEXT_END -->",
-            ),
-            (
-                "<!-- BAMBOO_TOOL_GUIDE_START -->",
-                "<!-- BAMBOO_TOOL_GUIDE_END -->",
-            ),
+            (SKILL_CONTEXT_START_MARKER, SKILL_CONTEXT_END_MARKER),
+            (TOOL_GUIDE_START_MARKER, TOOL_GUIDE_END_MARKER),
         ]
         .iter()
-        .any(|(start, end)| strip_wrapped_section(&message.content, start, end).is_some())
-            || crate::runtime::context::legacy_unwrapped_workspace_context_bounds(&message.content)
-                .is_some();
+        .any(|(start, end)| prompt_block_range(&message.content, start, end).is_some())
+            || legacy_unwrapped_workspace_context_bounds(&message.content).is_some();
         if !has_legacy_section {
             continue;
         }
@@ -710,10 +639,7 @@ pub(crate) fn migrate_legacy_workspace_prompt(session: &mut Session) -> bool {
                 .and_then(workspace_path_from_context)
                 .map(ToString::to_string);
         }
-        let without_project = strip_project_context(&message.content);
-        let without_workspace = strip_workspace_context(&without_project);
-        let without_instruction = strip_all_instruction_context(&without_workspace);
-        let without_env = strip_env_context(&without_instruction);
+        let without_env = strip_contexts(&message.content);
         let without_skill = strip_existing_skill_context(&without_env);
         let cleaned = strip_existing_tool_guide_context(&without_skill);
         if cleaned != message.content {
@@ -732,19 +658,16 @@ pub(crate) fn migrate_legacy_workspace_prompt(session: &mut Session) -> bool {
     }
 
     if authoritative_path.is_none() {
-        if let Some(path) = recovered_path
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-        {
+        if let Some(path) = bamboo_domain::trim_optional_string(recovered_path) {
             session.set_workspace_path_meta(path);
-            session.metadata.insert(
-                crate::project_context::WORKSPACE_SOURCE_METADATA_KEY.to_string(),
+            session.set_raw_metadata(
+                crate::project_context::WORKSPACE_SOURCE_METADATA_KEY,
                 crate::project_context::WorkspaceSource::Session
                     .as_str()
                     .to_string(),
             );
-            session.metadata.insert(
-                crate::project_context::WORKSPACE_BINDING_STATUS_METADATA_KEY.to_string(),
+            session.set_raw_metadata(
+                crate::project_context::WORKSPACE_BINDING_STATUS_METADATA_KEY,
                 crate::project_context::WorkspaceBindingStatus::Unregistered
                     .as_str()
                     .to_string(),
@@ -757,10 +680,7 @@ pub(crate) fn migrate_legacy_workspace_prompt(session: &mut Session) -> bool {
 }
 
 pub(crate) fn normalize_base_prompt(prompt: &str) -> String {
-    let without_project = strip_project_context(prompt);
-    let without_workspace = strip_workspace_context(&without_project);
-    let without_instruction = strip_all_instruction_context(&without_workspace);
-    let without_env = strip_env_context(&without_instruction);
+    let without_env = strip_contexts(prompt);
     let without_external_memory = strip_existing_external_memory(&without_env);
     let without_task_list = strip_existing_task_list(&without_external_memory);
     let without_plan_mode = strip_existing_plan_mode_instructions(&without_task_list);
@@ -779,46 +699,25 @@ pub(crate) fn normalize_base_prompt(prompt: &str) -> String {
     merge_system_prompt_with_contexts(&without_directives, "", "")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn derive_enhancement_prompt(
-    base_system_prompt: &str,
-    effective_system_prompt: &str,
-    project_context: Option<&str>,
-    workspace_context: Option<&str>,
-    instruction_context: Option<&str>,
-    env_context: Option<&str>,
-    skill_context: Option<&str>,
-    tool_guide_context: Option<&str>,
-    external_memory: Option<&str>,
-    task_list: Option<&str>,
-) -> Option<String> {
-    let mut stripped = effective_system_prompt.trim().to_string();
+fn derive_enhancement_prompt(snapshot: &PromptSnapshot) -> Option<String> {
+    let base = bamboo_domain::trim_nonempty(&snapshot.base_system_prompt)?;
+    let mut stripped = snapshot.effective_system_prompt.trim().to_owned();
     for section in [
-        project_context,
-        workspace_context,
-        instruction_context,
-        env_context,
-        skill_context,
-        tool_guide_context,
-        external_memory,
-        task_list,
+        &snapshot.project_context,
+        &snapshot.workspace_context,
+        &snapshot.instruction_context,
+        &snapshot.env_context,
+        &snapshot.skill_context,
+        &snapshot.tool_guide_context,
+        &snapshot.external_memory,
+        &snapshot.task_list,
     ]
     .into_iter()
-    .flatten()
-    .filter_map(bamboo_domain::trim_nonempty)
+    .filter_map(|value| value.as_deref().and_then(bamboo_domain::trim_nonempty))
     {
         stripped = stripped.replace(section, "");
     }
-    let normalized = stripped.trim().to_string();
-    let base = base_system_prompt.trim();
-    if base.is_empty() || normalized.is_empty() || normalized == base {
-        None
-    } else if let Some(remainder) = normalized.strip_prefix(base) {
-        let remainder = remainder.trim();
-        (!remainder.is_empty()).then(|| remainder.to_string())
-    } else {
-        None
-    }
+    bamboo_domain::trim_nonempty_owned(stripped.trim().strip_prefix(base)?)
 }
 
 fn extract_workspace_context(prompt: &str) -> Option<String> {
@@ -830,112 +729,50 @@ fn extract_workspace_context(prompt: &str) -> Option<String> {
     .or_else(|| extract_legacy_workspace_context(prompt))
 }
 
-fn strip_workspace_context(prompt: &str) -> String {
-    let had_generated_workspace = prompt.contains(WORKSPACE_CONTEXT_START_MARKER)
-        || crate::runtime::context::legacy_unwrapped_workspace_context_bounds(prompt).is_some();
-    let mut current = prompt.trim().to_string();
-    while let Some(stripped) = strip_wrapped_section(
-        &current,
-        WORKSPACE_CONTEXT_START_MARKER,
-        WORKSPACE_CONTEXT_END_MARKER,
-    ) {
-        if stripped == current {
-            break;
-        }
-        current = stripped.trim().to_string();
-    }
-    loop {
-        let stripped = strip_legacy_workspace_context(&current).trim().to_string();
-        if stripped == current {
-            break;
-        }
-        current = stripped;
-    }
-    if had_generated_workspace {
-        current = strip_exact_generated_section(
-            &current,
-            &crate::runtime::context::workspace_prompt_guidance(),
-        );
-    }
-    current
-}
-
-fn strip_exact_generated_section(prompt: &str, section: &str) -> String {
-    let mut current = prompt.trim().to_string();
-    let section = section.trim();
-    if section.is_empty() {
-        return current;
-    }
-    while let Some(start_idx) = current.find(section) {
-        let end_idx = start_idx + section.len();
-        let before = current[..start_idx].trim_end();
-        let after = current[end_idx..].trim_start();
-        current = match (before.is_empty(), after.is_empty()) {
-            (true, true) => String::new(),
-            (true, false) => after.to_string(),
-            (false, true) => before.to_string(),
-            (false, false) => format!("{before}\n\n{after}"),
-        };
-    }
-    current
-}
-
-fn strip_project_context(prompt: &str) -> String {
-    if !prompt.contains(PROJECT_CONTEXT_START_MARKER) {
-        return prompt.to_string();
-    }
-    let mut current = prompt.trim().to_string();
-    loop {
-        let Some(stripped) = strip_wrapped_section(
-            &current,
+// Both legacy migration and normalization remove these four sections in
+// the same order. Legacy workspace detection observes the original leading
+// whitespace when there was no project block.
+fn strip_contexts(prompt: &str) -> String {
+    let project_free;
+    let prompt = if prompt.contains(PROJECT_CONTEXT_START_MARKER) {
+        project_free = strip_wrapped_sections(
+            prompt.trim(),
             PROJECT_CONTEXT_START_MARKER,
             PROJECT_CONTEXT_END_MARKER,
-        ) else {
-            return current;
-        };
-        let stripped = stripped.trim().to_string();
-        if stripped == current {
-            return current;
-        }
-        current = stripped;
-    }
-}
-
-fn strip_instruction_context(prompt: &str) -> String {
-    strip_wrapped_section(
-        prompt,
+        );
+        &project_free
+    } else {
+        prompt
+    };
+    let workspace_free = strip_workspace_context(prompt);
+    let instruction_free = strip_wrapped_sections(
+        &workspace_free,
         INSTRUCTION_CONTEXT_START_MARKER,
         INSTRUCTION_CONTEXT_END_MARKER,
-    )
-    .map(|stripped| stripped.trim().to_string())
-    .unwrap_or_else(|| prompt.trim().to_string())
+    );
+    strip_existing_env_context(&instruction_free)
 }
 
-fn strip_all_instruction_context(prompt: &str) -> String {
-    let mut current = prompt.trim().to_string();
-    loop {
-        let stripped = strip_instruction_context(&current);
-        if stripped == current {
-            return current;
-        }
-        current = stripped;
+fn strip_workspace_context(prompt: &str) -> String {
+    let generated = prompt.contains(WORKSPACE_CONTEXT_START_MARKER)
+        || legacy_unwrapped_workspace_context_bounds(prompt).is_some();
+    let mut current = strip_wrapped_sections(
+        prompt.trim(),
+        WORKSPACE_CONTEXT_START_MARKER,
+        WORKSPACE_CONTEXT_END_MARKER,
+    );
+    while let Some((start, end)) = legacy_unwrapped_workspace_context_bounds(&current) {
+        current = remove_prompt_range(&current, start..end);
     }
-}
-
-fn strip_env_context(prompt: &str) -> String {
-    let mut current = prompt.trim().to_string();
-    loop {
-        let Some(stripped) =
-            strip_wrapped_section(&current, ENV_CONTEXT_START_MARKER, ENV_CONTEXT_END_MARKER)
-        else {
-            return current;
-        };
-        let stripped = stripped.trim().to_string();
-        if stripped == current {
-            return current;
+    if generated {
+        let guidance = crate::runtime::context::workspace_prompt_guidance();
+        if let Some(section) = bamboo_domain::trim_nonempty(&guidance) {
+            while let Some(start) = current.find(section) {
+                current = remove_prompt_range(&current, start..start + section.len());
+            }
         }
-        current = stripped;
     }
+    current
 }
 
 fn workspace_path_from_context(context: &str) -> Option<&str> {
@@ -947,53 +784,15 @@ fn workspace_path_from_context(context: &str) -> Option<&str> {
 }
 
 fn extract_wrapped_section(prompt: &str, start_marker: &str, end_marker: &str) -> Option<String> {
-    let start_idx = prompt.find(start_marker)?;
-    let section_start = start_idx + start_marker.len();
-    let end_rel_idx = prompt[section_start..].find(end_marker)?;
-    let section_end = section_start + end_rel_idx;
-    let section = prompt[start_idx..section_end + end_marker.len()].trim();
-    (!section.is_empty()).then(|| section.to_string())
-}
-
-fn strip_wrapped_section(prompt: &str, start_marker: &str, end_marker: &str) -> Option<String> {
-    let start_idx = prompt.find(start_marker)?;
-    let section_start = start_idx + start_marker.len();
-    let end_rel_idx = prompt[section_start..].find(end_marker)?;
-    let end_idx = section_start + end_rel_idx + end_marker.len();
-
-    let before = prompt[..start_idx].trim_end();
-    let after = prompt[end_idx..].trim_start();
-
-    Some(match (before.is_empty(), after.is_empty()) {
-        (true, true) => String::new(),
-        (true, false) => after.to_string(),
-        (false, true) => before.to_string(),
-        (false, false) => format!("{before}\n\n{after}"),
-    })
+    bamboo_domain::trim_nonempty_owned(
+        &prompt[prompt_block_range(prompt, start_marker, end_marker)?],
+    )
 }
 
 fn extract_legacy_workspace_context(prompt: &str) -> Option<String> {
-    let (start_idx, end_idx) =
-        crate::runtime::context::legacy_unwrapped_workspace_context_bounds(prompt)?;
+    let (start_idx, end_idx) = legacy_unwrapped_workspace_context_bounds(prompt)?;
     let section = prompt[start_idx..end_idx].trim();
     (!section.is_empty()).then(|| section.to_string())
-}
-
-fn strip_legacy_workspace_context(prompt: &str) -> String {
-    let Some((start_idx, end_idx)) =
-        crate::runtime::context::legacy_unwrapped_workspace_context_bounds(prompt)
-    else {
-        return prompt.to_string();
-    };
-
-    let before = prompt[..start_idx].trim_end();
-    let after = prompt[end_idx..].trim_start();
-    match (before.is_empty(), after.is_empty()) {
-        (true, true) => String::new(),
-        (true, false) => after.to_string(),
-        (false, true) => before.to_string(),
-        (false, false) => format!("{before}\n\n{after}"),
-    }
 }
 
 fn log_runtime_prompt_assembly_summary(
@@ -1030,20 +829,11 @@ fn log_runtime_prompt_assembly_summary(
 }
 
 fn persist_runtime_prompt_metadata(session: &mut Session, report: &PromptAssemblyReport) {
-    session.metadata.insert(
-        RUNTIME_PROMPT_VERSION_KEY.to_string(),
-        report.version.to_string(),
-    );
-    session.metadata.insert(
-        RUNTIME_PROMPT_FLAGS_KEY.to_string(),
-        report.component_flags_value(),
-    );
-    session.metadata.insert(
-        RUNTIME_PROMPT_LENGTHS_KEY.to_string(),
-        report.component_lengths_value(),
-    );
-    session.metadata.insert(
-        RUNTIME_PROMPT_SECTION_LAYOUT_KEY.to_string(),
+    session.set_raw_metadata(RUNTIME_PROMPT_VERSION_KEY, report.version.to_string());
+    session.set_raw_metadata(RUNTIME_PROMPT_FLAGS_KEY, report.component_flags_value());
+    session.set_raw_metadata(RUNTIME_PROMPT_LENGTHS_KEY, report.component_lengths_value());
+    session.set_raw_metadata(
+        RUNTIME_PROMPT_SECTION_LAYOUT_KEY,
         report.section_layout_value(),
     );
 }

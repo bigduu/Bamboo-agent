@@ -1,13 +1,14 @@
 //! Immutable, bounded materialized context files. These are disposable read
 //! projections, never session state or a second command queue.
 
+use bamboo_domain::io_error::optional_io;
 use bamboo_domain::is_lowercase_hex_64;
+use bamboo_domain::ResultContext;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use fs2::FileExt;
-use sha2::{Digest, Sha256};
 
 pub const MAX_CONTEXT_SNAPSHOTS_PER_ROOT: usize = 64;
 pub const MAX_CONTEXT_STATUS_BYTES: usize = 8 * 1024;
@@ -30,11 +31,10 @@ use crate::invalid_data as invalid;
 
 fn require_directory(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_dir() {
-        return Err(invalid(
-            "context_snapshot_unsafe_path: expected a real directory",
-        ));
-    }
+    crate::invalid_data_if(
+        !metadata.file_type().is_dir(),
+        "context_snapshot_unsafe_path: expected a real directory",
+    )?;
     Ok(())
 }
 
@@ -49,11 +49,10 @@ fn ensure_directory(path: &Path) -> io::Result<()> {
 
 fn require_regular_file(path: &Path, size_limit: usize) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_file() || metadata.len() > size_limit as u64 {
-        return Err(invalid(
-            "context_snapshot_corrupt: expected a bounded regular file",
-        ));
-    }
+    crate::invalid_data_if(
+        !metadata.file_type().is_file() || metadata.len() > size_limit as u64,
+        "context_snapshot_corrupt: expected a bounded regular file",
+    )?;
     Ok(())
 }
 
@@ -89,19 +88,17 @@ fn file_bytes(files: &ContextSnapshotFiles) -> [(&str, &[u8]); 3] {
 
 fn verify_snapshot(directory: &Path, files: &ContextSnapshotFiles) -> io::Result<()> {
     require_directory(directory)?;
-    if fs::read_dir(directory)?.count() != 3 {
-        return Err(invalid(
-            "context_snapshot_corrupt: incomplete or unexpected snapshot files",
-        ));
-    }
+    crate::invalid_data_if(
+        fs::read_dir(directory)?.count() != 3,
+        "context_snapshot_corrupt: incomplete or unexpected snapshot files",
+    )?;
     for (name, expected) in file_bytes(files) {
         let path = directory.join(name);
         require_regular_file(&path, expected.len())?;
-        if fs::read(path)? != expected {
-            return Err(invalid(
-                "context_snapshot_corrupt: immutable content differs",
-            ));
-        }
+        crate::invalid_data_if(
+            fs::read(path)? != expected,
+            "context_snapshot_corrupt: immutable content differs",
+        )?;
     }
     Ok(())
 }
@@ -112,36 +109,30 @@ fn publish(
     revision: &str,
     files: &ContextSnapshotFiles,
 ) -> io::Result<PublishedContextSnapshot> {
-    if !is_lowercase_hex_64(revision)
-        || files.status.len() > MAX_CONTEXT_STATUS_BYTES
-        || files.brief.len() > MAX_CONTEXT_BRIEF_BYTES
-        || files.manifest.len() > MAX_CONTEXT_MANIFEST_BYTES
-    {
-        return Err(invalid(
-            "context_snapshot_invalid: invalid revision or file budget",
-        ));
-    }
+    crate::invalid_data_if(
+        !is_lowercase_hex_64(revision)
+            || files.status.len() > MAX_CONTEXT_STATUS_BYTES
+            || files.brief.len() > MAX_CONTEXT_BRIEF_BYTES
+            || files.manifest.len() > MAX_CONTEXT_MANIFEST_BYTES,
+        "context_snapshot_invalid: invalid revision or file budget",
+    )?;
     require_directory(home)?;
     // Resolve the trusted configured home once (e.g. macOS /var aliases), then
     // reject symlinks in every output component below that anchor.
     let mut directory = fs::canonicalize(home)?;
-    let root_hash = format!("{:x}", Sha256::digest(root_id.as_bytes()));
+    let root_hash = bamboo_domain::sha256_hex(root_id.as_bytes());
     for component in ["coordination", "session-context", "v1", &root_hash] {
         directory.push(component);
         ensure_directory(&directory)?;
     }
     let _lock = lock_root(&directory)?;
     let destination = directory.join(revision);
-    match fs::symlink_metadata(&destination) {
-        Ok(_) => {
-            verify_snapshot(&destination, files)?;
-            return Ok(PublishedContextSnapshot {
-                directory: destination,
-                reused: true,
-            });
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+    if optional_io(fs::symlink_metadata(&destination))?.is_some() {
+        verify_snapshot(&destination, files)?;
+        return Ok(PublishedContextSnapshot {
+            directory: destination,
+            reused: true,
+        });
     }
 
     let mut count = 0;
@@ -151,18 +142,16 @@ fn publish(
             continue;
         }
         let name = entry.file_name();
-        if !name.to_str().is_some_and(is_lowercase_hex_64) || !entry.file_type()?.is_dir() {
-            return Err(invalid(
-                "context_snapshot_corrupt: unexpected output component or abandoned publication",
-            ));
-        }
+        crate::invalid_data_if(
+            !name.to_str().is_some_and(is_lowercase_hex_64) || !entry.file_type()?.is_dir(),
+            "context_snapshot_corrupt: unexpected output component or abandoned publication",
+        )?;
         count += 1;
     }
-    if count >= MAX_CONTEXT_SNAPSHOTS_PER_ROOT {
-        return Err(invalid(
-            "context_snapshot_quota: root snapshot limit reached; no snapshots were deleted",
-        ));
-    }
+    crate::invalid_data_if(
+        count >= MAX_CONTEXT_SNAPSHOTS_PER_ROOT,
+        "context_snapshot_quota: root snapshot limit reached; no snapshots were deleted",
+    )?;
 
     let staging = directory.join(format!(".pending-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&staging)?;
@@ -204,7 +193,7 @@ pub async fn publish_session_context_snapshot(
     let revision = revision.to_string();
     tokio::task::spawn_blocking(move || publish(&home, &root_id, &revision, &files))
         .await
-        .map_err(|error| io::Error::other(format!("context snapshot publisher failed: {error}")))?
+        .map_err_context("context snapshot publisher failed", io::Error::other)?
 }
 
 /// Read only the three fixed files, with caps on actual I/O. The caller must
@@ -237,29 +226,15 @@ pub(crate) async fn read_session_context_snapshot_retaining<T: Send + Sync + 'st
         retained_read(&home, &caller_id, &revision)
     })
     .await
-    .map_err(|error| io::Error::other(format!("context snapshot reader failed: {error}")))?
+    .map_err_context("context snapshot reader failed", io::Error::other)?
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn retained_read(home: &Path, caller: &str, revision: &str) -> io::Result<ContextSnapshotFiles> {
-    use std::{
-        ffi::CString,
-        io::Read,
-        os::fd::{AsRawFd, FromRawFd},
-        os::unix::ffi::OsStrExt,
-    };
+    use std::{ffi::CString, io::Read, os::unix::ffi::OsStrExt};
     fn open_at(parent: &File, name: &str, directory: bool) -> io::Result<File> {
         let name = CString::new(name).map_err(|_| invalid("invalid context component"))?;
-        let flags = libc::O_RDONLY
-            | libc::O_CLOEXEC
-            | libc::O_NOFOLLOW
-            | libc::O_NONBLOCK
-            | if directory { libc::O_DIRECTORY } else { 0 };
-        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(unsafe { File::from_raw_fd(fd) })
+        bamboo_domain::unix_path::open_read_at(parent, &name, directory)
     }
     fn bounded(parent: &File, name: &str, limit: usize) -> io::Result<Vec<u8>> {
         let file = open_at(parent, name, false)?;
@@ -269,11 +244,10 @@ fn retained_read(home: &Path, caller: &str, revision: &str) -> io::Result<Contex
         }
         let mut bytes = Vec::new();
         file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() > limit {
-            return Err(invalid(
-                "context_snapshot_corrupt: actual read exceeded limit",
-            ));
-        }
+        crate::invalid_data_if(
+            bytes.len() > limit,
+            "context_snapshot_corrupt: actual read exceeded limit",
+        )?;
         Ok(bytes)
     }
     // The configured data home is the trusted anchor. Every view component and
@@ -281,17 +255,8 @@ fn retained_read(home: &Path, caller: &str, revision: &str) -> io::Result<Contex
     let home = fs::canonicalize(home)?;
     let name =
         CString::new(home.as_os_str().as_bytes()).map_err(|_| invalid("invalid data home"))?;
-    let fd = unsafe {
-        libc::open(
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut directory = unsafe { File::from_raw_fd(fd) };
-    let caller_hash = format!("{:x}", Sha256::digest(caller.as_bytes()));
+    let mut directory = bamboo_domain::unix_path::open_anchor(&name)?;
+    let caller_hash = bamboo_domain::sha256_hex(caller.as_bytes());
     for part in [
         "coordination",
         "session-context",
@@ -310,8 +275,7 @@ fn retained_read(home: &Path, caller: &str, revision: &str) -> io::Result<Contex
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn retained_read(_: &Path, _: &str, _: &str) -> io::Result<ContextSnapshotFiles> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
+    Err(bamboo_domain::io_error::unsupported(
         "context_snapshot_retained_read_unsupported: no path-check/reopen fallback",
     ))
 }
@@ -364,9 +328,7 @@ pub(crate) fn publish_observer_change_snapshot(
         let mut bytes = Vec::new();
         file.take(expected.len() as u64 + 1)
             .read_to_end(&mut bytes)?;
-        if bytes != expected {
-            return Err(invalid("change file commitment mismatch"));
-        }
+        crate::invalid_data_if(bytes != expected, "change file commitment mismatch")?;
         Ok(())
     }
     if !is_lowercase_hex_64(revision)
@@ -379,7 +341,7 @@ pub(crate) fn publish_observer_change_snapshot(
     let home = fs::canonicalize(home)?;
     let mut path = home.clone();
     let mut parent = File::open(&home)?;
-    let caller_hash = format!("{:x}", Sha256::digest(caller.as_bytes()));
+    let caller_hash = bamboo_domain::sha256_hex(caller.as_bytes());
     for component in ["coordination", "observer-changes", "v1", &caller_hash] {
         parent = directory(&parent, component)?;
         path.push(component);
@@ -395,15 +357,15 @@ pub(crate) fn publish_observer_change_snapshot(
         .map(|(index, shard)| (format!("{index}.jsonl"), shard.as_bytes()))
         .collect();
     files.push(("manifest.json".into(), manifest));
-    match open_at(&parent, revision, libc::O_RDONLY | libc::O_DIRECTORY) {
-        Ok(existing) => {
-            for (name, bytes) in &files {
-                verify(&existing, name, bytes)?;
-            }
-            return Ok(path.join(revision));
+    if let Some(existing) = optional_io(open_at(
+        &parent,
+        revision,
+        libc::O_RDONLY | libc::O_DIRECTORY,
+    ))? {
+        for (name, bytes) in &files {
+            verify(&existing, name, bytes)?;
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+        return Ok(path.join(revision));
     }
     // Count the retained directory, never a path that could be swapped after
     // checking it. Abandoned publications consume quota and fail visibly.
@@ -486,8 +448,7 @@ pub(crate) fn publish_observer_change_snapshot(
     _: &[u8],
     _: &[String],
 ) -> io::Result<PathBuf> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
+    Err(bamboo_domain::io_error::unsupported(
         "retained change publication unsupported",
     ))
 }

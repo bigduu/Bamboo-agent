@@ -523,7 +523,7 @@ async fn reissue(
         .load_session(&session.id)
         .await
         .ok()??;
-    if saved.id != session.id || saved.created_at != session.created_at {
+    if !saved.same_birth(session) {
         return None;
     }
     let messages = check.replay(&saved, draft)?;

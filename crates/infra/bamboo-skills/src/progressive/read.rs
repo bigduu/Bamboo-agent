@@ -1,5 +1,6 @@
 //! Independently owned selected content. Bytes are historical data, never a grant.
 use crate::{SkillError, SkillResult};
+use bamboo_domain::ResultContext;
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy)]
@@ -67,9 +68,9 @@ impl SelectedBudget {
     pub(crate) fn buffer(&self, bytes: usize, owner: bool) -> SkillResult<SelectedBuffer> {
         let mut charge = self.reserve(bytes, owner, false)?;
         let mut contents = Vec::new();
-        contents.try_reserve_exact(bytes).map_err(|error| {
-            SkillError::Validation(format!("selected allocation failed: {error}"))
-        })?;
+        contents
+            .try_reserve_exact(bytes)
+            .map_err_context("selected allocation failed", SkillError::Validation)?;
         // The actual capacity, including allocator rounding, is charged before IO/copy.
         if contents.capacity() > bytes {
             let extra = contents.capacity() - bytes;

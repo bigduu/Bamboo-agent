@@ -389,7 +389,7 @@ fn cleanup_location(home: &Path, id: &str) -> io::Result<Option<(PathBuf, String
     fn directory(path: &Path) -> io::Result<bool> {
         match std::fs::symlink_metadata(path) {
             Ok(metadata) if metadata.file_type().is_dir() => Ok(true),
-            Ok(_) => Err(other_io_error(
+            Ok(_) => Err(Error::other(
                 "canonical cleanup path is not a real directory",
             )),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -413,20 +413,20 @@ fn cleanup_location(home: &Path, id: &str) -> io::Result<Option<(PathBuf, String
             continue;
         }
         if !metadata.file_type().is_dir() {
-            return Err(other_io_error(
+            return Err(Error::other(
                 "canonical cleanup Root is not a real directory",
             ));
         }
         let name = entry.file_name();
         let root = name
             .to_str()
-            .ok_or_else(|| other_io_error("invalid canonical cleanup Root name"))?;
+            .ok_or_else(|| Error::other("invalid canonical cleanup Root name"))?;
         validate_session_id(root)?;
         let children = entry.path().join("children");
         let target = children.join(id);
         if directory(&children)? && directory(&target)? {
             if found.is_some() {
-                return Err(other_io_error("ambiguous canonical cleanup placement"));
+                return Err(Error::other("ambiguous canonical cleanup placement"));
             }
             found = Some((target, root.to_owned(), SessionKind::Child));
         }
@@ -441,10 +441,7 @@ impl SessionStoreV2 {
     /// remaining tree under a canonically revoked Root is logically deleted.
     pub async fn session_is_canonically_absent(&self, id: &str) -> io::Result<bool> {
         validate_session_id(id)?;
-        let lifecycle = self.lock_session_lifecycle_shared().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
-        let session = self.acquire_session_maintenance_lock(id).await?;
-        let guards = DefaultWriterGuards::shared(lifecycle, task, session);
+        let guards = self.lock_shared_maintenance(id).await?;
         let home = self.bamboo_home_dir.clone();
         let id = id.to_owned();
         let location =
@@ -460,8 +457,7 @@ impl SessionStoreV2 {
     /// does not grant absence, identity, execution or permission to purge.
     pub async fn session_has_canonical_cleanup_evidence(&self, id: &str) -> io::Result<bool> {
         validate_session_id(id)?;
-        let lifecycle = self.lock_session_lifecycle_shared().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
+        let (lifecycle, task) = self.lock_lifecycle_and_task().await?;
         let guards = Arc::new((lifecycle, task));
         let retained = guards.clone();
         let home = self.bamboo_home_dir.clone();
@@ -473,7 +469,7 @@ impl SessionStoreV2 {
             cleanup_location(&home, &target).map(|location| location.is_some())
         })
         .await
-        .map_err(|_| other_io_error("canonical cleanup admission task failed"))??;
+        .map_err(|_| Error::other("canonical cleanup admission task failed"))??;
         let _guards = guards;
         Ok(present || self.root_revocation(id).await?.is_some())
     }

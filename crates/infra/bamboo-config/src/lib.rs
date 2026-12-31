@@ -236,9 +236,7 @@ pub mod test_support {
     }
 
     pub fn env_cache_lock_acquire() -> MutexGuard<'static, ()> {
-        env_cache_lock()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        bamboo_domain::poison::recover_silently(env_cache_lock().lock())
     }
 }
 

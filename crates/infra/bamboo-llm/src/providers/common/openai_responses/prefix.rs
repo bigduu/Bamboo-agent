@@ -1,3 +1,4 @@
+use bamboo_domain::JsonFields;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -71,16 +72,14 @@ impl ResponsesWirePrefixTracker {
         reset_reason: Option<&str>,
     ) -> ResponsesWirePrefixDiagnostic {
         let input = body
-            .get("input")
-            .and_then(Value::as_array)
+            .array_field("input")
             .map(Vec::as_slice)
             .unwrap_or_default();
         let cumulative_item_sha256 = cumulative_input_hashes(input);
         let item_types = input.iter().map(responses_item_type).collect::<Vec<_>>();
         let top_level_sha256 = cache_affecting_top_level_sha256(body);
         let cache_key_sha256 = body
-            .get("prompt_cache_key")
-            .and_then(Value::as_str)
+            .str_field("prompt_cache_key")
             .map(|key| domain_sha256(WIRE_TRACKER_KEY_DOMAIN, key.as_bytes()));
 
         let mut diagnostic = ResponsesWirePrefixDiagnostic {
@@ -98,10 +97,7 @@ impl ResponsesWirePrefixTracker {
         let Some(family) = diagnostic.cache_key_sha256.clone() else {
             return diagnostic;
         };
-        let mut families = self
-            .families
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut families = bamboo_domain::poison::recover_silently(self.families.lock());
         if families.len() >= MAX_WIRE_TRACKER_FAMILIES && !families.contains_key(&family) {
             if let Some(evict) = families.keys().next().cloned() {
                 families.remove(&evict);
@@ -204,14 +200,10 @@ fn cache_affecting_top_level_sha256(body: &Value) -> String {
 }
 
 fn responses_item_type(item: &Value) -> String {
-    let item_type = item
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
+    let item_type = item.str_field("type").unwrap_or("unknown");
     if item_type == "message" {
         let role = item
-            .get("role")
-            .and_then(Value::as_str)
+            .str_field("role")
             .filter(|role| {
                 matches!(
                     *role,

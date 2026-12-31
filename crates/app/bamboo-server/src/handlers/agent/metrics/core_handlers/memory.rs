@@ -1,8 +1,10 @@
+use bamboo_domain::io_error::invalid_input;
+use bamboo_metrics::aggregator::{format_period_label, start_of_week};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use actix_web::{http::StatusCode, web, HttpResponse, Responder};
-use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Weekday};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate};
 
 use super::super::{
     MemoryMetricsQuery, MemoryMetricsSummary, MemoryTimelinePoint, PromptMemoryMetricsSummary,
@@ -207,13 +209,10 @@ pub(crate) async fn build_memory_summary(
         .and_then(bamboo_domain::trim_nonempty_owned);
 
     match query.scope {
-        Some(scope @ (MemoryScope::Session | MemoryScope::Section)) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "{} scope is not supported for memory metrics summary",
-                scope.as_str()
-            ),
-        )),
+        Some(scope @ (MemoryScope::Session | MemoryScope::Section)) => Err(invalid_input(format!(
+            "{} scope is not supported for memory metrics summary",
+            scope.as_str()
+        ))),
         Some(MemoryScope::Global) => {
             let result = store.inspect_scope(MemoryScope::Global, None).await?;
             Ok(summarize_memory_results(
@@ -311,13 +310,10 @@ async fn collect_memory_documents(
         .as_deref()
         .and_then(bamboo_domain::trim_nonempty_owned);
     match query.scope {
-        Some(scope @ (MemoryScope::Session | MemoryScope::Section)) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "{} scope is not supported for memory metrics timeline",
-                scope.as_str()
-            ),
-        )),
+        Some(scope @ (MemoryScope::Session | MemoryScope::Section)) => Err(invalid_input(format!(
+            "{} scope is not supported for memory metrics timeline",
+            scope.as_str()
+        ))),
         Some(MemoryScope::Global) => store.list_memory_documents(MemoryScope::Global, None).await,
         Some(MemoryScope::Project) => {
             let projects = project_store.list().map_err(io::Error::other)?;
@@ -362,33 +358,11 @@ async fn collect_memory_documents(
     }
 }
 
-fn start_of_week(date: NaiveDate) -> NaiveDate {
-    let weekday = match date.weekday() {
-        Weekday::Mon => 0,
-        Weekday::Tue => 1,
-        Weekday::Wed => 2,
-        Weekday::Thu => 3,
-        Weekday::Fri => 4,
-        Weekday::Sat => 5,
-        Weekday::Sun => 6,
-    };
-
-    date - Duration::days(weekday)
-}
-
 fn period_start(date: NaiveDate, granularity: TimelineGranularity) -> NaiveDate {
     match granularity {
         TimelineGranularity::Daily => date,
         TimelineGranularity::Weekly => start_of_week(date),
         TimelineGranularity::Monthly => date.with_day(1).unwrap_or(date),
-    }
-}
-
-fn period_label(start: NaiveDate, end: NaiveDate) -> String {
-    if start == end {
-        start.to_string()
-    } else {
-        format!("{}..{}", start, end)
     }
 }
 
@@ -454,7 +428,7 @@ pub(crate) async fn build_memory_timeline(
         running_total += created_memories;
 
         timeline.push(MemoryTimelinePoint {
-            label: period_label(period, period_end),
+            label: format_period_label(period, period_end),
             period_start: period.to_string(),
             period_end: period_end.to_string(),
             created_memories,

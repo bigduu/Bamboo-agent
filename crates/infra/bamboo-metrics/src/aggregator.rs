@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use chrono::{Datelike, Duration, NaiveDate, Weekday};
+use chrono::{Datelike, Duration, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 use crate::types::{DailyMetrics, TokenUsage};
@@ -84,25 +84,17 @@ where
     periods
 }
 
-fn start_of_week(date: NaiveDate) -> NaiveDate {
-    let weekday = match date.weekday() {
-        Weekday::Mon => 0,
-        Weekday::Tue => 1,
-        Weekday::Wed => 2,
-        Weekday::Thu => 3,
-        Weekday::Fri => 4,
-        Weekday::Sat => 5,
-        Weekday::Sun => 6,
-    };
-
-    date - Duration::days(weekday)
+/// Monday of the week containing the given date.
+pub fn start_of_week(date: NaiveDate) -> NaiveDate {
+    date - Duration::days(date.weekday().num_days_from_monday().into())
 }
 
-fn format_period_label(start: NaiveDate, end: NaiveDate) -> String {
+/// Format inclusive dates using the metrics timeline convention.
+pub fn format_period_label(start: NaiveDate, end: NaiveDate) -> String {
     if start == end {
         start.to_string()
     } else {
-        format!("{}..{}", start, end)
+        format!("{start}..{end}")
     }
 }
 

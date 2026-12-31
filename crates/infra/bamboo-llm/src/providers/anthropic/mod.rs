@@ -131,9 +131,7 @@ pub struct AnthropicProvider {
 impl AnthropicProvider {
     pub(crate) const DEFAULT_BASE_URL: &'static str = "https://api.anthropic.com/v1";
 
-    pub fn new(api_key: impl Into<String>) -> Self {
-        Self::from_core(ProviderCore::new(api_key, Self::DEFAULT_BASE_URL))
-    }
+    provider_builders!();
 
     pub(crate) fn from_core(core: ProviderCore) -> Self {
         Self {
@@ -143,24 +141,6 @@ impl AnthropicProvider {
             max_tokens: None,
             thinking_replay_always: false,
         }
-    }
-
-    /// Configure keyword masking applied as a last-moment scan of every outbound
-    /// request body (see [`crate::masking`]).
-    pub fn with_masking(mut self, masking_config: KeywordMaskingConfig) -> Self {
-        self.core.masking_config = masking_config.into();
-        self
-    }
-
-    /// Overrides the internal HTTP client (e.g., to enable a proxy).
-    pub fn with_client(mut self, client: Client) -> Self {
-        self.core.client = client;
-        self
-    }
-
-    pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
-        self.core.base_url = url.into();
-        self
     }
 
     pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
@@ -179,18 +159,6 @@ impl AnthropicProvider {
     #[cfg(feature = "litellm-wire-types")]
     pub fn without_litellm_wire_types(mut self) -> Self {
         self.litellm_messages = false;
-        self
-    }
-
-    /// Configure default reasoning effort for requests sent through this provider.
-    pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
-        self.core.default_reasoning_effort = effort;
-        self
-    }
-
-    /// Configure request overrides for this provider.
-    pub fn with_request_overrides(mut self, overrides: Option<RequestOverridesConfig>) -> Self {
-        self.core.request_overrides = overrides;
         self
     }
 

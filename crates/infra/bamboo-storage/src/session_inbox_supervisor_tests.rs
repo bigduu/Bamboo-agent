@@ -165,13 +165,11 @@ async fn supervisor_first_intent_survives_pending_ack_reopen_and_legacy_retry() 
                 .unwrap(),
             first
         );
-        let receipt = FileSessionInbox::admitted_receipt(
-            &store.sessions_root_dir().join("target/inbox"),
-            &message,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let receipt = Enqueue
+            .admitted(&store.sessions_root_dir().join("target/inbox"), &message)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(receipt.delivery, first);
         assert_eq!(
             receipt

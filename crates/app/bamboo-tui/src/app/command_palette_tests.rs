@@ -38,7 +38,6 @@ fn install_test_palette(
         visible: Vec::new(),
         selected: 0,
         loading: false,
-        resolving: false,
         resolving_key: None,
         error: None,
         original_composer: ComposerSnapshot::capture(&app.chat),
@@ -414,7 +413,6 @@ async fn workflow_resolution_populates_preview_and_never_auto_sends() {
         vec![entry.clone()],
     );
     let palette = app.command_palette.as_mut().unwrap();
-    palette.resolving = true;
     palette.resolving_key = Some(entry.key());
     let epoch = palette.epoch;
 
@@ -456,7 +454,6 @@ async fn stale_resolution_cannot_replace_draft() {
         vec![entry.clone()],
     );
     let palette = app.command_palette.as_mut().unwrap();
-    palette.resolving = true;
     palette.resolving_key = Some(entry.key());
     let stale_epoch = palette.epoch;
     palette.epoch = stale_epoch.wrapping_add(1);
@@ -494,7 +491,6 @@ async fn resolution_failure_keeps_exact_draft_and_returns_to_editing() {
         vec![entry.clone()],
     );
     let palette = app.command_palette.as_mut().unwrap();
-    palette.resolving = true;
     palette.resolving_key = Some(entry.key());
     let epoch = palette.epoch;
 
@@ -506,7 +502,7 @@ async fn resolution_failure_keeps_exact_draft_and_returns_to_editing() {
     });
 
     let palette = app.command_palette.as_ref().unwrap();
-    assert!(!palette.resolving);
+    assert!(palette.resolving_key.is_none());
     assert!(palette
         .error
         .as_deref()

@@ -7,6 +7,7 @@
 //! orchestrator reaches it purely by `--id` (its mailbox key), never caring where
 //! it runs.
 
+use bamboo_domain::ResultContext;
 use std::sync::Arc;
 
 use bamboo_subagent::provision::{ChildIdentity, ExecutorSpec, ModelRefSpec, ProvisionSpec};
@@ -176,7 +177,7 @@ pub async fn run_with_admission(
         Some(
             bamboo_subagent::ProvisionSpec::read_from_stdin()
                 .await
-                .map_err(|e| format!("broker-agent: read ProvisionSpec from stdin: {e}"))?,
+                .error_context("broker-agent: read ProvisionSpec from stdin")?,
         )
     } else {
         None
@@ -190,7 +191,7 @@ pub async fn run_with_admission(
     let tls_config = bamboo_broker::BrokerTarget::new(&bus.endpoint, bus.tls_ca_cert.as_deref())
         .tls_config()
         .await
-        .map_err(|e| format!("broker-agent: {e}"))?
+        .error_context("broker-agent")?
         .map(Arc::new);
 
     if let Some(mut spec) = piped_spec {
@@ -228,7 +229,7 @@ pub async fn run_with_admission(
             &endpoint, me, &token, executor, shutdown, tls_config,
         )
         .await
-        .map_err(|e| format!("broker-agent (spec) failed: {e}"));
+        .error_context("broker-agent (spec) failed");
     }
 
     // Legacy self-resolve path: build the spec from local config + CLI args.
@@ -248,7 +249,7 @@ pub async fn run_with_admission(
             tls_config,
         )
         .await
-        .map_err(|e| format!("broker-agent (echo) failed: {e}"));
+        .error_context("broker-agent (echo) failed");
     }
 
     let mut spec = build_spec(&args)?;
@@ -307,7 +308,7 @@ pub async fn run_with_admission(
     )
     .await
     .map(|_| ())
-    .map_err(|e| format!("broker-agent failed: {e}"))
+    .error_context("broker-agent failed")
 }
 
 /// Existing unscoped mailboxes keep their fixed workspace. A project run

@@ -7,6 +7,7 @@
 //! - `list`:  show live fabric records (who is discoverable right now).
 //! - `call`:  discover a service agent by id or role and send it a task.
 
+use bamboo_domain::ResultContext;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -88,8 +89,7 @@ pub async fn run(args: ActorRunArgs) -> Result<(), String> {
         args.echo,
     )?;
 
-    let worker_bin =
-        std::env::current_exe().map_err(|e| format!("cannot locate own executable: {e}"))?;
+    let worker_bin = std::env::current_exe().error_context("cannot locate own executable")?;
     eprintln!(
         "▶ spawning actor {child_id} (model: {}, executor: {})",
         describe_model(&spec),
@@ -103,7 +103,7 @@ pub async fn run(args: ActorRunArgs) -> Result<(), String> {
         Duration::from_secs(30),
     )
     .await
-    .map_err(|e| format!("spawn/register failed: {e}"))?;
+    .error_context("spawn/register failed")?;
     eprintln!(
         "✔ actor registered (pid {}, endpoint {})",
         spawned.record.pid, spawned.record.endpoint
@@ -150,7 +150,7 @@ pub async fn serve(args: ActorServeArgs) -> Result<(), String> {
             .unwrap_or_else(|| (std::net::Ipv4Addr::UNSPECIFIED, 8443).into());
         WsServer::bind_tls(bind_addr, cert, key, args.token.clone())
             .await
-            .map_err(|e| format!("bind_tls: {e}"))?
+            .error_context("bind_tls")?
     } else if let Some(bind_addr) = args.bind {
         // A bearer token on a non-loopback PLAINTEXT bind would cross the wire in
         // the clear, defeating its purpose. Refuse it: tokens require --tls on a
@@ -164,12 +164,10 @@ pub async fn serve(args: ActorServeArgs) -> Result<(), String> {
         }
         WsServer::bind_with_token(bind_addr, args.token.clone())
             .await
-            .map_err(|e| format!("bind: {e}"))?
+            .error_context("bind")?
     } else {
         // Unchanged loopback default (no TLS, no token).
-        WsServer::bind_loopback()
-            .await
-            .map_err(|e| format!("bind: {e}"))?
+        WsServer::bind_loopback().await.error_context("bind")?
     };
     let endpoint = server.ws_endpoint();
 
@@ -185,9 +183,7 @@ pub async fn serve(args: ActorServeArgs) -> Result<(), String> {
         started_at: Utc::now(),
         lease_expires_at: Utc::now() + ChronoDuration::seconds(60),
     };
-    fab.publish(&record)
-        .await
-        .map_err(|e| format!("announce: {e}"))?;
+    fab.publish(&record).await.error_context("announce")?;
 
     // Lease renewal while serving.
     let renew_fab = fab.clone();
@@ -228,7 +224,7 @@ pub async fn serve(args: ActorServeArgs) -> Result<(), String> {
 pub async fn list() -> Result<(), String> {
     let fab = Fabric::at(default_fabric_dir());
     let _ = fab.gc().await;
-    let records = fab.discover().await.map_err(|e| format!("discover: {e}"))?;
+    let records = fab.discover().await.error_context("discover")?;
     if records.is_empty() {
         println!(
             "no live actors (fabric: {})",
@@ -252,17 +248,13 @@ pub async fn list() -> Result<(), String> {
 
 pub async fn call(args: ActorCallArgs) -> Result<(), String> {
     let fab = Fabric::at(default_fabric_dir());
-    let record = match fab
-        .resolve(&args.agent)
-        .await
-        .map_err(|e| format!("resolve: {e}"))?
-    {
+    let record = match fab.resolve(&args.agent).await.error_context("resolve")? {
         Some(r) => r,
         None => {
             // Fall back to role match: first live agent with this role.
             fab.discover()
                 .await
-                .map_err(|e| format!("discover: {e}"))?
+                .error_context("discover")?
                 .into_iter()
                 .find(|r| r.role == args.agent)
                 .ok_or_else(|| {
@@ -289,26 +281,14 @@ pub async fn call(args: ActorCallArgs) -> Result<(), String> {
 async fn connect_and_stream(endpoint: &str, prompt: &str, raw: bool) -> Result<(), String> {
     let mut client = ChildClient::connect(endpoint)
         .await
-        .map_err(|e| format!("connect failed: {e}"))?;
+        .error_context("connect failed")?;
     client
         .send(ParentFrame::Run(RunSpec {
-            assignment: prompt.to_string(),
-            logical_session: None,
-            project_id: None,
-            reasoning_effort: None,
-            permission_policy: None,
-            messages: Vec::new(),
-            activation_run_id: None,
             execution_epoch: 1,
-            forwarded_idle_drafts: false,
-            forwarded_parent_work: false,
-            session_peer_discovery: false,
-            session_peer_send: false,
-            initial_session_messages: Vec::new(),
-            secrets: Default::default(),
+            ..RunSpec::new(prompt)
         }))
         .await
-        .map_err(|e| format!("dispatch failed: {e}"))?;
+        .error_context("dispatch failed")?;
 
     let (cancel_tx, mut cancel_rx) = tokio::sync::mpsc::channel::<()>(1);
     tokio::spawn(async move {

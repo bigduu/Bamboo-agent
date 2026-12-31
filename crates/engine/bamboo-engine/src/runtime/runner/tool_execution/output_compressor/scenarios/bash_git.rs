@@ -6,12 +6,8 @@
 //! - `git diff` → keep diff stats + hunks, drop redundant context lines
 //! - `git log` → cap entries, keep summary
 
-use regex::Regex;
-use std::sync::LazyLock;
-
-use crate::runtime::runner::tool_execution::output_compressor::filters;
-use crate::runtime::runner::tool_execution::output_compressor::CompressionResult;
-use crate::runtime::runner::tool_execution::output_compressor::CompressionTier;
+use super::filters;
+use super::CompressionResult;
 
 use super::bash::MIN_COMPRESS_LEN;
 use super::bash::{self, BashOutput};
@@ -22,42 +18,35 @@ const MAX_DIFF_LINES: usize = 200;
 /// Max lines for compressed git log output.
 const MAX_LOG_LINES: usize = 100;
 
-/// Matches: `On branch main` or `On branch feature/foo`
-static GIT_BRANCH_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"On branch\s+(\S+)").expect("GIT_BRANCH_RE must compile"));
+regex_patterns! {
+    /// Matches: `On branch main` or `On branch feature/foo`
+    GIT_BRANCH_RE = r"On branch\s+(\S+)";
 
-/// Matches: `nothing to commit, working tree clean`
-static GIT_CLEAN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"nothing to commit").expect("GIT_CLEAN_RE must compile"));
+    /// Matches: `nothing to commit, working tree clean`
+    GIT_CLEAN_RE = r"nothing to commit";
 
-/// Matches git status short format: `M  src/main.rs` or `?? new_file.txt`
-static GIT_STATUS_SHORT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*([MADRCU?! ]{1,2})\s+(.+)").expect("GIT_STATUS_SHORT_RE must compile")
-});
+    /// Matches git status short format: `M  src/main.rs` or `?? new_file.txt`
+    GIT_STATUS_SHORT_RE = r"^\s*([MADRCU?! ]{1,2})\s+(.+)";
 
-/// Matches diff stat lines: ` src/main.rs | 42 +++---`
-static DIFF_STAT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s+\S+.*\|\s+\d+").expect("DIFF_STAT_RE must compile"));
+    /// Matches diff stat lines: ` src/main.rs | 42 +++---`
+    DIFF_STAT_RE = r"^\s+\S+.*\|\s+\d+";
 
-/// Matches diff summary: `3 files changed, 10 insertions(+), 5 deletions(-)`
-static DIFF_SUMMARY_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\d+ files? changed").expect("DIFF_SUMMARY_RE must compile"));
+    /// Matches diff summary: `3 files changed, 10 insertions(+), 5 deletions(-)`
+    DIFF_SUMMARY_RE = r"\d+ files? changed";
 
-/// Matches diff hunk header: `@@ -10,5 +10,7 @@ fn something`
-static DIFF_HUNK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^@@\s+[-+]\d+").expect("DIFF_HUNK_RE must compile"));
+    /// Matches diff hunk header: `@@ -10,5 +10,7 @@ fn something`
+    DIFF_HUNK_RE = r"^@@\s+[-+]\d+";
 
-/// Matches diff file header: `diff --git a/file b/file`
-static DIFF_FILE_HEADER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^diff --git").expect("DIFF_FILE_HEADER_RE must compile"));
+    /// Matches diff file header: `diff --git a/file b/file`
+    DIFF_FILE_HEADER_RE = r"^diff --git";
 
-/// Matches git log commit line: `commit abc123...`
-static LOG_COMMIT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^commit [0-9a-f]{7,40}").expect("LOG_COMMIT_RE must compile"));
+    /// Matches git log commit line: `commit abc123...`
+    LOG_COMMIT_RE = r"^commit [0-9a-f]{7,40}";
+}
 
 // ── Public Entry Point ─────────────────────────────────────────────────────
 
-pub(crate) fn compress(raw_result: &str, _tier: CompressionTier) -> CompressionResult {
+pub(crate) fn compress(raw_result: &str) -> CompressionResult {
     bash::compress(raw_result, compress_plain_git_text, compress_json)
 }
 
@@ -91,7 +80,7 @@ fn compress_json(output: BashOutput<'_>) -> CompressionResult {
     }
     let (capped, was_capped) = filters::cap_lines(&output.combined(), MAX_DIFF_LINES);
     if !was_capped {
-        return bash::unchanged(output.raw);
+        return CompressionResult::unchanged(output.raw);
     }
     output.replace((capped, String::new()))
 }
@@ -101,8 +90,7 @@ fn compress_json(output: BashOutput<'_>) -> CompressionResult {
 fn compress_git_status(stdout: &str) -> Option<String> {
     let branch = GIT_BRANCH_RE
         .captures(stdout)
-        .map(|c| c[1].to_string())
-        .unwrap_or_else(|| "?".to_string());
+        .map_or_else(|| "?".to_string(), |c| c[1].to_string());
 
     // Clean working tree
     if GIT_CLEAN_RE.is_match(stdout) {
@@ -314,7 +302,7 @@ mod tests {
     fn git_status_clean() {
         let stdout = &pad("On branch main\nnothing to commit, working tree clean\n");
         let input = make_bash_json("git status", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅"));
         assert!(result.compressed.contains("main"));
@@ -338,7 +326,7 @@ Untracked files:
 
 ");
         let input = make_bash_json("git status", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("feature/foo"));
         // Should have compact counts
@@ -355,7 +343,7 @@ Untracked files:
  2 files changed, 6 insertions(+), 9 deletions(-)
 ");
         let input = make_bash_json("git diff --stat", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("files changed"));
     }
@@ -380,7 +368,7 @@ Untracked files:
 
         let stdout = &pad(&lines.join("\n"));
         let input = make_bash_json("git diff", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         // Should still contain the changes
         assert!(result.compressed.contains("+added line") || result.compressed.contains("added"));
@@ -399,7 +387,7 @@ Untracked files:
         }
         let stdout = &pad(&log);
         let input = make_bash_json("git log", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
     }
 

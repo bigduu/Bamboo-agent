@@ -23,10 +23,7 @@ pub struct Target {
 
 fn task_owner(session: &Session, plan: &ConditionWait) -> Option<String> {
     let id = plan.delivery_task.as_ref()?;
-    let list = session
-        .task_list
-        .as_ref()
-        .filter(|t| t.session_id == session.id)?;
+    let list = session.own_task_list()?;
     let mut matching = list.items.iter().filter(|t| t.id == *id);
     let task = matching.next()?;
     if matching.next().is_some() {
@@ -210,11 +207,9 @@ pub fn register(session: &mut Session, request: &ConditionWait, now: DateTime<Ut
 
 fn store(session: &mut Session, items: &[Target]) -> Option<()> {
     let raw = serde_json::to_string(items).ok()?;
-    session.metadata.insert(KEY.into(), raw);
+    session.set_raw_metadata(KEY, raw);
     if items.iter().any(|t| t.watch_started_at.is_some()) {
-        session
-            .metadata
-            .insert(bamboo_domain::DELIVERY_WATCH_HINT.into(), "1".into());
+        session.set_raw_metadata(bamboo_domain::DELIVERY_WATCH_HINT, "1");
     } else {
         session.metadata.remove(bamboo_domain::DELIVERY_WATCH_HINT);
     }

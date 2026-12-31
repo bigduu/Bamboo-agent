@@ -3,6 +3,7 @@
 //! Pure business rules for interpreting, sanitizing, and merging
 //! partial config patches. Used by the server's config management endpoints.
 
+use bamboo_domain::JsonFields;
 use serde_json::{Map, Value};
 
 use crate::Config;
@@ -66,7 +67,7 @@ pub struct ProviderApiKeyIntents {
 pub fn provider_api_key_intents(patch_obj: &Map<String, Value>) -> ProviderApiKeyIntents {
     let mut intents = ProviderApiKeyIntents::default();
 
-    if let Some(root) = patch_obj.get("providers").and_then(|v| v.as_object()) {
+    if let Some(root) = patch_obj.object_field("providers") {
         for (provider_name, provider_patch) in root.iter() {
             let Some(obj) = provider_patch.as_object() else {
                 continue;
@@ -77,10 +78,7 @@ pub fn provider_api_key_intents(patch_obj: &Map<String, Value>) -> ProviderApiKe
         }
     }
 
-    if let Some(root) = patch_obj
-        .get("provider_instances")
-        .and_then(|v| v.as_object())
-    {
+    if let Some(root) = patch_obj.object_field("provider_instances") {
         for (instance_id, instance_patch) in root.iter() {
             if instance_patch.is_null() {
                 intents.provider_instances.insert(instance_id.clone());
@@ -211,19 +209,12 @@ pub fn sanitize_root_patch(patch_obj: &mut Map<String, Value>) {
     // Cluster credential refs/configured state are server-owned metadata. Keep
     // ordinary node edits compatible, but refuse client-selected references or
     // legacy ciphertext injection through the permissive root PATCH surface.
-    if let Some(cluster_fabric) = patch_obj
-        .get_mut("cluster_fabric")
-        .and_then(|value| value.as_object_mut())
-    {
+    if let Some(cluster_fabric) = patch_obj.object_field_mut("cluster_fabric") {
         cluster_fabric.remove("credential_refs");
-        if let Some(nodes) = cluster_fabric
-            .get_mut("nodes")
-            .and_then(|value| value.as_array_mut())
-        {
+        if let Some(nodes) = cluster_fabric.array_field_mut("nodes") {
             for node in nodes {
                 let Some(auth) = node
-                    .get_mut("placement")
-                    .and_then(|value| value.as_object_mut())
+                    .object_field_mut("placement")
                     .and_then(|placement| placement.get_mut("auth"))
                     .and_then(|value| value.as_object_mut())
                 else {
@@ -239,7 +230,7 @@ pub fn sanitize_root_patch(patch_obj: &mut Map<String, Value>) {
     // A compatibility client can echo a public GET. Never persist status,
     // storage metadata or a dedicated endpoint's action as provider extras.
     for section in ["providers", "provider_instances"] {
-        let Some(entries) = patch_obj.get_mut(section).and_then(Value::as_object_mut) else {
+        let Some(entries) = patch_obj.object_field_mut(section) else {
             continue;
         };
         for entry in entries.values_mut().filter_map(Value::as_object_mut) {
@@ -251,20 +242,11 @@ pub fn sanitize_root_patch(patch_obj: &mut Map<String, Value>) {
     }
 
     // Never allow clients to set encrypted notification-channel secrets directly.
-    if let Some(notifications) = patch_obj
-        .get_mut("notifications")
-        .and_then(|v| v.as_object_mut())
-    {
-        if let Some(ntfy) = notifications
-            .get_mut("ntfy")
-            .and_then(|v| v.as_object_mut())
-        {
+    if let Some(notifications) = patch_obj.object_field_mut("notifications") {
+        if let Some(ntfy) = notifications.object_field_mut("ntfy") {
             ntfy.remove("token_encrypted");
         }
-        if let Some(bark) = notifications
-            .get_mut("bark")
-            .and_then(|v| v.as_object_mut())
-        {
+        if let Some(bark) = notifications.object_field_mut("bark") {
             bark.remove("device_key_encrypted");
         }
     }
@@ -288,16 +270,13 @@ pub fn sanitize_root_patch(patch_obj: &mut Map<String, Value>) {
     //
     // Canonical MCP format:
     //   "mcpServers": { "<id>": { env_encrypted, headers[*].value_encrypted, ... } }
-    if let Some(mcp_servers) = patch_obj
-        .get_mut("mcpServers")
-        .and_then(|v| v.as_object_mut())
-    {
+    if let Some(mcp_servers) = patch_obj.object_field_mut("mcpServers") {
         for (_id, server) in mcp_servers.iter_mut() {
             let Some(server_obj) = server.as_object_mut() else {
                 continue;
             };
             server_obj.remove("env_encrypted");
-            if let Some(headers) = server_obj.get_mut("headers").and_then(|v| v.as_array_mut()) {
+            if let Some(headers) = server_obj.array_field_mut("headers") {
                 for header in headers.iter_mut() {
                     let Some(header_obj) = header.as_object_mut() else {
                         continue;
@@ -319,21 +298,16 @@ pub fn sanitize_root_patch(patch_obj: &mut Map<String, Value>) {
             let Some(server_obj) = server.as_object_mut() else {
                 continue;
             };
-            let Some(transport) = server_obj
-                .get_mut("transport")
-                .and_then(|v| v.as_object_mut())
-            else {
+            let Some(transport) = server_obj.object_field_mut("transport") else {
                 continue;
             };
 
-            match transport.get("type").and_then(|v| v.as_str()) {
+            match transport.str_field("type") {
                 Some("stdio") => {
                     transport.remove("env_encrypted");
                 }
                 Some("streamable_http") => {
-                    if let Some(headers) =
-                        transport.get_mut("headers").and_then(|v| v.as_array_mut())
-                    {
+                    if let Some(headers) = transport.array_field_mut("headers") {
                         for header in headers.iter_mut() {
                             let Some(header_obj) = header.as_object_mut() else {
                                 continue;
@@ -351,15 +325,11 @@ pub fn sanitize_root_patch(patch_obj: &mut Map<String, Value>) {
 /// Treat a masked echo as an omitted key in a metadata patch.
 pub fn remove_masked_provider_api_keys(patch_obj: &mut Map<String, Value>) {
     for domain in ["providers", "provider_instances"] {
-        let Some(providers) = patch_obj.get_mut(domain).and_then(Value::as_object_mut) else {
+        let Some(providers) = patch_obj.object_field_mut(domain) else {
             continue;
         };
         for provider in providers.values_mut().filter_map(Value::as_object_mut) {
-            if provider
-                .get("api_key")
-                .and_then(Value::as_str)
-                .is_some_and(is_masked_api_key)
-            {
+            if provider.str_field("api_key").is_some_and(is_masked_api_key) {
                 provider.remove("api_key");
             }
         }
@@ -390,43 +360,23 @@ pub fn preserve_unpatched_provider_secrets(
     current: &Config,
     intents: &ProviderApiKeyIntents,
 ) {
-    macro_rules! carry_forward {
-        ($field:ident) => {
-            if !intents.providers.contains(stringify!($field)) {
-                if let (Some(new_cfg), Some(prev)) = (
-                    merged.providers.$field.as_mut(),
-                    current.providers.$field.as_ref(),
-                ) {
-                    if new_cfg.api_key.trim().is_empty()
-                        && new_cfg.api_key_encrypted.is_none()
-                        && (!prev.api_key.trim().is_empty() || prev.api_key_encrypted.is_some())
-                    {
-                        new_cfg.api_key = prev.api_key.clone();
-                        new_cfg.api_key_encrypted = prev.api_key_encrypted.clone();
-                    }
-                }
-            }
-        };
-    }
-    carry_forward!(openai);
-    carry_forward!(anthropic);
-    carry_forward!(gemini);
-    carry_forward!(bodhi);
-
-    for (id, instance) in merged.provider_instances.iter_mut() {
-        if intents.provider_instances.contains(id) {
+    for (name, key) in merged.providers.builtin_key_slots() {
+        let Some(key) = key else { continue };
+        if intents.providers.contains(name)
+            || !key.plaintext.trim().is_empty()
+            || key.ciphertext.is_some()
+        {
             continue;
         }
-        if !instance.api_key.trim().is_empty() || instance.api_key_encrypted.is_some() {
-            continue;
-        }
-        if let Some(prev) = current.provider_instances.get(id) {
+        if let Some(prev) = current.providers.builtin(name) {
             if !prev.api_key.trim().is_empty() || prev.api_key_encrypted.is_some() {
-                instance.api_key = prev.api_key.clone();
-                instance.api_key_encrypted = prev.api_key_encrypted.clone();
+                *key.plaintext = prev.api_key.to_owned();
+                *key.ciphertext = prev.api_key_encrypted.map(str::to_owned);
             }
         }
     }
+    // Includes untouched instances created before their first persist (#633).
+    merged.preserve_provider_instance_plaintext_keys(current, intents);
 }
 
 /// Make an explicit `api_key: ""` clear actually clear.
@@ -441,21 +391,12 @@ pub fn clear_provider_ciphertext_for_explicit_clears(
     merged: &mut Config,
     intents: &ProviderApiKeyIntents,
 ) {
-    macro_rules! clear_ciphertext {
-        ($field:ident) => {
-            if intents.providers.contains(stringify!($field)) {
-                if let Some(cfg) = merged.providers.$field.as_mut() {
-                    if cfg.api_key.trim().is_empty() {
-                        cfg.api_key_encrypted = None;
-                    }
-                }
-            }
-        };
+    for (name, key) in merged.providers.builtin_key_slots() {
+        let Some(key) = key else { continue };
+        if intents.providers.contains(name) && key.plaintext.trim().is_empty() {
+            *key.ciphertext = None;
+        }
     }
-    clear_ciphertext!(openai);
-    clear_ciphertext!(anthropic);
-    clear_ciphertext!(gemini);
-    clear_ciphertext!(bodhi);
 
     for id in intents.provider_instances.iter() {
         if let Some(instance) = merged.provider_instances.get_mut(id) {
@@ -485,15 +426,15 @@ pub struct NotificationSecretIntents {
 pub fn notification_secret_intents(patch_obj: &Map<String, Value>) -> NotificationSecretIntents {
     let mut intents = NotificationSecretIntents::default();
 
-    let Some(notifications) = patch_obj.get("notifications").and_then(|v| v.as_object()) else {
+    let Some(notifications) = patch_obj.object_field("notifications") else {
         return intents;
     };
 
-    if let Some(ntfy) = notifications.get("ntfy").and_then(|v| v.as_object()) {
+    if let Some(ntfy) = notifications.object_field("ntfy") {
         intents.ntfy_token = is_secret_field_intent(ntfy, "token");
     }
 
-    if let Some(bark) = notifications.get("bark").and_then(|v| v.as_object()) {
+    if let Some(bark) = notifications.object_field("bark") {
         intents.bark_device_key = is_secret_field_intent(bark, "device_key");
     }
 
@@ -508,31 +449,9 @@ pub fn clear_notification_ciphertext_for_explicit_clears(
     merged: &mut Config,
     intents: &NotificationSecretIntents,
 ) {
-    if intents.ntfy_token
-        && merged
-            .notifications
-            .ntfy
-            .token
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .is_empty()
-    {
-        merged.notifications.ntfy.token_encrypted = None;
-    }
-
-    if intents.bark_device_key
-        && merged
-            .notifications
-            .bark
-            .device_key
-            .as_deref()
-            .unwrap_or("")
-            .trim()
-            .is_empty()
-    {
-        merged.notifications.bark.device_key_encrypted = None;
-    }
+    let [(_, ntfy), (_, bark)] = merged.notifications.credentials_mut();
+    ntfy.clear_if_requested(intents.ntfy_token);
+    bark.clear_if_requested(intents.bark_device_key);
 }
 
 /// Restore store-hydrated notification plaintext after a compatibility JSON
@@ -616,25 +535,11 @@ pub fn clear_connect_ciphertext_for_explicit_clears(
     merged: &mut Config,
     intents: &ConnectSecretIntents,
 ) {
-    for &index in intents.token.iter() {
+    for &index in intents.token.union(&intents.app_secret) {
         if let Some(platform) = merged.connect.platforms.get_mut(index) {
-            if platform.token.as_deref().unwrap_or("").trim().is_empty() {
-                platform.token_encrypted = None;
-            }
-        }
-    }
-
-    for &index in intents.app_secret.iter() {
-        if let Some(platform) = merged.connect.platforms.get_mut(index) {
-            if platform
-                .app_secret
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .is_empty()
-            {
-                platform.app_secret_encrypted = None;
-            }
+            let (_, [token, app_secret]) = platform.credentials_mut();
+            token.clear_if_requested(intents.token.contains(&index));
+            app_secret.clear_if_requested(intents.app_secret.contains(&index));
         }
     }
 }
@@ -648,24 +553,15 @@ pub fn clear_connect_ciphertext_for_explicit_clears(
 /// existing plaintext (nothing configured yet) is dropped from the patch
 /// entirely, same as an unset key.
 pub fn preserve_masked_notification_secrets(patch_obj: &mut Map<String, Value>, current: &Config) {
-    let Some(notifications) = patch_obj
-        .get_mut("notifications")
-        .and_then(|v| v.as_object_mut())
-    else {
+    let Some(notifications) = patch_obj.object_field_mut("notifications") else {
         return;
     };
 
-    if let Some(ntfy) = notifications
-        .get_mut("ntfy")
-        .and_then(|v| v.as_object_mut())
-    {
+    if let Some(ntfy) = notifications.object_field_mut("ntfy") {
         preserve_masked_secret_field(ntfy, "token", current.notifications.ntfy.token.as_deref());
     }
 
-    if let Some(bark) = notifications
-        .get_mut("bark")
-        .and_then(|v| v.as_object_mut())
-    {
+    if let Some(bark) = notifications.object_field_mut("bark") {
         preserve_masked_secret_field(
             bark,
             "device_key",
@@ -730,8 +626,8 @@ pub fn preserve_masked_connect_secrets(patch_obj: &mut Map<String, Value>, curre
         let Some(obj) = platform.as_object_mut() else {
             continue;
         };
-        let patch_type = obj.get("type").and_then(|v| v.as_str());
-        let patch_id = obj.get("id").and_then(|v| v.as_str());
+        let patch_type = obj.str_field("type");
+        let patch_id = obj.str_field("id");
 
         // Strategy 1 (#496): an id match is position-independent, but it is
         // still guarded by the SAME type-consistency check strategies 2/3
@@ -798,7 +694,7 @@ fn preserve_masked_secret_field(
     field: &str,
     existing_plain: Option<&str>,
 ) {
-    let Some(value) = obj.get(field).and_then(|v| v.as_str()) else {
+    let Some(value) = obj.str_field(field) else {
         return;
     };
     if !is_masked_api_key(value) {

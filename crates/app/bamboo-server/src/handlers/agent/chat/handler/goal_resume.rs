@@ -79,13 +79,7 @@ pub(super) async fn handle(
     }
     let config = {
         let current = state.config.read().await;
-        resolve_gold_config(
-            &current,
-            session
-                .metadata
-                .get(GOLD_CONFIG_METADATA_KEY)
-                .map(String::as_str),
-        )
+        resolve_gold_config(&current, session.raw_metadata(GOLD_CONFIG_METADATA_KEY))
     };
     let Some(config) = config.filter(|config| config.enabled && config.auto_continue_enabled)
     else {

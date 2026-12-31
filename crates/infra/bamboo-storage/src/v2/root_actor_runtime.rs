@@ -2,6 +2,7 @@
 //! The capability belongs to one execution, never the default snapshot writer.
 
 use super::*;
+use bamboo_domain::io_error::would_block;
 use bamboo_domain::storage::{
     RootActorRuntimePublisher, RootActorRuntimeWrite, SupervisorApprovalCommit,
     SupervisorApprovalResponseOrigin, SUPERVISOR_APPROVAL_RESPONSE_KEY,
@@ -90,11 +91,7 @@ impl RootExecutions {
         project: impl FnOnce(&RegisteredRoot) -> T,
     ) -> Option<T> {
         let route = self.0.get(&owner.fence.activation_id)?;
-        let bound = &route.owner;
-        (bound.fence == owner.fence
-            && bound.created_at == owner.created_at
-            && bound.conversation_generation == owner.conversation_generation)
-            .then(|| project(&route))
+        (&route.owner == owner).then(|| project(&route))
     }
 
     pub(super) fn main_for(
@@ -149,7 +146,7 @@ fn validate_background_wait_startup(
     const EXEC_ID: &str = "runtime.background_exec_id";
     let has_background_wait = |session: &Session| {
         session.persisted_wait_presence().1
-            || session.metadata.get(REASON).map(String::as_str) == Some("waiting_for_bash")
+            || session.raw_metadata(REASON) == Some("waiting_for_bash")
     };
     if !has_background_wait(observed) || has_background_wait(proposed) {
         return Ok(());
@@ -374,29 +371,16 @@ impl RootActorWriteProof {
             if session.root_session_id.is_empty() {
                 session.root_session_id = id.clone();
             }
-            if session.id != *id
-                || session.kind != SessionKind::Root
-                || !session.authority_identity.is_ordinary()
-            {
+            if session.id != *id || !session.has_ordinary_root_authority() {
                 return Err(conflict("canonical Root identity changed"));
             }
         }
         let record = regular("actor-authority.json")?;
         let marker = regular("actor-authority.initialized.json")?;
-        let project = side
-            .project_id_meta()
-            .map(bamboo_domain::ProjectId::parse)
-            .transpose()
-            .map_err(conflict)?;
-        actor_directory::validate_census_witnesses(&record, &marker, &main, project.as_ref())
-            .map_err(conflict)?;
-        let entry = actor_directory::read_initialized_actor_record(
-            &record,
-            &marker,
-            &side,
-            project.as_ref(),
-        )
-        .map_err(conflict)?;
+        let project = actor_directory::actor_project(&side).map_err(conflict)?;
+        let entry =
+            actor_directory::read_actor_pair(&record, &marker, &main, &side, project.as_ref())
+                .map_err(conflict)?;
         let activation = actor_directory::current_live(&entry, &self.owner.fence, Utc::now())
             .map_err(conflict)?;
         if activation.status != ActorActivationStatus::Running
@@ -466,6 +450,14 @@ pub(super) enum RootBoundStartup<'a> {
 }
 
 impl SessionStoreV2 {
+    pub(super) fn new_root_proof(
+        &self,
+        id: &str,
+        owner: &RootActorRuntimeWrite,
+    ) -> RootActorWriteProof {
+        RootActorWriteProof::new(self.sessions_dir.join(id), owner.clone())
+    }
+
     pub(crate) fn validate_root_inbox_deadline(
         current_deadline: DateTime<Utc>,
         deadline: DateTime<Utc>,
@@ -478,8 +470,7 @@ impl SessionStoreV2 {
             return Err(conflict("Inbox lease exceeds current Root lease"));
         }
         if deadline <= now {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
+            return Err(would_block(
                 bamboo_domain::SessionInboxError::OwnedLeaseExpired,
             ));
         }
@@ -508,17 +499,11 @@ impl SessionStoreV2 {
         }
         let rel = Self::root_rel_path(id);
         let directory = self.abs_path_from_rel(&rel);
-        let lifecycle = self.lock_default_writer_lifecycle().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
-        let writer = self
-            .acquire_session_write_lock(id, SaveKind::Runtime)
+        let guards = self
+            .lock_writer_with_proof(id, SaveKind::Runtime, || {
+                Some(RootActorWriteProof::new(directory.clone(), owner.clone()))
+            })
             .await?;
-        let guards = DefaultWriterGuards::shared_with_root_actor(
-            lifecycle,
-            task,
-            writer,
-            Some(RootActorWriteProof::new(directory.clone(), owner.clone())),
-        );
         let Some(mut current) = self
             .load_session_from_dir_strict(&directory, id, SessionKind::Root, id)
             .await?
@@ -627,8 +612,7 @@ impl SessionStoreV2 {
     ) -> io::Result<()> {
         let id = &expected.id;
         validate_session_id(id)?;
-        let proof =
-            owner.map(|owner| RootActorWriteProof::new(self.sessions_dir.join(id), owner.clone()));
+        let proof = owner.map(|owner| self.new_root_proof(id, owner));
         let mut guards = if let Some(approval) = approval {
             if approval.target.session_id != *id {
                 return Err(conflict("delegated approval target changed"));
@@ -642,10 +626,8 @@ impl SessionStoreV2 {
             (approval.validate)(&source, &current)?;
             DefaultWriterGuards::supervisor_approval(authority, root)
         } else {
-            let lifecycle = self.lock_default_writer_lifecycle().await?;
-            let task = self.lock_runtime_task_sidecar_shared().await?;
-            let session = self.acquire_session_write_lock(id, SaveKind::Full).await?;
-            DefaultWriterGuards::shared_with_root_actor(lifecycle, task, session, proof.clone())
+            self.lock_writer_with_proof(id, SaveKind::Full, || proof.clone())
+                .await?
         };
         let mut current = if let Some(proof) = proof {
             Self::default_writer_job(&guards, move || proof.validate()).await?
@@ -654,10 +636,7 @@ impl SessionStoreV2 {
                 .await?
                 .ok_or_else(|| conflict("permission handoff session is missing"))?
         };
-        if owner.is_none()
-            && current.kind == SessionKind::Root
-            && current.authority_identity.is_ordinary()
-        {
+        if owner.is_none() && current.has_ordinary_root_authority() {
             return Err(conflict(
                 "ordinary Root permission handoff requires its live Actor",
             ));
@@ -751,8 +730,7 @@ impl SessionStoreV2 {
             (approval.validate)(&source, &current)?;
             DefaultWriterGuards::supervisor_approval(authority, proof.clone())
         } else {
-            let lifecycle = self.lock_default_writer_lifecycle().await?;
-            let task = self.lock_runtime_task_sidecar_shared().await?;
+            let (lifecycle, task) = self.lock_writer_and_task().await?;
             let session = self.acquire_session_maintenance_lock(id).await?;
             DefaultWriterGuards::shared(lifecycle, task, session)
         };
@@ -789,8 +767,7 @@ impl SessionStoreV2 {
             serde_json::from_slice(&bytes)?
         };
         if side.id != *id
-            || side.kind != SessionKind::Root
-            || !side.authority_identity.is_ordinary()
+            || !side.has_ordinary_root_authority()
             || side.created_at != owner.created_at
         {
             return Err(conflict(
@@ -981,7 +958,7 @@ impl SessionStoreV2 {
         if let Some(wait) = inherited {
             wait.validate_session(session)?;
         }
-        let proof = RootActorWriteProof::new(self.sessions_dir.join(&session.id), owner.clone());
+        let proof = self.new_root_proof(&session.id, owner);
         let guards = if let Some(approval) = approval {
             if approval.target.session_id != session.id || owner.fence.actor_id != session.id {
                 return Err(conflict(
@@ -1019,17 +996,8 @@ impl SessionStoreV2 {
             );
             DefaultWriterGuards::supervisor_approval(authority, proof.clone())
         } else {
-            let lifecycle = self.lock_default_writer_lifecycle().await?;
-            let task = self.lock_runtime_task_sidecar_shared().await?;
-            let session_write = self
-                .acquire_session_write_lock(&session.id, SaveKind::Full)
-                .await?;
-            DefaultWriterGuards::shared_with_root_actor(
-                lifecycle,
-                task,
-                session_write,
-                Some(proof.clone()),
-            )
+            self.lock_writer_with_proof(&session.id, SaveKind::Full, || Some(proof.clone()))
+                .await?
         };
         let observed = expected.clone();
         let proposed = session.clone();
@@ -1278,18 +1246,10 @@ impl SessionStoreV2 {
         if let Some(inherited) = inherited {
             inherited.validate_session(session)?;
         }
-        let lifecycle = self.lock_default_writer_lifecycle().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
-        let session_write = self
-            .acquire_session_write_lock(&session.id, SaveKind::Full)
+        let proof = self.new_root_proof(&session.id, owner);
+        let mut guards = self
+            .lock_writer_with_proof(&session.id, SaveKind::Full, || Some(proof.clone()))
             .await?;
-        let proof = RootActorWriteProof::new(self.sessions_dir.join(&session.id), owner.clone());
-        let mut guards = DefaultWriterGuards::shared_with_root_actor(
-            lifecycle,
-            task,
-            session_write,
-            Some(proof.clone()),
-        );
         Arc::get_mut(&mut guards)
             .expect("new Root final writer has no borrowers")
             .root_outcome_finalized = true;

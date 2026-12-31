@@ -1,5 +1,6 @@
-use crate::error::{json_error, ResponseResult};
+use crate::error::{json_error, or_respond, ResponseResult};
 use bamboo_domain::is_lowercase_hex_64;
+use bamboo_domain::JsonFields;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,12 +23,12 @@ use crate::{app_state::AppState, error::AppError};
 use super::clone_publication::{
     publish_selected_workflow, validate_clone_bundle, ClonePublicationError, WorkflowPublication,
 };
+use super::is_safe_workflow_name;
 use super::types::{
     CloneWorkflowRequest, CloneWorkflowResponse, CloneWorkflowTarget, MigrateWorkflowRequest,
     MigrateWorkflowResponse, SaveWorkflowRequest, WorkflowCatalogQuery, WorkflowGetResponse,
     WorkflowListItem,
 };
-use super::validation::is_safe_workflow_name;
 
 fn legacy_workflow_io_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
@@ -182,9 +183,7 @@ pub async fn list_workflow_catalog(
         let (skill_catalog, workflow_catalog) = store.command_catalog_snapshots().await;
         public_workflow_catalog_snapshot(skill_catalog, workflow_catalog)
     };
-    Ok(HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(snapshot))
+    Ok(crate::handlers::no_store_json(snapshot))
 }
 
 pub(super) struct CloneTargetScope {
@@ -193,6 +192,13 @@ pub(super) struct CloneTargetScope {
     pub(super) store: Arc<SkillStore>,
     pub(super) published_source: WorkflowSource,
     pub(super) session_guard: Option<bamboo_storage::session_merge::SessionLockGuard>,
+}
+
+fn clone_scope_unavailable() -> HttpResponse {
+    json_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Workflow clone scope is unavailable",
+    )
 }
 
 fn session_project_scope_error(
@@ -209,10 +215,7 @@ fn session_project_scope_error(
         ),
         crate::project_context::ProjectWorkspaceValidationError::Store(error) => {
             tracing::error!(%error, "failed to validate Workflow clone Project scope");
-            json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Workflow clone scope is unavailable",
-            )
+            clone_scope_unavailable()
         }
     }
 }
@@ -237,10 +240,7 @@ pub(super) async fn clone_target_scope(
                 .await
                 .map_err(|error| {
                     tracing::error!(%error, "failed to resolve user Workflow clone store");
-                    json_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Workflow clone scope is unavailable",
-                    )
+                    clone_scope_unavailable()
                 })?;
             Ok(CloneTargetScope {
                 trusted_root: app_state.app_data_dir.clone(),
@@ -267,10 +267,7 @@ pub(super) async fn clone_target_scope(
                 .await
                 .map_err(|error| {
                     tracing::error!(%error, "failed to load Workflow clone Session");
-                    json_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Workflow clone scope is unavailable",
-                    )
+                    clone_scope_unavailable()
                 })?
                 .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "Session not found"))?;
             let project_id = crate::project_context::resource_project_id(&session)
@@ -312,10 +309,7 @@ pub(super) async fn clone_target_scope(
                 .await
                 .map_err(|error| {
                     tracing::error!(%error, "failed to resolve Project Workflow clone store");
-                    json_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Workflow clone scope is unavailable",
-                    )
+                    clone_scope_unavailable()
                 })?;
             Ok(CloneTargetScope {
                 trusted_root: project_home,
@@ -364,6 +358,11 @@ pub async fn clone_workflow(
     workflow_id: web::Path<String>,
     payload: web::Json<CloneWorkflowRequest>,
 ) -> Result<HttpResponse, AppError> {
+    const MATERIALIZATION_FAILED: &str = "Builtin Workflow materialization is unavailable";
+    const PUBLICATION_FAILED: &str = "Workflow clone publication failed";
+    const VERIFICATION_FAILED: &str = "Published Workflow catalog verification failed";
+    const IDENTITY_UNAVAILABLE: &str = "Builtin Workflow identity is unavailable";
+    let failure = |message| json_error(StatusCode::INTERNAL_SERVER_ERROR, message);
     let workflow_id = workflow_id.into_inner();
     if workflow_id == bamboo_skills::SKILL_CURATOR_ID
         || !is_safe_workflow_name(&workflow_id)
@@ -382,22 +381,17 @@ pub async fn clone_workflow(
         ));
     }
 
-    let scope = match clone_target_scope(
-        app_state.get_ref(),
-        payload.target,
-        payload.session_id.as_deref(),
-    )
-    .await
-    {
-        Ok(scope) => scope,
-        Err(response) => return Ok(*response),
-    };
+    let scope = or_respond!(
+        clone_target_scope(
+            app_state.get_ref(),
+            payload.target,
+            payload.session_id.as_deref(),
+        )
+        .await
+    );
     if let Err(error) = scope.store.reload().await {
         tracing::error!(%error, "failed to reload Workflow clone source catalog");
-        return Ok(json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Workflow catalog is unavailable",
-        ));
+        return Ok(failure("Workflow catalog is unavailable"));
     }
     let source_catalog = combined_catalog_snapshot(&scope.store).await;
     let catalog_winner = match unique_winner(&source_catalog, &workflow_id) {
@@ -414,10 +408,7 @@ pub async fn clone_workflow(
         Ok(bundles) => bundles,
         Err(error) => {
             tracing::error!(%error, "failed to load embedded Workflow bundles");
-            return Ok(json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Builtin Workflow materialization is unavailable",
-            ));
+            return Ok(failure(MATERIALIZATION_FAILED));
         }
     };
     let Some(bundle) = bundles
@@ -433,10 +424,7 @@ pub async fn clone_workflow(
         Ok(entry) => entry,
         Err(error) => {
             tracing::error!(%error, "failed to rebuild builtin Workflow catalog identity");
-            return Ok(json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Builtin Workflow identity is unavailable",
-            ));
+            return Ok(failure(IDENTITY_UNAVAILABLE));
         }
     };
     if source_entry.revision != payload.revision
@@ -472,10 +460,7 @@ pub async fn clone_workflow(
             }
             Err(error) => {
                 tracing::error!(%error, workflow_id, "failed to inspect Workflow clone recovery marker");
-                return Ok(json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Workflow clone publication failed",
-                ));
+                return Ok(failure(PUBLICATION_FAILED));
             }
         }
     }
@@ -484,19 +469,13 @@ pub async fn clone_workflow(
             workflow_id,
             "builtin Workflow catalog identity diverged from embedded bytes"
         );
-        return Ok(json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Builtin Workflow identity is unavailable",
-        ));
+        return Ok(failure(IDENTITY_UNAVAILABLE));
     }
     let files = match builtin_clone_files(&bundle) {
         Ok(files) => files,
         Err(error) => {
             tracing::error!(%error, "failed to render builtin Workflow clone bundle");
-            return Ok(json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Builtin Workflow materialization is unavailable",
-            ));
+            return Ok(failure(MATERIALIZATION_FAILED));
         }
     };
     if let Err(error) = validate_clone_bundle(&files) {
@@ -504,10 +483,7 @@ pub async fn clone_workflow(
             ?error,
             "builtin Workflow clone bundle failed publication validation"
         );
-        return Ok(json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Builtin Workflow materialization is unavailable",
-        ));
+        return Ok(failure(MATERIALIZATION_FAILED));
     }
 
     let publication = publish_selected_workflow(
@@ -524,10 +500,7 @@ pub async fn clone_workflow(
         Ok(result) => result,
         Err(error) => {
             tracing::error!(%error, "Workflow clone publication task failed");
-            return Ok(json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Workflow clone publication failed",
-            ));
+            return Ok(failure(PUBLICATION_FAILED));
         }
     };
     let receipt = match publication {
@@ -545,10 +518,7 @@ pub async fn clone_workflow(
         }
         Err(ClonePublicationError::Io(error)) => {
             tracing::error!(%error, workflow_id, "Workflow clone publication I/O failure");
-            return Ok(json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Workflow clone publication failed",
-            ));
+            return Ok(failure(PUBLICATION_FAILED));
         }
         Err(ClonePublicationError::Internal(message)) => {
             tracing::error!(
@@ -556,10 +526,7 @@ pub async fn clone_workflow(
                 reason = message,
                 "Workflow clone publication invariant failed"
             );
-            return Ok(json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Workflow clone publication failed",
-            ));
+            return Ok(failure(PUBLICATION_FAILED));
         }
     };
     tracing::debug!(
@@ -571,10 +538,7 @@ pub async fn clone_workflow(
 
     if let Err(error) = scope.store.reload().await {
         tracing::error!(%error, workflow_id, "failed to reload published Workflow clone");
-        return Ok(json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Published Workflow catalog verification failed",
-        ));
+        return Ok(failure(VERIFICATION_FAILED));
     }
     let published_catalog = combined_catalog_snapshot(&scope.store).await;
     let published_entry = match unique_winner(&published_catalog, &workflow_id) {
@@ -588,10 +552,7 @@ pub async fn clone_workflow(
                 workflow_id,
                 "published Workflow clone is not the exact catalog winner"
             );
-            return Ok(json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Published Workflow catalog verification failed",
-            ));
+            return Ok(failure(VERIFICATION_FAILED));
         }
     };
     let mut expected_entry = source_entry;
@@ -612,10 +573,7 @@ pub async fn clone_workflow(
             workflow_id,
             "published Workflow clone digest does not match embedded bytes"
         );
-        return Ok(json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Published Workflow catalog verification failed",
-        ));
+        return Ok(failure(VERIFICATION_FAILED));
     }
 
     Ok(HttpResponse::Created()
@@ -777,12 +735,9 @@ fn exact_migration(
         None => prior.is_some_and(Value::is_null),
     };
     same_description
-        && metadata.get("legacy_migration").and_then(Value::as_bool) == Some(true)
-        && metadata.get("original_source").and_then(Value::as_str) == Some(source)
-        && metadata
-            .get("legacy_source_content_digest")
-            .and_then(Value::as_str)
-            == Some(digest)
+        && metadata.bool_field("legacy_migration") == Some(true)
+        && metadata.str_field("original_source") == Some(source)
+        && metadata.str_field("legacy_source_content_digest") == Some(digest)
 }
 
 fn changed_source() -> HttpResponse {
@@ -809,9 +764,7 @@ where
     F: FnOnce(&Path),
 {
     let session_id = payload.session_id.trim();
-    if session_id.is_empty() {
-        return Err(AppError::bad_request("session_id is required"));
-    }
+    AppError::bad_request_if(session_id.is_empty(), "session_id is required")?;
 
     let _session_guard = app_state.persistence.acquire_lock(session_id).await;
     let session = app_state
@@ -943,14 +896,12 @@ where
                 })
             });
         if same_request {
-            return Ok(HttpResponse::Ok()
-                .insert_header(("Cache-Control", "no-store"))
-                .json(MigrateWorkflowResponse {
-                    workflow_id,
-                    outcome: LegacyWorkflowMigrationOutcome::AlreadyMigrated,
-                    source_preserved: true,
-                    catalog_revision: skill_catalog.revision.max(workflow_catalog.revision),
-                }));
+            return Ok(crate::handlers::no_store_json(MigrateWorkflowResponse {
+                workflow_id,
+                outcome: LegacyWorkflowMigrationOutcome::AlreadyMigrated,
+                source_preserved: true,
+                catalog_revision: skill_catalog.revision.max(workflow_catalog.revision),
+            }));
         }
         tracing::warn!(
             workflow_id,
@@ -1009,14 +960,12 @@ where
             "Migrated workflow was not published in its canonical target layer"
         )));
     }
-    Ok(HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(MigrateWorkflowResponse {
-            workflow_id,
-            outcome: LegacyWorkflowMigrationOutcome::Migrated,
-            source_preserved: true,
-            catalog_revision: published_skills.revision.max(published_workflows.revision),
-        }))
+    Ok(crate::handlers::no_store_json(MigrateWorkflowResponse {
+        workflow_id,
+        outcome: LegacyWorkflowMigrationOutcome::Migrated,
+        source_preserved: true,
+        catalog_revision: published_skills.revision.max(published_workflows.revision),
+    }))
 }
 
 /// Lists all workflow markdown files
@@ -1076,22 +1025,17 @@ pub async fn list_workflows(app_state: web::Data<AppState>) -> Result<HttpRespon
     Ok(legacy_response().json(workflows))
 }
 
-/// Gets a specific workflow by name.
-///
-/// # HTTP Route
-/// `GET /bamboo/workflows/{name}`
-pub async fn get_workflow(
-    app_state: web::Data<AppState>,
-    workflow_name: web::Path<String>,
-) -> Result<HttpResponse, AppError> {
-    let name = workflow_name.into_inner();
-    if !is_safe_workflow_name(&name) {
+async fn existing_legacy_workflow(
+    state: &AppState,
+    name: &str,
+) -> Result<(PathBuf, String), AppError> {
+    if !is_safe_workflow_name(name) {
         // An invalid (malformed) name is a 400, matching every other workflow
         // handler — not a 404, which would imply a valid-but-absent workflow. #97.
         return Err(AppError::bad_request("Invalid workflow name"));
     }
 
-    let dir = app_state.app_data_dir.join("workflows");
+    let dir = state.app_data_dir.join("workflows");
     let filename = format!("{name}.md");
     let file_path = dir.join(&filename);
     let metadata = match fs::symlink_metadata(&file_path).await {
@@ -1104,6 +1048,19 @@ pub async fn get_workflow(
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return Err(AppError::NotFound(format!("Workflow '{name}'")));
     }
+    Ok((file_path, filename))
+}
+
+/// Gets a specific workflow by name.
+///
+/// # HTTP Route
+/// `GET /bamboo/workflows/{name}`
+pub async fn get_workflow(
+    app_state: web::Data<AppState>,
+    workflow_name: web::Path<String>,
+) -> Result<HttpResponse, AppError> {
+    let name = workflow_name.into_inner();
+    let (file_path, filename) = existing_legacy_workflow(&app_state, &name).await?;
     let content = bamboo_skills::legacy::read_legacy_markdown_workflow(&file_path)
         .await
         .map_err(|error| AppError::BadRequest(format!("Workflow '{name}' is invalid: {error}")))?;
@@ -1128,9 +1085,7 @@ pub async fn save_workflow(
 ) -> Result<HttpResponse, AppError> {
     let _io_guard = legacy_workflow_io_lock().lock().await;
     let name = payload.name.trim();
-    if !is_safe_workflow_name(name) {
-        return Err(AppError::bad_request("Invalid workflow name"));
-    }
+    AppError::bad_request_if(!is_safe_workflow_name(name), "Invalid workflow name")?;
 
     let dir = app_state.app_data_dir.join("workflows");
     fs::create_dir_all(&dir).await?;
@@ -1181,22 +1136,7 @@ pub async fn delete_workflow(
 ) -> Result<HttpResponse, AppError> {
     let _io_guard = legacy_workflow_io_lock().lock().await;
     let name = workflow_name.into_inner();
-    if !is_safe_workflow_name(&name) {
-        return Err(AppError::bad_request("Invalid workflow name"));
-    }
-
-    let dir = app_state.app_data_dir.join("workflows");
-    let file_path = dir.join(format!("{}.md", name));
-    let metadata = match fs::symlink_metadata(&file_path).await {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(AppError::NotFound(format!("Workflow '{name}'")));
-        }
-        Err(error) => return Err(AppError::StorageError(error)),
-    };
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err(AppError::NotFound(format!("Workflow '{name}'")));
-    }
+    let (file_path, _) = existing_legacy_workflow(&app_state, &name).await?;
     let skill_id = bamboo_skills::legacy::legacy_workflow_skill_id(&name);
     let removed = app_state
         .skill_manager

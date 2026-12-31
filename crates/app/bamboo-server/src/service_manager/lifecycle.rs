@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio_util::sync::CancellationToken;
 
 use bamboo_infrastructure::process::hide_window_for_tokio_command;
 use bamboo_plugin::manifest::{HealthCheckKind, ServiceInputProtocol, ShutdownSignal};
@@ -20,9 +19,10 @@ use super::{ServiceRuntime, ServiceState, ServiceStatusSnapshot};
 /// module docs' "Security: `env_clear()`"). Just enough for a normal
 /// self-contained binary to run: locate the dynamic loader / shared libs
 /// (`PATH`), find a home directory for any runtime that assumes one exists.
-const UNIX_ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL"];
+#[cfg(not(target_os = "windows"))]
+const ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL"];
 #[cfg(target_os = "windows")]
-const WINDOWS_ENV_ALLOWLIST: &[&str] = &[
+const ENV_ALLOWLIST: &[&str] = &[
     "PATH",
     "SystemRoot",
     "SystemDrive",
@@ -95,14 +95,7 @@ fn spawn_child(config: &super::ServiceRuntimeConfig) -> std::io::Result<Child> {
     // only the minimal allowlist below plus the manifest's declared env.
     .env_clear();
 
-    #[cfg(not(target_os = "windows"))]
-    for key in UNIX_ENV_ALLOWLIST {
-        if let Ok(value) = std::env::var(key) {
-            cmd.env(key, value);
-        }
-    }
-    #[cfg(target_os = "windows")]
-    for key in WINDOWS_ENV_ALLOWLIST {
+    for key in ENV_ALLOWLIST {
         if let Ok(value) = std::env::var(key) {
             cmd.env(key, value);
         }
@@ -248,15 +241,11 @@ enum RunOutcome {
 /// health checks) is found unhealthy. Generalizes
 /// `bamboo_mcp::manager::lifecycle::start_health_check`'s "ping on an
 /// interval; a single failure means degraded + reconnect" pattern.
-async fn supervise_running_child(
-    runtime: &Arc<ServiceRuntime>,
-    child: &mut Child,
-    stop_token: &CancellationToken,
-) -> RunOutcome {
-    let health = runtime.config.health_check.clone();
+async fn supervise_running_child(runtime: &Arc<ServiceRuntime>, child: &mut Child) -> RunOutcome {
+    let health = &runtime.config.health_check;
     if matches!(health.kind, HealthCheckKind::ProcessAlive) {
         return tokio::select! {
-            _ = stop_token.cancelled() => RunOutcome::StoppedByRequest,
+            _ = runtime.stop_token.cancelled() => RunOutcome::StoppedByRequest,
             result = child.wait() => RunOutcome::Exited(
                 result.map(|status| format!("process exited: {status}"))
                     .unwrap_or_else(|error| format!("failed to wait on child: {error}")),
@@ -268,7 +257,7 @@ async fn supervise_running_child(
     ticker.tick().await; // first tick is immediate; consume it to give the process startup grace before the first probe
     loop {
         tokio::select! {
-            _ = stop_token.cancelled() => return RunOutcome::StoppedByRequest,
+            _ = runtime.stop_token.cancelled() => return RunOutcome::StoppedByRequest,
             result = child.wait() => {
                 return RunOutcome::Exited(
                     result.map(|status| format!("process exited: {status}"))
@@ -276,7 +265,7 @@ async fn supervise_running_child(
                 );
             }
             _ = ticker.tick() => {
-                match probe_health(&health).await {
+                match probe_health(health).await {
                     Ok(()) => {
                         // Recovered from a prior Degraded tick.
                         if *runtime.state.read().await == ServiceState::Degraded {
@@ -315,13 +304,12 @@ fn compute_backoff_ms(policy: &bamboo_domain::mcp_config::ReconnectConfig, attem
 /// settle into `Stopped`.
 async fn maybe_wait_before_restart(
     runtime: &Arc<ServiceRuntime>,
-    stop_token: &CancellationToken,
     consecutive_attempts: &mut u32,
 ) -> bool {
     if runtime.shutdown.load(Ordering::SeqCst) {
         return false;
     }
-    let policy = runtime.config.restart_policy.clone();
+    let policy = &runtime.config.restart_policy;
     if !policy.enabled {
         return false;
     }
@@ -338,10 +326,10 @@ async fn maybe_wait_before_restart(
         return false;
     }
     runtime.restart_count.fetch_add(1, Ordering::SeqCst);
-    let backoff_ms = compute_backoff_ms(&policy, *consecutive_attempts);
+    let backoff_ms = compute_backoff_ms(policy, *consecutive_attempts);
     set_state(runtime, ServiceState::Restarting).await;
     tokio::select! {
-        _ = stop_token.cancelled() => false,
+        _ = runtime.stop_token.cancelled() => false,
         _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => !runtime.shutdown.load(Ordering::SeqCst),
     }
 }
@@ -351,100 +339,75 @@ async fn maybe_wait_before_restart(
 /// service settles into [`ServiceState::Stopped`] — either an intentional
 /// stop, `restart_policy.enabled == false`, or `max_attempts` reached.
 pub(super) async fn run_supervisor(runtime: Arc<ServiceRuntime>) {
-    let stop_token = runtime.stop_token.clone();
-    let mut consecutive_attempts: u32 = 0;
-
-    loop {
-        if runtime.shutdown.load(Ordering::SeqCst) {
-            set_state(&runtime, ServiceState::Stopped).await;
-            return;
-        }
+    let mut consecutive_attempts = 0;
+    'supervisor: while !runtime.shutdown.load(Ordering::SeqCst) {
         set_state(&runtime, ServiceState::Starting).await;
-
-        let mut child = match spawn_child(&runtime.config) {
-            Ok(child) => child,
-            Err(error) => {
-                set_last_error(&runtime, format!("failed to spawn: {error}")).await;
-                set_state(&runtime, ServiceState::Crashed).await;
-                if !maybe_wait_before_restart(&runtime, &stop_token, &mut consecutive_attempts)
-                    .await
-                {
-                    set_state(&runtime, ServiceState::Stopped).await;
-                    return;
-                }
-                continue;
-            }
-        };
-
-        runtime.pid.store(child.id().unwrap_or(0), Ordering::SeqCst);
-        let bound_input = match &runtime.input {
-            Some(input) => match input.bind_child(&mut child).await {
-                Ok(bound) => Some(bound),
+        // Keep the child handle through backoff. Startup failures and
+        // unexpected exits take the same restart path.
+        let mut child;
+        'attempt: {
+            child = match spawn_child(&runtime.config) {
+                Ok(child) => child,
                 Err(error) => {
-                    // This should be unreachable after requesting piped stdin,
-                    // but fail closed: never run a declared-input generation
-                    // without the writer capability it promised.
-                    set_last_error(&runtime, format!("failed to bind service input: {error}"))
-                        .await;
-                    terminate_child(&mut child, &runtime.config.graceful_shutdown).await;
-                    runtime.pid.store(0, Ordering::SeqCst);
-                    set_state(&runtime, ServiceState::Crashed).await;
-                    if !maybe_wait_before_restart(&runtime, &stop_token, &mut consecutive_attempts)
-                        .await
-                    {
-                        set_state(&runtime, ServiceState::Stopped).await;
-                        return;
-                    }
-                    continue;
+                    set_last_error(&runtime, format!("failed to spawn: {error}")).await;
+                    break 'attempt;
                 }
-            },
-            None => None,
-        };
-        spawn_stdio_logger(&runtime.config.id, &mut child);
-        set_state(&runtime, ServiceState::Running).await;
-        // A genuinely-started child resets the backoff/attempt counter —
-        // only a crash-loop (never reaching Running) should escalate delay.
-        consecutive_attempts = 0;
+            };
 
-        let outcome = supervise_running_child(&runtime, &mut child, &stop_token).await;
-        let stopping = matches!(&outcome, RunOutcome::StoppedByRequest)
-            || runtime.shutdown.load(Ordering::SeqCst);
-        if stopping {
-            set_state(&runtime, ServiceState::Stopping).await;
-        }
-        if let (Some(input), Some(bound_input)) = (&runtime.input, bound_input) {
-            // Invalidate + cancel + join the exact generation writer before
-            // any signal, hard kill, restart backoff, or replacement spawn.
-            bound_input.close(input, stopping).await;
-        }
-        runtime.pid.store(0, Ordering::SeqCst);
+            runtime.pid.store(child.id().unwrap_or(0), Ordering::SeqCst);
+            let bound_input = match &runtime.input {
+                Some(input) => match input.bind_child(&mut child).await {
+                    Ok(bound) => Some(bound),
+                    Err(error) => {
+                        // This should be unreachable after requesting piped stdin,
+                        // but fail closed: never run a declared-input generation
+                        // without the writer capability it promised.
+                        set_last_error(&runtime, format!("failed to bind service input: {error}"))
+                            .await;
+                        terminate_child(&mut child, &runtime.config.graceful_shutdown).await;
+                        runtime.pid.store(0, Ordering::SeqCst);
+                        break 'attempt;
+                    }
+                },
+                None => None,
+            };
+            spawn_stdio_logger(&runtime.config.id, &mut child);
+            set_state(&runtime, ServiceState::Running).await;
+            // A genuinely-started child resets the backoff/attempt counter —
+            // only a crash-loop (never reaching Running) should escalate delay.
+            consecutive_attempts = 0;
 
-        match outcome {
-            RunOutcome::StoppedByRequest => {
-                terminate_child(&mut child, &runtime.config.graceful_shutdown).await;
-                set_state(&runtime, ServiceState::Stopped).await;
-                return;
+            let outcome = supervise_running_child(&runtime, &mut child).await;
+            let stopping = matches!(&outcome, RunOutcome::StoppedByRequest)
+                || runtime.shutdown.load(Ordering::SeqCst);
+            if stopping {
+                set_state(&runtime, ServiceState::Stopping).await;
             }
-            RunOutcome::Exited(reason) => {
-                set_last_error(&runtime, reason).await;
-                set_state(&runtime, ServiceState::Crashed).await;
+            if let (Some(input), Some(bound_input)) = (&runtime.input, bound_input) {
+                // Invalidate + cancel + join the exact generation writer before
+                // any signal, hard kill, restart backoff, or replacement spawn.
+                bound_input.close(input, stopping).await;
             }
-            RunOutcome::Unhealthy(reason) => {
-                set_last_error(&runtime, reason).await;
-                terminate_child(&mut child, &runtime.config.graceful_shutdown).await;
-                set_state(&runtime, ServiceState::Crashed).await;
-            }
-        }
+            runtime.pid.store(0, Ordering::SeqCst);
 
-        if runtime.shutdown.load(Ordering::SeqCst) {
-            set_state(&runtime, ServiceState::Stopped).await;
-            return;
+            match outcome {
+                RunOutcome::StoppedByRequest => {
+                    terminate_child(&mut child, &runtime.config.graceful_shutdown).await;
+                    break 'supervisor;
+                }
+                RunOutcome::Exited(reason) => set_last_error(&runtime, reason).await,
+                RunOutcome::Unhealthy(reason) => {
+                    set_last_error(&runtime, reason).await;
+                    terminate_child(&mut child, &runtime.config.graceful_shutdown).await;
+                }
+            }
         }
-        if !maybe_wait_before_restart(&runtime, &stop_token, &mut consecutive_attempts).await {
-            set_state(&runtime, ServiceState::Stopped).await;
-            return;
+        set_state(&runtime, ServiceState::Crashed).await;
+        if !maybe_wait_before_restart(&runtime, &mut consecutive_attempts).await {
+            break;
         }
     }
+    set_state(&runtime, ServiceState::Stopped).await;
 }
 
 #[cfg(test)]

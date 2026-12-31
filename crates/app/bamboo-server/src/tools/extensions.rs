@@ -3,9 +3,7 @@
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{
-    Tool, ToolClass, ToolCtx, ToolError, ToolExecutor, ToolOutcome, ToolResult,
-};
+use bamboo_agent_core::tools::{Tool, ToolClass, ToolCtx, ToolError, ToolExecutor, ToolOutcome};
 use bamboo_mcp::TransportConfig;
 use bamboo_skills::SkillManager;
 use serde_json::{json, Value};
@@ -75,19 +73,18 @@ fn check_request<'a>(args: &'a Value, ctx: &ToolCtx) -> Result<(&'a str, &'a str
 }
 
 fn completed(value: Value) -> ToolOutcome {
-    ToolOutcome::Completed(ToolResult::text(true, value.to_string()))
+    ToolOutcome::text(true, value.to_string())
 }
 
 struct ManageMcp(Arc<OnceLock<McpEditor>>);
 
 #[async_trait]
 impl Tool for ManageMcp {
-    fn name(&self) -> &str {
-        "manage_mcp"
-    }
-    fn description(&self) -> &str {
-        "Manage this Bamboo Host's MCP servers on explicit user request. For Nova desktop (nova_desktop), connect id=nova to install the missing official connector on demand, then use published aliases. Add/import one server by id with command and args (stdio) or url (streamable HTTP). Check status for published tools. Never pass secrets. For 添加 MCP, npm, GitHub, JSON or authentication see bamboo-manual references/extensions.md."
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "manage_mcp",
+        "Manage this Bamboo Host's MCP servers on explicit user request. For Nova desktop (nova_desktop), connect id=nova to install the missing official connector on demand, then use published aliases. Add/import one server by id with command and args (stdio) or url (streamable HTTP). Check status for published tools. Never pass secrets. For 添加 MCP, npm, GitHub, JSON or authentication see bamboo-manual references/extensions.md.",
+    );
+
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
             "action":{"type":"string","enum":["list","status","add","update","connect","disconnect","refresh","remove"]},

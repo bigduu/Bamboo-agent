@@ -8,6 +8,7 @@ mod child_wait;
 pub use child_wait::SupervisedChildWait;
 
 use crate::is_lowercase_hex_64;
+use crate::json_size;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -247,16 +248,7 @@ impl SupervisedRootOutcomeInputOrigin {
                     != (crate::SessionAuthorityIdentity::Supervisor {
                         incarnation_id: supervisor.incarnation_id,
                     })
-                || match self {
-                    Self::CurrentUser {
-                        supervisor_created_at,
-                        ..
-                    }
-                    | Self::LegacyOrCreatedRoot {
-                        supervisor_created_at,
-                        ..
-                    } => caller.created_at != *supervisor_created_at,
-                }
+                || caller.created_at != self.supervisor_created_at()
         }) {
             return false;
         }
@@ -310,10 +302,7 @@ impl SupervisedRootOutcomeInputOrigin {
             } => *target_created_at,
         };
         self.matches_receipt(&envelope.target_session_id, target_birth, &envelope.id)
-            && envelope.source
-                == (crate::SessionMessageSource::Session {
-                    session_id: supervisor.session_id.clone(),
-                })
+            && envelope.source.is_session(&supervisor.session_id)
             && envelope.kind == SessionMessageKind::PeerMessage
             && envelope.correlation_id.as_deref() == Some(operation.as_str())
     }
@@ -322,65 +311,30 @@ impl SupervisedRootOutcomeInputOrigin {
     /// metadata may advance; the caller must validate the new observation and
     /// retain the first admitted observation rather than replacing it.
     pub fn same_operation(&self, other: &Self) -> bool {
+        // A pending first-input retry keeps the original presentation contract
+        // across upgrades. Only the notification opt-in is part of identity.
+        if self.reference_and_operation() != other.reference_and_operation()
+            || self.supervisor_created_at() != other.supervisor_created_at()
+            || self.material_notifications_requested() != other.material_notifications_requested()
+        {
+            return false;
+        }
         match (self, other) {
-            (
-                Self::CurrentUser {
-                    supervisor: left_supervisor,
-                    supervisor_created_at: left_birth,
-                    caller: _,
-                    requires_host_scope: _,
-                    notify_on_material_event: left_notify,
-                    target: left_target,
-                    operation_id: left_operation,
-                },
-                Self::CurrentUser {
-                    supervisor: right_supervisor,
-                    supervisor_created_at: right_birth,
-                    caller: _,
-                    requires_host_scope: _,
-                    notify_on_material_event: right_notify,
-                    target: right_target,
-                    operation_id: right_operation,
-                },
-            ) => {
-                left_supervisor == right_supervisor
-                    && left_birth == right_birth
-                    && left_target.session_id == right_target.session_id
-                    && left_target.created_at == right_target.created_at
-                    && left_target.kind == right_target.kind
-                    && left_operation == right_operation
-                    && left_notify == right_notify
+            (Self::CurrentUser { target: left, .. }, Self::CurrentUser { target: right, .. }) => {
+                left.session_id == right.session_id
+                    && left.created_at == right.created_at
+                    && left.kind == right.kind
             }
             (
                 Self::LegacyOrCreatedRoot {
-                    supervisor: left_supervisor,
-                    supervisor_created_at: left_birth,
-                    caller: _,
-                    requires_host_scope: _,
-                    notification_target: left_notify,
-                    target_created_at: left_target_birth,
-                    operation_id: left_operation,
+                    target_created_at: left,
                     ..
                 },
                 Self::LegacyOrCreatedRoot {
-                    supervisor: right_supervisor,
-                    supervisor_created_at: right_birth,
-                    caller: _,
-                    requires_host_scope: _,
-                    notification_target: right_notify,
-                    target_created_at: right_target_birth,
-                    operation_id: right_operation,
+                    target_created_at: right,
                     ..
                 },
-            ) => {
-                left_supervisor == right_supervisor
-                    && left_birth == right_birth
-                    && left_target_birth == right_target_birth
-                    && left_operation == right_operation
-                    // The original receipt also retains the presentation
-                    // contract across an upgrade while first-input retry is pending.
-                    && left_notify.is_some() == right_notify.is_some()
-            }
+            ) => left == right,
             _ => false,
         }
     }
@@ -462,7 +416,7 @@ impl RootFinalMessageReference {
             && valid_final_message_id(&message.id))
         .then(|| Self {
             message_id: message.id.clone(),
-            content_sha256: hex::encode(Sha256::digest(message.content.as_bytes())),
+            content_sha256: crate::sha256_hex(message.content.as_bytes()),
         })
     }
 
@@ -524,7 +478,7 @@ pub fn observer_root_outcome_status(outcome: &ObserverSupervisedRootOutcome) -> 
         } else {
             output.push_str(&format!(
                 "- {label} SHA-256: {} (full value in structured Inbox data)\n",
-                hex::encode(Sha256::digest(value.as_bytes()))
+                crate::sha256_hex(value.as_bytes())
             ));
         }
     }
@@ -687,7 +641,7 @@ pub fn managed_workspace_binding_digest(session: &Session) -> Option<String> {
         .workspace_path_meta()
         .filter(|path| !path.is_empty())?;
     let snapshot = serde_json::to_vec(&(session.project_id_meta(), workspace)).ok()?;
-    Some(hex::encode(Sha256::digest(snapshot)))
+    Some(crate::sha256_hex(&snapshot))
 }
 
 impl SupervisedRootOutcomeFact {
@@ -892,7 +846,7 @@ fn validate_projected_input(
         if input.supervisor_origin.is_some() {
             return Err("Supervisor input origin has no owned checkpoint");
         }
-        return super::inbox::validate_session_message_match(message, envelope);
+        return super::inbox::validate_session_message_match(message, envelope).map(drop);
     };
     let fields = checkpoint
         .as_object()
@@ -984,7 +938,7 @@ fn validate_projected_input(
         .and_then(serde_json::Value::as_object_mut)
         .ok_or("invalid owned input metadata")?
         .remove(OWNED_INPUT_CHECKPOINT_KEY);
-    super::inbox::validate_session_message_match(&plain, envelope)
+    super::inbox::validate_session_message_match(&plain, envelope).map(drop)
 }
 
 impl SupervisedRootOutcomes {
@@ -1244,9 +1198,7 @@ impl SupervisedRootOutcomes {
                 }
             }
         }
-        let bytes = serde_json::to_vec(self)
-            .map_err(|_| "Root outcome facts cannot be encoded")?
-            .len();
+        let bytes = json_size::measure(self).map_err(|_| "Root outcome facts cannot be encoded")?;
         // Reserve every remaining question and the terminal result before
         // accepting inputs or starting a run. Each newly recorded digest
         // consumes its reserved allowance instead of reserving it twice.
@@ -1356,8 +1308,7 @@ impl SupervisedRootOutcomes {
         self.validate()?;
         if session.id != self.root_session_id
             || session.created_at != self.root_created_at
-            || session.kind != SessionKind::Root
-            || !session.authority_identity.is_ordinary()
+            || !session.has_ordinary_root_authority()
             || session.parent_session_id.is_some()
             || session.parent_created_at.is_some()
             || session.spawn_depth != 0
@@ -1365,12 +1316,7 @@ impl SupervisedRootOutcomes {
         {
             return Err("Root outcome Main identity differs");
         }
-        if session
-            .runtime_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.supervised_root_outcomes.as_ref())
-            != Some(self)
-        {
+        if session.supervised_root_outcomes() != Some(self) {
             return Err("Root outcome facts differ from Main snapshot");
         }
         let fact = self
@@ -1425,10 +1371,7 @@ impl SupervisedRootOutcomes {
                 validate_projected_input(message, &envelope, input, fact, session)?;
                 if let Some(origin) = &input.supervisor_origin {
                     let (supervisor, operation) = origin.reference_and_operation();
-                    if envelope.source
-                        != (crate::SessionMessageSource::Session {
-                            session_id: supervisor.session_id.clone(),
-                        })
+                    if !envelope.source.is_session(&supervisor.session_id)
                         || envelope.kind != SessionMessageKind::PeerMessage
                         || envelope.correlation_id.as_deref() != Some(operation.as_str())
                     {
@@ -1766,17 +1709,12 @@ impl SupervisedRootOutcomes {
         // retains its exact admission receipt in Main.
         if main.id != self.root_session_id
             || main.created_at != self.root_created_at
-            || main.kind != SessionKind::Root
-            || !main.authority_identity.is_ordinary()
+            || !main.has_ordinary_root_authority()
             || main.parent_session_id.is_some()
             || main.parent_created_at.is_some()
             || main.spawn_depth != 0
             || (!main.root_session_id.is_empty() && main.root_session_id != main.id)
-            || main
-                .runtime_metadata
-                .as_ref()
-                .and_then(|m| m.supervised_root_outcomes.as_ref())
-                != Some(self)
+            || main.supervised_root_outcomes() != Some(self)
             || main
                 .conversation_reset_sha256()
                 .map_err(|_| "Root Main generation is invalid")?
@@ -1834,11 +1772,7 @@ impl SupervisedRootOutcomes {
             }
             if let Some(origin) = &input.supervisor_origin {
                 let (supervisor, operation) = origin.reference_and_operation();
-                if envelope.source
-                    != (crate::SessionMessageSource::Session {
-                        session_id: supervisor.session_id.clone(),
-                    })
-                {
+                if !envelope.source.is_session(&supervisor.session_id) {
                     return Err(
                         "Root Main input envelope.source differs from the Supervisor origin",
                     );
@@ -1949,9 +1883,7 @@ impl SupervisedRootOutcomes {
         // A pending fact written by an older binary reserved only the result
         // status. It can still finalize if its legacy byte budget is full.
         if (fact.final_message.is_some() || fact.child_wait.is_some())
-            && serde_json::to_vec(&candidate)
-                .map_err(|_| "Root outcome facts cannot be encoded")?
-                .len()
+            && json_size::measure(&candidate).map_err(|_| "Root outcome facts cannot be encoded")?
                 > MAX_SUPERVISED_ROOT_OUTCOMES_BYTES
         {
             let fact = candidate.current_mut(fence)?;

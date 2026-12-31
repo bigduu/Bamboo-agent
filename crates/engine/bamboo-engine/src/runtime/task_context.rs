@@ -153,75 +153,25 @@ impl TaskLoopContext {
             }
         }))
     }
+}
 
-    fn append_item_notes(item: &mut TaskLoopItem, note: &str) {
-        let note = note.trim();
-        if note.is_empty() {
-            return;
+impl TaskLoopItem {
+    fn transition_to(&mut self, status: TaskItemStatus, reason: Option<&str>, round: u32) -> bool {
+        // Reaffirming an active or completed item still refreshes its round.
+        match status {
+            TaskItemStatus::InProgress => self.started_at_round = Some(round),
+            TaskItemStatus::Completed => self.completed_at_round = Some(round),
+            _ => {}
         }
-        if !item.notes.is_empty() {
-            item.notes.push('\n');
-        }
-        item.notes.push_str(note);
-    }
-
-    fn transition_item(
-        item: &mut TaskLoopItem,
-        status: TaskItemStatus,
-        reason: Option<&str>,
-        round: Option<u32>,
-    ) -> bool {
-        let reason = reason.and_then(bamboo_domain::trim_nonempty);
-        let resolved = status.resolve_tool_failures(&mut item.blockers);
-        if item.status == status {
-            if let Some(reason) = reason {
-                Self::append_item_notes(item, reason);
-            }
-            return resolved;
-        }
-
-        let transition = TaskTransition {
-            from_status: item.status.clone(),
-            to_status: status.clone(),
-            reason: reason.map(ToOwned::to_owned),
-            round,
-            changed_at: Utc::now(),
-        };
-        item.status = status.clone();
-
-        if matches!(status, TaskItemStatus::InProgress) && item.started_at_round.is_none() {
-            item.started_at_round = round;
-        }
-        if matches!(status, TaskItemStatus::Completed) {
-            item.completed_at_round = round;
-        }
-        if let Some(reason) = transition.reason.as_deref() {
-            Self::append_item_notes(item, reason);
-        }
-
-        item.transitions.push(transition);
-        true
-    }
-
-    fn add_item_blocker(item: &mut TaskLoopItem, blocker: TaskBlocker) {
-        if blocker.summary.trim().is_empty() {
-            return;
-        }
-        if item.blockers.iter().any(|existing| {
-            existing.kind == blocker.kind
-                && existing.summary == blocker.summary
-                && existing.waiting_on == blocker.waiting_on
-        }) {
-            return;
-        }
-        item.blockers.push(blocker);
-    }
-
-    fn push_item_evidence(item: &mut TaskLoopItem, evidence: TaskEvidence) {
-        if evidence.summary.trim().is_empty() {
-            return;
-        }
-        item.evidence.push(evidence);
+        TaskTransition::record(
+            &mut self.status,
+            &mut self.notes,
+            &mut self.transitions,
+            &mut self.blockers,
+            status,
+            reason,
+            Some(round),
+        )
     }
 }
 

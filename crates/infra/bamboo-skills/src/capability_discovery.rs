@@ -463,11 +463,10 @@ impl CapabilityDiscoveryIndex {
         is_allowed: impl Fn(&CapabilityMatch) -> bool,
         can_advertise_ambiguous: impl Fn(&CapabilityMatch) -> bool,
     ) -> (AutomaticSkillDecision, Vec<CapabilityMatch>) {
-        use sha2::{Digest, Sha256};
         let query = query.trim();
         let (bounded, truncated) = bounded_automatic_skill_query(query);
         let mut decision = AutomaticSkillDecision {
-            query_sha256: hex::encode(Sha256::digest(bounded.as_bytes())),
+            query_sha256: bamboo_domain::sha256_hex(bounded.as_bytes()),
             outcome: AutomaticSkillOutcome::EmptyQuery,
             candidates: Vec::new(),
             selected: None,

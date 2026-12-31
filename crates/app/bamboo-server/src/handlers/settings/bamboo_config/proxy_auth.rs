@@ -4,7 +4,10 @@ use crate::{
 };
 use actix_web::{web, HttpResponse};
 
-use super::{super::credential_action::credential_status_view, types::ProxyAuthPayload};
+use super::{
+    super::credential_action::{credential_status_view, section_credential},
+    types::ProxyAuthPayload,
+};
 
 /// Sets proxy authentication credentials
 ///
@@ -85,7 +88,7 @@ pub async fn set_proxy_auth(
         "source": credential.status.source,
         "updated_at": credential.status.updated_at,
         "revision": revision,
-        "credential_health": credential_health.clone(),
+        "credential_health": credential_health,
         "credential_revision": credential_health.revision,
         "credential_status": credential_health.status,
         "credential_source_kind": credential_health.source,
@@ -125,39 +128,11 @@ pub async fn get_proxy_auth_status(
         .read_exact_credential_section(bamboo_config::SectionId::Core)
         .await?;
     let section = exact.section;
-    let reference = exact.config.proxy_auth_credential_ref.clone();
-    let Some(reference) = reference else {
-        let health = exact.metadata.credential_health;
-        let credential = credential_status_view(None, false, None, &health);
-        return Ok(HttpResponse::Ok().json(serde_json::json!({
-            "section": section.clone(),
-            "credential_ref": credential.credential_ref,
-            "state": credential.status.state,
-            "configured": credential.status.configured,
-            "source": credential.status.source,
-            "updated_at": credential.status.updated_at,
-            "revision": section.revision,
-            "status": section.status,
-            "source_kind": section.source_kind,
-            "source_path": section.source_path,
-            "loaded_at": section.loaded_at,
-            "last_error": section.last_error,
-            "credential_health": health.clone(),
-            "credential_revision": health.revision,
-            "credential_status": health.status,
-            "credential_source_kind": health.source,
-            "credential_last_error": health.last_error,
-        })));
-    };
+    let reference = exact.config.proxy_auth_credential_ref.as_ref();
+    let credential = section_credential(&exact.metadata, reference, reference.is_some());
     let health = exact.metadata.credential_health;
-    let status = exact
-        .metadata
-        .credential_statuses
-        .iter()
-        .find(|status| status.credential_ref == reference);
-    let credential = credential_status_view(Some(&reference), true, status, &health);
     Ok(HttpResponse::Ok().json(serde_json::json!({
-        "section": section.clone(),
+        "section": section,
         "credential_ref": credential.credential_ref,
         "state": credential.status.state,
         "configured": credential.status.configured,
@@ -169,7 +144,7 @@ pub async fn get_proxy_auth_status(
         "source_path": section.source_path,
         "loaded_at": section.loaded_at,
         "last_error": section.last_error,
-        "credential_health": health.clone(),
+        "credential_health": health,
         "credential_revision": health.revision,
         "credential_status": health.status,
         "credential_source_kind": health.source,

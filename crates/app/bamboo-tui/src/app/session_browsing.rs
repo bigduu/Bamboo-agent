@@ -183,6 +183,30 @@ impl App {
         }
     }
 
+    // An aborted request may already have sent its event. Only retire the
+    // current task when generation, session and intended change all match.
+    fn session_edit_response(
+        &mut self,
+        epoch: u64,
+        id: &str,
+        intent: SessionPickerIntent,
+        result: Loaded<VersionedSession>,
+    ) -> Option<(&mut SessionPicker, VersionedSession)> {
+        let picker = self.session_picker.as_mut()?;
+        let edit = picker.edit.as_mut()?;
+        if picker.epoch != epoch || edit.session_id != id || edit.change.intent() != intent {
+            return None;
+        }
+        self.session_picker_task = None;
+        match result {
+            Ok(versioned) => Some((picker, versioned)),
+            Err(message) => {
+                edit.state = SessionEditState::NeedsRefresh(Some(message));
+                None
+            }
+        }
+    }
+
     pub(super) fn on_session_picker_version_loaded(
         &mut self,
         epoch: u64,
@@ -190,109 +214,47 @@ impl App {
         intent: SessionPickerIntent,
         result: Loaded<VersionedSession>,
     ) {
-        let retry_context = match &intent {
-            SessionPickerIntent::Rename => ActionContext::SessionPickerRename,
-            SessionPickerIntent::Pin(_) => ActionContext::SessionPickerPinning,
-        };
-        let retry = self.action_key_phrase(retry_context, ActionId::Refresh, "retries");
-        let Some(picker) = self
-            .session_picker
-            .as_mut()
-            .filter(|picker| picker.epoch == epoch)
+        let retry = self.action_key_phrase(intent.context(), ActionId::Refresh, "retries");
+        let result =
+            result.map_err(|message| format!("Failed to prepare update: {message} — {retry}"));
+        let Some((picker, versioned)) =
+            self.session_edit_response(epoch, &session_id, intent, result)
         else {
             return;
         };
-        if !picker.mode.matches(&session_id, &intent) {
+        let version = versioned.metadata_version;
+        let fresh_title = versioned.summary.title.clone();
+        picker.update_summary(&session_id, versioned.summary);
+        let Some(SessionEdit { change, state, .. }) = &mut picker.edit else {
             return;
-        }
-        self.session_picker_task = None;
-        let mut patch = None;
-        match result {
-            Ok(versioned) => {
-                let fresh_title = versioned.summary.title.clone();
-                let fresh_version = versioned.metadata_version;
-                if let Some(existing) = picker
-                    .sessions
-                    .iter_mut()
-                    .find(|session| session.id == session_id)
-                {
-                    *existing = versioned.summary;
+        };
+        match change {
+            SessionChange::Rename {
+                draft,
+                base_title,
+                draft_dirty,
+            } => {
+                let conflict = *draft_dirty && *base_title != fresh_title;
+                if !*draft_dirty {
+                    draft.clone_from(&fresh_title);
                 }
-                match &mut picker.mode {
-                    SessionPickerMode::Rename {
-                        draft,
-                        base_title,
-                        draft_dirty,
-                        metadata_version,
-                        loading_version,
-                        error,
-                        ..
-                    } => {
-                        *loading_version = false;
-                        if *draft_dirty && *base_title != fresh_title {
-                            // The user edited a title derived from a
-                            // stale list row. Do not bind that draft to
-                            // a newer ETag until the conflict has been
-                            // made visible and explicitly retried.
-                            *metadata_version = None;
-                            *base_title = fresh_title;
-                            *error = Some(format!(
-                                        "Title changed on the server; draft preserved — {retry} against the latest title"
-                                    ));
-                        } else {
-                            if !*draft_dirty {
-                                *draft = fresh_title.clone();
-                            }
-                            *base_title = fresh_title;
-                            *metadata_version = Some(fresh_version);
-                            *error = None;
-                        }
-                    }
-                    SessionPickerMode::Pinning {
-                        target,
-                        loading_version,
-                        submitting,
-                        error,
-                        ..
-                    } => {
-                        *loading_version = false;
-                        *submitting = true;
-                        *error = None;
-                        patch = Some((fresh_version, *target));
-                    }
-                    SessionPickerMode::Browse => {}
-                }
+                *base_title = fresh_title;
+                *state = if conflict {
+                    SessionEditState::NeedsRefresh(Some(format!(
+                        "Title changed on the server; draft preserved — {retry} against the latest title"
+                    )))
+                } else {
+                    SessionEditState::Ready(version)
+                };
             }
-            Err(error_message) => match &mut picker.mode {
-                SessionPickerMode::Rename {
-                    loading_version,
-                    error,
-                    ..
-                }
-                | SessionPickerMode::Pinning {
-                    loading_version,
-                    error,
-                    ..
-                } => {
-                    *loading_version = false;
-                    *error = Some(format!(
-                        "Failed to prepare update: {error_message} — {retry}"
-                    ));
-                }
-                SessionPickerMode::Browse => {}
-            },
-        }
-        if let Some((version, target)) = patch {
-            self.spawn_session_picker_patch(
-                epoch,
-                session_id,
-                version,
-                SessionPickerIntent::Pin(target),
-                PatchSessionMetadataRequest {
+            SessionChange::Pin(target) => {
+                *state = SessionEditState::Submitting;
+                let patch = PatchSessionMetadataRequest {
                     title: None,
-                    pinned: Some(target),
-                },
-            );
+                    pinned: Some(*target),
+                };
+                self.spawn_session_picker_patch(epoch, session_id, version, intent, patch);
+            }
         }
     }
 
@@ -303,70 +265,32 @@ impl App {
         intent: SessionPickerIntent,
         result: Result<VersionedSession, SessionMutationFailure>,
     ) {
-        let retry_context = match &intent {
-            SessionPickerIntent::Rename => ActionContext::SessionPickerRename,
-            SessionPickerIntent::Pin(_) => ActionContext::SessionPickerPinning,
-        };
-        let retry = self.action_key_phrase(retry_context, ActionId::Refresh, "retries");
-        let Some(picker) = self
-            .session_picker
-            .as_mut()
-            .filter(|picker| picker.epoch == epoch)
+        let retry = self.action_key_phrase(intent.context(), ActionId::Refresh, "retries");
+        let result = result.map_err(|failure| {
+            let prefix = if failure.conflict {
+                "Version conflict; refetch before retry"
+            } else {
+                "Session update failed"
+            };
+            let current = failure
+                .current_version
+                .map(|version| format!(" (server version {version})"))
+                .unwrap_or_default();
+            format!("{prefix}{current}: {failure} — {retry}")
+        });
+        let Some((picker, versioned)) =
+            self.session_edit_response(epoch, &session_id, intent, result)
         else {
             return;
         };
-        if !picker.mode.matches(&session_id, &intent) {
-            return;
+        picker.update_summary(&session_id, versioned.summary);
+        picker.edit = None;
+        picker.refresh_filter(Some(session_id));
+        self.status_message = match intent {
+            SessionPickerIntent::Rename => "Session renamed",
+            SessionPickerIntent::Pin(true) => "Session pinned",
+            SessionPickerIntent::Pin(false) => "Session unpinned",
         }
-        self.session_picker_task = None;
-        match result {
-            Ok(versioned) => {
-                if let Some(existing) = picker
-                    .sessions
-                    .iter_mut()
-                    .find(|session| session.id == session_id)
-                {
-                    *existing = versioned.summary;
-                }
-                picker.mode = SessionPickerMode::Browse;
-                picker.refresh_filter(Some(session_id));
-                self.status_message = match intent {
-                    SessionPickerIntent::Rename => "Session renamed".to_string(),
-                    SessionPickerIntent::Pin(true) => "Session pinned".to_string(),
-                    SessionPickerIntent::Pin(false) => "Session unpinned".to_string(),
-                };
-            }
-            Err(failure) => {
-                let prefix = if failure.conflict {
-                    "Version conflict; refetch before retry"
-                } else {
-                    "Session update failed"
-                };
-                let current = failure
-                    .current_version
-                    .map(|version| format!(" (server version {version})"))
-                    .unwrap_or_default();
-                let message = format!("{prefix}{current}: {failure} — {retry}");
-                match &mut picker.mode {
-                    SessionPickerMode::Rename {
-                        metadata_version,
-                        submitting,
-                        error,
-                        ..
-                    } => {
-                        *metadata_version = None;
-                        *submitting = false;
-                        *error = Some(message);
-                    }
-                    SessionPickerMode::Pinning {
-                        submitting, error, ..
-                    } => {
-                        *submitting = false;
-                        *error = Some(message);
-                    }
-                    SessionPickerMode::Browse => {}
-                }
-            }
-        }
+        .to_owned();
     }
 }

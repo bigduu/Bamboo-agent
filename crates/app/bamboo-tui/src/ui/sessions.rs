@@ -1,4 +1,5 @@
 use super::catalog;
+use crate::text::styled_line;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -59,10 +60,10 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
             Span::styled(detail, color),
         ])
     } else if area.width < 80 {
-        Line::from(Span::styled(
+        styled_line(
             format!(" Sessions · {} total", app.sessions.total),
             crate::theme::bold(colors::brand()),
-        ))
+        )
     } else {
         catalog::action_header(
             app,
@@ -228,7 +229,7 @@ fn session_header(width: u16) -> Line<'static> {
     } else {
         "   Session"
     };
-    Line::from(Span::styled(label.to_string(), colors::subtle()))
+    styled_line(label.to_string(), colors::subtle())
 }
 
 /// Adaptive row shared by the full Sessions tab and the contextual overlay.

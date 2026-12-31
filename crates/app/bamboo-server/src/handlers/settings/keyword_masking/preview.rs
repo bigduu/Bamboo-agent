@@ -149,10 +149,7 @@ async fn preview(
         if !host_owner_for_config(&live, &request) {
             return failure(StatusCode::UNAUTHORIZED, "host_authentication_required");
         }
-        let runtime = state
-            .config_application
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
+        let runtime = bamboo_domain::poison::recover_silently(state.config_application.read())
             .masking_runtime(&live);
         if version == 1 && live.keyword_masking.presets_v2.is_some() {
             return failure(StatusCode::CONFLICT, "preview_version_required");

@@ -72,9 +72,7 @@ pub fn sanitize_malformed_tool_chains(session: &mut Session) -> usize {
     }
 
     let valid_tool_call_ids: HashSet<String> = session
-        .messages
-        .iter()
-        .filter(|message| !message.compressed)
+        .uncompressed_messages()
         .filter_map(|message| message.tool_calls.as_ref())
         .flatten()
         .filter_map(|call| {
@@ -120,10 +118,7 @@ pub fn sanitize_malformed_tool_chains(session: &mut Session) -> usize {
 ///
 /// Returns `None` if there is no user message.
 pub fn truncate_after_last_user(session: &mut Session) -> Option<usize> {
-    let last_user_idx = session
-        .messages
-        .iter()
-        .rposition(|message| matches!(message.role, Role::User))?;
+    let last_user_idx = session.last_user_message_index()?;
 
     let keep_len = last_user_idx + 1;
     let removed = session.messages.len().saturating_sub(keep_len);

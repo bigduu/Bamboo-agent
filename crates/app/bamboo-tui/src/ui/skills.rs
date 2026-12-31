@@ -1,4 +1,5 @@
 use super::catalog;
+use crate::text::styled_line;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -38,14 +39,14 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
         .split(area);
 
     // Header
-    let header = Paragraph::new(Line::from(Span::styled(
+    let header = Paragraph::new(styled_line(
         if compact {
             format!(" Skills · {} available", app.skills.skills.len())
         } else {
             " Skills".to_string()
         },
         crate::theme::bold(colors::brand()),
-    )));
+    ));
     f.render_widget(header, chunks[0]);
 
     // Skill list
@@ -68,13 +69,13 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
 
     // Detail
     if let Some(detail) = &app.skills.detail {
-        let mut detail_lines = vec![Line::from(Span::styled(
+        let mut detail_lines = vec![styled_line(
             truncate_cells(
                 &format!(" {} - {}", detail.name, detail.id),
                 chunks[2].width as usize,
             ),
             colors::brand(),
-        ))];
+        )];
         if let Some(desc) = &detail.description {
             detail_lines.push(Line::from(truncate_cells(
                 &format!("  {}", desc),

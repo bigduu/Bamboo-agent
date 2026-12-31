@@ -18,6 +18,7 @@ mod delivery;
 mod events;
 mod request;
 
+use bamboo_domain::JsonFields;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,9 +30,9 @@ use tokio_util::sync::CancellationToken;
 
 use bamboo_agent_core::{AgentError, AgentEvent, Message, Role, Session, SessionKind};
 use bamboo_domain::{
-    ParentQuestion, ParentQuestionCheckpointV1, PendingQuestionSource, SessionInboxLimits,
-    SessionInboxPort, SessionMessageContent, SessionMessageEnvelope, SessionMessageId,
-    SessionRuntimeInstruction, PARENT_QUESTION_CHECKPOINT_ACTION,
+    ParentQuestion, ParentQuestionCheckpointV1, PendingQuestionSource, ResultContext,
+    SessionInboxLimits, SessionInboxPort, SessionMessageContent, SessionMessageEnvelope,
+    SessionMessageId, SessionRuntimeInstruction, PARENT_QUESTION_CHECKPOINT_ACTION,
 };
 
 /// Built only from the worker's persisted execution snapshot after the engine
@@ -234,7 +235,7 @@ pub async fn run() -> std::result::Result<(), String> {
     // Stage 1: provision (one JSON document on stdin; the parent closes the pipe).
     let mut spec = ProvisionSpec::read_from_stdin()
         .await
-        .map_err(|e| format!("read ProvisionSpec from stdin: {e}"))?;
+        .error_context("read ProvisionSpec from stdin")?;
     validate_native_startup(&spec)?;
     let provisioned_permission = spec.capabilities.permission_resolution()?;
     if spec.capabilities.required_child_context
@@ -320,7 +321,7 @@ pub async fn run() -> std::result::Result<(), String> {
         let tls = bamboo_broker::BrokerTarget::new(&bus.endpoint, bus.tls_ca_cert.as_deref())
             .tls_config()
             .await
-            .map_err(|e| format!("bus TLS: {e}"))?
+            .error_context("bus TLS")?
             .map(Arc::new);
         let reason = bamboo_broker::serve_executor_full_with_lifecycle(
             &bus.endpoint,
@@ -332,7 +333,7 @@ pub async fn run() -> std::result::Result<(), String> {
             idle_timeout,
         )
         .await
-        .map_err(|e| format!("bus serve: {e}"))?;
+        .error_context("bus serve")?;
         let shutdown_reason = match reason {
             bamboo_broker::ServeExitReason::ShutdownRequested => "shutdown_requested",
             bamboo_broker::ServeExitReason::ConnectionClosed => "connection_closed",
@@ -352,7 +353,7 @@ pub async fn run() -> std::result::Result<(), String> {
     // Stage 3 (legacy direct-WS): bind, self-register (with lease renewal), serve.
     let server = WsServer::bind_loopback()
         .await
-        .map_err(|e| format!("bind loopback ws server: {e}"))?;
+        .error_context("bind loopback ws server")?;
     let endpoint = server.ws_endpoint();
 
     let fab = Arc::new(Fabric::at(&spec.fabric_dir));
@@ -368,7 +369,7 @@ pub async fn run() -> std::result::Result<(), String> {
     };
     fab.publish(&record)
         .await
-        .map_err(|e| format!("publish discovery record: {e}"))?;
+        .error_context("publish discovery record")?;
 
     // Lease renewal: republish with a fresh expiry while we serve.
     let renew_fab = fab.clone();
@@ -400,7 +401,7 @@ pub async fn run() -> std::result::Result<(), String> {
     };
     renew.abort();
     let _ = fab.withdraw(&spec.identity.child_id).await;
-    serve_result.map_err(|e| format!("serve: {e}"))
+    serve_result.error_context("serve")
 }
 
 /// `ChildExecutor` backed by the real bamboo agent loop, assembled from a `ProvisionSpec`.
@@ -512,7 +513,7 @@ fn bind_worker_memory(
         .register_tool(bamboo_tools::tools::SessionMemoryTool::with_memory_store(
             memory_store,
         ))
-        .map_err(|error| format!("bind memory to the worker Jiandu store: {error}"))
+        .error_context("bind memory to the worker Jiandu store")
 }
 
 fn validate_native_startup(spec: &ProvisionSpec) -> Result<(), String> {
@@ -578,7 +579,7 @@ impl BambooRuntimeExecutor {
         let storage_dir = worker_storage_dir(spec).await?;
         tokio::fs::create_dir_all(&storage_dir)
             .await
-            .map_err(|e| format!("create storage dir: {e}"))?;
+            .error_context("create storage dir")?;
 
         // Routing key: the resolved model's provider (may be a legacy name OR a
         // provider-instance id), else the credential's own key.
@@ -622,7 +623,7 @@ impl BambooRuntimeExecutor {
         let store = Arc::new(
             SessionStoreV2::new(storage_dir.clone())
                 .await
-                .map_err(|e| format!("init session store: {e}"))?,
+                .error_context("init session store")?,
         );
         let persistence = Arc::new(LockedSessionStore::new(store.clone()));
         let locked_store = persistence.clone();
@@ -654,7 +655,7 @@ impl BambooRuntimeExecutor {
             skill_manager
                 .initialize()
                 .await
-                .map_err(|e| format!("init skill manager: {e}"))?;
+                .error_context("init skill manager")?;
         }
         let metrics_storage: Arc<dyn bamboo_metrics::storage::MetricsStorage> =
             Arc::new(SqliteMetricsStorage::new(storage_dir.join("metrics.db")));
@@ -851,11 +852,7 @@ impl BambooRuntimeExecutor {
         if let Some(permission_config) = permission_config.as_ref() {
             agent_builder = agent_builder.permission_config(permission_config.clone());
         }
-        let agent = Arc::new(
-            agent_builder
-                .build()
-                .map_err(|e| format!("build agent runtime: {e}"))?,
-        );
+        let agent = Arc::new(agent_builder.build().error_context("build agent runtime")?);
 
         // The parent model is the automatic security reviewer for forced-ask
         // requests from this worker and its descendants. It is wired directly
@@ -1166,10 +1163,7 @@ impl bamboo_tools::ApprovalProxy for HostApprovalProxy {
             return false;
         };
         match host.approval_call(body).await {
-            Ok(reply) => reply
-                .get("approved")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
+            Ok(reply) => reply.bool_field("approved").unwrap_or(false),
             Err(e) => {
                 tracing::warn!("approval proxy: host call failed ({e}); denying (fail closed)");
                 false
@@ -1371,11 +1365,7 @@ impl BambooRuntimeExecutor {
             .persistence()
             .seed_runtime_activation(session)
             .await
-            .map_err(|error| {
-                format!(
-                    "authoritatively seed worker activation before SessionInbox delivery: {error}"
-                )
-            })?;
+            .error_context("authoritatively seed worker activation before SessionInbox delivery")?;
 
         if let Some(durable) = durable_before_seed.as_ref() {
             for delivery in initial_deliveries {

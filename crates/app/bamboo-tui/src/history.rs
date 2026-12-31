@@ -132,7 +132,9 @@ pub fn map_history(messages: Vec<HistoryMessage>) -> Vec<ChatMessage> {
                         .tool_calls
                         .iter()
                         .find(|tool| tool.id == tool_call_id)
-                        .is_some_and(|tool| is_sub_agent_tool_name(&tool.tool_name))
+                        .is_some_and(|tool| {
+                            crate::subagents::is_subagent_tool_name(&tool.tool_name)
+                        })
                 });
                 let children = if trusted_sub_agent_result {
                     sub_agents_from_tool_result(&msg.content, msg.tool_success)
@@ -249,13 +251,6 @@ impl SubAgentCandidate {
             error: self.error,
         }
     }
-}
-
-fn is_sub_agent_tool_name(name: &str) -> bool {
-    name.chars()
-        .filter(|character| !matches!(character, '_' | '-'))
-        .flat_map(char::to_lowercase)
-        .eq("subagent".chars())
 }
 
 fn non_empty_string(value: Option<&serde_json::Value>) -> Option<String> {

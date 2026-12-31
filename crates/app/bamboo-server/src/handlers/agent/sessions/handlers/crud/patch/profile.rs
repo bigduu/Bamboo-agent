@@ -6,6 +6,7 @@ use super::{
 };
 use crate::permission_audit::record_bamboo_runtime_permission_transition_metadata;
 use actix_web::{web, HttpResponse, Result};
+use bamboo_domain::ResultContext;
 use bamboo_engine::session_app::provider_model::{
     derive_model_ref, persist_legacy_model_provider, persist_model_ref,
 };
@@ -70,10 +71,12 @@ pub(super) async fn apply(
     let active_profile = edits_model_profile && is_session_running(state, session_id).await;
     let active_model_config = if active_profile {
         if !bamboo_engine::session_app::provider_model::supports_live_model_selection(&session) {
-            return Ok(Some(HttpResponse::Conflict().json(serde_json::json!({
-                "error": crate::error::error_value("This running execution has a fixed model assignment"),
-                "session_id": session_id,
-            }))));
+            return Ok(Some(HttpResponse::Conflict().json(
+                crate::error::session_error_body(
+                    "This running execution has a fixed model assignment",
+                    session_id,
+                ),
+            )));
         }
         if selects_model {
             Some(state.config.read().await.clone())
@@ -170,7 +173,7 @@ pub(super) async fn apply(
                     &state.provider_registry,
                     &target,
                 )
-                .map_err(|error| ConfigPatchError::InvalidModel(error.to_string()))?;
+                .map_err_text(ConfigPatchError::InvalidModel)?;
             }
             if session.model != prev_model || session.provider_name() != prev_provider {
                 session.clear_responses_continuation();
@@ -205,10 +208,9 @@ pub(super) async fn apply(
                 changes
             }),
             Err(error) if bamboo_domain::SessionAuthorityConflict::is_cause_of(&error) => {
-                return Ok(Some(HttpResponse::Conflict().json(serde_json::json!({
-                    "error": crate::error::error_value(error.to_string()),
-                    "session_id": session_id,
-                }))));
+                return Ok(Some(HttpResponse::Conflict().json(
+                    crate::error::session_error_body(error.to_string(), session_id),
+                )));
             }
             Err(error) => {
                 return Err(crate::error::json_internal_server_error(format!(
@@ -224,11 +226,10 @@ pub(super) async fn apply(
                 .storage()
                 .save_session(&session)
                 .await
-                .map_err(|error| {
-                    crate::error::json_internal_server_error(format!(
-                        "Failed to save session: {error}"
-                    ))
-                })?;
+                .map_err_context(
+                    "Failed to save session",
+                    crate::error::json_internal_server_error,
+                )?;
         }
         result
     };
@@ -241,27 +242,26 @@ pub(super) async fn apply(
             return Ok(Some(metadata_revision_exhausted(session_id)));
         }
         Err(ConfigPatchError::ActiveUltra) => {
-            return Ok(Some(HttpResponse::Conflict().json(serde_json::json!({
-                "error": crate::error::error_value("Ordinary reasoning effort is locked while Ultra is running"),
-                "session_id": session_id,
-            }))));
+            return Ok(Some(HttpResponse::Conflict().json(
+                crate::error::session_error_body(
+                    "Ordinary reasoning effort is locked while Ultra is running",
+                    session_id,
+                ),
+            )));
         }
         Err(ConfigPatchError::InvalidModel(detail)) => {
-            return Ok(Some(HttpResponse::BadRequest().json(serde_json::json!({
-                "error": crate::error::error_value(detail),
-                "session_id": session_id,
-            }))));
+            return Ok(Some(
+                HttpResponse::BadRequest()
+                    .json(crate::error::session_error_body(detail, session_id)),
+            ));
         }
         Err(ConfigPatchError::PermissionScopeChanged) => {
             return Ok(Some(HttpResponse::PreconditionFailed().json(
-                serde_json::json!({
-                    "error": {
-                        "type": "api_error",
-                        "code": "session_permission_scope_changed",
-                        "message": "Refresh the session permission scope before changing its mode",
-                    },
+                crate::error::api_error_body!(
+                    "session_permission_scope_changed",
+                    "Refresh the session permission scope before changing its mode",
                     "session_id": session_id,
-                }),
+                ),
             )));
         }
         Err(ConfigPatchError::PermissionAudit(error)) => {

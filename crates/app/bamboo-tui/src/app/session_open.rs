@@ -50,9 +50,7 @@ impl App {
     pub(super) fn detach_stream(&mut self) {
         self.sse_epoch = self.sse_epoch.wrapping_add(1);
         self.pending_reconcile_epoch = self.pending_reconcile_epoch.wrapping_add(1);
-        if let Some(task) = self.sse_task.take() {
-            task.abort();
-        }
+        abort_task(&mut self.sse_task);
         self.sse_ready = None;
         self.sse_tx = None;
         self.sse_rx = None;
@@ -102,140 +100,18 @@ impl App {
         }
         self.opening_schedule_session = schedule_origin;
         self.opening_session_task = Some(tokio::spawn(async move {
-            // Bracket history with two summary reads. If completion or a
-            // permission transition lands between them, retry so a terminal
-            // summary can never be paired with a pre-terminal transcript.
-            // A still-running stable snapshot attaches SSE below; its replayed
-            // terminal boundary marks history stale for the next revisit.
-            const MAX_CONSISTENCY_ATTEMPTS: usize = 3;
-            let mut attempt = 0;
-            let (history, summary) = loop {
-                let before = match client.get_session(&session_id).await {
-                    Ok(summary) => summary,
-                    Err(error) => {
-                        let _ = tx.send(AppEvent::SessionOpened {
-                            session_id,
-                            epoch: summary_observation_epoch,
-                            result: Err(error.to_string()),
-                        });
-                        return;
-                    }
-                };
-                let history = match client.get_history(&session_id).await {
-                    Ok(history) => history,
-                    Err(error) => {
-                        let _ = tx.send(AppEvent::SessionOpened {
-                            session_id,
-                            epoch: summary_observation_epoch,
-                            result: Err(error.to_string()),
-                        });
-                        return;
-                    }
-                };
-                let after = match client.get_session(&session_id).await {
-                    Ok(summary) => summary,
-                    Err(error) => {
-                        let _ = tx.send(AppEvent::SessionOpened {
-                            session_id,
-                            epoch: summary_observation_epoch,
-                            result: Err(error.to_string()),
-                        });
-                        return;
-                    }
-                };
-                if let Some(error) = mismatch_error.filter(|_| {
-                    before.id != session_id
-                        || after.id != session_id
-                        || (history.session_id != session_id
-                            && (require_history_identity || !history.session_id.is_empty()))
-                }) {
-                    let _ = tx.send(AppEvent::SessionOpened {
-                        session_id,
-                        epoch: summary_observation_epoch,
-                        result: Err(error.to_string()),
-                    });
-                    return;
-                }
-                if same_history_snapshot(&before, &after) {
-                    break (history, after);
-                }
-                attempt += 1;
-                if attempt >= MAX_CONSISTENCY_ATTEMPTS {
-                    let _ = tx.send(AppEvent::SessionOpened {
-                        session_id,
-                        epoch: summary_observation_epoch,
-                        result: Err(
-                            "session kept changing while history was loading; retry the open"
-                                .to_string(),
-                        ),
-                    });
-                    return;
-                }
-            };
-            // Only fetch the pending question when the summary says there is
-            // one. A detail-fetch failure is fatal to this open attempt: the
-            // summary is authoritative that input must remain blocked, so
-            // opening without the modal would silently expose an unusable
-            // chat composer and lose the discoverable retry path.
-            let pending = if summary.has_pending_question {
-                match client.get_pending_question(&session_id).await {
-                    Ok(pending) if pending.has_pending_question => Some(pending),
-                    Ok(_) => {
-                        let _ = tx.send(AppEvent::SessionOpened {
-                            session_id,
-                            epoch: summary_observation_epoch,
-                            result: Err(
-                                "pending-question state changed while loading; retry the open"
-                                    .to_string(),
-                            ),
-                        });
-                        return;
-                    }
-                    Err(error) => {
-                        let _ = tx.send(AppEvent::SessionOpened {
-                            session_id,
-                            epoch: summary_observation_epoch,
-                            result: Err(format!(
-                                "session has a pending question, but its details could not be loaded: {error}"
-                            )),
-                        });
-                        return;
-                    }
-                }
-            } else {
-                None
-            };
-            let provider = summary
-                .model_ref
-                .as_ref()
-                .map(|model_ref| model_ref.provider.clone())
-                .or_else(|| summary.provider.clone());
-            let opened = OpenedSession {
-                messages: map_history(history.messages),
-                parent_session_id: summary.parent_session_id,
-                model: summary.model,
-                provider,
-                reasoning_effort: summary.reasoning_effort,
-                project_id: summary.project_id,
-                permission_mode: if summary.permission_mode == SessionPermissionMode::Default
-                    && summary.bypass_permissions
-                {
-                    SessionPermissionMode::Bypass
-                } else {
-                    summary.permission_mode
-                },
-                bypass_permissions: summary.bypass_permissions,
-                is_running: summary.is_running,
-                running_child_count: summary.running_child_count,
-                last_run_status: summary.last_run_status,
-                pending,
-                truncated: history.truncated,
-                total_message_count: history.total_message_count,
-            };
+            let result = load_opened_session(
+                &client,
+                &session_id,
+                mismatch_error,
+                require_history_identity,
+            )
+            .await
+            .map_err(|error| error.to_string());
             let _ = tx.send(AppEvent::SessionOpened {
                 session_id,
                 epoch: summary_observation_epoch,
-                result: Ok(opened),
+                result,
             });
         }));
     }
@@ -305,18 +181,14 @@ impl App {
         };
         self.supersede_pending_answer();
         let epoch = self.answer_epoch;
-        let client = self.client.clone();
         self.status_message = "Checking for a pending question...".to_string();
-        tokio::spawn(async move {
-            let r = client
-                .get_pending_question(&session_id)
-                .await
-                .map_err(|e| e.to_string());
-            let _ = tx.send(AppEvent::PendingQuestionChecked {
+        self.spawn_request(tx, async move |client| {
+            let r = loaded(client.get_pending_question(&session_id).await);
+            AppEvent::PendingQuestionChecked {
                 session_id,
                 epoch,
                 result: r,
-            });
+            }
         });
     }
 
@@ -341,23 +213,101 @@ impl App {
                 watch.question_recovery = LoopQuestionRecovery::Requested;
                 true
             });
-        let client = self.client.clone();
-        tokio::spawn(async move {
+        self.spawn_request(tx, async move |client| {
             let request = client.get_pending_question(&session_id);
             let result = if recover_loop_question {
                 match tokio::time::timeout(BACKGROUND_STATUS_POLL_TIMEOUT, request).await {
-                    Ok(result) => result.map_err(|error| error.to_string()),
+                    Ok(result) => loaded(result),
                     Err(_) => Err("Session loop question timed out".to_string()),
                 }
             } else {
-                request.await.map_err(|error| error.to_string())
+                loaded(request.await)
             };
-            let _ = tx.send(AppEvent::PendingQuestionReconciled {
+            AppEvent::PendingQuestionReconciled {
                 session_id,
                 epoch,
                 reconcile_epoch,
                 result,
-            });
+            }
         });
     }
+}
+
+async fn load_opened_session(
+    client: &BambooClient,
+    session_id: &str,
+    mismatch_error: Option<&str>,
+    require_history_identity: bool,
+) -> anyhow::Result<OpenedSession> {
+    // Bracket history with two summary reads. If completion or a
+    // permission transition lands between them, retry so a terminal
+    // summary can never be paired with a pre-terminal transcript.
+    // A still-running stable snapshot attaches SSE below; its replayed
+    // terminal boundary marks history stale for the next revisit.
+    const MAX_CONSISTENCY_ATTEMPTS: usize = 3;
+    let mut attempt = 0;
+    let (history, summary) = loop {
+        let before = client.get_session(session_id).await?;
+        let history = client.get_history(session_id).await?;
+        let after = client.get_session(session_id).await?;
+        if let Some(error) = mismatch_error.filter(|_| {
+            before.id != session_id
+                || after.id != session_id
+                || (history.session_id != session_id
+                    && (require_history_identity || !history.session_id.is_empty()))
+        }) {
+            anyhow::bail!("{error}");
+        }
+        if same_history_snapshot(&before, &after) {
+            break (history, after);
+        }
+        attempt += 1;
+        anyhow::ensure!(
+            attempt < MAX_CONSISTENCY_ATTEMPTS,
+            "session kept changing while history was loading; retry the open"
+        );
+    };
+    // Only fetch the pending question when the summary says there is
+    // one. A detail-fetch failure is fatal to this open attempt: the
+    // summary is authoritative that input must remain blocked, so
+    // opening without the modal would silently expose an unusable
+    // chat composer and lose the discoverable retry path.
+    let pending = if summary.has_pending_question {
+        let pending = client
+            .get_pending_question(session_id)
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "session has a pending question, but its details could not be loaded: {error}"
+                )
+            })?;
+        anyhow::ensure!(
+            pending.has_pending_question,
+            "pending-question state changed while loading; retry the open"
+        );
+        Some(pending)
+    } else {
+        None
+    };
+    let permission_mode = summary.effective_permission_mode();
+    let provider = summary
+        .model_ref
+        .map(|model| model.provider)
+        .or(summary.provider);
+    Ok(OpenedSession {
+        messages: map_history(history.messages),
+        parent_session_id: summary.parent_session_id,
+        model: summary.model,
+        provider,
+        reasoning_effort: summary.reasoning_effort,
+        project_id: summary.project_id,
+        permission_mode,
+        bypass_permissions: summary.bypass_permissions,
+        is_running: summary.is_running,
+        running_child_count: summary.running_child_count,
+        last_run_status: summary.last_run_status,
+        pending,
+        truncated: history.truncated,
+        total_message_count: history.total_message_count,
+    })
 }

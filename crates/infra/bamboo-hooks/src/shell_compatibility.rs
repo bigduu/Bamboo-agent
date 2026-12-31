@@ -3,6 +3,7 @@
 
 use bamboo_agent_core::Session;
 use bamboo_domain::HookPayload;
+use bamboo_domain::JsonFields;
 use serde_json::Value;
 
 pub(crate) struct LegacyShellProjection {
@@ -60,44 +61,17 @@ pub(crate) fn legacy_shell_projections(
             primary,
         ];
     }
-    let secondary_payload = match &primary.payload {
-        HookPayload::ToolExecution {
-            tool_name,
-            tool_call_id,
-            ..
-        } if matches!(tool_name.as_str(), "BashInput" | "KillShell") => {
-            Some(HookPayload::ToolExecution {
-                tool_name: "BashOutput".into(),
-                tool_call_id: tool_call_id.clone(),
-                parsed_args: serde_json::json!({"bash_id": primary.input["bash_id"]}),
-            })
-        }
-        HookPayload::ToolResult {
-            tool_name,
-            tool_call_id,
-            outcome,
-        } if matches!(tool_name.as_str(), "BashInput" | "KillShell") => {
-            Some(HookPayload::ToolResult {
-                tool_name: "BashOutput".into(),
-                tool_call_id: tool_call_id.clone(),
-                outcome: outcome.clone(),
-            })
-        }
-        _ => None,
-    };
-    let mut projections = Vec::with_capacity(2);
-    if let Some(payload) = secondary_payload {
+    if matches!(
+        &primary.payload,
+        HookPayload::ToolExecution {tool_name,..} | HookPayload::ToolResult {tool_name,..}
+            if matches!(tool_name.as_str(),"BashInput" | "KillShell")
+    ) {
         let input = serde_json::json!({"bash_id": primary.input["bash_id"]});
-        projections.push(primary);
-        projections.push(LegacyShellProjection {
-            payload,
-            input,
-            restriction_only: true,
-        });
+        let output = project_shell_hook(&primary.payload, "BashOutput", input, true);
+        vec![primary, output]
     } else {
-        projections.push(primary);
+        vec![primary]
     }
-    projections
 }
 
 pub(crate) fn legacy_shell_projection(
@@ -117,19 +91,16 @@ pub(crate) fn legacy_shell_projection(
     }
     let input = match payload {
         HookPayload::ToolExecution { parsed_args, .. } => Some(parsed_args.clone()),
-        HookPayload::ToolResult { tool_call_id, .. } => {
-            let input = original_input.cloned().or_else(|| {
-                session
-                    .messages
-                    .iter()
-                    .rev()
-                    .filter_map(|message| message.tool_calls.as_ref())
-                    .flatten()
-                    .find(|call| call.id == *tool_call_id)
-                    .and_then(|call| serde_json::from_str(&call.function.arguments).ok())
-            });
-            input
-        }
+        HookPayload::ToolResult { tool_call_id, .. } => original_input.cloned().or_else(|| {
+            session
+                .messages
+                .iter()
+                .rev()
+                .filter_map(|message| message.tool_calls.as_ref())
+                .flatten()
+                .find(|call| call.id == *tool_call_id)
+                .and_then(|call| serde_json::from_str(&call.function.arguments).ok())
+        }),
         _ => return None,
     };
     let mut input = match input {
@@ -156,10 +127,10 @@ pub(crate) fn legacy_shell_projection(
             "Bash"
         }
         "write_stdin" => {
-            let chars = args.get("chars").and_then(Value::as_str).unwrap_or("");
+            let chars = args.str_field("chars").unwrap_or("");
             let legacy_name = if chars == "\u{3}" {
                 "KillShell"
-            } else if !chars.is_empty() || args.get("eof").and_then(Value::as_bool) == Some(true) {
+            } else if !chars.is_empty() || args.bool_field("eof") == Some(true) {
                 "BashInput"
             } else {
                 "BashOutput"

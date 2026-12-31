@@ -82,11 +82,7 @@ fn plan<'a>(session: &'a Session, prepared: &PreparedContext, allowance: u32) ->
     {
         return None;
     }
-    let request = session
-        .messages
-        .iter()
-        .rev()
-        .find(|m| m.role == Role::User)?;
+    let request = session.last_user_message()?;
     if request.compressed || !visible_text(request) || request.content.len() > 16 * 1024 {
         return None;
     }

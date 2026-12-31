@@ -2,7 +2,6 @@ use std::collections::BTreeSet;
 
 use serde::de::{Deserializer, Visitor};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
 use super::{NamedAgentDefinition, NamedAgentDiagnosticCode as Code, NamedAgentLimits};
 
@@ -156,7 +155,7 @@ pub(super) fn parse(bytes: &[u8], limits: NamedAgentLimits) -> Result<NamedAgent
     Ok(NamedAgentDefinition {
         name: header.name,
         description: header.description,
-        revision: hex::encode(Sha256::digest(bytes)),
+        revision: bamboo_domain::sha256_hex(bytes),
         model_hint: header.model_hint,
         delegate_to_builtin: header.delegate_to_builtin,
         tool_allow: header.tools.allow,

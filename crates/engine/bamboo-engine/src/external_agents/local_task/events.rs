@@ -6,7 +6,7 @@ use super::super::actor_event_stream::{
 use bamboo_agent_core::AgentEvent;
 use bamboo_domain::{
     ChildActorRuntimeWrite, ParentQuestion, ParentQuestionResolution, PendingQuestionSource,
-    Session, Storage, PARENT_QUESTION_REQUEST_KEY,
+    ResultContext, Session, Storage, PARENT_QUESTION_REQUEST_KEY,
 };
 use bamboo_storage::SessionStoreV2;
 use std::sync::Arc;
@@ -121,12 +121,12 @@ async fn check_parent_question(
     let parent = store
         .load_session(&owner.parent_session_id)
         .await
-        .map_err(|error| format!("local parent question parent unavailable: {error}"))?
+        .error_context("local parent question parent unavailable")?
         .ok_or("local parent question parent disappeared")?;
     let child = store
         .load_session(&owner.fence.actor_id)
         .await
-        .map_err(|error| format!("local parent question Child unavailable: {error}"))?
+        .error_context("local parent question Child unavailable")?
         .ok_or("local parent question Child disappeared")?;
     if !proven_parent_question(owner, &parent, &child, event) {
         return Err("local parent question lacks its exact canonical request".into());
@@ -167,8 +167,7 @@ pub(super) async fn forward(
                     Ok(())
                 }),
             )
-            .await
-            .map_err(|error| format!("local Actor lifecycle fence rejected: {error}"))?;
+            .await.error_context("local Actor lifecycle fence rejected")?;
         while let Some(event) = rx.recv().await {
             if tx.is_closed() {
                 return Err("local Actor event queue closed".to_string());
@@ -191,8 +190,7 @@ pub(super) async fn forward(
                             Ok(())
                         }),
                     )
-                    .await
-                    .map_err(|error| format!("local parent question fence rejected: {error}"))?;
+                    .await.error_context("local parent question fence rejected")?;
                 // ParentQuestionCoordinator delivers the durable outbox. Never
                 // turn a direct-parent question into a human UI clarification.
                 continue;
@@ -234,8 +232,7 @@ pub(super) async fn forward(
                 store.publish_child_actor_token(&owner, publish).await
             } else {
                 store.publish_child_actor_runtime_event(&owner, publish).await
-            }
-            .map_err(|error| format!("local Actor event fence rejected: {error}"))?;
+            }.error_context("local Actor event fence rejected")?;
         }
         Ok(())
     }

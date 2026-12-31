@@ -1,6 +1,7 @@
 //! A bounded, process-local projection of Bamboo's own finished OTel spans.
 //! Only explicitly allowlisted attributes are copied out of the SDK span.
 
+use bamboo_domain::poison::recover_silently;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 use std::path::Path;
@@ -135,10 +136,7 @@ impl LocalTraceStore {
     pub(super) fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Release);
         if !enabled {
-            let mut inner = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut inner = recover_silently(self.inner.lock());
             *inner = Inner::default();
             self.dropped.store(false, Ordering::Release);
         }
@@ -227,10 +225,7 @@ impl LocalTraceStore {
     ) -> TracePage {
         let limit = limit.clamp(1, MAX_LOCAL_SPANS);
         let reference = session_reference(session_id).unwrap_or_default();
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let inner = recover_silently(self.inner.lock());
         let mut groups: HashMap<&str, Vec<&Record>> = HashMap::new();
         for record in inner.records.iter().filter(|r| {
             r.scope.as_deref() == scope && r.session_id == reference && r.birth == birth
@@ -295,10 +290,7 @@ impl LocalTraceStore {
         trace_id: &str,
     ) -> Option<TraceDetail> {
         let reference = session_reference(session_id)?;
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let inner = recover_silently(self.inner.lock());
         let records: Vec<_> = inner
             .records
             .iter()

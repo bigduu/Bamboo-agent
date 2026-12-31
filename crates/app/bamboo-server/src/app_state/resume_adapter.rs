@@ -10,6 +10,7 @@ pub(crate) mod replay;
 
 use async_trait::async_trait;
 use bamboo_agent_core::AgentEvent;
+use bamboo_domain::io_error::not_found;
 use bamboo_engine::execution::{reserve_session_execution, SessionExecutionReserveOutcome};
 use bamboo_engine::model_areas::resolve_global_area_models;
 use bamboo_engine::model_config_helper::{
@@ -32,7 +33,7 @@ use tokio::sync::{broadcast, oneshot};
 use super::session_events::get_or_create_event_sender;
 use super::AppState;
 use crate::handlers::agent::execute::runtime::spawn_event_forwarder_with_root_actor;
-use crate::handlers::agent::execute::runtime::SpawnAgentExecution;
+use crate::handlers::agent::execute::runtime::{spawn_agent_execution, SpawnAgentExecution};
 
 /// Newtype wrapper that implements `ResumeExecutionPort`.
 ///
@@ -106,9 +107,7 @@ impl ResumeExecutionPort for AppStateResumeRef {
             .inspect_for_response(reservation.session_id())
             .await
             .map_err(std::io::Error::other)?
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "response session missing")
-            })?;
+            .ok_or_else(|| not_found("response session missing"))?;
         reservation.bind_root_actor(&self.0.agent, &session).await
     }
 
@@ -158,7 +157,7 @@ impl AppStateResumeRef {
             mut session,
             mut execution_reservation,
             event_sender,
-            config,
+            mut config,
         } = request;
         if let Err(error) = execution_reservation.ensure_registered().await {
             tracing::warn!(
@@ -273,27 +272,6 @@ impl AppStateResumeRef {
             &resolved_provider_name,
             &self.0.provider_registry,
         );
-        let resolved_fast_model = config
-            .fast_model
-            .clone()
-            .or_else(|| areas.fast.as_ref().map(|m| m.model_name.clone()));
-        let resolved_fast_provider = areas.fast.map(|m| m.provider);
-        let resolved_background_model = config
-            .background_model
-            .clone()
-            .or_else(|| areas.background.as_ref().map(|m| m.model_name.clone()));
-        let resolved_bg_provider = config
-            .background_model_provider
-            .clone()
-            .or_else(|| areas.background.map(|m| m.provider));
-        let resolved_summarization_model = config
-            .summarization_model
-            .clone()
-            .or_else(|| areas.summarization.as_ref().map(|m| m.model_name.clone()));
-        let resolved_summarization_provider = config
-            .summarization_model_provider
-            .clone()
-            .or_else(|| areas.summarization.map(|m| m.provider));
         let is_child_session = session.kind == bamboo_agent_core::SessionKind::Child;
         let reasoning_effort = session.reasoning_effort;
         let reasoning_effort_source = session
@@ -302,20 +280,17 @@ impl AppStateResumeRef {
             .cloned()
             .unwrap_or_default();
 
-        let image_fallback = config.image_fallback.clone();
+        let image_fallback = config.image_fallback.take();
         let gold_config = resolve_gold_config(
             &config_snapshot,
-            session
-                .metadata
-                .get(GOLD_CONFIG_METADATA_KEY)
-                .map(String::as_str),
+            session.raw_metadata(GOLD_CONFIG_METADATA_KEY),
         )
-        .or(config.gold_config.clone());
+        .or(config.gold_config.take());
 
         let (mpsc_tx, mpsc_rx) = tokio::sync::mpsc::channel::<bamboo_agent_core::AgentEvent>(100);
 
         let state = self.0.clone();
-        let mut history_commit_barrier = spawn_event_forwarder_with_root_actor(
+        let history_commit_barrier = spawn_event_forwarder_with_root_actor(
             state.clone(),
             session_id.clone(),
             execution_reservation.run_id().to_string(),
@@ -324,36 +299,20 @@ impl AppStateResumeRef {
             gold_config.clone(),
             execution_reservation.root_actor_writer(),
         );
-        let response_events = execution_reservation.take_root_response_events();
-        if !response_events.is_empty() {
-            for event in response_events {
-                if mpsc_tx.send(event).await.is_err() {
-                    execution_reservation.abandon().await;
-                    return;
-                }
-            }
-            if !history_commit_barrier
-                .send_and_wait(&mpsc_tx, session_id.clone())
-                .await
-            {
-                tracing::warn!(%session_id, "Root response publication was not confirmed");
-                execution_reservation.abandon().await;
-                return;
-            }
-        }
-
         let model_roster = bamboo_engine::ModelRoster {
             model: Some(model),
             provider_name: Some(resolved_provider_name.clone()),
             provider_type: resolved_provider_type,
-            fast: bamboo_engine::RoleModel::from_parts(resolved_fast_model, resolved_fast_provider),
-            background: bamboo_engine::RoleModel::from_parts(
-                resolved_background_model,
-                resolved_bg_provider,
+            fast: bamboo_engine::RoleModel::from_area(config.fast_model.take(), None, areas.fast),
+            background: bamboo_engine::RoleModel::from_area(
+                config.background_model.take(),
+                config.background_model_provider.take(),
+                areas.background,
             ),
-            summarization: bamboo_engine::RoleModel::from_parts(
-                resolved_summarization_model,
-                resolved_summarization_provider,
+            summarization: bamboo_engine::RoleModel::from_area(
+                config.summarization_model.take(),
+                config.summarization_model_provider.take(),
+                areas.summarization,
             ),
         };
 
@@ -364,7 +323,7 @@ impl AppStateResumeRef {
         // the /respond path and streams via the same mpsc → forwarder,
         // so the re-run shows up live and the model sees genuine output instead of
         // inferring it. The common (non-permission) resume path is unchanged.
-        let mut next = Successor {
+        let next = Successor {
             session_id,
             session,
             execution_reservation,
@@ -384,7 +343,7 @@ impl AppStateResumeRef {
             // Only clear the in-memory startup marker at synchronous handoff.
             // The runner’s first checkpoint makes its takeover durable.
             consume_pending_clarification_resume(&mut session);
-            SpawnAgentExecution {
+            spawn_agent_execution(SpawnAgentExecution {
                 state: state.clone(),
                 session_id,
                 session,
@@ -403,26 +362,25 @@ impl AppStateResumeRef {
                 history_commit_barrier,
                 image_fallback,
                 gold_config,
-                app_data_dir: Some(state.app_data_dir.clone()),
+                inputs: None,
+                native_binding: execution_binding,
+                upstream_retry: Default::default(),
+                live_bootstrap_resume: false,
+                image_fallback_from_config: false,
+                reconsider_title_after_reply: true,
                 // Resume has no per-request override channel; the
                 // config-level default (issue #221) still applies.
                 run_budget: None,
-            }
-            .spawn_with_native_inputs(None, execution_binding);
+            });
         };
-        let (call_id, generation) = match next.pending_replay() {
-            PendingReplay::Approved {
+        let (next, call_id, generation) = match next.prepare(false).await {
+            None => return,
+            Some(PendingReplay::Approved {
+                next,
                 call_id,
                 generation,
-            } => (call_id, generation),
-            PendingReplay::OrphanedGeneration => {
-                tracing::error!(
-                    session_id = %next.session_id,
-                    "orphaned permission replay generation marker; refusing to resume"
-                );
-                return;
-            }
-            PendingReplay::Ordinary => {
+            }) => (next, call_id, generation),
+            Some(PendingReplay::Ordinary(mut next)) => {
                 // A plain server resume claims the saved response immediately before
                 // handing the in-memory snapshot to its runner.
                 let Some(reservation) = claim_once_response_handoff(

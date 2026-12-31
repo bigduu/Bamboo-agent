@@ -1,62 +1,12 @@
+use crate::handlers::llm_compat::completion::{build_completion_response, collect_message};
 use actix_web::HttpResponse;
-use bamboo_llm::{
-    api::models::{
-        ChatCompletionResponse, ChatMessage, Content, FunctionCall, ResponseChoice, Role, ToolCall,
-        Usage,
-    },
-    LLMChunk, LLMError, LLMStream,
-};
-use bamboo_metrics::types::ForwardStatus;
-use futures::StreamExt;
+use bamboo_llm::LLMStream;
 use serde::Serialize;
 
 use super::super::conversion::{convert_complete_response, convert_messages_response};
 use super::super::errors::{anthropic_error_response, AnthropicError};
 use super::{usage, Endpoint, Forward};
 use crate::error::AppError;
-
-fn api_call(call: bamboo_agent_core::tools::ToolCall) -> ToolCall {
-    ToolCall {
-        id: call.id,
-        tool_type: call.tool_type,
-        function: FunctionCall {
-            name: call.function.name,
-            arguments: call.function.arguments,
-        },
-    }
-}
-
-// Unlike SSE, a buffered response keeps the last complete tool batch. Indexes
-// identify fragments only on the wire, not positions in the buffered result.
-async fn collect_message(
-    stream: &mut LLMStream,
-) -> Result<(String, Option<Vec<ToolCall>>), LLMError> {
-    let mut content = String::new();
-    let mut tool_calls = None;
-    while let Some(chunk) = stream.next().await {
-        match chunk? {
-            LLMChunk::Token(text) => content.push_str(&text),
-            LLMChunk::ToolCalls(calls) => {
-                tool_calls = Some(calls.into_iter().map(api_call).collect())
-            }
-            LLMChunk::ToolCallsIndexed(calls) => {
-                tool_calls = Some(calls.into_iter().map(|(_, call)| api_call(call)).collect());
-            }
-            LLMChunk::Done => break,
-            LLMChunk::ResponseId(_)
-            | LLMChunk::ReasoningToken(_)
-            | LLMChunk::TransportActivity
-            | LLMChunk::ResponsesEvent { .. }
-            | LLMChunk::ProviderTranscriptItem(_)
-            | LLMChunk::CacheUsage { .. }
-            | LLMChunk::ProviderUsage { .. }
-            | LLMChunk::ProviderUsageReplace(_)
-            | LLMChunk::UsageSummary { .. }
-            | LLMChunk::ReasoningSignature(_) => {}
-        }
-    }
-    Ok((content, tool_calls))
-}
 
 impl Forward {
     pub(super) async fn collect(
@@ -73,32 +23,8 @@ impl Forward {
                 return Err(AppError::InternalError(anyhow::anyhow!(error)));
             }
         };
-        let completion_tokens = usage::estimate_completion_tokens(&content);
-        let message = ChatMessage {
-            role: Role::Assistant,
-            content: Content::Text(content),
-            phase: None,
-            tool_calls,
-            tool_call_id: None,
-        };
-        let completion = ChatCompletionResponse {
-            id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
-            object: Some("chat.completion".to_string()),
-            created: Some(chrono::Utc::now().timestamp() as u64),
-            model: Some(model),
-            choices: vec![ResponseChoice {
-                index: 0,
-                message,
-                finish_reason: Some("stop".to_string()),
-            }],
-            // Compat responses use zeroes. The estimates belong only in forward metrics.
-            usage: Some(Usage {
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                total_tokens: 0,
-            }),
-            system_fingerprint: None,
-        };
+        let completion_tokens = usage::estimate_text_tokens(&content);
+        let completion = build_completion_response(content, tool_calls, model);
         Ok(match endpoint {
             Endpoint::Complete => {
                 let reply = convert_complete_response(completion, &self.response_model);
@@ -122,16 +48,9 @@ impl Forward {
                 anthropic_error_response(error)
             }
             Ok(reply) => {
-                self.metrics.forward_completed(
+                self.metrics.forward_succeeded(
                     self.forward_id,
-                    chrono::Utc::now(),
-                    Some(200),
-                    ForwardStatus::Success,
-                    Some(usage::build_estimated_usage(
-                        self.estimated_prompt_tokens,
-                        completion_tokens,
-                    )),
-                    None,
+                    usage::build_estimated_usage(self.estimated_prompt_tokens, completion_tokens),
                 );
                 HttpResponse::Ok().json(reply)
             }
@@ -143,6 +62,8 @@ impl Forward {
 mod tests {
     use super::*;
     use bamboo_agent_core::tools::{FunctionCall as Function, ToolCall as Call};
+    use bamboo_llm::{LLMChunk, LLMError};
+    use futures::StreamExt;
 
     fn tool(id: &str) -> Call {
         Call {

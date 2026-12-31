@@ -35,9 +35,7 @@ pub struct BodhiProvider {
 impl BodhiProvider {
     pub(crate) const DEFAULT_BASE_URL: &'static str = "http://localhost:8080";
 
-    pub fn new(api_key: impl Into<String>) -> Self {
-        Self::from_core(ProviderCore::new(api_key, Self::DEFAULT_BASE_URL))
-    }
+    provider_builders!();
 
     pub(crate) fn from_core(core: ProviderCore) -> Self {
         Self {
@@ -48,35 +46,8 @@ impl BodhiProvider {
         }
     }
 
-    /// Configure keyword masking applied as a last-moment scan of every outbound
-    /// request body (see [`crate::masking`]).
-    pub fn with_masking(mut self, masking_config: KeywordMaskingConfig) -> Self {
-        self.core.masking_config = masking_config.into();
-        self
-    }
-
-    pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
-        self.core.base_url = url.into();
-        self
-    }
-
-    pub fn with_client(mut self, client: Client) -> Self {
-        self.core.client = client;
-        self
-    }
-
     pub fn with_target_provider(mut self, provider: impl Into<String>) -> Self {
         self.target_provider = provider.into();
-        self
-    }
-
-    pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
-        self.core.default_reasoning_effort = effort;
-        self
-    }
-
-    pub fn with_request_overrides(mut self, overrides: Option<RequestOverridesConfig>) -> Self {
-        self.core.request_overrides = overrides;
         self
     }
 

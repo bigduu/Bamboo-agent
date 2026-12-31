@@ -10,7 +10,6 @@ use bamboo_domain::Session;
 use tokio::sync::OnceCell;
 
 use super::history_log::{committed_version as file_version, CommittedVersion as FileVersion};
-use super::recent_history::BoundedBytes;
 use super::{validate_session_id, SessionStoreV2};
 
 const MAX_STATUS_ENTRIES: usize = 64;
@@ -52,7 +51,7 @@ impl StatusCache {
 impl SessionStoreV2 {
     pub(super) async fn read_session_status(&self, id: &str) -> io::Result<Option<Session>> {
         validate_session_id(id)?;
-        let path = self.session_json_path(id).await?;
+        let path = self.session_json_path(id).await;
         let version = match path.as_deref() {
             Some(path) => file_version(path).await,
             None => None,
@@ -76,16 +75,15 @@ impl SessionStoreV2 {
                 }
                 main.messages = Vec::new();
                 main.provider_transcript = Default::default();
-                let mut bytes = BoundedBytes::new(MAX_STATUS_BYTES);
                 Ok::<_, io::Error>(
-                    serde_json::to_writer(&mut bytes, &main)
+                    bamboo_domain::json_size::encode(&main, MAX_STATUS_BYTES)
                         .ok()
-                        .map(|_| bytes.into_boxed_slice()),
+                        .map(Vec::into_boxed_slice),
                 )
             })
             .await;
         let _task = self.lock_runtime_task_sidecar_shared().await?;
-        if self.session_json_path(id).await?.as_deref() != Some(path.as_path()) {
+        if self.session_json_path(id).await.as_deref() != Some(path.as_path()) {
             return self.load_session_unlocked(id).await;
         }
         let observed = match control {
@@ -124,7 +122,7 @@ mod tests {
         let mut source = Session::new(id, "model");
         source.add_message(Message::user("x".repeat(MAX_STATUS_BYTES * 2)));
         store.save_session(&source).await?;
-        let path = store.session_json_path(id).await?.unwrap();
+        let path = store.session_json_path(id).await.unwrap();
         let version = file_version(&path).await.unwrap();
         let (detail, compaction) =
             tokio::try_join!(store.load_session_status(id), store.load_session_status(id))?;

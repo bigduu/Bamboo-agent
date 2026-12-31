@@ -36,6 +36,8 @@
 #[path = "session_merge_child_actor.rs"]
 mod child_actor;
 
+use bamboo_domain::io_error::{self, invalid_input, not_found, would_block};
+use bamboo_domain::JsonFields;
 use std::sync::Arc;
 
 use bamboo_domain::future::boxed_for_debug;
@@ -101,14 +103,14 @@ const ACTOR_PARENT_QUESTION_HANDOFF_KEY: &str = "runtime.actor_parent_question_h
 pub(crate) fn retain_pending_permission_until_main(main: &Session, side: &mut Session) {
     let pending_key = bamboo_domain::PENDING_PERMISSION_CONTINUATION_KEY;
     if let Some(occurrence) = main.metadata.get(pending_key) {
-        side.metadata.insert(pending_key.into(), occurrence.clone());
+        side.set_raw_metadata(pending_key, occurrence.clone());
     } else {
         side.metadata.remove(pending_key);
     }
     let handoff_key = bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY;
     match main.metadata.get(handoff_key) {
         Some(marker) => {
-            side.metadata.insert(handoff_key.into(), marker.clone());
+            side.set_raw_metadata(handoff_key, marker.clone());
             copy_permission_response_control(main, side);
             return;
         }
@@ -117,8 +119,7 @@ pub(crate) fn retain_pending_permission_until_main(main: &Session, side: &mut Se
         }
     }
     if !main_may_have_uncommitted_response_control(main, side)
-        || main.id != side.id
-        || main.created_at != side.created_at
+        || !main.same_birth(side)
         || main.check_conversation_generation(side).is_err()
     {
         return;
@@ -130,9 +131,7 @@ pub(crate) fn retain_pending_permission_until_main(main: &Session, side: &mut Se
     };
     let consumed = |session: &Session| {
         session
-            .metadata
-            .get(CONSUMED_RESPONSE_OCCURRENCES_KEY)
-            .and_then(|encoded| serde_json::from_str::<Vec<ResponseOccurrence>>(encoded).ok())
+            .metadata_json::<Vec<ResponseOccurrence>>(CONSUMED_RESPONSE_OCCURRENCES_KEY)
             .is_some_and(|entries| entries.contains(&occurrence))
     };
     if !consumed(side) || consumed(main) {
@@ -143,31 +142,40 @@ pub(crate) fn retain_pending_permission_until_main(main: &Session, side: &mut Se
 
 fn copy_permission_response_control(main: &Session, side: &mut Session) {
     side.pending_question.clone_from(&main.pending_question);
-    for &key in RESPONSE_CONTROL_METADATA_KEYS
+    for key in permission_response_keys() {
+        side.copy_raw_metadata_from(main, key);
+    }
+}
+
+fn permission_response_keys() -> impl Iterator<Item = &'static str> {
+    RESPONSE_CONTROL_METADATA_KEYS
         .iter()
         .chain(PERMISSION_RESPONSE_RESUME_KEYS)
         .chain(PERMISSION_REPLAY_KEYS)
-    {
-        match main.metadata.get(key) {
-            Some(value) => {
-                side.metadata.insert(key.into(), value.clone());
-            }
-            None => {
-                side.metadata.remove(key);
-            }
-        }
+        .copied()
+}
+
+// Copy the same committed controls for both types of handoff, without
+// conflating their different transcript or provider-mirror policies.
+fn copy_response_state(session: &mut Session, durable: &Session, handoff_keys: &[&str]) {
+    copy_permission_response_control(durable, session);
+    for key in RESPONSE_RELATED_METADATA_KEYS.iter().chain(handoff_keys) {
+        session.copy_raw_metadata_from(durable, key);
     }
+    session.model.clone_from(&durable.model);
+    session.model_ref.clone_from(&durable.model_ref);
+    session.reasoning_effort = durable.reasoning_effort;
+    session
+        .agent_runtime_state
+        .clone_from(&durable.agent_runtime_state);
 }
 
 /// Pending and consumed response controls are immutable while Main owns an
 /// unclaimed handoff. Only the dedicated claim may advance this checkpoint.
 pub(crate) fn same_permission_response_control(current: &Session, proposed: &Session) -> bool {
     current.pending_question == proposed.pending_question
-        && RESPONSE_CONTROL_METADATA_KEYS
-            .iter()
-            .chain(PERMISSION_RESPONSE_RESUME_KEYS)
-            .chain(PERMISSION_REPLAY_KEYS)
-            .all(|key| current.metadata.get(*key) == proposed.metadata.get(*key))
+        && permission_response_keys()
+            .all(|key| current.metadata.get(key) == proposed.metadata.get(key))
 }
 
 pub(crate) fn reject_stale_permission_response(
@@ -310,42 +318,26 @@ pub(crate) fn adopt_durable_actor_parent_question_handoff(
     session: &mut Session,
     durable: &Session,
 ) -> std::io::Result<()> {
-    if session
-        .metadata
-        .get(ACTOR_PARENT_QUESTION_HANDOFF_KEY)
-        .map(String::as_str)
-        != Some("true")
-    {
+    if session.raw_metadata(ACTOR_PARENT_QUESTION_HANDOFF_KEY) != Some("true") {
         return Ok(());
     }
     let request = durable
-        .metadata
-        .get(bamboo_domain::PARENT_QUESTION_REQUEST_KEY)
-        .and_then(|value| serde_json::from_str::<bamboo_domain::ParentQuestion>(value).ok());
+        .metadata_json::<bamboo_domain::ParentQuestion>(bamboo_domain::PARENT_QUESTION_REQUEST_KEY);
     let pending_question = request.as_ref().is_some_and(|question| {
         durable.pending_question.as_ref().is_some_and(|pending| {
             pending.source == bamboo_domain::PendingQuestionSource::DirectParent
                 && pending.tool_call_id == question.tool_call_id
-        }) && durable
-            .metadata
-            .get("runtime.suspend_reason")
-            .is_some_and(|reason| reason == "awaiting_clarification")
+        }) && durable.raw_metadata("runtime.suspend_reason") == Some("awaiting_clarification")
     });
     let resolved_question = request.as_ref().is_some_and(|question| {
         durable
-            .metadata
-            .get(bamboo_domain::PARENT_QUESTION_RESOLUTION_KEY)
-            .and_then(|value| {
-                serde_json::from_str::<bamboo_domain::ParentQuestionResolution>(value).ok()
-            })
+            .metadata_json::<bamboo_domain::ParentQuestionResolution>(
+                bamboo_domain::PARENT_QUESTION_RESOLUTION_KEY,
+            )
             .is_some_and(|resolution| resolution.request == *question)
     });
     if session.kind != bamboo_domain::SessionKind::Child
-        || session.id != durable.id
-        || session.created_at != durable.created_at
-        || session.parent_session_id != durable.parent_session_id
-        || session.root_session_id != durable.root_session_id
-        || session.spawn_depth != durable.spawn_depth
+        || !session.same_birth_and_position(durable)
         || session.project_id_meta() != durable.project_id_meta()
         || !request.as_ref().is_some_and(|question| {
             question.child.session_id == durable.id
@@ -367,35 +359,14 @@ pub(crate) fn adopt_durable_actor_parent_question_handoff(
     session
         .provider_transcript
         .clone_from(&durable.provider_transcript);
-    session
-        .pending_question
-        .clone_from(&durable.pending_question);
-    for key in RESPONSE_CONTROL_METADATA_KEYS
-        .iter()
-        .chain(PERMISSION_RESPONSE_RESUME_KEYS)
-        .chain(PERMISSION_REPLAY_KEYS)
-        .chain(RESPONSE_RELATED_METADATA_KEYS)
-        .copied()
-        .chain([
+    copy_response_state(
+        session,
+        durable,
+        &[
             bamboo_domain::PARENT_QUESTION_REQUEST_KEY,
             bamboo_domain::PARENT_QUESTION_RESOLUTION_KEY,
-        ])
-    {
-        match durable.metadata.get(key) {
-            Some(value) => {
-                session.metadata.insert(key.to_string(), value.clone());
-            }
-            None => {
-                session.metadata.remove(key);
-            }
-        }
-    }
-    session.model.clone_from(&durable.model);
-    session.model_ref.clone_from(&durable.model_ref);
-    session.reasoning_effort = durable.reasoning_effort;
-    session
-        .agent_runtime_state
-        .clone_from(&durable.agent_runtime_state);
+        ],
+    );
     session.updated_at = session.updated_at.max(durable.updated_at);
     session.metadata.remove(ACTOR_PARENT_QUESTION_HANDOFF_KEY);
     Ok(())
@@ -417,8 +388,7 @@ fn ensure_scoped_loop_checkpoint_known(session: &Session) -> std::io::Result<()>
         .metadata
         .contains_key(bamboo_domain::SCOPED_LOOP_UNCERTAIN_KEY)
     {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
+        return Err(would_block(
             "scoped Loop checkpoint outcome is uncertain; strict canonical reload required",
         ));
     }
@@ -469,19 +439,12 @@ fn adopt_durable_supervised_outcomes(
     session: &mut Session,
     latest: &Session,
 ) -> std::io::Result<()> {
-    let durable = latest
-        .runtime_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.supervised_root_outcomes.clone());
-    let incoming = session
-        .runtime_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.supervised_root_outcomes.as_ref());
+    let durable = latest.supervised_root_outcomes().cloned();
+    let incoming = session.supervised_root_outcomes();
     if durable.is_none() && incoming.is_none() {
         return Ok(());
     }
-    if session.id != latest.id
-        || session.created_at != latest.created_at
+    if !session.same_birth(latest)
         || session.kind != latest.kind
         || session.authority_identity != latest.authority_identity
     {
@@ -550,8 +513,7 @@ pub(crate) fn adopt_confirmed_root(
     session: &mut Session,
     committed: Session,
 ) -> std::io::Result<()> {
-    if session.id != committed.id
-        || session.created_at != committed.created_at
+    if !committed.same_birth(session)
         || session.kind != committed.kind
         || session.authority_identity != committed.authority_identity
     {
@@ -601,7 +563,7 @@ impl Drop for CancelLiveBootstrapOnDrop {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct LiveBootstrapSizeCounter(usize);
 
 impl LiveBootstrapSizeCounter {
@@ -652,14 +614,15 @@ fn live_bootstrap_skipped_size_counter(
     Ok(counter)
 }
 
-fn ensure_live_bootstrap_session_size(session: &Session) -> std::io::Result<()> {
+/// Bound both serialized representations and skipped fields before cloning
+/// a live recovery snapshot. This does not constrain ordinary session saves.
+pub fn ensure_live_bootstrap_session_size(session: &Session) -> std::io::Result<()> {
     // Count both formats before cloning or constructing Value nodes. The V2
     // full writer uses a pretty runtime sidecar; deeply nested small compact
     // values can otherwise expand dramatically when indented.
-    let mut compact = live_bootstrap_skipped_size_counter(session)?;
-    serde_json::to_writer(&mut compact, session).map_err(crate::invalid_data)?;
-    let mut pretty = live_bootstrap_skipped_size_counter(session)?;
-    serde_json::to_writer_pretty(&mut pretty, session).map_err(crate::invalid_data)
+    let base = live_bootstrap_skipped_size_counter(session)?;
+    serde_json::to_writer(base, session).map_err(crate::invalid_data)?;
+    serde_json::to_writer_pretty(base, session).map_err(crate::invalid_data)
 }
 
 pub(crate) fn bounded_live_bootstrap_value(
@@ -685,12 +648,10 @@ pub(crate) fn validate_live_bootstrap_candidate(
     // transcript prefix followed by already-executed tool results, plus the
     // normal non-regressing message timestamp, can differ.
     let expected_messages = expected
-        .get("messages")
-        .and_then(serde_json::Value::as_array)
+        .array_field("messages")
         .ok_or_else(|| crate::invalid_data("missing prepared transcript"))?;
     let durable_messages = durable
-        .get("messages")
-        .and_then(serde_json::Value::as_array)
+        .array_field("messages")
         .ok_or_else(|| crate::invalid_data("missing canonical transcript"))?;
     let invalid_prefix = expected_messages.len() < durable_messages.len()
         || expected_messages[..durable_messages.len()] != durable_messages[..];
@@ -832,7 +793,7 @@ pub(crate) fn adopt_durable_tagged_child_wait(
     session: &mut Session,
     latest: &Session,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
-    if session.id != latest.id || session.created_at != latest.created_at {
+    if !session.same_birth(latest) {
         return None;
     }
     let incoming = session.agent_runtime_state.as_mut()?;
@@ -849,10 +810,7 @@ pub use bamboo_domain::BACKGROUND_EXEC_STOP_RECEIPT_PREFIX;
 /// stale runner checkpoint cannot re-arm it or replace a newer shell wait.
 pub(crate) fn adopt_durable_background_exec_wait(session: &mut Session, latest: &Session) {
     const EXEC_ID: &str = "runtime.background_exec_id";
-    if session.id != latest.id
-        || session.created_at != latest.created_at
-        || session.check_conversation_generation(latest).is_err()
-    {
+    if !session.same_birth(latest) || session.check_conversation_generation(latest).is_err() {
         return;
     }
     // Only the stop transaction creates receipts. Persist them through runtime
@@ -991,9 +949,7 @@ pub(crate) fn adopt_finalized_child_wait(
     if session.metadata.contains_key("agent.runtime.state") {
         match serde_json::to_string(incoming) {
             Ok(serialized) => {
-                session
-                    .metadata
-                    .insert("agent.runtime.state".to_string(), serialized);
+                session.set_raw_metadata("agent.runtime.state", serialized);
             }
             Err(_) => {
                 session.metadata.remove("agent.runtime.state");
@@ -1021,11 +977,7 @@ pub(crate) fn matches_persisted_child_wait(
     inherited.validate_session(session)?;
     inherited.validate_session(latest)?;
     ensure_conversation_generation_is_current(session, latest)?;
-    Ok(session
-        .agent_runtime_state
-        .as_ref()
-        .and_then(|state| state.waiting_for_children.as_ref())
-        == Some(inherited.wait()))
+    Ok(session.child_wait() == Some(inherited.wait()))
 }
 
 pub(crate) fn reconcile_inherited_child_wait(
@@ -1110,9 +1062,7 @@ fn adopt_durable_consumed_clarification(session: &mut Session, durable: &Session
         Some(Err(_)) => false,
         None => {
             let legacy_consumed = durable
-                .metadata
-                .get(CONSUMED_CLARIFICATION_IDS_KEY)
-                .and_then(|value| serde_json::from_str::<Vec<String>>(value).ok())
+                .metadata_json::<Vec<String>>(CONSUMED_CLARIFICATION_IDS_KEY)
                 .unwrap_or_default()
                 .iter()
                 .any(|tool_call_id| tool_call_id == &incoming_tool_call_id);
@@ -1135,45 +1085,20 @@ fn adopt_durable_consumed_clarification(session: &mut Session, durable: &Session
     // Durable ordering/content wins (including the selected-response rewrite),
     // while any truly new runner-only suffix remains append-only.
     bamboo_domain::append_missing_runtime_messages(session, durable);
-    session
-        .pending_question
-        .clone_from(&durable.pending_question);
-    for key in RESPONSE_CONTROL_METADATA_KEYS
-        .iter()
-        .chain(PERMISSION_RESPONSE_RESUME_KEYS)
-        .chain(PERMISSION_REPLAY_KEYS)
-        .chain(RESPONSE_RELATED_METADATA_KEYS)
-        .chain([&bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY])
-    {
-        if let Some(value) = durable.metadata.get(*key) {
-            session.metadata.insert((*key).to_string(), value.clone());
-        } else {
-            session.metadata.remove(*key);
-        }
-    }
-    session.model.clone_from(&durable.model);
-    session.model_ref.clone_from(&durable.model_ref);
-    session.reasoning_effort = durable.reasoning_effort;
-    session
-        .agent_runtime_state
-        .clone_from(&durable.agent_runtime_state);
-    if let Some(runtime_metadata) = session.runtime_metadata.as_mut() {
-        runtime_metadata.provider_name = durable
-            .runtime_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.provider_name.clone());
-    } else if durable
+    copy_response_state(
+        session,
+        durable,
+        &[bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY],
+    );
+    let provider_name = durable
         .runtime_metadata
         .as_ref()
-        .is_some_and(|metadata| metadata.provider_name.is_some())
-    {
-        session.runtime_metadata = durable.runtime_metadata.as_ref().map(|metadata| {
-            let mut response_metadata = bamboo_domain::SessionRuntimeMetadata::default();
-            response_metadata
-                .provider_name
-                .clone_from(&metadata.provider_name);
-            response_metadata
-        });
+        .and_then(|m| m.provider_name.clone());
+    if session.runtime_metadata.is_some() || provider_name.is_some() {
+        session
+            .runtime_metadata
+            .get_or_insert_with(Default::default)
+            .provider_name = provider_name;
     }
     true
 }
@@ -1183,26 +1108,6 @@ fn is_task_control_plane_save_conflict(error: &std::io::Error) -> bool {
         && error
             .to_string()
             .starts_with(TASK_CONTROL_PLANE_CONFLICT_PREFIX)
-}
-
-pub(crate) fn adopt_durable_task_control_plane(session: &mut Session, durable: &Session) {
-    session.task_list = durable.task_list.clone();
-    session
-        .metadata
-        .remove(bamboo_domain::session::runtime_metadata::keys::TASK_LIST_VERSION);
-    if let Some(runtime_metadata) = session.runtime_metadata.as_mut() {
-        runtime_metadata.task_list_version = None;
-    }
-    if session
-        .runtime_metadata
-        .as_ref()
-        .is_some_and(bamboo_domain::session::SessionRuntimeMetadata::is_empty)
-    {
-        session.runtime_metadata = None;
-    }
-    if let Some(version) = durable.task_list_version_meta() {
-        session.set_task_list_version_meta(version);
-    }
 }
 
 fn task_list_snapshot_matches(
@@ -1263,6 +1168,18 @@ pub struct LockedSessionStore {
     task_pair_transaction_lock: Arc<Mutex<()>>,
 }
 
+#[derive(Clone, Copy)]
+enum FullWrite<'a> {
+    Checkpoint(
+        Option<&'a (
+            Arc<dyn bamboo_domain::SessionInboxPort>,
+            bamboo_domain::SessionInboxOwnedClaim,
+        )>,
+    ),
+    Startup(&'a Session),
+    Finalize(Option<&'a bamboo_domain::session::runtime_state::WaitingForChildrenState>),
+}
+
 enum RewriteKind {
     Context,
     MessageSummary,
@@ -1292,8 +1209,7 @@ impl LockedSessionStore {
         publish: bamboo_domain::RootActorRuntimePublisher,
     ) -> std::io::Result<Self> {
         if !self.storage.supports_root_actor_runtime_write() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
+            return Err(io_error::unsupported(
                 "storage does not support a Root Actor writer",
             ));
         }
@@ -1337,11 +1253,7 @@ impl LockedSessionStore {
     ) -> Option<&bamboo_domain::InheritedChildWait> {
         if let Some(published) = self.published_root_wait.get() {
             if session.id == published.session_id()
-                && session
-                    .agent_runtime_state
-                    .as_ref()
-                    .and_then(|state| state.waiting_for_children.as_ref())
-                    == Some(published.wait())
+                && session.child_wait() == Some(published.wait())
             {
                 return Some(published);
             }
@@ -1373,59 +1285,26 @@ impl LockedSessionStore {
         }
     }
 
-    async fn save_runtime_snapshot(
-        &self,
-        session: &mut Session,
-        runtime_only: bool,
-    ) -> std::io::Result<()> {
+    async fn save_runtime_sidecar(&self, session: &mut Session) -> std::io::Result<()> {
         ensure_scoped_loop_checkpoint_known(session)?;
         if self.child_actor_writer.is_some() {
-            return self
-                .save_child_snapshot(session, runtime_only, None, None)
-                .await;
-        }
-        if let Some(inherited) = self.inherited_for_session(session) {
-            if !runtime_only {
-                if let Some((owner, publish)) = self.root_actor_writer.as_ref() {
-                    let (publish, slot) = capture_root_publication(publish.clone());
-                    let mut candidate = session.clone();
-                    self.storage
-                        .save_runtime_with_inherited_child_wait(
-                            &mut candidate,
-                            inherited,
-                            false,
-                            Some((owner.clone(), publish)),
-                            None,
-                        )
-                        .await?;
-                    return adopt_root_publication(session, &slot);
-                }
-            }
+            self.save_child_snapshot(session, true, None, None).await
+        } else if let Some(wait) = self.inherited_for_session(session) {
             self.storage
                 .save_runtime_with_inherited_child_wait(
                     session,
-                    inherited,
-                    runtime_only,
+                    wait,
+                    true,
                     self.root_actor_writer.clone(),
                     None,
                 )
                 .await
-        } else if let Some((owner, publish)) = self.root_actor_writer.as_ref() {
-            if runtime_only {
-                self.storage
-                    .save_root_actor_runtime(owner, session, true, publish.clone())
-                    .await
-            } else {
-                let (publish, slot) = capture_root_publication(publish.clone());
-                self.storage
-                    .save_root_actor_runtime(owner, session, false, publish)
-                    .await?;
-                adopt_root_publication(session, &slot)
-            }
-        } else if runtime_only {
-            self.storage.save_runtime_state(session).await
+        } else if let Some((owner, publish)) = &self.root_actor_writer {
+            self.storage
+                .save_root_actor_runtime(owner, session, true, publish.clone())
+                .await
         } else {
-            self.storage.save_session(session).await
+            self.storage.save_runtime_state(session).await
         }
     }
 
@@ -1473,12 +1352,10 @@ impl LockedSessionStore {
     /// Bound writer views share this lock map; independent stores do not. This
     /// proves no durable writer fence, current caller or Skill/Source authority.
     pub fn validate_lock(&self, owner: &SessionLockGuard, session_id: &str) -> std::io::Result<()> {
-        if !self.writers.owns(owner, session_id) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Session persistence owner does not match this coordinator and session",
-            ));
-        }
+        crate::invalid_input_if(
+            !self.writers.owns(owner, session_id),
+            "Session persistence owner does not match this coordinator and session",
+        )?;
         Ok(())
     }
 
@@ -1486,145 +1363,13 @@ impl LockedSessionStore {
     /// independent store instance. V2 rejects such a stale write before any
     /// mutation; reloading and adopting only Task-owned fields makes the retry,
     /// caller snapshot, and subsequent cache publication agree exactly.
-    async fn save_session_rebasing_task_conflicts(
+    async fn save_full_snapshot(
         &self,
         session: &mut Session,
-    ) -> std::io::Result<()> {
-        self.save_session_rebasing_task_conflicts_with_input(session, None, None, None, false)
-            .await
-    }
-
-    async fn save_session_rebasing_task_conflicts_with_input(
-        &self,
-        session: &mut Session,
-        input: Option<&(
-            Arc<dyn bamboo_domain::SessionInboxPort>,
-            bamboo_domain::SessionInboxOwnedClaim,
-        )>,
-        inherited: Option<&bamboo_domain::session::runtime_state::WaitingForChildrenState>,
-        startup_expected: Option<&Session>,
-        finalized_root: bool,
+        write: FullWrite<'_>,
     ) -> std::io::Result<()> {
         for attempt in 0..=MAX_TASK_CONTROL_PLANE_REBASE_RETRIES {
-            if let Some(provenance) = self.inherited_for_session(session) {
-                provenance.validate_session(session)?;
-            }
-            let result = if let Some(expected) = startup_expected {
-                if self.child_actor_writer.is_some() || input.is_some() || inherited.is_some() {
-                    return Err(bamboo_domain::SessionAuthorityConflict::unsupported(
-                        "bound startup requires its Root execution writer",
-                    ));
-                }
-                let (owner, publish) = self.root_actor_writer.as_ref().ok_or_else(|| {
-                    bamboo_domain::SessionAuthorityConflict::unsupported(
-                        "bound startup has no bound Root execution writer",
-                    )
-                })?;
-                let carried_wait = self.inherited_for_session(session).cloned();
-                let (publish, slot) = capture_root_publication(publish.clone());
-                let mut candidate = session.clone();
-                let saved = if let Some(approval) = self.supervisor_approval.as_ref() {
-                    self.storage
-                        .save_supervisor_approval_response(
-                            owner,
-                            &mut candidate,
-                            expected,
-                            carried_wait.as_ref(),
-                            approval,
-                            publish,
-                        )
-                        .await
-                } else {
-                    self.storage
-                        .save_root_actor_bound_startup(
-                            owner,
-                            &mut candidate,
-                            expected,
-                            carried_wait.as_ref(),
-                            publish,
-                        )
-                        .await
-                };
-                saved.and_then(|()| adopt_root_publication(session, &slot))
-            } else if self.child_actor_writer.is_some() {
-                self.save_child_snapshot(session, false, input.cloned(), inherited)
-                    .await
-            } else if finalized_root
-                && inherited.is_none()
-                && input.is_none()
-                && self.root_actor_writer.is_some()
-            {
-                let (owner, publish) = self.root_actor_writer.as_ref().expect("checked Root owner");
-                let carried_wait = self.inherited_for_session(session).cloned();
-                let (publish, slot) = capture_root_publication(publish.clone());
-                let mut candidate = session.clone();
-                self.storage
-                    .save_finalized_root_actor_runtime(
-                        owner,
-                        &mut candidate,
-                        carried_wait.as_ref(),
-                        publish,
-                    )
-                    .await
-                    .and_then(|()| adopt_root_publication(session, &slot))
-            } else if inherited.is_none() && self.inherited_for_session(session).is_some() {
-                let inherited = self
-                    .inherited_for_session(session)
-                    .expect("bound provenance");
-                if let Some((owner, publish)) = self.root_actor_writer.as_ref() {
-                    let (publish, slot) = capture_root_publication(publish.clone());
-                    let mut candidate = session.clone();
-                    self.storage
-                        .save_runtime_with_inherited_child_wait(
-                            &mut candidate,
-                            inherited,
-                            false,
-                            Some((owner.clone(), publish)),
-                            input.cloned(),
-                        )
-                        .await
-                        .and_then(|()| adopt_root_publication(session, &slot))
-                } else {
-                    self.storage
-                        .save_runtime_with_inherited_child_wait(
-                            session,
-                            inherited,
-                            false,
-                            None,
-                            input.cloned(),
-                        )
-                        .await
-                }
-            } else if let Some((inbox, claim)) = input {
-                let (owner, publish) = self.root_actor_writer.as_ref().ok_or_else(|| {
-                    std::io::Error::other("Root input checkpoint requires a bound writer")
-                })?;
-                let (publish, slot) = capture_root_publication(publish.clone());
-                self.storage
-                    .save_root_actor_input(owner, session, inbox.clone(), claim, publish)
-                    .await
-                    .and_then(|()| adopt_root_publication(session, &slot))
-            } else if let Some(inherited) = inherited {
-                if let Some((owner, publish)) = self.root_actor_writer.as_ref() {
-                    let (publish, slot) = capture_root_publication(publish.clone());
-                    let mut candidate = session.clone();
-                    self.storage
-                        .save_inherited_child_wait_finalized(
-                            &mut candidate,
-                            inherited,
-                            Some((owner.clone(), publish)),
-                        )
-                        .await
-                        .and_then(|()| adopt_root_publication(session, &slot))
-                } else {
-                    self.storage
-                        .save_inherited_child_wait_finalized(session, inherited, None)
-                        .await
-                }
-            } else {
-                self.save_runtime_snapshot(session, false).await
-            };
-            match result {
+            match self.write_full_snapshot_once(session, write).await {
                 Ok(()) => return Ok(()),
                 Err(error) => self.rebase_task_conflict(session, error, attempt).await?,
             }
@@ -1632,14 +1377,145 @@ impl LockedSessionStore {
         unreachable!("bounded Task conflict retry loop always returns")
     }
 
-    /// Sidecar-only counterpart of
-    /// [`Self::save_session_rebasing_task_conflicts`].
+    async fn write_full_snapshot_once(
+        &self,
+        session: &mut Session,
+        write: FullWrite<'_>,
+    ) -> std::io::Result<()> {
+        use FullWrite::{Checkpoint, Finalize, Startup};
+        let carried = self.inherited_for_session(session);
+        if let Some(wait) = carried {
+            wait.validate_session(session)?;
+        }
+        if self.child_actor_writer.is_some() {
+            let (input, wait) = match write {
+                Startup(_) => {
+                    return Err(bamboo_domain::SessionAuthorityConflict::unsupported(
+                        "bound startup requires its Root execution writer",
+                    ))
+                }
+                Checkpoint(input) => (input.cloned(), None),
+                Finalize(wait) => (None, wait),
+            };
+            return self.save_child_snapshot(session, false, input, wait).await;
+        }
+
+        let Some((owner, publish)) = &self.root_actor_writer else {
+            let input = match write {
+                Startup(_) => {
+                    return Err(bamboo_domain::SessionAuthorityConflict::unsupported(
+                        "bound startup has no bound Root execution writer",
+                    ))
+                }
+                Finalize(Some(wait)) => {
+                    return self
+                        .storage
+                        .save_inherited_child_wait_finalized(session, wait, None)
+                        .await
+                }
+                Checkpoint(input) => input,
+                Finalize(None) => None,
+            };
+            return if let Some(wait) = carried {
+                self.storage
+                    .save_runtime_with_inherited_child_wait(
+                        session,
+                        wait,
+                        false,
+                        None,
+                        input.cloned(),
+                    )
+                    .await
+            } else if input.is_some() {
+                Err(std::io::Error::other(
+                    "Root input checkpoint requires a bound writer",
+                ))
+            } else {
+                ensure_scoped_loop_checkpoint_known(session)?;
+                self.storage.save_session(session).await
+            };
+        };
+
+        // Mutable storage calls stage a private candidate. Only the single
+        // confirmed publication may replace the runner's snapshot.
+        let (publish, slot) = capture_root_publication(publish.clone());
+        match write {
+            Startup(expected) => {
+                let mut candidate = session.clone();
+                if let Some(approval) = &self.supervisor_approval {
+                    self.storage
+                        .save_supervisor_approval_response(
+                            owner,
+                            &mut candidate,
+                            expected,
+                            carried,
+                            approval,
+                            publish,
+                        )
+                        .await?;
+                } else {
+                    self.storage
+                        .save_root_actor_bound_startup(
+                            owner,
+                            &mut candidate,
+                            expected,
+                            carried,
+                            publish,
+                        )
+                        .await?;
+                }
+            }
+            Finalize(None) => {
+                self.storage
+                    .save_finalized_root_actor_runtime(
+                        owner,
+                        &mut session.clone(),
+                        carried,
+                        publish,
+                    )
+                    .await?
+            }
+            Finalize(Some(wait)) => {
+                self.storage
+                    .save_inherited_child_wait_finalized(
+                        &mut session.clone(),
+                        wait,
+                        Some((owner.clone(), publish)),
+                    )
+                    .await?
+            }
+            Checkpoint(input) => {
+                if let Some(wait) = carried {
+                    self.storage
+                        .save_runtime_with_inherited_child_wait(
+                            &mut session.clone(),
+                            wait,
+                            false,
+                            Some((owner.clone(), publish)),
+                            input.cloned(),
+                        )
+                        .await?;
+                } else if let Some((inbox, claim)) = input {
+                    self.storage
+                        .save_root_actor_input(owner, session, inbox.clone(), claim, publish)
+                        .await?;
+                } else {
+                    ensure_scoped_loop_checkpoint_known(session)?;
+                    self.storage
+                        .save_root_actor_runtime(owner, session, false, publish)
+                        .await?;
+                }
+            }
+        }
+        adopt_root_publication(session, &slot)
+    }
+
     async fn save_runtime_state_rebasing_task_conflicts(
         &self,
         session: &mut Session,
     ) -> std::io::Result<()> {
         for attempt in 0..=MAX_TASK_CONTROL_PLANE_REBASE_RETRIES {
-            match self.save_runtime_snapshot(session, true).await {
+            match self.save_runtime_sidecar(session).await {
                 Ok(()) => return Ok(()),
                 Err(error) => self.rebase_task_conflict(session, error, attempt).await?,
             }
@@ -1660,7 +1536,7 @@ impl LockedSessionStore {
             return Err(error);
         };
         ensure_conversation_generation_is_current(session, &durable)?;
-        adopt_durable_task_control_plane(session, &durable);
+        session.adopt_task_control_plane(&durable);
         if attempt == MAX_TASK_CONTROL_PLANE_REBASE_RETRIES {
             return Err(error);
         }
@@ -1791,16 +1667,15 @@ impl LockedSessionStore {
         let (Some(task_list), Some(version)) =
             (session.task_list.as_ref(), session.task_list_version_meta())
         else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
+            return Err(invalid_input(
                 "Task replacement requires a list and revision",
             ));
         };
         let conflict = || {
-            std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                format!("Task replacement base changed for session {}", session.id),
-            )
+            would_block(format!(
+                "Task replacement base changed for session {}",
+                session.id
+            ))
         };
         let _guard = self.acquire_lock(&session.id).await;
         for _ in 0..=MAX_TASK_CONTROL_PLANE_REBASE_RETRIES {
@@ -1813,7 +1688,7 @@ impl LockedSessionStore {
                 return Err(conflict());
             }
             if unconditional_task_patch_would_regress(&original, task_list, &version)? {
-                adopt_durable_task_control_plane(session, &original);
+                session.adopt_task_control_plane(&original);
                 publish(&original);
                 return Ok(());
             }
@@ -1821,7 +1696,7 @@ impl LockedSessionStore {
             updated.task_list = Some(task_list.clone());
             updated.set_task_list_version_meta(version.clone());
             if let Some(saved) = self.save_scoped_task(&original, &updated).await? {
-                adopt_durable_task_control_plane(session, &saved);
+                session.adopt_task_control_plane(&saved);
                 publish(&saved);
                 return Ok(());
             }
@@ -2041,12 +1916,7 @@ impl LockedSessionStore {
             .storage
             .load_session(&expected.id)
             .await?
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "child wait parent disappeared",
-                )
-            })?;
+            .ok_or_else(|| not_found("child wait parent disappeared"))?;
         validate_incarnation(expected, &latest)?;
         if let Some((child_id, attempt)) = delivery {
             let child = self.storage.load_runtime_control_plane(child_id).await?;
@@ -2110,9 +1980,7 @@ impl LockedSessionStore {
                 .storage
                 .load_runtime_control_plane(&origin.id)
                 .await?
-                .ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "parent Session disappeared")
-                })?;
+                .ok_or_else(|| not_found("parent Session disappeared"))?;
             validate_incarnation(origin, &expected)?;
             if self.storage.supports_atomic_child_wait_control_plane()
                 && !self.storage.supports_atomic_child_delivery_wait()
@@ -2131,10 +1999,8 @@ impl LockedSessionStore {
                 outcome = wait.update_delivery(child_id, attempt, update);
                 if wait.child_session_ids.is_empty() {
                     state.waiting_for_children = None;
-                    if candidate
-                        .metadata
-                        .get("runtime.suspend_reason")
-                        .is_some_and(|v| v == "waiting_for_children")
+                    if candidate.raw_metadata("runtime.suspend_reason")
+                        == Some("waiting_for_children")
                     {
                         candidate.metadata.remove("runtime.suspend_reason");
                     }
@@ -2176,12 +2042,7 @@ impl LockedSessionStore {
             .storage
             .load_session(&expected.id)
             .await?
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "child wait parent disappeared",
-                )
-            })?;
+            .ok_or_else(|| not_found("child wait parent disappeared"))?;
         validate_incarnation(expected, &latest)?;
         validate_incarnation(expected, updated)?;
         if runtime(&latest).waiting_for_children != runtime(expected).waiting_for_children {
@@ -2196,7 +2057,7 @@ impl LockedSessionStore {
             self.save_runtime_state_rebasing_task_conflicts(&mut latest)
                 .await?;
         } else {
-            self.save_session_rebasing_task_conflicts(&mut latest)
+            self.save_full_snapshot(&mut latest, FullWrite::Checkpoint(None))
                 .await?;
         }
         publish(&latest);
@@ -2225,10 +2086,9 @@ impl LockedSessionStore {
             return Ok(false);
         };
         if unconditional_task_patch_would_regress(&latest, task_list, version)? {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                format!("Task control-plane changed while patching session {session_id}"),
-            ));
+            return Err(would_block(format!(
+                "Task control-plane changed while patching session {session_id}"
+            )));
         }
         let original = latest.clone();
         latest.task_list = Some(task_list.clone());
@@ -2238,10 +2098,9 @@ impl LockedSessionStore {
             .save_task_control_plane_if_matches(&original, &latest)
             .await?
         {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                format!("Task control-plane changed while patching session {session_id}"),
-            ));
+            return Err(would_block(format!(
+                "Task control-plane changed while patching session {session_id}"
+            )));
         }
         publish(&latest);
         Ok(true)
@@ -2397,7 +2256,7 @@ impl LockedSessionStore {
             ensure_conversation_generation_is_current(&committed, &latest)?;
             adopt_durable_model_context_state(&mut committed, &latest);
         }
-        self.save_session_rebasing_task_conflicts(&mut committed)
+        self.save_full_snapshot(&mut committed, FullWrite::Checkpoint(None))
             .await
     }
 
@@ -2439,7 +2298,12 @@ impl LockedSessionStore {
     {
         // Keep the read/merge/save state out of each forwarding persistence frame.
         boxed_for_debug(|| {
-            self.merge_save_runtime_inner_and_publish(session, true, false, None, None, publish)
+            self.merge_save_runtime_inner_and_publish(
+                session,
+                true,
+                FullWrite::Checkpoint(None),
+                publish,
+            )
         })
         .await
     }
@@ -2467,9 +2331,7 @@ impl LockedSessionStore {
         self.merge_save_runtime_inner_and_publish(
             session,
             true,
-            false,
-            None,
-            Some(expected),
+            FullWrite::Startup(expected),
             publish,
         )
         .await
@@ -2492,7 +2354,7 @@ impl LockedSessionStore {
     where
         F: FnOnce(&Session, bool) + Send,
     {
-        self.merge_save_runtime_inner_and_publish(session, true, true, None, None, publish)
+        self.merge_save_runtime_inner_and_publish(session, true, FullWrite::Finalize(None), publish)
             .await
     }
 
@@ -2508,9 +2370,7 @@ impl LockedSessionStore {
         self.merge_save_runtime_inner_and_publish(
             session,
             true,
-            true,
-            Some(inherited),
-            None,
+            FullWrite::Finalize(Some(inherited)),
             publish,
         )
         .await
@@ -2527,12 +2387,10 @@ impl LockedSessionStore {
         // Also covers cancellation while waiting for this outer process lock,
         // before V2 can install its own physical-job cancellation fence.
         let mut cancel_on_drop = CancelLiveBootstrapOnDrop(Some(gate.clone()));
-        let (owner, publish) = self.root_actor_writer.as_ref().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "bound Root writer required",
-            )
-        })?;
+        let (owner, publish) = self
+            .root_actor_writer
+            .as_ref()
+            .ok_or_else(|| io_error::unsupported("bound Root writer required"))?;
         let _guard = self.acquire_lock(&session.id).await;
         let result = self
             .storage
@@ -2551,12 +2409,10 @@ impl LockedSessionStore {
         publish: bamboo_domain::RootActorRuntimeEventPublisher,
     ) -> std::io::Result<()> {
         let mut cancel_on_drop = CancelLiveBootstrapOnDrop(Some(proof.storage_gate()));
-        let (owner, _) = self.root_actor_writer.as_ref().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "bound Root writer required",
-            )
-        })?;
+        let (owner, _) = self
+            .root_actor_writer
+            .as_ref()
+            .ok_or_else(|| io_error::unsupported("bound Root writer required"))?;
         let _guard = self.acquire_lock(&owner.fence.actor_id).await;
         let result = self
             .storage
@@ -2626,8 +2482,7 @@ impl LockedSessionStore {
         // replayed through the legacy load/save path, even on a late error.
         if input.is_none()
             && self.inherited_for_session(session).is_none()
-            && session.kind == bamboo_domain::SessionKind::Root
-            && session.authority_identity.is_ordinary()
+            && session.has_ordinary_root_authority()
             && session
                 .agent_runtime_state
                 .as_ref()
@@ -2692,13 +2547,7 @@ impl LockedSessionStore {
         let mut retries = 0;
         let result = loop {
             let result = boxed_for_debug(|| {
-                self.save_session_rebasing_task_conflicts_with_input(
-                    session,
-                    input.as_ref(),
-                    None,
-                    None,
-                    false,
-                )
+                self.save_full_snapshot(session, FullWrite::Checkpoint(input.as_ref()))
             })
             .await;
             if retries == MAX_TASK_CONTROL_PLANE_REBASE_RETRIES
@@ -2843,8 +2692,7 @@ impl LockedSessionStore {
             if matches!(kind, RewriteKind::MessageSummary)
                 && bamboo_domain::message_summary_tool_work_pending(latest)
             {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
+                return Err(would_block(
                     "message-summary checkpoint found pending tool work",
                 ));
             }
@@ -2867,7 +2715,8 @@ impl LockedSessionStore {
             }
         }
 
-        self.save_session_rebasing_task_conflicts(staged).await?;
+        self.save_full_snapshot(staged, FullWrite::Checkpoint(None))
+            .await?;
         publish(staged);
         Ok(RetrievalWindowCheckpointOutcome::Committed)
     }
@@ -2884,17 +2733,20 @@ impl LockedSessionStore {
         &self,
         session: &mut Session,
     ) -> std::io::Result<()> {
-        self.merge_save_runtime_inner_and_publish(session, false, false, None, None, |_, _| {})
-            .await
+        self.merge_save_runtime_inner_and_publish(
+            session,
+            false,
+            FullWrite::Checkpoint(None),
+            |_, _| {},
+        )
+        .await
     }
 
     async fn merge_save_runtime_inner_and_publish<F>(
         &self,
         session: &mut Session,
         adopt_bypass: bool,
-        finalize_child_wait: bool,
-        inherited: Option<&bamboo_domain::session::runtime_state::WaitingForChildrenState>,
-        startup_expected: Option<&Session>,
+        write: FullWrite<'_>,
         publish: F,
     ) -> std::io::Result<()>
     where
@@ -2948,7 +2800,7 @@ impl LockedSessionStore {
         if let Some(latest) = latest.as_ref() {
             adopt_durable_actor_parent_question_handoff(session, latest)?;
             adopt_durable_supervised_outcomes(session, latest)?;
-            if finalize_child_wait {
+            if matches!(write, FullWrite::Finalize(_)) {
                 if let Some(registered_at) = adopt_finalized_child_wait(session, latest, false) {
                     preserve_finalized_hidden_child_resumes(session, latest, registered_at);
                 }
@@ -2977,18 +2829,8 @@ impl LockedSessionStore {
             }
             adopt_fresher_durable_model_context_state(session, latest);
         }
-        let result = self
-            .save_session_rebasing_task_conflicts_with_input(
-                session,
-                None,
-                inherited,
-                startup_expected,
-                finalize_child_wait,
-            )
-            .await;
-        // The fenced Root path has adopted the physical writer's publication.
-        // Cache-on-error snapshots cannot establish that the wait was armed.
-        if result.is_ok() && !finalize_child_wait && startup_expected.is_none() {
+        let result = self.save_full_snapshot(session, write).await;
+        if result.is_ok() && matches!(write, FullWrite::Checkpoint(_)) {
             self.remember_root_wait_publication(session);
         }
         if may_publish_runtime_result(&result) {
@@ -3019,10 +2861,7 @@ impl LockedSessionStore {
         let _guard = self.acquire_lock(&session.id).await;
         let mut incoming_audit = PermissionAuditSnapshot::from_metadata(&session.metadata)
             .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "activation seed requires a complete permission audit record",
-                )
+                invalid_input("activation seed requires a complete permission audit record")
             })?;
 
         if let Some(latest) = self.storage.load_session(&session.id).await? {
@@ -3071,7 +2910,9 @@ impl LockedSessionStore {
             .set_permission_mode(incoming_audit.resolution.requested);
         incoming_audit.write_to(&mut session.metadata);
 
-        let result = self.save_session_rebasing_task_conflicts(session).await;
+        let result = self
+            .save_full_snapshot(session, FullWrite::Checkpoint(None))
+            .await;
         if may_publish_runtime_result(&result) {
             publish(session, result.is_ok());
         }
@@ -3102,7 +2943,7 @@ impl LockedSessionStore {
             mutate(latest);
             Ok(())
         })?;
-        self.save_session_rebasing_task_conflicts(&mut latest)
+        self.save_full_snapshot(&mut latest, FullWrite::Checkpoint(None))
             .await?;
         publish(&latest);
         Ok(Some(latest))
@@ -3130,20 +2971,18 @@ impl LockedSessionStore {
         let durable_revision = durable_audit
             .as_ref()
             .map(|snapshot| snapshot.audit_revision);
-        if durable_revision != expected_audit_revision {
-            return Err(crate::invalid_data(
-                "stale permission posture activation: durable audit changed after dispatch",
-            ));
-        }
+        crate::invalid_data_if(
+            durable_revision != expected_audit_revision,
+            "stale permission posture activation: durable audit changed after dispatch",
+        )?;
         let durable_requested = latest.runtime_permission_mode();
-        if durable_requested != seed.resolution.requested || !seed.resolution.is_consistent() {
-            return Err(crate::invalid_data(
-                "stale or inconsistent permission posture activation",
-            ));
-        }
+        crate::invalid_data_if(
+            durable_requested != seed.resolution.requested || !seed.resolution.is_consistent(),
+            "stale or inconsistent permission posture activation",
+        )?;
         bamboo_domain::record_permission_audit(&mut latest.metadata, seed, None)
             .map_err(|error| crate::invalid_data(error.to_string()))?;
-        self.save_session_rebasing_task_conflicts(&mut latest)
+        self.save_full_snapshot(&mut latest, FullWrite::Checkpoint(None))
             .await?;
         publish(&latest);
         Ok(Some(latest))
@@ -3189,7 +3028,7 @@ impl LockedSessionStore {
             return Ok(None);
         };
         mutate(&mut session);
-        self.save_session_rebasing_task_conflicts(&mut session)
+        self.save_full_snapshot(&mut session, FullWrite::Checkpoint(None))
             .await?;
         publish(&session);
         Ok(Some(session))
@@ -3316,16 +3155,10 @@ impl LockedSessionStore {
             return Ok(Err(error));
         }
         if let Some(expected) = expected.as_ref() {
-            self.save_session_rebasing_task_conflicts_with_input(
-                &mut session,
-                None,
-                None,
-                Some(expected),
-                false,
-            )
-            .await?;
+            self.save_full_snapshot(&mut session, FullWrite::Startup(expected))
+                .await?;
         } else {
-            self.save_session_rebasing_task_conflicts(&mut session)
+            self.save_full_snapshot(&mut session, FullWrite::Checkpoint(None))
                 .await?;
         }
         publish(&session);
@@ -3376,8 +3209,7 @@ impl RuntimeSessionPersistence for LockedSessionStore {
         let Some((owner, _, _)) = self.child_actor_writer.as_ref().filter(|(owner, _, _)| {
             owner.fence.actor_id == session_id && owner.created_at == session_birth
         }) else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
+            return Err(invalid_input(
                 "Child model call usage requires the bound session lifetime",
             ));
         };
@@ -3435,17 +3267,17 @@ impl RuntimeSessionPersistence for LockedSessionStore {
         )>,
     ) -> std::io::Result<()> {
         let _guard = self.acquire_lock(&session.id).await;
-        let publish = self
-            .root_actor_writer
-            .as_ref()
-            .map(|(_, publish)| publish.clone())
-            .unwrap_or_else(|| Arc::new(|_: &Session| {}));
+        let (owner, publish): (_, bamboo_domain::RootActorRuntimePublisher) =
+            match &self.root_actor_writer {
+                Some((owner, publish)) => (Some(owner), publish.clone()),
+                None => (None, Arc::new(|_| {})),
+            };
         self.storage
             .checkpoint_scoped_loop(bamboo_domain::ScopedLoopControlCheckpoint {
                 session,
                 bindings,
                 activation,
-                owner: self.root_actor_writer.as_ref().map(|(owner, _)| owner),
+                owner,
                 input,
                 publish,
             })
@@ -3845,8 +3677,7 @@ fn ensure_model_context_checkpoint_is_current(
         _ => false,
     };
     if stale_or_conflicting {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
+        return Err(would_block(
             "stale or conflicting model-context ledger checkpoint",
         ));
     }
@@ -3860,20 +3691,22 @@ fn message_matches_retrieval_window_base(
     if durable.image_ocr.is_some() && durable.image_ocr != expected.image_ocr {
         return Ok(false);
     }
-    let mut expected = expected.clone();
-    let mut durable = durable.clone();
-    // A staged OCR cache may legitimately be newer than disk and is committed
-    // with the archive. Every other message field must still describe the exact
-    // durable prefix used for planning.
-    expected.image_ocr = None;
-    durable.image_ocr = None;
-    let expected = serde_json::to_vec(&expected).map_err(crate::invalid_data)?;
-    let durable = serde_json::to_vec(&durable).map_err(crate::invalid_data)?;
-    Ok(expected == durable)
+    // Equal OCR caches can be compared as-is. A staged cache may also be
+    // newer than disk. Everything else must match the exact durable prefix.
+    if expected.image_ocr.is_some() && durable.image_ocr.is_none() {
+        let mut expected = expected.clone();
+        expected.image_ocr = None;
+        return same_checkpoint_bytes(&expected, durable);
+    }
+    same_checkpoint_bytes(expected, durable)
 }
 
-fn invalid_retrieval_window_checkpoint(message: impl Into<String>) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidInput, message.into())
+fn same_checkpoint_bytes<T: serde::Serialize + ?Sized>(
+    left: &T,
+    right: &T,
+) -> std::io::Result<bool> {
+    Ok(serde_json::to_vec(left).map_err(crate::invalid_data)?
+        == serde_json::to_vec(right).map_err(crate::invalid_data)?)
 }
 
 enum ManualArchiveChange {
@@ -3890,7 +3723,7 @@ fn validate_staged_manual_archive_transition(
         ManualArchiveChange::Consumption => "manual archive-consumption checkpoint",
         ManualArchiveChange::Rejection => "manual archive-rejection checkpoint",
     };
-    let invalid = |detail: &str| invalid_retrieval_window_checkpoint(format!("{label} {detail}"));
+    let invalid = |detail: &str| invalid_input(format!("{label} {detail}"));
     if expected.id != staged.id || expected.messages.len() != staged.messages.len() {
         return Err(invalid(
             "must preserve the Session ID and message array length",
@@ -3951,10 +3784,7 @@ fn validate_staged_manual_archive_transition(
 
     // Rebuild only the allowed mutations, then compare the complete Session.
     let mut canonical = expected.clone();
-    canonical.metadata.insert(
-        LAST_MANUAL_ARCHIVE_OCCURRENCE_KEY.to_string(),
-        marker.clone(),
-    );
+    canonical.set_raw_metadata(LAST_MANUAL_ARCHIVE_OCCURRENCE_KEY, marker.clone());
     let allowed = if let Some(rejection_reason) = rejection {
         let ledger = staged
             .metadata
@@ -3967,17 +3797,12 @@ fn validate_staged_manual_archive_transition(
             return Err(invalid("has an empty rejection ledger"));
         };
         if last_rejection.get("occurrence") != Some(&occurrence_value)
-            || last_rejection
-                .get("reason")
-                .and_then(serde_json::Value::as_str)
-                != Some(rejection_reason)
+            || last_rejection.str_field("reason") != Some(rejection_reason)
         {
             return Err(invalid("ledger does not match its Tool result"));
         }
         let mut expected_rejections = expected
-            .metadata
-            .get(MANUAL_ARCHIVE_REJECTIONS_KEY)
-            .and_then(|value| serde_json::from_str::<Vec<serde_json::Value>>(value).ok())
+            .metadata_json::<Vec<serde_json::Value>>(MANUAL_ARCHIVE_REJECTIONS_KEY)
             .unwrap_or_default();
         expected_rejections
             .retain(|rejection| rejection.get("occurrence") != Some(&occurrence_value));
@@ -3993,9 +3818,7 @@ fn validate_staged_manual_archive_transition(
             .content
             .clone_from(&after.content);
         canonical.messages[result_index].tool_success = Some(false);
-        canonical
-            .metadata
-            .insert(MANUAL_ARCHIVE_REJECTIONS_KEY.to_string(), ledger.clone());
+        canonical.set_raw_metadata(MANUAL_ARCHIVE_REJECTIONS_KEY, ledger.clone());
         canonical
             .metadata
             .remove(RESPONSES_PREVIOUS_RESPONSE_ID_KEY);
@@ -4006,9 +3829,7 @@ fn validate_staged_manual_archive_transition(
     } else {
         "the correlated consumed marker"
     };
-    let canonical = serde_json::to_vec(&canonical).map_err(crate::invalid_data)?;
-    let staged = serde_json::to_vec(staged).map_err(crate::invalid_data)?;
-    if canonical != staged {
+    if !same_checkpoint_bytes(&canonical, staged)? {
         return Err(invalid(&format!("contains mutations outside {allowed}")));
     }
     Ok(())
@@ -4018,11 +3839,10 @@ fn validate_staged_prompt_rewrite_transition(
     expected: &Session,
     staged: &Session,
 ) -> std::io::Result<()> {
-    if expected.id != staged.id || expected.messages.len() != staged.messages.len() {
-        return Err(invalid_retrieval_window_checkpoint(
-            "prompt-rewrite checkpoint must preserve the Session ID and message array length",
-        ));
-    }
+    crate::invalid_input_if(
+        expected.id != staged.id || expected.messages.len() != staged.messages.len(),
+        "prompt-rewrite checkpoint must preserve the Session ID and message array length",
+    )?;
 
     let mut canonical = expected.clone();
     let mut rewrote_system_prompt = false;
@@ -4032,51 +3852,74 @@ fn validate_staged_prompt_rewrite_transition(
         .zip(&staged.messages)
         .zip(&mut canonical.messages)
     {
-        if before.id != after.id {
-            return Err(invalid_retrieval_window_checkpoint(
-                "prompt-rewrite checkpoint reordered or replaced a message",
-            ));
-        }
+        crate::invalid_input_if(
+            before.id != after.id,
+            "prompt-rewrite checkpoint reordered or replaced a message",
+        )?;
         if before.content != after.content {
-            if !matches!(before.role, bamboo_domain::Role::System)
-                || !matches!(after.role, bamboo_domain::Role::System)
-            {
-                return Err(invalid_retrieval_window_checkpoint(
-                    "prompt-rewrite checkpoint changed non-System message content",
-                ));
-            }
+            crate::invalid_input_if(
+                !matches!(before.role, bamboo_domain::Role::System)
+                    || !matches!(after.role, bamboo_domain::Role::System),
+                "prompt-rewrite checkpoint changed non-System message content",
+            )?;
             canonical_message.content.clone_from(&after.content);
             rewrote_system_prompt = true;
         }
     }
-    if !rewrote_system_prompt {
-        return Err(invalid_retrieval_window_checkpoint(
-            "prompt-rewrite checkpoint did not change System message content",
-        ));
-    }
+    crate::invalid_input_if(
+        !rewrote_system_prompt,
+        "prompt-rewrite checkpoint did not change System message content",
+    )?;
 
     canonical.metadata.remove("responses.previous_response_id");
     canonical
         .reset_model_context_epoch(bamboo_domain::ModelContextResetReason::ExplicitHistoryRewrite);
-    let canonical = serde_json::to_vec(&canonical).map_err(crate::invalid_data)?;
-    let staged = serde_json::to_vec(staged).map_err(crate::invalid_data)?;
-    if canonical != staged {
-        return Err(invalid_retrieval_window_checkpoint(
-            "prompt-rewrite checkpoint contains mutations outside the System prompt and provider reset",
-        ));
-    }
+    crate::invalid_input_if(
+        !same_checkpoint_bytes(&canonical, staged)?,
+        "prompt-rewrite checkpoint contains mutations outside the System prompt and provider reset",
+    )?;
     Ok(())
+}
+
+fn appended_archive_event<'a>(
+    expected: &Session,
+    staged: &'a Session,
+    kind: bamboo_domain::CompressionEventKind,
+    label: &str,
+) -> std::io::Result<&'a bamboo_domain::CompressionEvent> {
+    let previous = &expected.compression_events[..];
+    let Some((event, prefix)) = staged
+        .compression_events
+        .split_last()
+        .filter(|(_, prefix)| prefix.len() == previous.len())
+    else {
+        return Err(invalid_input(format!(
+            "{label} checkpoint must append exactly one compression event"
+        )));
+    };
+    // Message summaries check the entire canonical Session after validating
+    // the projection. Retrieval checks its event prefix before correlations.
+    crate::invalid_input_if(
+        kind == bamboo_domain::CompressionEventKind::RetrievalWindow
+            && !same_checkpoint_bytes(previous, prefix)?,
+        "retrieval-window checkpoint rewrote an existing compression event",
+    )?;
+    if event.kind != kind || event.id.is_empty() || previous.iter().any(|e| e.id == event.id) {
+        return Err(invalid_input(format!(
+            "{label} checkpoint has an invalid archive event"
+        )));
+    }
+    Ok(event)
 }
 
 fn validate_staged_retrieval_window_transition(
     expected: &Session,
     staged: &Session,
 ) -> std::io::Result<()> {
-    if expected.id != staged.id {
-        return Err(invalid_retrieval_window_checkpoint(
-            "retrieval-window checkpoint Session IDs differ",
-        ));
-    }
+    crate::invalid_input_if(
+        expected.id != staged.id,
+        "retrieval-window checkpoint Session IDs differ",
+    )?;
     let rebuilding = staged
         .compression_events
         .last()
@@ -4089,13 +3932,11 @@ fn validate_staged_retrieval_window_transition(
                 .last()
                 .is_some_and(|e| e.kind == bamboo_domain::CompressionEventKind::MessageSummary)
         {
-            return Err(invalid_retrieval_window_checkpoint(
-                "no summary archive to migrate",
-            ));
+            return Err(invalid_input("no summary archive to migrate"));
         }
         restored = expected
             .reopened_compaction_history()
-            .map_err(invalid_retrieval_window_checkpoint)?;
+            .map_err(invalid_input)?;
         &*restored
     } else {
         expected
@@ -4103,111 +3944,77 @@ fn validate_staged_retrieval_window_transition(
     if expected.conversation_summary.is_some() || staged.conversation_summary.is_some() {
         // Never authorize dropping, editing, or replacing the retained summary.
         // Rebuilding above is still the only path that can remove a summary.
-        let summary = |session: &Session| {
-            serde_json::to_vec(&session.conversation_summary).map_err(crate::invalid_data)
-        };
         if !expected.can_retain_summary_for_retrieval()
-            || summary(expected)? != summary(staged)?
+            || !same_checkpoint_bytes(&expected.conversation_summary, &staged.conversation_summary)?
             || !staged.can_retain_summary_for_retrieval()
         {
-            return Err(invalid_retrieval_window_checkpoint(
+            return Err(invalid_input(
                 "retrieval-window checkpoint requires an unchanged incomplete summary",
             ));
         }
     }
-    if expected.messages.len() != staged.messages.len() {
-        return Err(invalid_retrieval_window_checkpoint(
-            "retrieval-window checkpoint must preserve the message array",
-        ));
-    }
-    if staged.compression_events.len() != expected.compression_events.len().saturating_add(1) {
-        return Err(invalid_retrieval_window_checkpoint(
-            "retrieval-window checkpoint must append exactly one compression event",
-        ));
-    }
-
-    let expected_events =
-        serde_json::to_vec(&expected.compression_events).map_err(crate::invalid_data)?;
-    let staged_prefix =
-        serde_json::to_vec(&staged.compression_events[..expected.compression_events.len()])
-            .map_err(crate::invalid_data)?;
-    if expected_events != staged_prefix {
-        return Err(invalid_retrieval_window_checkpoint(
-            "retrieval-window checkpoint rewrote an existing compression event",
-        ));
-    }
-
-    let event = staged
-        .compression_events
-        .last()
-        .expect("length check guarantees a staged compression event");
-    if event.kind != bamboo_domain::CompressionEventKind::RetrievalWindow
-        || event.id.is_empty()
-        || expected
-            .compression_events
-            .iter()
-            .any(|existing| existing.id == event.id)
-    {
-        return Err(invalid_retrieval_window_checkpoint(
-            "retrieval-window checkpoint has an invalid archive event",
-        ));
-    }
-
+    crate::invalid_input_if(
+        expected.messages.len() != staged.messages.len(),
+        "retrieval-window checkpoint must preserve the message array",
+    )?;
+    let event = appended_archive_event(
+        expected,
+        staged,
+        bamboo_domain::CompressionEventKind::RetrievalWindow,
+        "retrieval-window",
+    )?;
     let mut newly_archived = 0usize;
     for (before, after) in expected.messages.iter().zip(&staged.messages) {
-        if before.id != after.id {
-            return Err(invalid_retrieval_window_checkpoint(
-                "retrieval-window checkpoint reordered or replaced a message",
-            ));
-        }
+        crate::invalid_input_if(
+            before.id != after.id,
+            "retrieval-window checkpoint reordered or replaced a message",
+        )?;
 
         let is_new_archive = !before.compressed && after.compressed;
         if is_new_archive {
-            if before.compressed_by_event_id.is_some()
-                || after.compressed_by_event_id.as_deref() != Some(event.id.as_str())
-            {
-                return Err(invalid_retrieval_window_checkpoint(
-                    "retrieval-window checkpoint has an invalid message correlation",
-                ));
-            }
+            crate::invalid_input_if(
+                before.compressed_by_event_id.is_some()
+                    || after.compressed_by_event_id.as_deref() != Some(event.id.as_str()),
+                "retrieval-window checkpoint has an invalid message correlation",
+            )?;
             newly_archived = newly_archived.saturating_add(1);
         } else if before.compressed != after.compressed
             || before.compressed_by_event_id != after.compressed_by_event_id
         {
-            return Err(invalid_retrieval_window_checkpoint(
+            return Err(invalid_input(
                 "retrieval-window checkpoint contains an unsupported archive mutation",
             ));
         }
 
-        let mut normalized_after = after.clone();
-        normalized_after.compressed = before.compressed;
-        normalized_after
-            .compressed_by_event_id
-            .clone_from(&before.compressed_by_event_id);
-        let before = serde_json::to_vec(before).map_err(crate::invalid_data)?;
-        let after = serde_json::to_vec(&normalized_after).map_err(crate::invalid_data)?;
-        if before != after {
-            return Err(invalid_retrieval_window_checkpoint(
-                "retrieval-window checkpoint mutated message content",
-            ));
-        }
+        let mut normalized;
+        let comparable = if is_new_archive {
+            normalized = after.clone();
+            normalized.compressed = before.compressed;
+            normalized
+                .compressed_by_event_id
+                .clone_from(&before.compressed_by_event_id);
+            &normalized
+        } else {
+            after
+        };
+        crate::invalid_input_if(
+            !same_checkpoint_bytes(before, comparable)?,
+            "retrieval-window checkpoint mutated message content",
+        )?;
     }
 
-    if (newly_archived == 0 && !rebuilding) || newly_archived != event.messages_compressed {
-        return Err(invalid_retrieval_window_checkpoint(
-            "retrieval-window checkpoint event count does not match message correlations",
-        ));
-    }
-    if staged
-        .model_context_state
-        .as_ref()
-        .and_then(|state| state.last_reset_reason)
-        != Some(bamboo_domain::ModelContextResetReason::Compression)
-    {
-        return Err(invalid_retrieval_window_checkpoint(
-            "retrieval-window checkpoint is missing its model-context reset",
-        ));
-    }
+    crate::invalid_input_if(
+        (newly_archived == 0 && !rebuilding) || newly_archived != event.messages_compressed,
+        "retrieval-window checkpoint event count does not match message correlations",
+    )?;
+    crate::invalid_input_if(
+        staged
+            .model_context_state
+            .as_ref()
+            .and_then(|state| state.last_reset_reason)
+            != Some(bamboo_domain::ModelContextResetReason::Compression),
+        "retrieval-window checkpoint is missing its model-context reset",
+    )?;
 
     Ok(())
 }
@@ -4222,68 +4029,45 @@ fn validate_staged_message_summary_transition(
 ) -> std::io::Result<()> {
     use bamboo_domain::{CompressionEventKind, ModelContextResetReason};
 
-    if expected.id != staged.id || expected.messages.len() != staged.messages.len() {
-        return Err(invalid_retrieval_window_checkpoint(
-            "message-summary checkpoint must preserve the Session ID and raw message array",
-        ));
-    }
-    if staged.compression_events.len() != expected.compression_events.len().saturating_add(1) {
-        return Err(invalid_retrieval_window_checkpoint(
-            "message-summary checkpoint must append exactly one compression event",
-        ));
-    }
-    let event = staged
-        .compression_events
-        .last()
-        .expect("validated event count");
-    if event.kind != CompressionEventKind::MessageSummary
-        || event.id.is_empty()
-        || expected
-            .compression_events
-            .iter()
-            .any(|prior| prior.id == event.id)
-    {
-        return Err(invalid_retrieval_window_checkpoint(
-            "message-summary checkpoint has an invalid archive event",
-        ));
-    }
+    crate::invalid_input_if(
+        expected.id != staged.id || expected.messages.len() != staged.messages.len(),
+        "message-summary checkpoint must preserve the Session ID and raw message array",
+    )?;
+    let event = appended_archive_event(
+        expected,
+        staged,
+        CompressionEventKind::MessageSummary,
+        "message-summary",
+    )?;
     let prefix_len = event
         .message_summary_prefix_len
         .unwrap_or(expected.messages.len());
     let archive_ids = bamboo_domain::message_summary_archive_prefix_ids(expected, prefix_len)
-        .map_err(|error| {
-            invalid_retrieval_window_checkpoint(format!(
-                "message-summary checkpoint blocked: {error}"
-            ))
-        })?;
+        .map_err(|error| invalid_input(format!("message-summary checkpoint blocked: {error}")))?;
     let mut canonical = expected.clone();
     let mut newly_archived = 0usize;
     for (before, canonical_message) in expected.messages.iter().zip(&mut canonical.messages) {
         if !before.compressed && archive_ids.contains(before.id.as_str()) {
-            if before.compressed_by_event_id.is_some() {
-                return Err(invalid_retrieval_window_checkpoint(
-                    "message-summary checkpoint has a pre-existing active archive correlation",
-                ));
-            }
+            crate::invalid_input_if(
+                before.compressed_by_event_id.is_some(),
+                "message-summary checkpoint has a pre-existing active archive correlation",
+            )?;
             canonical_message.compressed = true;
             canonical_message.compressed_by_event_id = Some(event.id.clone());
             newly_archived += 1;
         }
     }
-    if newly_archived == 0 || event.messages_compressed != newly_archived {
-        return Err(invalid_retrieval_window_checkpoint(
-            "message-summary checkpoint must archive eligible history with an exact event count",
-        ));
-    }
+    crate::invalid_input_if(
+        newly_archived == 0 || event.messages_compressed != newly_archived,
+        "message-summary checkpoint must archive eligible history with an exact event count",
+    )?;
     if let Some(summary) = staged.conversation_summary.as_ref() {
-        if summary.content.trim().is_empty()
-            || summary.message_count != newly_archived
-            || summary.token_count != event.summary_tokens
-        {
-            return Err(invalid_retrieval_window_checkpoint(
-                "message-summary checkpoint has inconsistent summary metadata",
-            ));
-        }
+        crate::invalid_input_if(
+            summary.content.trim().is_empty()
+                || summary.message_count != newly_archived
+                || summary.token_count != event.summary_tokens,
+            "message-summary checkpoint has inconsistent summary metadata",
+        )?;
     }
     canonical.compression_events.push(event.clone());
     canonical
@@ -4296,13 +4080,10 @@ fn validate_staged_message_summary_transition(
         .metadata
         .remove(RESPONSES_PREVIOUS_RESPONSE_ID_KEY);
     canonical.reset_model_context_epoch(ModelContextResetReason::Compression);
-    let canonical = serde_json::to_vec(&canonical).map_err(crate::invalid_data)?;
-    let staged = serde_json::to_vec(staged).map_err(crate::invalid_data)?;
-    if canonical != staged {
-        return Err(invalid_retrieval_window_checkpoint(
-            "message-summary checkpoint changed raw history, protected anchors, or state outside the compression projection and provider reset",
-        ));
-    }
+    crate::invalid_input_if(
+        !same_checkpoint_bytes(&canonical, staged)?,
+        "message-summary checkpoint changed raw history, protected anchors, or state outside the compression projection and provider reset",
+    )?;
     Ok(())
 }
 
@@ -4325,19 +4106,15 @@ fn retrieval_window_base_matches(expected: &Session, durable: &Session) -> std::
         .iter()
         .zip(expected.compression_events.iter())
     {
-        let durable_event = serde_json::to_vec(durable_event).map_err(crate::invalid_data)?;
-        let expected_event = serde_json::to_vec(expected_event).map_err(crate::invalid_data)?;
-        if durable_event != expected_event {
+        if !same_checkpoint_bytes(durable_event, expected_event)? {
             return Ok(false);
         }
     }
 
-    let summary_matches = serde_json::to_vec(&expected.conversation_summary)
-        .and_then(|expected| {
-            serde_json::to_vec(&durable.conversation_summary).map(|durable| expected == durable)
-        })
-        .map_err(crate::invalid_data)?;
-    if !summary_matches {
+    if !same_checkpoint_bytes(
+        &expected.conversation_summary,
+        &durable.conversation_summary,
+    )? {
         return Ok(false);
     }
 
@@ -4442,8 +4219,7 @@ pub(crate) fn preserve_paced_loop(session: &mut Session, latest: Option<&Session
     let key = bamboo_domain::session::PACED_LOOP_METADATA_KEY;
     let record = latest
         .filter(|current| {
-            current.id == session.id
-                && current.created_at == session.created_at
+            current.same_birth(session)
                 && current.kind == session.kind
                 && current.authority_identity == session.authority_identity
                 && current.conversation_reset == session.conversation_reset
@@ -4451,7 +4227,7 @@ pub(crate) fn preserve_paced_loop(session: &mut Session, latest: Option<&Session
         .and_then(|current| current.metadata.get(key));
     match record {
         Some(value) => {
-            session.metadata.insert(key.into(), value.clone());
+            session.set_raw_metadata(key, value.clone());
         }
         None => {
             session.metadata.remove(key);
@@ -4471,14 +4247,7 @@ fn apply_authoritative_metadata(session: &mut Session, latest: &Session) {
     session.adopt_model_selection(latest);
     if session.host_run_id().is_some() && session.host_run_id() == latest.host_run_id() {
         let key = "runtime.host_prior_activation_fence";
-        match latest.metadata.get(key) {
-            Some(fence) => {
-                session.metadata.insert(key.into(), fence.clone());
-            }
-            None => {
-                session.metadata.remove(key);
-            }
-        }
+        session.copy_raw_metadata_from(latest, key);
     }
     if session.kind == bamboo_domain::SessionKind::Child
         && latest.kind == bamboo_domain::SessionKind::Child
@@ -4592,14 +4361,7 @@ fn apply_authoritative_metadata(session: &mut Session, latest: &Session) {
         }
         session.workspace.clone_from(&latest.workspace);
         for key in ROOT_PROJECT_CONTEXT_KEYS {
-            match latest.metadata.get(*key) {
-                Some(value) => {
-                    session.metadata.insert((*key).to_string(), value.clone());
-                }
-                None => {
-                    session.metadata.remove(*key);
-                }
-            }
+            session.copy_raw_metadata_from(latest, key);
         }
         session.prompt_snapshot.clone_from(&latest.prompt_snapshot);
     }
@@ -4609,11 +4371,7 @@ fn apply_authoritative_metadata(session: &mut Session, latest: &Session) {
         session.title_generated = latest.title_generated;
         session.pinned = latest.pinned;
         for key in AUTHORITATIVE_METADATA_KEYS {
-            if let Some(value) = latest.metadata.get(*key) {
-                session.metadata.insert((*key).to_string(), value.clone());
-            } else {
-                session.metadata.remove(*key);
-            }
+            session.copy_raw_metadata_from(latest, key);
         }
         session.metadata_version = latest.metadata_version;
     }
@@ -4670,7 +4428,7 @@ mod tests {
         newer.set_root_orchestration_prompt_enabled(false);
         newer.messages[0] = bamboo_domain::Message::system("System two");
         newer.set_task_list_version_meta("2");
-        adopt_durable_task_control_plane(&mut runner, &newer);
+        runner.adopt_task_control_plane(&newer);
         assert!(runner.root_orchestration_prompt_enabled());
         assert_eq!(runner.task_list_version_meta().as_deref(), Some("2"));
         assert!(apply_root_chat_input(&mut runner, Some(&newer), &turn, true).is_err());

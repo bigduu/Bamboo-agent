@@ -8,6 +8,7 @@ use super::{
 };
 use crate::session_app::child_result_frame::BUDGET_EVIDENCE_KEY;
 use crate::session_app::child_session::result_projection::observable_member;
+use bamboo_domain::JsonFields;
 use serde_json::{json, Value};
 
 const MAX_REPORTED_TEXT_BYTES: usize = 2048;
@@ -30,7 +31,7 @@ pub(super) fn supplement(
         || completion.error.is_some()
         || !ordinary_parent(parent)
         || !child.authority_identity.is_ordinary()
-        || child.metadata.get("spawned_by").map(String::as_str) != Some("SubAgent")
+        || child.raw_metadata("spawned_by") != Some("SubAgent")
         || !matches!(
             child.subagent_type().as_deref(),
             Some("worker" | "explorer")
@@ -85,18 +86,12 @@ pub(super) fn supplement(
         || outcome.result.is_some()
         || provider
             .metadata
-            .get("child_final_response_included")
-            .and_then(Value::as_bool)
+            .bool_field("child_final_response_included")
             != Some(false)
+        || provider.metadata.bool_field("child_typed_result_included") != Some(true)
         || provider
             .metadata
-            .get("child_typed_result_included")
-            .and_then(Value::as_bool)
-            != Some(true)
-        || provider
-            .metadata
-            .get("child_completion_source_sha256")
-            .and_then(Value::as_str)
+            .str_field("child_completion_source_sha256")
             != child_completion_source_sha256(completion).as_deref()
     {
         return;
@@ -191,7 +186,7 @@ fn ordinary_parent(parent: &Session) -> bool {
             }
             SessionKind::Child => {
                 parent.subagent_type().as_deref() == Some("worker")
-                    && parent.metadata.get("spawned_by").map(String::as_str) == Some("SubAgent")
+                    && parent.raw_metadata("spawned_by") == Some("SubAgent")
                     && !crate::session_app::child_session::named_profile::has_named_profile(parent)
                     && !parent.metadata.contains_key("lifecycle")
             }

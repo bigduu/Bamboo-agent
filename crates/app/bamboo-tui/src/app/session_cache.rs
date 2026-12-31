@@ -47,9 +47,7 @@ impl App {
     }
 
     pub(super) fn cancel_opening_session(&mut self) {
-        if let Some(task) = self.opening_session_task.take() {
-            task.abort();
-        }
+        abort_task(&mut self.opening_session_task);
         self.opening_session_id = None;
         self.opening_schedule_session = None;
     }
@@ -218,7 +216,7 @@ impl App {
         pending_question: bool,
         stream_disconnected: bool,
         active: bool,
-        fallback_key: Option<&str>,
+        fallback_key: &str,
     ) -> Option<SessionActivity> {
         if chat.session_id.is_none()
             && !chat.streaming
@@ -234,8 +232,9 @@ impl App {
         }
         let session_id = chat
             .session_id
-            .clone()
-            .or_else(|| fallback_key.map(str::to_string))?;
+            .as_deref()
+            .unwrap_or(fallback_key)
+            .to_owned();
         let terminal = chat.current_terminal_status.as_deref().or_else(|| {
             chat.messages
                 .iter()
@@ -250,16 +249,10 @@ impl App {
             SessionActivityStatus::Disconnected
         } else if chat.streaming || chat.parent_terminal_pending {
             SessionActivityStatus::Running
-        } else if terminal.is_some_and(|status| {
-            let status = status.to_ascii_lowercase();
-            status.contains("error") || status.contains("fail")
-        }) {
-            SessionActivityStatus::Failed
-        } else if terminal.is_some() {
-            SessionActivityStatus::Completed
         } else {
-            SessionActivityStatus::Idle
+            Self::terminal_activity(terminal)
         };
+
         Some(SessionActivity {
             session_id,
             status,
@@ -273,16 +266,41 @@ impl App {
             SessionActivityStatus::Waiting
         } else if summary.is_running || summary.running_child_count > 0 {
             SessionActivityStatus::Running
-        } else if summary.last_run_status.as_deref().is_some_and(|status| {
-            let status = status.to_ascii_lowercase();
-            status.contains("error") || status.contains("fail")
-        }) {
-            SessionActivityStatus::Failed
-        } else if summary.last_run_status.is_some() {
-            SessionActivityStatus::Completed
         } else {
-            SessionActivityStatus::Idle
+            Self::terminal_activity(summary.last_run_status.as_deref())
         }
+    }
+
+    fn terminal_activity(terminal: Option<&str>) -> SessionActivityStatus {
+        let Some(status) = terminal else {
+            return SessionActivityStatus::Idle;
+        };
+        let status = status.to_ascii_lowercase();
+        if status.contains("error") || status.contains("fail") {
+            SessionActivityStatus::Failed
+        } else {
+            SessionActivityStatus::Completed
+        }
+    }
+
+    fn cached_activity(context: &SessionUiContext, key: &str) -> Option<SessionActivity> {
+        Self::activity_from_parts(
+            &context.chat,
+            context.pending_question.is_some() || context.dismissed_question.is_some(),
+            context.stream_disconnected,
+            false,
+            key,
+        )
+    }
+
+    fn active_activity(&self, key: &str) -> Option<SessionActivity> {
+        Self::activity_from_parts(
+            &self.chat,
+            self.pending_question.is_some() || self.dismissed_question.is_some(),
+            self.stream_disconnected,
+            true,
+            key,
+        )
     }
 
     /// Install a summary only when its request was issued after every summary
@@ -294,12 +312,14 @@ impl App {
         context: &mut SessionUiContext,
         summary: &SessionSummary,
         observation_epoch: u64,
-    ) -> Option<SessionActivityStatus> {
+    ) -> Option<(NoticeLevel, &'static str)> {
         if context.sse_task.is_some()
             || observation_epoch <= context.chat.latest_summary_observation_epoch
         {
             return None;
         }
+        let previous = Self::cached_activity(context, &summary.id)
+            .map_or(SessionActivityStatus::Idle, |a| a.status);
         context.chat.latest_summary_observation_epoch = observation_epoch;
         if !summary.has_pending_question
             && (context.pending_question.is_some()
@@ -307,9 +327,7 @@ impl App {
                 || context.answer_task.is_some())
         {
             context.answer_epoch = context.answer_epoch.wrapping_add(1);
-            if let Some(task) = context.answer_task.take() {
-                task.abort();
-            }
+            abort_task(&mut context.answer_task);
             context.pending_question = None;
             context.dismissed_question = None;
             context.pending_answer_run_started = false;
@@ -343,7 +361,12 @@ impl App {
         context.stream_disconnected = false;
         // A lightweight summary proves status, not transcript contents.
         context.needs_history_refresh = true;
-        Some(status)
+        if previous == status {
+            return None;
+        }
+        let notice = Self::background_transition_notice(status)?;
+        context.chat.background_unread = context.chat.background_unread.saturating_add(1);
+        Some(notice)
     }
 
     pub(super) fn observe_cached_summaries(
@@ -354,26 +377,10 @@ impl App {
         let mut notices = Vec::new();
         for summary in summaries {
             if let Some(context) = self.session_views.get_mut(&summary.id) {
-                let previous = Self::activity_from_parts(
-                    &context.chat,
-                    context.pending_question.is_some() || context.dismissed_question.is_some(),
-                    context.stream_disconnected,
-                    false,
-                    Some(&summary.id),
-                )
-                .map(|activity| activity.status)
-                .unwrap_or(SessionActivityStatus::Idle);
-                let Some(status) =
+                if let Some((level, text)) =
                     Self::apply_summary_to_cached_context(context, summary, observation_epoch)
-                else {
-                    continue;
-                };
-                if status != previous {
-                    if let Some((level, text)) = Self::background_transition_notice(status) {
-                        context.chat.background_unread =
-                            context.chat.background_unread.saturating_add(1);
-                        notices.push((summary.id.clone(), level, text));
-                    }
+                {
+                    notices.push((summary.id.clone(), level, text));
                 }
             }
         }
@@ -404,22 +411,9 @@ impl App {
 
     pub(crate) fn session_activity(&self, session_id: &str) -> Option<SessionActivity> {
         if self.chat.session_id.as_deref() == Some(session_id) {
-            return Self::activity_from_parts(
-                &self.chat,
-                self.pending_question.is_some() || self.dismissed_question.is_some(),
-                self.stream_disconnected,
-                true,
-                Some(session_id),
-            );
+            return self.active_activity(session_id);
         }
-        let context = self.session_views.get(session_id)?;
-        Self::activity_from_parts(
-            &context.chat,
-            context.pending_question.is_some() || context.dismissed_question.is_some(),
-            context.stream_disconnected,
-            false,
-            Some(session_id),
-        )
+        Self::cached_activity(self.session_views.get(session_id)?, session_id)
     }
 
     pub(crate) fn session_activity_for_summary(
@@ -446,26 +440,14 @@ impl App {
     pub(crate) fn session_strip_activities(&self) -> Vec<SessionActivity> {
         let mut activities = Vec::new();
         let active_key = format!("@local:{}", self.chat.context_id);
-        if let Some(active) = Self::activity_from_parts(
-            &self.chat,
-            self.pending_question.is_some() || self.dismissed_question.is_some(),
-            self.stream_disconnected,
-            true,
-            Some(&active_key),
-        ) {
+        if let Some(active) = self.active_activity(&active_key) {
             activities.push(active);
         }
         for key in self.session_view_order.iter().rev() {
             let Some(context) = self.session_views.get(key) else {
                 continue;
             };
-            let Some(activity) = Self::activity_from_parts(
-                &context.chat,
-                context.pending_question.is_some() || context.dismissed_question.is_some(),
-                context.stream_disconnected,
-                false,
-                Some(key),
-            ) else {
+            let Some(activity) = Self::cached_activity(context, key) else {
                 continue;
             };
             if activity.status != SessionActivityStatus::Idle || activity.unread > 0 {
@@ -582,7 +564,7 @@ impl App {
                         )
                         .await
                         {
-                            Ok(result) => result.map_err(|error| error.to_string()),
+                            Ok(result) => loaded(result),
                             Err(_) => Err("background status request timed out".to_string()),
                         };
                         (order, context_id, session_id, stream_epoch, result)
@@ -627,32 +609,15 @@ impl App {
             {
                 continue;
             }
-            let previous = Self::activity_from_parts(
-                &context.chat,
-                context.pending_question.is_some() || context.dismissed_question.is_some(),
-                context.stream_disconnected,
-                false,
-                Some(&session_id),
-            )
-            .map(|activity| activity.status)
-            .unwrap_or(SessionActivityStatus::Idle);
             let Ok(summary) = result else {
                 // Retain the explicit reconnect state. The poll is retried by
                 // the single coordinator rather than creating per-session
                 // retry tasks or repeated error notifications.
                 continue;
             };
-            let Some(status) =
+            if let Some((level, text)) =
                 Self::apply_summary_to_cached_context(context, &summary, observation_epoch)
-            else {
-                continue;
-            };
-
-            if status == previous {
-                continue;
-            }
-            if let Some((level, text)) = Self::background_transition_notice(status) {
-                context.chat.background_unread = context.chat.background_unread.saturating_add(1);
+            {
                 notices.push((session_id, level, text));
             }
         }

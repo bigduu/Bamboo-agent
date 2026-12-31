@@ -1,5 +1,6 @@
 //! Recognize unchanged, successful Child inspection batches before compression.
 //! This is a handoff to the existing durable wait, never a child timeout/cancel.
+use bamboo_domain::JsonFields;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bamboo_agent_core::tools::{parse_tool_args, ToolCall, ToolResult};
@@ -181,7 +182,7 @@ impl ChildInspectionProgress {
             object.remove("last_event_at");
             object.remove("heartbeat");
             object.remove("guidance");
-            if object.get("view").and_then(|v| v.as_str()) == Some("diagnostics") {
+            if object.str_field("view") == Some("diagnostics") {
                 // Actor and Inbox leases renew without any new work. Keep
                 // their semantic status/fences (including expired), not the
                 // revision/expiry bookkeeping changed by a normal renewal.
@@ -352,7 +353,7 @@ impl ChildInspectionProgress {
             value["observed_status"].as_str(),
             Some("running" | "pending" | "queued" | "running_in_background")
         );
-        match value.get("view").and_then(|v| v.as_str()) {
+        match value.str_field("view") {
             // The next request carries the guidance separately. Preserve
             // every transcript byte and cursor, even at the exact output cap.
             Some("messages") if value["snapshot_message_count"].is_u64() => {

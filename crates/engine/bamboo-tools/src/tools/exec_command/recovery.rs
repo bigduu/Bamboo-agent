@@ -5,6 +5,7 @@ mod redirects;
 #[cfg(test)]
 mod tests;
 
+use bamboo_domain::poison::recover_silently;
 use std::{
     io::{self, Read, Seek, Write},
     path::{Component, Path, PathBuf},
@@ -18,7 +19,6 @@ use std::{
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, DirBuilder, OpenOptions};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use super::ExecCommandScope;
 
@@ -134,12 +134,7 @@ impl OutputRecovery {
 
     /// Close admission before final publication, even if an executor is late.
     pub fn finish(&self, status: &'static str) -> io::Result<()> {
-        let Some(mut journal) = self
-            .journal
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        else {
+        let Some(mut journal) = recover_silently(self.journal.lock()).take() else {
             return Ok(());
         };
         if status == "finished" {
@@ -198,18 +193,17 @@ impl OutputRecovery {
         };
         match parent.symlink_metadata(name) {
             Err(e) => e.kind() == io::ErrorKind::NotFound,
-            Ok(meta) if meta.is_file() && meta.nlink() == 1 => self
-                .journal
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .is_some_and(|j| j.owns(path)),
+            Ok(meta) if meta.is_file() && meta.nlink() == 1 => {
+                recover_silently(self.journal.lock())
+                    .as_ref()
+                    .is_some_and(|j| j.owns(path))
+            }
             _ => false,
         }
     }
 
     fn capture(&self, path: &Path, origin: &'static str) {
-        let mut guard = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = recover_silently(self.journal.lock());
         let Some(journal) = guard.as_mut() else {
             return;
         };
@@ -236,7 +230,7 @@ impl OutputRecovery {
         };
         // Match only bytes read through the input, identity and size checks above.
         // An unchanged checkpoint consumes no new journal capacity.
-        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let sha256 = bamboo_domain::sha256_hex(&bytes);
         if journal
             .revisions
             .iter()
@@ -309,10 +303,7 @@ impl OutputRecovery {
         // revision. Keep even the ownership lookup off the async worker.
         let _ = tokio::task::spawn_blocking(move || {
             if !created
-                && !recovery
-                    .journal
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                && !recover_silently(recovery.journal.lock())
                     .as_ref()
                     .is_some_and(|j| j.owns(&path))
             {
@@ -353,7 +344,7 @@ impl CommandOutputs {
     pub(super) async fn checkpoint(&self) {
         let (recovery, paths) = (self.0.clone(), self.1.clone());
         let _ = tokio::task::spawn_blocking(move || {
-            let mut guard = recovery.journal.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = recover_silently(recovery.journal.lock());
             if let Some(journal) = guard.as_mut() {
                 recovery.sweep(journal, &paths);
             }

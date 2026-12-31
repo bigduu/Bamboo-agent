@@ -3,6 +3,7 @@
 use super::*;
 use crate::permission_audit::record_bamboo_runtime_permission_metadata;
 use crate::schedule_app::{session_factory, store::ChatTarget};
+use bamboo_domain::ResultContext;
 use bamboo_engine::execution::{
     get_or_create_event_sender, reserve_session_execution, SessionExecutionReservation,
     SessionExecutionReserveOutcome,
@@ -78,8 +79,7 @@ pub(super) async fn prepare<'a>(
     let session_id = session.id.clone();
     if let Some(config) = ctx.permission_config.as_ref() {
         config.set_session_workspace(session_id.clone(), session.workspace.clone());
-        record_bamboo_runtime_permission_metadata(&mut session, config.as_ref())
-            .map_err(|error| error.to_string())?;
+        record_bamboo_runtime_permission_metadata(&mut session, config.as_ref()).stringify_err()?;
     }
 
     // A rejected prompt still needs a correlated, visible failed session.
@@ -100,7 +100,7 @@ pub(super) async fn prepare<'a>(
     if let Some(native) = native_execution {
         native
             .capture_policy(&mut session, &job.schedule_name, &resolved)
-            .map_err(|error| error.to_string())?;
+            .stringify_err()?;
     }
 
     #[cfg(test)]
@@ -183,7 +183,7 @@ async fn resolve_turn(ctx: &ScheduleContext, job: &ScheduleRunJob) -> Result<Opt
         final_workspace.as_deref(),
         schedule_workspace_source(&job.run_config),
     )
-    .map_err(|error| format!("resolve schedule workspace owner: {error}"))?;
+    .error_context("resolve schedule workspace owner")?;
     // Validate the primary once. Keep its exact spelling for identity and routing.
     let resolved_model = primary_model(&resolved);
     if resolved_model.trim().is_empty() {
@@ -233,7 +233,7 @@ fn resolve_workspace(
         requested_workspace,
         &ctx.workspace_resolver,
     )
-    .map_err(|error| format!("validate schedule workspace at execution time: {error}"))
+    .error_context("validate schedule workspace at execution time")
 }
 
 async fn select_turn(
@@ -255,7 +255,7 @@ async fn select_turn(
             .persistence
             .inspect_runtime_session_for_response(&binding.session_id, || None)
             .await
-            .map_err(|error| format!("load scheduled conversation: {error}"))?
+            .error_context("load scheduled conversation")?
             .filter(|prior| {
                 let fallback = resolved
                     .workspace_path
@@ -382,11 +382,7 @@ async fn submit_prompt(
     resolved: &ResolvedRunConfig,
     session: &mut Session,
 ) -> Result<Option<String>, String> {
-    let Some(user_index) = session
-        .messages
-        .iter()
-        .rposition(|message| matches!(message.role, Role::User))
-    else {
+    let Some(user_index) = session.last_user_message_index() else {
         return Ok(None);
     };
     let raw_prompt = session.messages[user_index].content.clone();
@@ -421,7 +417,7 @@ async fn save_turn(
         ctx.persistence
             .save_runtime_authoritative_flags(&mut session)
             .await
-            .map_err(|e| format!("failed to save scheduled session: {e}"))?;
+            .error_context("failed to save scheduled session")?;
         return Ok((session, None));
     };
     // A previously active Root must have its next writer before append.
@@ -453,7 +449,7 @@ async fn save_continued_chat(
                 .bind_root_actor_writer(owner, publish.clone())
         })
         .transpose()
-        .map_err(|error| format!("bind scheduled conversation writer: {error}"))?;
+        .error_context("bind scheduled conversation writer")?;
     // The standard Host uses the bound startup CAS. Embeddings without a
     // Root actor retain the same serialized snapshot check and publication.
     bound
@@ -463,8 +459,8 @@ async fn save_continued_chat(
             &expected.id,
             || None,
             |current| {
-                if serde_json::to_value(&*current).map_err(|e| e.to_string())?
-                    != serde_json::to_value(expected).map_err(|e| e.to_string())?
+                if serde_json::to_value(&*current).stringify_err()?
+                    != serde_json::to_value(expected).stringify_err()?
                 {
                     return Err("scheduled conversation changed during preparation".to_string());
                 }
@@ -478,7 +474,7 @@ async fn save_continued_chat(
             },
         )
         .await
-        .map_err(|e| format!("failed to append schedule turn: {e}"))??
+        .error_context("failed to append schedule turn")??
         .ok_or_else(|| "scheduled conversation deleted during preparation".to_string())
 }
 

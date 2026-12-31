@@ -315,35 +315,6 @@ impl ExecutingSupervisorObservation {
         };
         let record: SupervisorPermissionReplayRecord = serde_json::from_value(value.clone())
             .map_err(|_| "Supervisor permission binding is malformed")?;
-        let latest_result = session
-            .messages
-            .iter()
-            .rposition(|message| message.tool_call_id.as_deref() == Some(tool_call.id.as_str()));
-        let newer_call = session.messages[result_index + 1..].iter().any(|message| {
-            message
-                .tool_calls
-                .as_ref()
-                .is_some_and(|calls| calls.iter().any(|call| call.id == tool_call.id))
-        });
-        let preceding_call = session.messages[..result_index]
-            .iter()
-            .rev()
-            .find(|message| {
-                message
-                    .tool_calls
-                    .as_ref()
-                    .is_some_and(|calls| calls.iter().any(|call| call.id == tool_call.id))
-            });
-        let exact_call = preceding_call.is_some_and(|message| {
-            message.role == bamboo_domain::Role::Assistant
-                && message.tool_calls.as_ref().is_some_and(|calls| {
-                    let matching: Vec<_> = calls
-                        .iter()
-                        .filter(|call| call.id == tool_call.id)
-                        .collect();
-                    matching.len() == 1 && matching[0] == tool_call
-                })
-        });
         if record.version != 1
             || record.incarnation_id.is_nil()
             || session.id != DEFAULT_SUPERVISOR_SESSION_ID
@@ -355,10 +326,7 @@ impl ExecutingSupervisorObservation {
                 != (SessionAuthorityIdentity::Supervisor {
                     incarnation_id: record.incarnation_id,
                 })
-            || message.role != bamboo_domain::Role::Tool
-            || latest_result != Some(result_index)
-            || newer_call
-            || !exact_call
+            || !super::pending_operation::matches_tool_occurrence(session, result_index, tool_call)
             || record.session_id != session.id
             || record.result_message_id != message.id
             || record.tool_call != *tool_call

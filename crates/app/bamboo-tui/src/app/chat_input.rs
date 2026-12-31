@@ -24,7 +24,7 @@ impl App {
             let result = tokio::task::spawn_blocking(clipboard::read)
                 .await
                 .map_err(|error| format!("Clipboard read ended unexpectedly: {error}"))
-                .and_then(|result| result.map_err(|error| error.to_string()));
+                .and_then(loaded);
             let _ = tx.send(AppEvent::ClipboardRead { context_id, result });
         });
     }
@@ -287,7 +287,6 @@ impl App {
         } else {
             self.chat.model.clone()
         };
-        let client = self.client.clone();
         let context_id = self.chat.context_id;
         let mut req = ChatRequest {
             message_id: None,
@@ -319,25 +318,25 @@ impl App {
             }
             self.chat.pending_loop_composer = Some(ComposerSnapshot::capture(&self.chat));
             let session_id = req.session_id.clone();
-            tokio::spawn(async move {
+            self.spawn_request(tx, async move |client| {
                 let result = match tokio::time::timeout(
                     LOOP_CHAT_TIMEOUT,
                     client.submit_loop_chat(req),
                 )
                 .await
                 {
-                    Ok(result) => result.map_err(|error| error.to_string()),
+                    Ok(result) => loaded(result),
                     Err(_) => Err(
                         "Loop command confirmation timed out. Check /loop status before retrying."
                             .to_string(),
                     ),
                 };
-                let _ = tx.send(AppEvent::LoopChatFinished {
+                AppEvent::LoopChatFinished {
                     context_id,
                     session_id,
                     message,
                     result,
-                });
+                }
             });
             return;
         }
@@ -351,7 +350,7 @@ impl App {
         } else {
             Some((turn_id.clone(), ComposerSnapshot::capture(&self.chat)))
         };
-        tokio::spawn(async move {
+        self.spawn_request(tx, async move |client| {
             let encoded = if images.is_empty() {
                 Ok(Vec::new())
             } else {
@@ -363,15 +362,15 @@ impl App {
             let result = match encoded {
                 Ok(images) => {
                     req.images = images;
-                    client.chat(req).await.map_err(|error| error.to_string())
+                    loaded(client.chat(req).await)
                 }
                 Err(error) => Err(format!("Screenshot encoding ended unexpectedly: {error}")),
             };
-            let _ = tx.send(AppEvent::ChatStarted {
+            AppEvent::ChatStarted {
                 context_id,
                 turn_id,
                 result,
-            });
+            }
         });
     }
 

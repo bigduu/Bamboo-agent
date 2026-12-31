@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::HistoryToolMetrics;
+use crate::{nearest_rank, HistoryToolMetrics};
 
 pub const RETRIEVAL_ROLLOUT_SCHEMA_VERSION: u32 = 1;
 
@@ -790,14 +790,6 @@ fn percentile_triplet(p50: Option<u64>, p95: Option<u64>, p99: Option<u64>) -> S
         (Some(p50), Some(p95), Some(p99)) => format!("{p50} / {p95} / {p99}"),
         _ => "unavailable".to_string(),
     }
-}
-
-fn nearest_rank(sorted: &[u64], percentile: f64) -> Option<u64> {
-    if sorted.is_empty() {
-        return None;
-    }
-    let rank = (percentile * sorted.len() as f64).ceil() as usize;
-    sorted.get(rank.saturating_sub(1)).copied()
 }
 
 fn signed_delta(value: u64, baseline: u64) -> i128 {

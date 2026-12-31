@@ -3,6 +3,7 @@
 //! assignment. The stable Rust/Tokio API does not expose its primary thread,
 //! so locate the unique initial thread and validate its still-owned process.
 use super::{LocalTaskResources, ManagedBashChild, TrackedTask};
+use bamboo_domain::io_error::timed_out;
 use std::{
     io,
     mem::size_of,
@@ -48,11 +49,7 @@ fn spawn_with_setup(
 ) -> io::Result<ManagedBashChild> {
     // Admission, creation, assignment and supervisor registration are atomic
     // against close_and_drain. No await or caller cancellation gap here.
-    let mut state = scope
-        .0
-        .state
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let mut state = bamboo_domain::poison::recover_silently(scope.0.state.lock());
     state.admit_task()?;
     let job = WindowsJob::new_kill_on_close()?;
     command
@@ -323,10 +320,7 @@ impl WindowsJob {
                 return Ok(());
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "owned Windows Bash job did not empty",
-                ));
+                return Err(timed_out("owned Windows Bash job did not empty"));
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

@@ -170,6 +170,17 @@ impl TokenUsageDb {
         &self.conn
     }
 
+    fn query<T>(
+        &self,
+        sql: &str,
+        params: impl duckdb::Params,
+        read: fn(&duckdb::Row<'_>) -> duckdb::Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut statement = self.conn.prepare(sql)?;
+        let rows = statement.query_map(params, read)?;
+        rows.collect::<duckdb::Result<_>>().map_err(Into::into)
+    }
+
     /// One row per LLM call, ordered by session then time: cache read/creation,
     /// output tokens, the prompt-size estimate, and the cached fraction.
     pub fn round_cache_health(&self) -> Result<Vec<RoundCacheHealth>> {
@@ -199,23 +210,7 @@ impl TokenUsageDb {
             FROM token_usage
             ORDER BY session_id, ts
         "#;
-        let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map([], |row| {
-            Ok(RoundCacheHealth {
-                session_id: row.get(0)?,
-                ts: row.get(1)?,
-                message_count: row.get(2)?,
-                cache_read: row.get(3)?,
-                cache_creation: row.get(4)?,
-                input_tokens: row.get(5)?,
-                output_tokens: row.get(6)?,
-                prompt_tokens_est: row.get(7)?,
-                cached_fraction: row.get(8)?,
-                segments_removed: row.get(9)?,
-            })
-        })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
+        self.query(sql, [], RoundCacheHealth::from_row)
     }
 
     /// One row per session: call count, totals, average cached fraction, number
@@ -247,24 +242,7 @@ impl TokenUsageDb {
             GROUP BY session_id
             ORDER BY total_cache_read DESC
         "#;
-        let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map([], |row| {
-            Ok(SessionSummary {
-                session_id: row.get(0)?,
-                calls: row.get(1)?,
-                total_cache_read: row.get(2)?,
-                total_cache_creation: row.get(3)?,
-                total_input: row.get(4)?,
-                total_output: row.get(5)?,
-                avg_cached_fraction: row.get(6)?,
-                compactions: row.get(7)?,
-                est_read_cost: row.get(8)?,
-                est_savings_vs_uncached: row.get(9)?,
-                est_write_premium: row.get(10)?,
-            })
-        })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
+        self.query(sql, [], SessionSummary::from_row)
     }
 
     /// Compaction events (`segments_removed > 0`) with the cache read on that
@@ -295,19 +273,7 @@ impl TokenUsageDb {
             WHERE segments_removed > 0
             ORDER BY session_id, ts
         "#;
-        let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map([], |row| {
-            Ok(CompactionEvent {
-                session_id: row.get(0)?,
-                ts: row.get(1)?,
-                segments_removed: row.get(2)?,
-                cache_read_this_round: row.get(3)?,
-                cache_read_next_round: row.get(4)?,
-                cache_creation_next_round: row.get(5)?,
-            })
-        })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
+        self.query(sql, [], CompactionEvent::from_row)
     }
 
     /// Rounds that follow a pause longer than `min_gap_seconds` (default the
@@ -337,18 +303,7 @@ impl TokenUsageDb {
             WHERE COALESCE(gap_seconds, 0) > ?
             ORDER BY gap_seconds DESC
         "#;
-        let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map([min_gap_seconds], |row| {
-            Ok(PauseSurvival {
-                session_id: row.get(0)?,
-                ts: row.get(1)?,
-                gap_seconds: row.get(2)?,
-                cache_read_before: row.get(3)?,
-                cache_read_after: row.get(4)?,
-            })
-        })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
+        self.query(sql, [min_gap_seconds], PauseSurvival::from_row)
     }
 
     /// Aggregate provider-cache behavior by effective context strategy, model,
@@ -411,31 +366,7 @@ impl TokenUsageDb {
             GROUP BY strategy, provider, model, model_context_epoch
             ORDER BY strategy, provider, model, model_context_epoch NULLS FIRST
         "#;
-        let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map([], |row| {
-            Ok(StrategyEpochCacheHealth {
-                strategy: row.get(0)?,
-                provider: row.get(1)?,
-                model: row.get(2)?,
-                model_context_epoch: row.get(3)?,
-                sessions: row.get(4)?,
-                calls: row.get(5)?,
-                prompt_input_tokens: row.get(6)?,
-                fresh_input_tokens: row.get(7)?,
-                output_tokens: row.get(8)?,
-                cache_read_tokens: row.get(9)?,
-                cache_creation_tokens: row.get(10)?,
-                cache_write_tokens: row.get(11)?,
-                cached_fraction: row.get(12)?,
-                truncation_calls: row.get(13)?,
-                budget_overflow_calls: row.get(14)?,
-                prompt_tokens_p50: row.get(15)?,
-                prompt_tokens_p95: row.get(16)?,
-                prompt_tokens_p99: row.get(17)?,
-            })
-        })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
+        self.query(sql, [], StrategyEpochCacheHealth::from_row)
     }
 
     /// The first completed provider call observed in each reset epoch, plus the
@@ -515,31 +446,7 @@ impl TokenUsageDb {
               AND reset_reason IS NOT NULL
             ORDER BY session_id, model_context_epoch, ts
         "#;
-        let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map([], |row| {
-            Ok(ContextBoundaryCall {
-                session_id: row.get(0)?,
-                ts: row.get(1)?,
-                strategy: row.get(2)?,
-                model_context_epoch: row.get(3)?,
-                reset_reason: row.get(4)?,
-                retrieval_archive_event_count: row.get(5)?,
-                latest_retrieval_archive_event_id: row.get(6)?,
-                latest_retrieval_archive_trigger_type: row.get(7)?,
-                prompt_input_tokens: row.get(8)?,
-                fresh_input_tokens: row.get(9)?,
-                output_tokens: row.get(10)?,
-                cache_read_tokens: row.get(11)?,
-                cache_creation_tokens: row.get(12)?,
-                cache_write_tokens: row.get(13)?,
-                truncation_occurred: row.get(14)?,
-                budget_overflow: row.get(15)?,
-                next_cache_read_tokens: row.get(16)?,
-                next_cache_creation_tokens: row.get(17)?,
-            })
-        })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
+        self.query(sql, [], ContextBoundaryCall::from_row)
     }
 }
 
@@ -585,13 +492,13 @@ pub fn session_history_tool_metrics(metrics_db: &Path) -> Result<HistoryToolMetr
         failed,
         incomplete,
         success_rate: (completed > 0).then(|| succeeded as f64 / completed as f64),
-        latency_ms_p50: nearest_rank_u64(&latencies, 0.50),
-        latency_ms_p95: nearest_rank_u64(&latencies, 0.95),
-        latency_ms_p99: nearest_rank_u64(&latencies, 0.99),
+        latency_ms_p50: nearest_rank(&latencies, 0.50),
+        latency_ms_p95: nearest_rank(&latencies, 0.95),
+        latency_ms_p99: nearest_rank(&latencies, 0.99),
     })
 }
 
-fn nearest_rank_u64(sorted: &[u64], percentile: f64) -> Option<u64> {
+fn nearest_rank(sorted: &[u64], percentile: f64) -> Option<u64> {
     if sorted.is_empty() {
         return None;
     }
@@ -599,113 +506,129 @@ fn nearest_rank_u64(sorted: &[u64], percentile: f64) -> Option<u64> {
     sorted.get(rank.saturating_sub(1)).copied()
 }
 
-/// One LLM call's cache picture. See [`TokenUsageDb::round_cache_health`].
-#[derive(Debug, Clone, Serialize)]
-pub struct RoundCacheHealth {
-    pub session_id: String,
-    pub ts: String,
-    pub message_count: i64,
-    pub cache_read: i64,
-    pub cache_creation: i64,
-    /// Server-reported non-cached fresh input tokens (`0` for records that
-    /// predate the field).
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    /// Prompt-side size estimate (the budget snapshot's `total_tokens`), kept
-    /// for reference. The exact denominator for `cached_fraction` is
-    /// `input_tokens + cache_read + cache_creation` when `input_tokens` is
-    /// present; otherwise this estimate is used.
-    pub prompt_tokens_est: i64,
-    /// `cache_read / (input_tokens + cache_read + cache_creation)` — exact when
-    /// `input_tokens` is present.
-    pub cached_fraction: f64,
-    pub segments_removed: i64,
+// Keep the SELECT index next to its public field. Conversion stops on the
+// first DuckDB error, in exactly the order in which the fields are listed.
+macro_rules! usage_rows {
+    ($($(#[$doc:meta])* pub struct $name:ident {
+        $($(#[$attr:meta])* $column:literal => $field:ident: $ty:ty,)+
+    })+) => {$(
+        $(#[$doc])*
+        #[derive(Debug, Clone, Serialize)]
+        pub struct $name {
+            $($(#[$attr])* pub $field: $ty,)+
+        }
+
+        impl $name {
+            fn from_row(row: &duckdb::Row<'_>) -> duckdb::Result<Self> {
+                Ok(Self { $($field: row.get($column)?,)+ })
+            }
+        }
+    )+};
 }
 
-/// Aggregate per session. See [`TokenUsageDb::session_summary`].
-#[derive(Debug, Clone, Serialize)]
-pub struct SessionSummary {
-    pub session_id: String,
-    pub calls: i64,
-    pub total_cache_read: i64,
-    pub total_cache_creation: i64,
-    pub total_input: i64,
-    pub total_output: i64,
-    pub avg_cached_fraction: f64,
-    pub compactions: i64,
-    /// `read * 0.1` — what the cached reads actually cost.
-    pub est_read_cost: f64,
-    /// `read * 0.9` — saved versus paying full price for those tokens.
-    pub est_savings_vs_uncached: f64,
-    /// `creation * 1.0` — premium paid for 1-hour cache writes over normal input.
-    pub est_write_premium: f64,
-}
+usage_rows! {
+    /// One LLM call's cache picture. See [`TokenUsageDb::round_cache_health`].
+    pub struct RoundCacheHealth {
+        0 => session_id: String,
+        1 => ts: String,
+        2 => message_count: i64,
+        3 => cache_read: i64,
+        4 => cache_creation: i64,
+        /// Server-reported non-cached fresh input tokens (`0` for records that
+        /// predate the field).
+        5 => input_tokens: i64,
+        6 => output_tokens: i64,
+        /// Prompt-side size estimate (the budget snapshot's `total_tokens`), kept
+        /// for reference. The exact denominator for `cached_fraction` is
+        /// `input_tokens + cache_read + cache_creation` when `input_tokens` is
+        /// present; otherwise this estimate is used.
+        7 => prompt_tokens_est: i64,
+        /// `cache_read / (input_tokens + cache_read + cache_creation)` — exact when
+        /// `input_tokens` is present.
+        8 => cached_fraction: f64,
+        9 => segments_removed: i64,
+    }
 
-/// A compaction event and its post-compaction cold round.
-#[derive(Debug, Clone, Serialize)]
-pub struct CompactionEvent {
-    pub session_id: String,
-    pub ts: String,
-    pub segments_removed: i64,
-    pub cache_read_this_round: i64,
-    pub cache_read_next_round: i64,
-    pub cache_creation_next_round: i64,
-}
+    /// Aggregate per session. See [`TokenUsageDb::session_summary`].
+    pub struct SessionSummary {
+        0 => session_id: String,
+        1 => calls: i64,
+        2 => total_cache_read: i64,
+        3 => total_cache_creation: i64,
+        4 => total_input: i64,
+        5 => total_output: i64,
+        6 => avg_cached_fraction: f64,
+        7 => compactions: i64,
+        /// `read * 0.1` — what the cached reads actually cost.
+        8 => est_read_cost: f64,
+        /// `read * 0.9` — saved versus paying full price for those tokens.
+        9 => est_savings_vs_uncached: f64,
+        /// `creation * 1.0` — premium paid for 1-hour cache writes over normal input.
+        10 => est_write_premium: f64,
+    }
 
-/// A round after a pause longer than the TTL. See [`TokenUsageDb::pause_survival`].
-#[derive(Debug, Clone, Serialize)]
-pub struct PauseSurvival {
-    pub session_id: String,
-    pub ts: String,
-    pub gap_seconds: f64,
-    pub cache_read_before: i64,
-    pub cache_read_after: i64,
-}
+    /// A compaction event and its post-compaction cold round.
+    pub struct CompactionEvent {
+        0 => session_id: String,
+        1 => ts: String,
+        2 => segments_removed: i64,
+        3 => cache_read_this_round: i64,
+        4 => cache_read_next_round: i64,
+        5 => cache_creation_next_round: i64,
+    }
 
-/// Provider-cache aggregate for one effective strategy/model/provider/epoch.
-#[derive(Debug, Clone, Serialize)]
-pub struct StrategyEpochCacheHealth {
-    pub strategy: String,
-    pub provider: String,
-    pub model: String,
-    pub model_context_epoch: Option<i64>,
-    pub sessions: i64,
-    pub calls: i64,
-    pub prompt_input_tokens: i64,
-    pub fresh_input_tokens: i64,
-    pub output_tokens: i64,
-    pub cache_read_tokens: i64,
-    pub cache_creation_tokens: i64,
-    pub cache_write_tokens: i64,
-    pub cached_fraction: f64,
-    pub truncation_calls: i64,
-    pub budget_overflow_calls: i64,
-    pub prompt_tokens_p50: f64,
-    pub prompt_tokens_p95: f64,
-    pub prompt_tokens_p99: f64,
-}
+    /// A round after a pause longer than the TTL. See [`TokenUsageDb::pause_survival`].
+    pub struct PauseSurvival {
+        0 => session_id: String,
+        1 => ts: String,
+        2 => gap_seconds: f64,
+        3 => cache_read_before: i64,
+        4 => cache_read_after: i64,
+    }
 
-/// First completed call in a reset epoch and its immediate warm successor.
-#[derive(Debug, Clone, Serialize)]
-pub struct ContextBoundaryCall {
-    pub session_id: String,
-    pub ts: String,
-    pub strategy: String,
-    pub model_context_epoch: i64,
-    pub reset_reason: String,
-    pub retrieval_archive_event_count: Option<i64>,
-    pub latest_retrieval_archive_event_id: Option<String>,
-    pub latest_retrieval_archive_trigger_type: Option<String>,
-    pub prompt_input_tokens: i64,
-    pub fresh_input_tokens: i64,
-    pub output_tokens: i64,
-    pub cache_read_tokens: i64,
-    pub cache_creation_tokens: i64,
-    pub cache_write_tokens: i64,
-    pub truncation_occurred: bool,
-    pub budget_overflow: bool,
-    pub next_cache_read_tokens: Option<i64>,
-    pub next_cache_creation_tokens: Option<i64>,
+    /// Provider-cache aggregate for one effective strategy/model/provider/epoch.
+    pub struct StrategyEpochCacheHealth {
+        0 => strategy: String,
+        1 => provider: String,
+        2 => model: String,
+        3 => model_context_epoch: Option<i64>,
+        4 => sessions: i64,
+        5 => calls: i64,
+        6 => prompt_input_tokens: i64,
+        7 => fresh_input_tokens: i64,
+        8 => output_tokens: i64,
+        9 => cache_read_tokens: i64,
+        10 => cache_creation_tokens: i64,
+        11 => cache_write_tokens: i64,
+        12 => cached_fraction: f64,
+        13 => truncation_calls: i64,
+        14 => budget_overflow_calls: i64,
+        15 => prompt_tokens_p50: f64,
+        16 => prompt_tokens_p95: f64,
+        17 => prompt_tokens_p99: f64,
+    }
+
+    /// First completed call in a reset epoch and its immediate warm successor.
+    pub struct ContextBoundaryCall {
+        0 => session_id: String,
+        1 => ts: String,
+        2 => strategy: String,
+        3 => model_context_epoch: i64,
+        4 => reset_reason: String,
+        5 => retrieval_archive_event_count: Option<i64>,
+        6 => latest_retrieval_archive_event_id: Option<String>,
+        7 => latest_retrieval_archive_trigger_type: Option<String>,
+        8 => prompt_input_tokens: i64,
+        9 => fresh_input_tokens: i64,
+        10 => output_tokens: i64,
+        11 => cache_read_tokens: i64,
+        12 => cache_creation_tokens: i64,
+        13 => cache_write_tokens: i64,
+        14 => truncation_occurred: bool,
+        15 => budget_overflow: bool,
+        16 => next_cache_read_tokens: Option<i64>,
+        17 => next_cache_creation_tokens: Option<i64>,
+    }
 }
 
 /// Aggregate from the existing `metrics.db` `tool_call_metrics` table.

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bamboo_agent_core::tools::{
     FrameworkSessionToolGuard, FrameworkSessionToolKind, Tool, ToolCall, ToolClass, ToolCtx,
-    ToolError, ToolOutcome, ToolResult,
+    ToolError, ToolOutcome,
 };
 use bamboo_domain::{SessionInboxError, SessionMessageDeliveryIntent};
 use bamboo_engine::session_messaging::CurrentUserPeer;
@@ -298,11 +298,10 @@ impl RemoteSessionMessageTool {
         args: &Value,
         ctx: &ToolCtx,
     ) -> Result<Option<RemotePeerSendRequest>, ToolError> {
-        if ctx.session_id() != Some(self.session_id.as_str()) {
-            return Err(ToolError::execution(
-                "session_message requires the active Worker Session",
-            ));
-        }
+        ToolError::fail_if(
+            ctx.session_id() != Some(self.session_id.as_str()),
+            "session_message requires the active Worker Session",
+        )?;
         match serde_json::from_value(args.clone()) {
             Ok(SessionMessageArgs::ListTargets {}) => Ok(None),
             Ok(SessionMessageArgs::Send {
@@ -339,6 +338,14 @@ impl FrameworkSessionToolGuard for RemoteSessionMessageTool {
         ctx: &ToolCtx,
     ) -> Result<(), ToolError> {
         self.request(args, ctx).map(|_| ())
+    }
+}
+
+fn classify_session_message(args: &Value) -> ToolClass {
+    if args.get("action").and_then(Value::as_str) == Some("list_targets") {
+        ToolClass::READONLY_PARALLEL
+    } else {
+        ToolClass::MUTATING_SERIAL
     }
 }
 
@@ -384,11 +391,7 @@ impl Tool for RemoteSessionMessageTool {
     }
 
     fn classify(&self, args: &Value) -> ToolClass {
-        if args.get("action").and_then(Value::as_str) == Some("list_targets") {
-            ToolClass::READONLY_PARALLEL
-        } else {
-            ToolClass::MUTATING_SERIAL
-        }
+        classify_session_message(args)
     }
 
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
@@ -412,10 +415,7 @@ impl Tool for RemoteSessionMessageTool {
             .list_peer_targets()
             .await
             .map_err(ToolError::Execution)?;
-        Ok(ToolOutcome::Completed(ToolResult::text(
-            true,
-            peers.to_string(),
-        )))
+        Ok(ToolOutcome::text(true, peers.to_string()))
     }
 }
 
@@ -481,11 +481,7 @@ impl Tool for SessionMessageTool {
     }
 
     fn classify(&self, args: &Value) -> ToolClass {
-        if args.get("action").and_then(Value::as_str) == Some("list_targets") {
-            ToolClass::READONLY_PARALLEL
-        } else {
-            ToolClass::MUTATING_SERIAL
-        }
+        classify_session_message(args)
     }
 
     async fn invoke(&self, mut args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
@@ -513,11 +509,10 @@ impl Tool for SessionMessageTool {
                 .map_err(peer_error)?;
             return target_listing(&listing);
         }
-        if ctx.plan_read_only {
-            return Err(ToolError::execution(
-                "session_message send/reply/steer is unavailable in Plan/read-only mode",
-            ));
-        }
+        ToolError::fail_if(
+            ctx.plan_read_only,
+            "session_message send/reply/steer is unavailable in Plan/read-only mode",
+        )?;
         let delivery = match args {
             SessionMessageArgs::Send {
                 target_session_id,
@@ -542,11 +537,10 @@ impl Tool for SessionMessageTool {
                     request.validate().map_err(scoped_send_error)?;
                     return scoped_delivery_outcome(sender.send(&ctx, request).await);
                 }
-                if target_ref.is_some() {
-                    return Err(ToolError::execution(
-                        "current-user target sending requires the canonical Host adapter",
-                    ));
-                }
+                ToolError::fail_if(
+                    target_ref.is_some(),
+                    "current-user target sending requires the canonical Host adapter",
+                )?;
                 match delivery_intent {
                     Some(intent) => {
                         self.messenger
@@ -612,7 +606,7 @@ impl Tool for SessionMessageTool {
 fn target_listing(listing: &impl serde::Serialize) -> Result<ToolOutcome, ToolError> {
     let text = serde_json::to_string(listing)
         .map_err(|_| ToolError::Execution("could not format session_message targets".into()))?;
-    Ok(ToolOutcome::Completed(ToolResult::text(true, text)))
+    Ok(ToolOutcome::text(true, text))
 }
 
 fn scoped_delivery_outcome(
@@ -675,10 +669,7 @@ fn steer_outcome(
         Err(error) => return Err(peer_error(error)),
     };
     let accepted = value["accepted"] == true;
-    Ok(ToolOutcome::Completed(ToolResult::text(
-        accepted,
-        value.to_string(),
-    )))
+    Ok(ToolOutcome::text(accepted, value.to_string()))
 }
 
 fn delivery_outcome(
@@ -687,18 +678,9 @@ fn delivery_outcome(
     let (receipt, activation, activation_error, active_delivery_notified) = match delivery {
         Ok(receipt) => (
             receipt.delivery,
-            match receipt.activation {
-                None => "not_requested",
-                Some(bamboo_domain::SessionActivationDisposition::ActiveNotified) => {
-                    "active_notified"
-                }
-                Some(bamboo_domain::SessionActivationDisposition::ActivationReserved) => {
-                    "activation_reserved"
-                }
-                Some(bamboo_domain::SessionActivationDisposition::ActivationCoalesced) => {
-                    "activation_coalesced"
-                }
-            },
+            receipt
+                .activation
+                .map_or("not_requested", |activation| activation.as_str()),
             None,
             receipt.active_delivery_notified,
         ),
@@ -716,7 +698,7 @@ fn delivery_outcome(
         ),
         Err(error) => return Err(peer_error(error)),
     };
-    Ok(ToolOutcome::Completed(ToolResult::text(
+    Ok(ToolOutcome::text(
         activation != "activation_retry_required",
         json!({
             "accepted": true,
@@ -730,7 +712,7 @@ fn delivery_outcome(
             "note": "Accepted means durable Inbox admission, not context consumption, stopped, or completion. Retry uncertainty with the same operation_id and identical arguments."
         })
         .to_string(),
-    )))
+    ))
 }
 
 #[cfg(test)]

@@ -5,12 +5,9 @@
 //! - Errors present → keep error/warning lines with context, drop notes/help/info noise
 //! - Group by severity: errors first, then warnings
 
-use regex::Regex;
-use std::sync::LazyLock;
-
-use crate::runtime::runner::tool_execution::output_compressor::filters;
-use crate::runtime::runner::tool_execution::output_compressor::CompressionResult;
-use crate::runtime::runner::tool_execution::output_compressor::CompressionTier;
+use super::filters;
+use super::CompressionResult;
+use std::collections::HashMap;
 
 #[cfg(test)]
 use super::bash::MIN_COMPRESS_LEN;
@@ -21,218 +18,133 @@ const MAX_COMPRESSED_LINES: usize = 150;
 
 // ── Rust (cargo check / clippy) ──
 
-/// Matches: `error[E0308]: mismatched types` or `warning: unused variable`
-static RUST_DIAG_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^(error|warning)(?:\[E\d+\])?:\s+(.+)").expect("RUST_DIAG_RE must compile")
-});
+regex_patterns! {
+    /// Matches: `error[E0308]: mismatched types` or `warning: unused variable`
+    RUST_DIAG_RE = r"(?m)^(error|warning)(?:\[E\d+\])?:\s+(.+)";
 
-/// Matches the location line: `  --> src/main.rs:42:5`
-static RUST_LOCATION_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\s+-->\s+(.+:\d+:\d+)").expect("RUST_LOCATION_RE must compile")
-});
+    /// Matches the location line: `  --> src/main.rs:42:5`
+    RUST_LOCATION_RE = r"(?m)^\s+-->\s+(.+:\d+:\d+)";
 
-/// Matches: `error: could not compile` or `error: aborting due to`
-static RUST_FATAL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^error(?:\[E\d+\])?: (?:could not compile|aborting due to)")
-        .expect("RUST_FATAL_RE must compile")
-});
+    /// Matches: `error: could not compile` or `error: aborting due to`
+    RUST_FATAL_RE = r"(?m)^error(?:\[E\d+\])?: (?:could not compile|aborting due to)";
 
-// ── TypeScript (tsc) ──
+    // ── TypeScript (tsc) ──
 
-/// Matches: `src/index.ts(42,5): error TS2304: Cannot find name 'foo'.`
-static TSC_ERROR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^(.+)\((\d+),(\d+)\):\s+(error)\s+(TS\d+):\s+(.+)")
-        .expect("TSC_ERROR_RE must compile")
-});
+    /// Matches: `src/index.ts(42,5): error TS2304: Cannot find name 'foo'.`
+    TSC_ERROR_RE = r"(?m)^(.+)\((\d+),(\d+)\):\s+(error)\s+(TS\d+):\s+(.+)";
 
-/// Matches: `Found N errors.` or `Found N errors in N files.`
-static TSC_SUMMARY_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^Found (\d+) errors?").expect("TSC_SUMMARY_RE must compile"));
+    /// Matches: `Found N errors.` or `Found N errors in N files.`
+    TSC_SUMMARY_RE = r"(?m)^Found (\d+) errors?";
 
-// ── ESLint ──
+    // ── ESLint ──
 
-/// Matches eslint problem lines: `  42:5  error  Missing semicolon  semi`
-static ESLINT_PROBLEM_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\s+(\d+):(\d+)\s+(error|warning)\s+(.+)")
-        .expect("ESLINT_PROBLEM_RE must compile")
-});
+    /// Matches eslint problem lines: `  42:5  error  Missing semicolon  semi`
+    ESLINT_PROBLEM_RE = r"(?m)^\s+(\d+):(\d+)\s+(error|warning)\s+(.+)";
 
-/// Matches eslint summary: `✖ 5 problems (3 errors, 2 warnings)`
-static ESLINT_SUMMARY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[✖✗]\s+(\d+) problems?\s+\((\d+) errors?,\s*(\d+) warnings?\)")
-        .expect("ESLINT_SUMMARY_RE must compile")
-});
+    /// Matches eslint summary: `✖ 5 problems (3 errors, 2 warnings)`
+    ESLINT_SUMMARY_RE = r"[✖✗]\s+(\d+) problems?\s+\((\d+) errors?,\s*(\d+) warnings?\)";
 
-// ── Maven ──
+    // ── Maven ──
 
-/// Matches: `[INFO] BUILD SUCCESS` or `[INFO] BUILD FAILURE`
-static MVN_BUILD_RESULT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\[INFO\]\s+BUILD (SUCCESS|FAILURE)")
-        .expect("MVN_BUILD_RESULT_RE must compile")
-});
+    /// Matches: `[INFO] BUILD SUCCESS` or `[INFO] BUILD FAILURE`
+    MVN_BUILD_RESULT_RE = r"(?m)^\[INFO\]\s+BUILD (SUCCESS|FAILURE)";
 
-/// Matches Maven timing: `[INFO] Total time:  12.345 s`
-static MVN_TIME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\[INFO\]\s+Total time:\s+(.+)").expect("MVN_TIME_RE must compile")
-});
+    /// Matches Maven timing: `[INFO] Total time:  12.345 s`
+    MVN_TIME_RE = r"(?m)^\[INFO\]\s+Total time:\s+(.+)";
 
-/// Matches: `[INFO] Downloading from central:` or `[INFO] Downloaded from`
-static MVN_DOWNLOAD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\[INFO\]\s+(Downloading|Downloaded)\s+from\s+")
-        .expect("MVN_DOWNLOAD_RE must compile")
-});
+    /// Matches: `[INFO] Downloading from central:` or `[INFO] Downloaded from`
+    MVN_DOWNLOAD_RE = r"(?m)^\[INFO\]\s+(Downloading|Downloaded)\s+from\s+";
 
-/// Matches: `[ERROR] ...` lines
-static MVN_ERROR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^\[ERROR\]\s+(.+)").expect("MVN_ERROR_RE must compile"));
+    /// Matches: `[ERROR] ...` lines
+    MVN_ERROR_RE = r"(?m)^\[ERROR\]\s+(.+)";
 
-/// Matches: `[WARNING] ...` lines
-static MVN_WARNING_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^\[WARNING\]\s+(.+)").expect("MVN_WARNING_RE must compile"));
+    /// Matches: `[WARNING] ...` lines
+    MVN_WARNING_RE = r"(?m)^\[WARNING\]\s+(.+)";
 
-/// Matches Surefire/Failsafe test summary:
-/// `Tests run: 42, Failures: 0, Errors: 0, Skipped: 2`
-static MVN_TEST_SUMMARY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?m)Tests run:\s+(\d+),\s+Failures:\s+(\d+),\s+Errors:\s+(\d+),\s+Skipped:\s+(\d+)",
-    )
-    .expect("MVN_TEST_SUMMARY_RE must compile")
-});
+    /// Matches Maven module header:
+    /// `[INFO] --- maven-compiler-plugin:3.11.0:compile (default-compile) @ my-module ---`
+    /// or `[INFO] Building my-module 1.0.0`
+    MVN_MODULE_RE = r"(?m)^\[INFO\]\s+(?:---|Building)\s+(.+)";
 
-/// Matches Maven module header:
-/// `[INFO] --- maven-compiler-plugin:3.11.0:compile (default-compile) @ my-module ---`
-/// or `[INFO] Building my-module 1.0.0`
-static MVN_MODULE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\[INFO\]\s+(?:---|Building)\s+(.+)").expect("MVN_MODULE_RE must compile")
-});
+    /// Matches `[INFO] Compiling N source files` or `[INFO] Nothing to compile`
+    MVN_COMPILE_RE = r"(?m)^\[INFO\]\s+(Compiling \d+ source files?|Nothing to compile)";
 
-/// Matches `[INFO] Compiling N source files` or `[INFO] Nothing to compile`
-static MVN_COMPILE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\[INFO\]\s+(Compiling \d+ source files?|Nothing to compile)")
-        .expect("MVN_COMPILE_RE must compile")
-});
+    // ── Gradle ──
 
-// ── Gradle ──
+    /// Matches: `BUILD SUCCESSFUL in 12s` or `BUILD FAILED`
+    GRADLE_RESULT_RE = r"(?m)^BUILD (SUCCESSFUL|FAILED)\b(?: in (\S+))?";
 
-/// Matches: `BUILD SUCCESSFUL in 12s` or `BUILD FAILED`
-static GRADLE_RESULT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^BUILD (SUCCESSFUL|FAILED)\b(?: in (\S+))?")
-        .expect("GRADLE_RESULT_RE must compile")
-});
+    /// Matches: `> Task :compileJava` or `> Task :app:compileKotlin`
+    GRADLE_TASK_RE = r"(?m)^> Task ([:\w]+)";
 
-/// Matches: `> Task :compileJava` or `> Task :app:compileKotlin`
-static GRADLE_TASK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^> Task ([:\w]+)").expect("GRADLE_TASK_RE must compile"));
+    /// Matches Gradle download lines:
+    /// `> https://repo.maven.apache.org/...`
+    /// or `Downloading https://...` or `Download https://...`
+    GRADLE_DOWNLOAD_RE = r"(?m)^(?:> |Downloading |Download )https?://";
 
-/// Matches Gradle download lines:
-/// `> https://repo.maven.apache.org/...`
-/// or `Downloading https://...` or `Download https://...`
-static GRADLE_DOWNLOAD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^(?:> |Downloading |Download )https?://")
-        .expect("GRADLE_DOWNLOAD_RE must compile")
-});
+    /// Matches Gradle error/warning output
+    GRADLE_ERROR_RE = r"(?m)^(?:e:|FAILURE:|> .+Exception|> .+Error|> Could not)";
 
-/// Matches Gradle error/warning output
-static GRADLE_ERROR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^(?:e:|FAILURE:|> .+Exception|> .+Error|> Could not)")
-        .expect("GRADLE_ERROR_RE must compile")
-});
+    /// Matches Gradle "N actionable tasks: N executed"
+    GRADLE_ACTIONABLE_RE = r"(?m)^(\d+) actionable tasks?:\s+(.+)";
 
-/// Matches Gradle "N actionable tasks: N executed"
-static GRADLE_ACTIONABLE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^(\d+) actionable tasks?:\s+(.+)").expect("GRADLE_ACTIONABLE_RE must compile")
-});
+    // ── Docker ──
 
-// ── Docker ──
+    /// Matches Docker build step: `Step 3/12 : RUN apt-get update`
+    /// or BuildKit format: `#5 [2/8] RUN apt-get update`
+    DOCKER_STEP_RE = r"(?m)^(?:Step (\d+)/(\d+)|#\d+\s+\[(\d+)/(\d+)\])\s*:?\s*(.*)";
 
-/// Matches Docker build step: `Step 3/12 : RUN apt-get update`
-/// or BuildKit format: `#5 [2/8] RUN apt-get update`
-static DOCKER_STEP_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^(?:Step (\d+)/(\d+)|#\d+\s+\[(\d+)/(\d+)\])\s*:?\s*(.*)")
-        .expect("DOCKER_STEP_RE must compile")
-});
+    /// Matches Docker layer cache: `---> Using cache` or `CACHED`
+    DOCKER_CACHE_RE = r"(?m)^(?:--->|#\d+)\s+(?:Using cache|CACHED)";
 
-/// Matches Docker layer cache: `---> Using cache` or `CACHED`
-static DOCKER_CACHE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^(?:--->|#\d+)\s+(?:Using cache|CACHED)")
-        .expect("DOCKER_CACHE_RE must compile")
-});
+    /// Matches Docker hash line: `---> abc123def456`
+    DOCKER_HASH_RE = r"(?m)^--->\s+[0-9a-f]{12}";
 
-/// Matches Docker hash line: `---> abc123def456`
-static DOCKER_HASH_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^--->\s+[0-9a-f]{12}").expect("DOCKER_HASH_RE must compile"));
+    /// Matches Docker "Successfully built" or "Successfully tagged"
+    DOCKER_SUCCESS_RE = r"(?m)^(?:Successfully (?:built|tagged)|naming to|exporting to image)";
 
-/// Matches Docker "Successfully built" or "Successfully tagged"
-static DOCKER_SUCCESS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^(?:Successfully (?:built|tagged)|naming to|exporting to image)")
-        .expect("DOCKER_SUCCESS_RE must compile")
-});
+    /// Matches Docker download progress: `Downloading [====>  ] 12.3MB/45.6MB`
+    /// or `Extracting [====>  ]`
+    DOCKER_PROGRESS_RE =
+        r"(?m)^(?:Downloading|Extracting|Waiting|Pulling fs layer|Verifying Checksum|Download complete|Pull complete)\b";
 
-/// Matches Docker download progress: `Downloading [====>  ] 12.3MB/45.6MB`
-/// or `Extracting [====>  ]`
-static DOCKER_PROGRESS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-    r"(?m)^(?:Downloading|Extracting|Waiting|Pulling fs layer|Verifying Checksum|Download complete|Pull complete)\b"
-).expect("DOCKER_PROGRESS_RE must compile")
-});
+    // ── .NET (dotnet build) ──
 
-// ── .NET (dotnet build) ──
+    /// Matches: `Build succeeded.` or `Build FAILED.`
+    DOTNET_RESULT_RE = r"(?m)^Build (succeeded|FAILED)\.";
 
-/// Matches: `Build succeeded.` or `Build FAILED.`
-static DOTNET_RESULT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^Build (succeeded|FAILED)\.").expect("DOTNET_RESULT_RE must compile")
-});
+    /// Matches: `  Restored /path/to/project.csproj (in 1.23 s).`
+    DOTNET_RESTORE_RE = r"(?m)^\s+Restored .+\.csproj";
 
-/// Matches: `  Restored /path/to/project.csproj (in 1.23 s).`
-static DOTNET_RESTORE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\s+Restored .+\.csproj").expect("DOTNET_RESTORE_RE must compile")
-});
+    /// Matches: `  Determining projects to restore...`
+    DOTNET_DETERMINING_RE = r"(?m)^\s+Determining projects to restore";
 
-/// Matches: `  Determining projects to restore...`
-static DOTNET_DETERMINING_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\s+Determining projects to restore")
-        .expect("DOTNET_DETERMINING_RE must compile")
-});
+    /// Matches: `0 Warning(s)` and `0 Error(s)` in dotnet output
+    DOTNET_COUNTS_RE = r"(?m)^\s+(\d+) (Warning|Error)\(s\)";
 
-/// Matches: `0 Warning(s)` and `0 Error(s)` in dotnet output
-static DOTNET_COUNTS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\s+(\d+) (Warning|Error)\(s\)").expect("DOTNET_COUNTS_RE must compile")
-});
+    // ── Terraform ──
 
-// ── Terraform ──
+    /// Matches: `Plan: 3 to add, 1 to change, 0 to destroy.`
+    TF_PLAN_SUMMARY_RE =
+        r"(?m)^Plan:\s+(\d+)\s+to add,\s+(\d+)\s+to change,\s+(\d+)\s+to destroy\.";
 
-/// Matches: `Plan: 3 to add, 1 to change, 0 to destroy.`
-static TF_PLAN_SUMMARY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^Plan:\s+(\d+)\s+to add,\s+(\d+)\s+to change,\s+(\d+)\s+to destroy\.")
-        .expect("TF_PLAN_SUMMARY_RE must compile")
-});
+    /// Matches: `Apply complete! Resources: 3 added, 1 changed, 0 destroyed.`
+    TF_APPLY_SUMMARY_RE =
+        r"(?m)^Apply complete! Resources:\s+(\d+)\s+added,\s+(\d+)\s+changed,\s+(\d+)\s+destroyed\.";
 
-/// Matches: `Apply complete! Resources: 3 added, 1 changed, 0 destroyed.`
-static TF_APPLY_SUMMARY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-    r"(?m)^Apply complete! Resources:\s+(\d+)\s+added,\s+(\d+)\s+changed,\s+(\d+)\s+destroyed\."
-).expect("TF_APPLY_SUMMARY_RE must compile")
-});
+    /// Matches terraform resource lines: `  # aws_instance.web will be created`
+    TF_RESOURCE_RE = r"(?m)^\s+#\s+(\S+)\s+will be (created|destroyed|updated|replaced)";
 
-/// Matches terraform resource lines: `  # aws_instance.web will be created`
-static TF_RESOURCE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\s+#\s+(\S+)\s+will be (created|destroyed|updated|replaced)")
-        .expect("TF_RESOURCE_RE must compile")
-});
+    /// Matches terraform detail lines: `+ resource ...` or `~ resource ...` or `- resource ...`
+    TF_DETAIL_RE = r"(?m)^\s+[+~-]\s+";
 
-/// Matches terraform detail lines: `+ resource ...` or `~ resource ...` or `- resource ...`
-static TF_DETAIL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^\s+[+~-]\s+").expect("TF_DETAIL_RE must compile"));
-
-/// Matches: `Terraform will perform the following actions:`
-static TF_ACTIONS_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^Terraform will perform the following actions:")
-        .expect("TF_ACTIONS_HEADER_RE must compile")
-});
+    /// Matches: `Terraform will perform the following actions:`
+    TF_ACTIONS_HEADER_RE = r"(?m)^Terraform will perform the following actions:";
+}
 
 // ── Public Entry Point ─────────────────────────────────────────────────────
 
-pub(crate) fn compress(raw_result: &str, _tier: CompressionTier) -> CompressionResult {
+pub(crate) fn compress(raw_result: &str) -> CompressionResult {
     bash::compress(raw_result, compress_plain_build_text, compress_json)
 }
 
@@ -272,33 +184,26 @@ fn try_rust_build_compress(combined: &str, exit_code: i64) -> Option<Streams> {
         return None;
     }
 
-    let error_count = RUST_DIAG_RE
-        .captures_iter(combined)
-        .filter(|c| &c[1] == "error")
-        .count();
-    let warning_count = RUST_DIAG_RE
-        .captures_iter(combined)
-        .filter(|c| &c[1] == "warning")
-        .count();
-
-    // Zero errors + zero warnings + exit_code == 0 → clean build
-    if error_count == 0 && exit_code == 0 {
-        let mut summary = "✅ Build clean".to_string();
-        if warning_count > 0 {
-            summary = format!("⚠️ Build succeeded with {} warnings", warning_count);
-            // Keep warning lines
-            let warnings = extract_rust_diagnostics(combined, "warning");
-            let new_stderr = if warnings.is_empty() {
-                String::new()
-            } else {
-                warnings
-            };
-            return Some((summary, new_stderr));
+    let mut error_count = 0usize;
+    let mut warning_count = 0usize;
+    for diag in RUST_DIAG_RE.captures_iter(combined) {
+        match &diag[1] {
+            "error" => error_count += 1,
+            "warning" => warning_count += 1,
+            _ => {}
         }
-        return Some((summary, String::new()));
+    }
+    if error_count == 0 && exit_code == 0 {
+        return Some(if warning_count == 0 {
+            ("✅ Build clean".into(), String::new())
+        } else {
+            (
+                format!("⚠️ Build succeeded with {warning_count} warnings"),
+                extract_rust_diagnostics(combined, "warning"),
+            )
+        });
     }
 
-    // Errors present → keep errors (full context), drop noise
     let errors = extract_rust_diagnostics(combined, "error");
     let warnings_brief = count_rust_warnings(combined);
 
@@ -320,76 +225,72 @@ fn try_rust_build_compress(combined: &str, exit_code: i64) -> Option<Streams> {
 /// Extract diagnostic blocks (error or warning) with their location context.
 fn extract_rust_diagnostics(text: &str, severity: &str) -> String {
     let mut result = String::new();
-    let lines: Vec<&str> = text.lines().collect();
-    let mut i = 0;
-
-    while i < lines.len() {
-        if let Some(cap) = RUST_DIAG_RE.captures(lines[i]) {
-            if &cap[1] == severity {
-                // Keep the diagnostic line
-                result.push_str(lines[i]);
-                result.push('\n');
-
-                // Keep following context: location line + code snippet (up to 5 lines)
-                let context_end = (i + 6).min(lines.len());
-                for line in &lines[i + 1..context_end] {
-                    let line = *line;
-                    // Stop at next diagnostic or blank separator
-                    if RUST_DIAG_RE.is_match(line) || RUST_FATAL_RE.is_match(line) {
-                        break;
-                    }
-                    // Keep location and code lines, skip "help:" and "note:" lines
-                    if RUST_LOCATION_RE.is_match(line)
-                        || line.starts_with("  |")
-                        || line.trim().is_empty()
-                    {
-                        result.push_str(line);
-                        result.push('\n');
-                    }
-                }
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if !RUST_DIAG_RE
+            .captures(line)
+            .is_some_and(|cap| &cap[1] == severity)
+        {
+            continue;
+        }
+        result.push_str(line);
+        result.push('\n');
+        // Look ahead without consuming the next diagnostic.
+        for context in lines.clone().take(5) {
+            if RUST_DIAG_RE.is_match(context) || RUST_FATAL_RE.is_match(context) {
+                break;
+            }
+            if RUST_LOCATION_RE.is_match(context)
+                || context.starts_with("  |")
+                || context.trim().is_empty()
+            {
+                result.push_str(context);
                 result.push('\n');
             }
         }
-        i += 1;
+        result.push('\n');
     }
-
     result
 }
 
-/// Produce a brief summary of warnings grouped by message with counts.
+/// Count duplicate warning text in order of first appearance.
 fn count_rust_warnings(text: &str) -> String {
-    let warnings: Vec<String> = RUST_DIAG_RE
-        .captures_iter(text)
-        .filter(|c| &c[1] == "warning")
-        .map(|c| c[2].to_string())
-        .collect();
-
-    if warnings.is_empty() {
-        return String::new();
-    }
-
-    // Group by message, count occurrences
-    let mut groups: Vec<(String, usize)> = Vec::new();
-    for w in &warnings {
-        if let Some(entry) = groups.iter_mut().find(|(msg, _)| msg == w) {
-            entry.1 += 1;
-        } else {
-            groups.push((w.clone(), 1));
+    let mut counts = HashMap::new();
+    let mut order = Vec::new();
+    for diagnostic in RUST_DIAG_RE.captures_iter(text) {
+        let (_, [level, msg]) = diagnostic.extract();
+        if level == "warning" {
+            let count = counts.entry(msg).or_insert(0usize);
+            if *count == 0 {
+                order.push(msg);
+            }
+            *count += 1;
         }
     }
-
-    let mut result = String::from("Warnings:\n");
-    for (msg, count) in &groups {
-        if *count > 1 {
-            result.push_str(&format!("  ⚠️ {} (×{})\n", msg, count));
-        } else {
-            result.push_str(&format!("  ⚠️ {}\n", msg));
+    let mut result = String::new();
+    if !order.is_empty() {
+        result.push_str("Warnings:\n");
+    }
+    for msg in order {
+        let count = counts[msg];
+        result.push_str("  ⚠️ ");
+        result.push_str(msg);
+        if count > 1 {
+            result.push_str(&format!(" (×{count})"));
         }
+        result.push('\n');
     }
     result
 }
 
 // ── TypeScript (tsc) ────────────────────────────────────────────────────────
+
+fn capped_stdout(text: &str) -> Streams {
+    (
+        filters::cap_lines(text, MAX_COMPRESSED_LINES).0,
+        String::new(),
+    )
+}
 
 fn try_tsc_compress(combined: &str, exit_code: i64) -> Option<Streams> {
     // Detect tsc output
@@ -427,138 +328,82 @@ fn try_tsc_compress(combined: &str, exit_code: i64) -> Option<Streams> {
         }
     }
 
-    let (capped, _) = filters::cap_lines(&compressed, MAX_COMPRESSED_LINES);
-    Some((capped, String::new()))
+    Some(capped_stdout(&compressed))
 }
 
 // ── ESLint ──────────────────────────────────────────────────────────────────
 
 fn try_eslint_compress(combined: &str, exit_code: i64) -> Option<Streams> {
-    // Detect eslint output
-    if !ESLINT_PROBLEM_RE.is_match(combined) && !ESLINT_SUMMARY_RE.is_match(combined) {
+    let problems = ESLINT_PROBLEM_RE.is_match(combined);
+    if !problems && !ESLINT_SUMMARY_RE.is_match(combined) {
         return None;
     }
-
-    if exit_code == 0 && !ESLINT_PROBLEM_RE.is_match(combined) {
+    if exit_code == 0 && !problems {
         return Some(("✅ eslint: no problems".into(), String::new()));
     }
 
-    // Keep file headers + problem lines + summary
     let mut result = String::new();
-    let mut current_file = String::new();
-
     for line in combined.lines() {
-        // File header (non-indented, contains a path)
-        if !line.starts_with(' ') && !line.starts_with('\t') && line.contains('/') {
-            current_file = line.to_string();
+        let header = !line.starts_with([' ', '\t']) && line.contains('/');
+        let problem = !header && ESLINT_PROBLEM_RE.is_match(line);
+        if header || (!problem && ESLINT_SUMMARY_RE.is_match(line)) {
             result.push('\n');
-            result.push_str(line);
-            result.push('\n');
+        } else if !problem {
             continue;
         }
-
-        // Problem lines
-        if ESLINT_PROBLEM_RE.is_match(line) {
-            if !current_file.is_empty() {
-                // File header already emitted above
-            }
-            result.push_str(line);
-            result.push('\n');
-            continue;
-        }
-
-        // Summary line
-        if ESLINT_SUMMARY_RE.is_match(line) {
-            result.push('\n');
-            result.push_str(line);
-            result.push('\n');
-        }
+        result.push_str(line);
+        result.push('\n');
     }
+    Some(capped_stdout(&result))
+}
 
-    let (capped, _) = filters::cap_lines(&result, MAX_COMPRESSED_LINES);
-    Some((capped, String::new()))
+fn build_header(label: &str, timing: &str, tasks: usize, downloads: usize) -> String {
+    let mut header = label.to_owned();
+    if !timing.is_empty() {
+        header.push_str(&format!(" ({timing})"));
+    }
+    header.push('\n');
+    if tasks > 0 {
+        header.push_str(&format!("[{tasks} tasks executed]\n"));
+    }
+    if downloads > 0 {
+        header.push_str(&format!(
+            "[{downloads} dependency download lines stripped]\n"
+        ));
+    }
+    header
 }
 
 // ── Maven (mvn compile / package / install / verify) ────────────────────────
 
 fn try_maven_compress(combined: &str, exit_code: i64) -> Option<Streams> {
-    // Detect Maven output
-    if !MVN_BUILD_RESULT_RE.is_match(combined)
-        && !MVN_DOWNLOAD_RE.is_match(combined)
-        && !MVN_MODULE_RE.is_match(combined)
-    {
+    let build = MVN_BUILD_RESULT_RE.captures(combined);
+    let downloads = MVN_DOWNLOAD_RE.find_iter(combined).count();
+    if build.is_none() && downloads == 0 && !MVN_MODULE_RE.is_match(combined) {
         return None;
     }
-
-    // Count download noise lines
-    let download_count = MVN_DOWNLOAD_RE.captures_iter(combined).count();
-
-    // Extract build result
-    let build_result = MVN_BUILD_RESULT_RE
-        .captures(combined)
-        .map(|c| c[1].to_string())
-        .unwrap_or_else(|| "UNKNOWN".to_string());
-
-    // Extract timing
+    let label = if exit_code == 0 && build.is_some_and(|c| &c[1] == "SUCCESS") {
+        "✅ Maven BUILD SUCCESS"
+    } else {
+        "❌ Maven BUILD FAILURE"
+    };
     let timing = MVN_TIME_RE
         .captures(combined)
-        .map(|c| c[1].trim().to_string())
-        .unwrap_or_default();
-
-    // Extract error lines
-    let errors: Vec<String> = MVN_ERROR_RE
+        .map_or("", |c| c.extract::<1>().1[0].trim());
+    let mut result = build_header(label, timing, 0, downloads);
+    let warnings: Vec<_> = MVN_WARNING_RE
         .captures_iter(combined)
-        .map(|c| c[1].to_string())
+        .map(|c| c.extract::<1>().1[0])
         .collect();
-
-    // Extract warning lines
-    let warnings: Vec<String> = MVN_WARNING_RE
+    let errors: Vec<_> = MVN_ERROR_RE
         .captures_iter(combined)
-        .map(|c| c[1].to_string())
+        .map(|c| c.extract::<1>().1[0])
         .collect();
-
-    // Extract test summaries (from surefire/failsafe)
-    let test_summaries: Vec<MavenTestSummary> = MVN_TEST_SUMMARY_RE
-        .captures_iter(combined)
-        .filter_map(|c| {
-            Some(MavenTestSummary {
-                run: c.get(1)?.as_str().parse().ok()?,
-                failures: c.get(2)?.as_str().parse().ok()?,
-                errors: c.get(3)?.as_str().parse().ok()?,
-                skipped: c.get(4)?.as_str().parse().ok()?,
-            })
-        })
-        .collect();
-
-    // Build compressed output
-    let mut result = String::new();
-
-    // BUILD SUCCESS / FAILURE header
-    if build_result == "SUCCESS" && exit_code == 0 {
-        result.push_str("✅ Maven BUILD SUCCESS");
-    } else {
-        result.push_str("❌ Maven BUILD FAILURE");
-    }
-    if !timing.is_empty() {
-        result.push_str(&format!(" ({})", timing));
-    }
-    result.push('\n');
-
-    // Download noise summary
-    if download_count > 0 {
-        result.push_str(&format!(
-            "[{} dependency download lines stripped]\n",
-            download_count
-        ));
-    }
 
     // Test summary (aggregate)
-    if !test_summaries.is_empty() {
-        let total_run: u32 = test_summaries.iter().map(|s| s.run).sum();
-        let total_fail: u32 = test_summaries.iter().map(|s| s.failures).sum();
-        let total_err: u32 = test_summaries.iter().map(|s| s.errors).sum();
-        let total_skip: u32 = test_summaries.iter().map(|s| s.skipped).sum();
-
+    if let Some([total_run, total_fail, total_err, total_skip]) =
+        super::bash_test::surefire_totals(combined)
+    {
         result.push_str(&format!(
             "Tests: {} run, {} failures, {} errors, {} skipped\n",
             total_run, total_fail, total_err, total_skip
@@ -566,14 +411,8 @@ fn try_maven_compress(combined: &str, exit_code: i64) -> Option<Streams> {
     }
 
     // Compilation info
-    let compile_lines: Vec<String> = MVN_COMPILE_RE
-        .captures_iter(combined)
-        .map(|c| c[1].to_string())
-        .collect();
-    if !compile_lines.is_empty() {
-        for cl in &compile_lines {
-            result.push_str(&format!("[INFO] {}\n", cl));
-        }
+    for line in MVN_COMPILE_RE.captures_iter(combined) {
+        result.push_str(&format!("[INFO] {}\n", &line[1]));
     }
 
     // Warnings (capped)
@@ -597,83 +436,33 @@ fn try_maven_compress(combined: &str, exit_code: i64) -> Option<Streams> {
         }
     }
 
-    let (capped, _) = filters::cap_lines(&result, MAX_COMPRESSED_LINES);
-    Some((capped, String::new()))
-}
-
-struct MavenTestSummary {
-    run: u32,
-    failures: u32,
-    errors: u32,
-    skipped: u32,
+    Some(capped_stdout(&result))
 }
 
 // ── Gradle Build ────────────────────────────────────────────────────────────
 
 fn try_gradle_compress(combined: &str, exit_code: i64) -> Option<Streams> {
-    // Detect Gradle output
-    if !GRADLE_RESULT_RE.is_match(combined) && !GRADLE_TASK_RE.is_match(combined) {
+    let build = GRADLE_RESULT_RE.captures(combined);
+    let tasks = GRADLE_TASK_RE.find_iter(combined).count();
+    if build.is_none() && tasks == 0 {
         return None;
     }
+    let label = match (build.as_ref().map(|c| &c[1]), exit_code) {
+        (Some("SUCCESSFUL"), 0) => "✅ Gradle BUILD SUCCESSFUL",
+        (None, 0) => "Gradle build",
+        _ => "❌ Gradle BUILD FAILED",
+    };
+    let timing = build.and_then(|c| c.get(2)).map_or("", |m| m.as_str());
+    let downloads = GRADLE_DOWNLOAD_RE.find_iter(combined).count();
+    let mut result = build_header(label, timing, tasks, downloads);
 
-    // Count task and download lines
-    let task_count = GRADLE_TASK_RE.captures_iter(combined).count();
-    let download_count = GRADLE_DOWNLOAD_RE.captures_iter(combined).count();
-
-    // Extract build result
-    let (build_result, timing) = GRADLE_RESULT_RE
-        .captures(combined)
-        .map(|c| {
-            (
-                c.get(1).map(|m| m.as_str().to_string()).unwrap_or_default(),
-                c.get(2).map(|m| m.as_str().to_string()).unwrap_or_default(),
-            )
-        })
-        .unwrap_or_default();
-
-    // Extract actionable tasks summary
-    let actionable = GRADLE_ACTIONABLE_RE.captures(combined).map(|c| {
-        format!(
-            "{} actionable tasks: {}",
-            c.get(1).map(|m| m.as_str()).unwrap_or("?"),
-            c.get(2).map(|m| m.as_str()).unwrap_or("?"),
-        )
-    });
-
-    // Extract error lines
-    let errors: Vec<String> = GRADLE_ERROR_RE
-        .captures_iter(combined)
-        .map(|c| c[0].to_string())
+    if let Some(cap) = GRADLE_ACTIONABLE_RE.captures(combined) {
+        result.push_str(&format!("{} actionable tasks: {}\n", &cap[1], &cap[2]));
+    }
+    let errors: Vec<_> = GRADLE_ERROR_RE
+        .find_iter(combined)
+        .map(|m| m.as_str())
         .collect();
-
-    // Build compressed output
-    let mut result = String::new();
-
-    if build_result == "SUCCESSFUL" && exit_code == 0 {
-        result.push_str("✅ Gradle BUILD SUCCESSFUL");
-    } else if build_result == "FAILED" || exit_code != 0 {
-        result.push_str("❌ Gradle BUILD FAILED");
-    } else {
-        result.push_str("Gradle build");
-    }
-    if !timing.is_empty() {
-        result.push_str(&format!(" ({})", timing));
-    }
-    result.push('\n');
-
-    if task_count > 0 {
-        result.push_str(&format!("[{} tasks executed]\n", task_count));
-    }
-    if download_count > 0 {
-        result.push_str(&format!(
-            "[{} dependency download lines stripped]\n",
-            download_count
-        ));
-    }
-    if let Some(actionable_str) = actionable {
-        result.push_str(&format!("{}\n", actionable_str));
-    }
-
     // Errors (always keep)
     if !errors.is_empty() {
         result.push_str(&format!("\n❌ {} error lines:\n", errors.len()));
@@ -686,63 +475,37 @@ fn try_gradle_compress(combined: &str, exit_code: i64) -> Option<Streams> {
         }
     }
 
-    let (capped, _) = filters::cap_lines(&result, MAX_COMPRESSED_LINES);
-    Some((capped, String::new()))
+    Some(capped_stdout(&result))
 }
 
 // ── Docker Build ────────────────────────────────────────────────────────────
 
 fn try_docker_compress(combined: &str, exit_code: i64) -> Option<Streams> {
-    // Detect Docker build output
-    if !DOCKER_STEP_RE.is_match(combined) && !DOCKER_SUCCESS_RE.is_match(combined) {
+    let mut steps = DOCKER_STEP_RE.captures_iter(combined);
+    let first = steps.next();
+    let is_success = DOCKER_SUCCESS_RE.is_match(combined);
+    if first.is_none() && !is_success {
         return None;
     }
+    let total_steps = first
+        .as_ref()
+        .and_then(|c| c.get(2).or_else(|| c.get(4)))
+        .map_or("?", |m| m.as_str());
+    let noise_count = DOCKER_CACHE_RE.find_iter(combined).count()
+        + DOCKER_HASH_RE.find_iter(combined).count()
+        + DOCKER_PROGRESS_RE.find_iter(combined).count();
 
-    // Extract steps: collect (step_num, total, instruction)
-    let steps: Vec<(String, String)> = DOCKER_STEP_RE
-        .captures_iter(combined)
-        .map(|c| {
-            let step = c
-                .get(1)
-                .or_else(|| c.get(3))
-                .map(|m| m.as_str().to_string())
-                .unwrap_or_default();
-            let total = c
-                .get(2)
-                .or_else(|| c.get(4))
-                .map(|m| m.as_str().to_string())
-                .unwrap_or_default();
-            (step, total)
-        })
-        .collect();
-
-    let total_steps = steps.first().map(|(_, t)| t.as_str()).unwrap_or("?");
-
-    // Count noise lines
-    let cache_count = DOCKER_CACHE_RE.captures_iter(combined).count();
-    let hash_count = DOCKER_HASH_RE.captures_iter(combined).count();
-    let progress_count = DOCKER_PROGRESS_RE.captures_iter(combined).count();
-    let noise_count = cache_count + hash_count + progress_count;
-
-    // Check success
-    let is_success = DOCKER_SUCCESS_RE.is_match(combined);
-
-    // Build compressed output
-    let mut result = String::new();
-
-    if is_success && exit_code == 0 {
-        result.push_str(&format!(
-            "✅ Docker build: {} steps completed\n",
-            total_steps
-        ));
+    let failed = !is_success || exit_code != 0;
+    let mut result = if failed {
+        let step = steps
+            .last()
+            .or(first)
+            .and_then(|c| c.get(1).or_else(|| c.get(3)))
+            .map_or("?", |m| m.as_str());
+        format!("❌ Docker build failed at step {step}/{total_steps}\n")
     } else {
-        result.push_str(&format!(
-            "❌ Docker build failed at step {}/{}\n",
-            steps.last().map(|(s, _)| s.as_str()).unwrap_or("?"),
-            total_steps,
-        ));
-    }
-
+        format!("✅ Docker build: {total_steps} steps completed\n")
+    };
     if noise_count > 0 {
         result.push_str(&format!(
             "[{} cache/hash/progress lines stripped]\n",
@@ -752,49 +515,40 @@ fn try_docker_compress(combined: &str, exit_code: i64) -> Option<Streams> {
 
     // Keep Step headlines (compact: one line per step)
     result.push_str("\nSteps:\n");
+    // Only the final step contributes diagnostics. Bound the retained
+    // prefix even for a failed command with a very long tail.
+    let mut seen_step = false;
+    let mut errors = String::new();
+    let mut count = 0usize;
     for line in combined.lines() {
         if let Some(cap) = DOCKER_STEP_RE.captures(line) {
-            let instr = cap.get(5).map(|m| m.as_str()).unwrap_or("");
-            let step_n = cap
+            let instr = cap.get(5).map_or("", |m| m.as_str());
+            let step = cap
                 .get(1)
                 .or_else(|| cap.get(3))
-                .map(|m| m.as_str())
-                .unwrap_or("?");
-            result.push_str(&format!("  {}/{} {}\n", step_n, total_steps, instr));
+                .map_or("?", |m| m.as_str());
+            result.push_str(&format!("  {step}/{total_steps} {instr}\n"));
+            seen_step = true;
+            errors.clear();
+            count = 0;
+        } else if failed
+            && seen_step
+            && !line.trim().is_empty()
+            && !DOCKER_CACHE_RE.is_match(line)
+            && !DOCKER_HASH_RE.is_match(line)
+            && !DOCKER_PROGRESS_RE.is_match(line)
+        {
+            count += 1;
+            if count <= 30 {
+                errors.push_str(&format!("  {line}\n"));
+            }
         }
     }
-
-    // On failure: keep error lines from stderr or lines after last step
-    if !is_success || exit_code != 0 {
-        let mut error_lines: Vec<&str> = Vec::new();
-        let mut past_last_step = false;
-        for line in combined.lines() {
-            if DOCKER_STEP_RE.is_match(line) {
-                past_last_step = true;
-                error_lines.clear();
-                continue;
-            }
-            if past_last_step
-                && !DOCKER_CACHE_RE.is_match(line)
-                && !DOCKER_HASH_RE.is_match(line)
-                && !DOCKER_PROGRESS_RE.is_match(line)
-                && !line.trim().is_empty()
-            {
-                error_lines.push(line);
-            }
-        }
-        if !error_lines.is_empty() {
-            result.push_str("\nError output:\n");
-            for (i, e) in error_lines.iter().enumerate() {
-                if i >= 30 {
-                    result.push_str(&format!(
-                        "  ... and {} more lines\n",
-                        error_lines.len() - 30
-                    ));
-                    break;
-                }
-                result.push_str(&format!("  {}\n", e));
-            }
+    if count > 0 {
+        result.push_str("\nError output:\n");
+        result.push_str(&errors);
+        if count > 30 {
+            result.push_str(&format!("  ... and {} more lines\n", count - 30));
         }
     }
 
@@ -805,43 +559,27 @@ fn try_docker_compress(combined: &str, exit_code: i64) -> Option<Streams> {
         }
     }
 
-    let (capped, _) = filters::cap_lines(&result, MAX_COMPRESSED_LINES);
-    Some((capped, String::new()))
+    Some(capped_stdout(&result))
 }
 
 // ── .NET (dotnet build) ─────────────────────────────────────────────────────
 
 fn try_dotnet_compress(combined: &str, exit_code: i64) -> Option<Streams> {
-    // Detect dotnet output
-    if !DOTNET_RESULT_RE.is_match(combined) {
-        return None;
-    }
+    let (_, [build_result]) = DOTNET_RESULT_RE.captures(combined)?.extract();
+    let restored = DOTNET_RESTORE_RE.find_iter(combined).count()
+        + DOTNET_DETERMINING_RE.find_iter(combined).count();
 
-    let build_result = DOTNET_RESULT_RE
-        .captures(combined)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
-        .unwrap_or_default();
-
-    // Count restore/noise lines
-    let restore_count = DOTNET_RESTORE_RE.captures_iter(combined).count();
-    let determining_count = DOTNET_DETERMINING_RE.captures_iter(combined).count();
-
-    // Extract warning/error counts
-    let mut warnings: u32 = 0;
-    let mut errors: u32 = 0;
+    let mut warnings = 0u32;
+    let mut errors = 0u32;
     for cap in DOTNET_COUNTS_RE.captures_iter(combined) {
-        let count: u32 = cap
-            .get(1)
-            .and_then(|m| m.as_str().parse().ok())
-            .unwrap_or(0);
-        match cap.get(2).map(|m| m.as_str()) {
-            Some("Warning") => warnings += count,
-            Some("Error") => errors += count,
+        let (_, [n, kind]) = cap.extract();
+        let count = n.parse::<u32>().unwrap_or_default();
+        match kind {
+            "Warning" => warnings += count,
+            "Error" => errors += count,
             _ => {}
         }
     }
-
     let mut result = String::new();
 
     if build_result == "succeeded" && exit_code == 0 {
@@ -857,11 +595,8 @@ fn try_dotnet_compress(combined: &str, exit_code: i64) -> Option<Streams> {
     }
     result.push('\n');
 
-    if restore_count + determining_count > 0 {
-        result.push_str(&format!(
-            "[{} NuGet restore lines stripped]\n",
-            restore_count + determining_count
-        ));
+    if restored > 0 {
+        result.push_str(&format!("[{} NuGet restore lines stripped]\n", restored));
     }
 
     // Keep error/warning lines
@@ -873,39 +608,25 @@ fn try_dotnet_compress(combined: &str, exit_code: i64) -> Option<Streams> {
         }
     }
 
-    let (capped, _) = filters::cap_lines(&result, MAX_COMPRESSED_LINES);
-    Some((capped, String::new()))
+    Some(capped_stdout(&result))
 }
 
 // ── Terraform ───────────────────────────────────────────────────────────────
 
 fn try_terraform_compress(combined: &str, exit_code: i64) -> Option<Streams> {
     // Detect Terraform output by summary or actions header
-    let has_plan = TF_PLAN_SUMMARY_RE.is_match(combined);
-    let has_apply = TF_APPLY_SUMMARY_RE.is_match(combined);
-    let has_actions = TF_ACTIONS_HEADER_RE.is_match(combined);
-
-    if !has_plan && !has_apply && !has_actions {
+    let plan = TF_PLAN_SUMMARY_RE.captures(combined);
+    let apply = TF_APPLY_SUMMARY_RE.captures(combined);
+    if plan.is_none() && apply.is_none() && !TF_ACTIONS_HEADER_RE.is_match(combined) {
         return None;
     }
 
+    let counts = |cap: regex::Captures<'_>| {
+        let (_, raw) = cap.extract::<3>();
+        raw.map(|n| n.parse::<u32>().unwrap_or_default())
+    };
     let mut result = String::new();
-
-    // Extract plan summary
-    if let Some(cap) = TF_PLAN_SUMMARY_RE.captures(combined) {
-        let add: u32 = cap
-            .get(1)
-            .and_then(|m| m.as_str().parse().ok())
-            .unwrap_or(0);
-        let change: u32 = cap
-            .get(2)
-            .and_then(|m| m.as_str().parse().ok())
-            .unwrap_or(0);
-        let destroy: u32 = cap
-            .get(3)
-            .and_then(|m| m.as_str().parse().ok())
-            .unwrap_or(0);
-
+    if let Some([add, change, destroy]) = plan.map(counts) {
         if add == 0 && change == 0 && destroy == 0 {
             result.push_str("✅ Terraform plan: no changes\n");
         } else {
@@ -917,19 +638,7 @@ fn try_terraform_compress(combined: &str, exit_code: i64) -> Option<Streams> {
     }
 
     // Extract apply summary
-    if let Some(cap) = TF_APPLY_SUMMARY_RE.captures(combined) {
-        let add: u32 = cap
-            .get(1)
-            .and_then(|m| m.as_str().parse().ok())
-            .unwrap_or(0);
-        let change: u32 = cap
-            .get(2)
-            .and_then(|m| m.as_str().parse().ok())
-            .unwrap_or(0);
-        let destroy: u32 = cap
-            .get(3)
-            .and_then(|m| m.as_str().parse().ok())
-            .unwrap_or(0);
+    if let Some([add, change, destroy]) = apply.map(counts) {
         result.push_str(&format!(
             "✅ Terraform apply: {} added, {} changed, {} destroyed\n",
             add, change, destroy
@@ -937,27 +646,19 @@ fn try_terraform_compress(combined: &str, exit_code: i64) -> Option<Streams> {
     }
 
     // Keep resource action lines (compact)
-    let resources: Vec<String> = TF_RESOURCE_RE
-        .captures_iter(combined)
-        .map(|c| {
-            format!(
-                "  {} will be {}",
-                c.get(1).map(|m| m.as_str()).unwrap_or("?"),
-                c.get(2).map(|m| m.as_str()).unwrap_or("?"),
-            )
-        })
-        .collect();
-
-    if !resources.is_empty() {
-        result.push_str(&format!("\nResources ({}):\n", resources.len()));
-        for r in &resources {
-            result.push_str(r);
-            result.push('\n');
-        }
+    let mut resources = String::new();
+    let mut total = 0usize;
+    for resource in TF_RESOURCE_RE.captures_iter(combined) {
+        let (_, [name, action]) = resource.extract();
+        resources.push_str(&format!("  {name} will be {action}\n"));
+        total += 1;
+    }
+    if total > 0 {
+        result.push_str(&format!("\nResources ({total}):\n"));
+        result.push_str(&resources);
     }
 
-    // Count stripped detail lines
-    let detail_count = TF_DETAIL_RE.captures_iter(combined).count();
+    let detail_count = TF_DETAIL_RE.find_iter(combined).count();
     if detail_count > 0 {
         result.push_str(&format!(
             "\n[{} resource detail lines stripped]\n",
@@ -971,7 +672,6 @@ fn try_terraform_compress(combined: &str, exit_code: i64) -> Option<Streams> {
         for line in combined.lines() {
             let trimmed = line.trim();
             if trimmed.starts_with("Error:")
-                || trimmed.starts_with("│ Error:")
                 || trimmed.starts_with("╷")
                 || trimmed.starts_with("│")
                 || trimmed.starts_with("╵")
@@ -982,8 +682,7 @@ fn try_terraform_compress(combined: &str, exit_code: i64) -> Option<Streams> {
         }
     }
 
-    let (capped, _) = filters::cap_lines(&result, MAX_COMPRESSED_LINES);
-    Some((capped, String::new()))
+    Some(capped_stdout(&result))
 }
 
 /// Fallback for non-JSON build output.
@@ -1010,7 +709,7 @@ mod tests {
     fn rust_clean_build() {
         let stderr = &pad("   Compiling foo v0.1.0\n   Compiling bar v0.2.0\n    Checking baz v0.3.0\n    Finished dev [unoptimized + debuginfo] target(s) in 2.34s\n");
         let input = make_bash_json("cargo check", "", stderr, 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ Build clean"));
     }
@@ -1029,7 +728,7 @@ warning: unused variable `x`
     Finished dev [unoptimized + debuginfo] target(s)
 ");
         let input = make_bash_json("cargo check", "", stderr, 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("⚠️"));
         assert!(result.compressed.contains("warning"));
@@ -1048,7 +747,7 @@ error[E0308]: mismatched types
 error: could not compile `foo` (bin \"foo\") due to 1 previous error
 ");
         let input = make_bash_json("cargo check", "", stderr, 1);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("❌"));
         assert!(result.compressed.contains("error"));
@@ -1070,7 +769,7 @@ src/utils.ts(3,1): error TS1005: ';' expected.
 Found 3 errors in 2 files.
 ");
         let input = make_bash_json("tsc", stdout, "", 1);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("❌ tsc: 3 errors"));
         assert!(result.compressed.contains("TS2304"));
@@ -1092,7 +791,7 @@ Found 3 errors in 2 files.
 ✖ 3 problems (2 errors, 1 warning)
 ");
         let input = make_bash_json("eslint", stdout, "", 1);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("error"));
         assert!(result.compressed.contains("no-var") || result.compressed.contains("problems"));
@@ -1103,7 +802,7 @@ Found 3 errors in 2 files.
     #[test]
     fn plain_text_fallback() {
         let big = "error line\n".repeat(300);
-        let result = compress(&big, CompressionTier::Standard);
+        let result = compress(&big);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("lines omitted"));
     }
@@ -1143,7 +842,7 @@ Found 3 errors in 2 files.
 [INFO] ------------------------------------------------------------------------
 ");
         let input = make_bash_json("mvn clean install", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed, "Maven output should be compressed");
         assert!(result.compressed.contains("✅ Maven BUILD SUCCESS"));
         assert!(result.compressed.contains("12.345 s"));
@@ -1175,7 +874,7 @@ Found 3 errors in 2 files.
 [INFO] Total time:  3.456 s
 ");
         let input = make_bash_json("mvn compile", stdout, "", 1);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("❌ Maven BUILD FAILURE"));
         assert!(result.compressed.contains("3.456 s"));
@@ -1208,7 +907,7 @@ Found 3 errors in 2 files.
         stdout.push_str("[INFO] Total time:  45.678 s\n");
 
         let input = make_bash_json("mvn clean install", &stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ Maven BUILD SUCCESS"));
         assert!(result
@@ -1230,7 +929,7 @@ Tests run: 35, Failures: 2, Errors: 1, Skipped: 0
 [ERROR] There are test failures.
 ");
         let input = make_bash_json("mvn test", stdout, "", 1);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("❌ Maven BUILD FAILURE"));
         // Aggregate test counts: 20+35=55 run, 0+2=2 failures, 0+1=1 errors, 1+0=1 skipped
@@ -1259,7 +958,7 @@ BUILD SUCCESSFUL in 12s
 8 actionable tasks: 8 executed
 ");
         let input = make_bash_json("gradle build", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ Gradle BUILD SUCCESSFUL"));
         assert!(result.compressed.contains("12s"));
@@ -1281,7 +980,7 @@ BUILD FAILED in 5s
 2 actionable tasks: 1 executed, 1 failed
 ");
         let input = make_bash_json("./gradlew build", stdout, "", 1);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("❌ Gradle BUILD FAILED"));
         // Errors should be kept
@@ -1303,7 +1002,7 @@ BUILD FAILED in 5s
         stdout.push_str("2 actionable tasks: 2 executed\n");
 
         let input = make_bash_json("gradle build", &stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ Gradle BUILD SUCCESSFUL"));
         assert!(result
@@ -1340,7 +1039,7 @@ Successfully built eee555fff666
 Successfully tagged myapp:latest
 ");
         let input = make_bash_json("docker build -t myapp:latest .", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result
             .compressed
@@ -1370,7 +1069,7 @@ Step 3/5 : RUN apt-get install -y missing-package
 The command '/bin/sh -c apt-get install -y missing-package' returned a non-zero code: 100
 ");
         let input = make_bash_json("docker build .", stdout, "", 1);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("❌ Docker build failed"));
         // Error details should be kept
@@ -1396,7 +1095,7 @@ Build succeeded.
 Time Elapsed 00:00:03.45
 ");
         let input = make_bash_json("dotnet build", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ dotnet build succeeded"));
         assert!(result.compressed.contains("NuGet restore lines stripped"));
@@ -1416,7 +1115,7 @@ Build FAILED.
     1 Error(s)
 ");
         let input = make_bash_json("dotnet build", stdout, "", 1);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("❌ dotnet build FAILED"));
         assert!(result.compressed.contains("1 warnings"));
@@ -1458,7 +1157,7 @@ Terraform will perform the following actions:
 Plan: 2 to add, 1 to change, 0 to destroy.
 ");
         let input = make_bash_json("terraform plan", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result
             .compressed
@@ -1488,7 +1187,7 @@ aws_s3_bucket.data: Creation complete after 2s [id=my-data-bucket]
 Apply complete! Resources: 2 added, 0 changed, 0 destroyed.
 ");
         let input = make_bash_json("terraform apply -auto-approve", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result
             .compressed
@@ -1503,7 +1202,7 @@ No changes. Your infrastructure matches the configuration.
 Plan: 0 to add, 0 to change, 0 to destroy.
 ");
         let input = make_bash_json("terraform plan", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ Terraform plan: no changes"));
     }

@@ -21,7 +21,7 @@ async fn root_and_child_append_in_place_and_reopen_after_interrupted_tail() -> i
     for mut session in [root, child] {
         session.add_message(Message::user("中文\r\nline2"));
         store.save_session(&session).await?;
-        let main = store.session_json_path(&session.id).await?.unwrap();
+        let main = store.session_json_path(&session.id).await.unwrap();
         assert!(!fs::read_to_string(&main)?.contains("line2"));
         let log = stream(&main, Stream::Messages);
         let initial = fs::read(&log)?;
@@ -120,7 +120,7 @@ async fn active_root_read_outlives_repeated_history_replacement() -> io::Result<
     let mut root = Session::new("active-history", "model");
     root.add_message(Message::user("original"));
     store.save_session(&root).await?;
-    let main = store.session_json_path(&root.id).await?.unwrap();
+    let main = store.session_json_path(&root.id).await.unwrap();
     let mut revisions = std::collections::VecDeque::new();
     for i in 1..=4 {
         root.messages[0].content = format!("revision {i}");
@@ -309,7 +309,7 @@ async fn jsonl_root_append_bytes() -> io::Result<()> {
     for mib in [1, 10, 35] {
         session.messages = vec![Message::user("r".repeat(mib * 1024 * 1024))];
         store.save_session(&session).await?;
-        let main = store.session_json_path(&session.id).await?.unwrap();
+        let main = store.session_json_path(&session.id).await.unwrap();
         let log = stream(&main, Stream::Messages);
         let initial = fs::metadata(&log)?.len();
         session.add_message(Message::assistant("short reply", None));

@@ -7,7 +7,7 @@ use super::super::{
 };
 use bamboo_domain::{
     ChildActorRuntimeWrite, ParentRequest, ParentRequestKind, ParentRequestOption,
-    ParentResolution, Session, SessionMessageEnvelope, SessionMessageId, Storage,
+    ParentResolution, Session, SessionMessageEnvelope, Storage,
 };
 use bamboo_tools::{
     permission::{
@@ -15,7 +15,7 @@ use bamboo_tools::{
     },
     ApprovalAsk, ApprovalProxy, LocalTaskResources,
 };
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{
     collections::HashSet,
     sync::{atomic::AtomicU64, Arc, Mutex},
@@ -132,13 +132,12 @@ fn durable_approval(
     permission: &PermissionRequest,
     scope: &ChildApprovalScope,
 ) -> bool {
-    let request_id = SessionMessageId::stable(
-        "direct-parent-forced-approval-v1",
-        &json!({
-            "child": child.id, "birth": child.created_at,
-            "parent": parent.id, "parent_birth": parent.created_at,
-            "generation": permission.request_generation,
-        }),
+    let request_id = ParentRequest::forced_permission_id(
+        &child.id,
+        child.created_at,
+        &parent.id,
+        parent.created_at,
+        &permission.request_generation,
     );
     let Some(typed) = ParentRequest::inspect_direct_parent(parent, child, &request_id) else {
         return false;
@@ -148,71 +147,28 @@ fn durable_approval(
         policy_revision,
         ..
     } = &typed.kind;
-    let Ok(permission_value) = serde_json::to_value(permission) else {
+    let Ok(digest) = permission.operation_digest() else {
         return false;
     };
-    let stamp = scope.stamp();
-    if *operation_digest
-        != SessionMessageId::stable("permission-operation", &permission_value).as_str()
+    if *operation_digest != digest.as_str()
         || *policy_revision != permission.policy_revision
         || typed.generation != permission.request_generation
-        || typed.deadline != scope.deadline()
+        || !scope.matches_activation(&typed)
         || chrono::Utc::now() >= typed.deadline
-        || stamp.get("host_scope").and_then(Value::as_str)
-            != Some(typed.activation.host_scope.as_str())
-        || stamp.get("attempt").and_then(Value::as_u64) != Some(u64::from(typed.activation.attempt))
-        || stamp.get("run").and_then(Value::as_str) != Some(typed.activation.run.as_str())
-        || stamp.get("epoch").and_then(Value::as_u64) != Some(typed.activation.epoch)
-        || stamp.get("reply").and_then(Value::as_str) != Some(typed.activation.reply.as_str())
     {
         return false;
     }
-    let terminal_id =
-        SessionMessageId::stable("direct-parent-forced-terminal-v1", &json!(request_id));
-    let mut request_envelope = None;
-    let mut approved = false;
-    let mut terminal_seen = false;
-    for message in &parent.messages {
-        let marker = message.metadata_value("session_message");
-        let same_request = marker.is_some_and(|marker| {
-            marker
-                .pointer("/body/data/request_generation")
-                .and_then(Value::as_str)
-                == Some(permission.request_generation.as_str())
-                || marker.pointer("/body/data/request").and_then(Value::as_str)
-                    == Some(request_id.as_str())
-        });
-        if same_request && message.id != request_id.as_str() && message.id != terminal_id.as_str() {
-            return false;
-        }
-        if message.id == request_id.as_str() {
-            if request_envelope.is_some() || terminal_seen {
-                return false;
-            }
-            request_envelope = canonical_envelope(message);
-            if request_envelope.is_none() {
-                return false;
-            }
-        } else if message.id == terminal_id.as_str() {
-            if terminal_seen {
-                return false;
-            }
-            let Some(request) = request_envelope.as_ref() else {
-                return false;
-            };
-            let Some(terminal) = canonical_envelope(message) else {
-                return false;
-            };
-            let Some(resolution) =
-                ParentResolution::from_forced_permission_terminal(request, &terminal)
-            else {
-                return false;
-            };
-            terminal_seen = true;
-            approved = resolution.decision == ParentRequestOption::ApproveOnce;
-        }
-    }
-    terminal_seen && approved
+    let Some(messages) = typed.forced_permission_messages(parent) else {
+        return false;
+    };
+    let (Some(request), Some(terminal)) = (
+        messages.request.and_then(canonical_envelope),
+        messages.terminal.and_then(canonical_envelope),
+    ) else {
+        return false;
+    };
+    ParentResolution::from_forced_permission_terminal(&request, &terminal)
+        .is_some_and(|resolution| resolution.decision == ParentRequestOption::ApproveOnce)
 }
 
 /// Cancel the scoped review and fail-close its optional audit record on every
@@ -407,12 +363,14 @@ impl ApprovalProxy for LocalApprovalProxy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bamboo_domain::SessionMessageId;
     use bamboo_domain::{
         ActorActivationClaim, ActorDirectoryPort, ParentRequestActivation, ParentRequestActor,
         ParentRequestDelegation, SessionMessageBody, SessionMessageContent, SessionProviderMessage,
         SessionRuntimeInstruction, PARENT_REQUEST_VERSION,
     };
     use bamboo_tools::permission::{PermissionMode, PermissionType, RiskLevel};
+    use serde_json::Value;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn record_decision(

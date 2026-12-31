@@ -2,12 +2,12 @@
 //! serialized, and the projection never writes back to a canonical Session.
 
 use bamboo_agent_core::tools::{ToolError, ToolResult};
-use bamboo_domain::{Session, SessionKind, TaskItemStatus};
-use bamboo_engine::project_context::{ProjectContextResolver, SessionProjectIdentity};
+use bamboo_domain::sha256_hex as digest;
+use bamboo_domain::{ResultContext, Session, SessionKind, TaskItemStatus};
+use bamboo_engine::project_context::ProjectContextResolver;
 use bamboo_storage::context_view::{publish_session_context_snapshot, ContextSnapshotFiles};
 use serde::Serialize;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::SessionInspectorTool;
@@ -15,10 +15,6 @@ use super::SessionInspectorTool;
 const SCHEMA: &str = "session-context-view.v1";
 const MAX_TASKS: usize = 32;
 const MAX_LINE_BYTES: usize = 512;
-
-fn digest(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
 
 fn invalid(message: &str) -> ToolError {
     ToolError::InvalidArguments(format!("export_context: {message}"))
@@ -46,13 +42,10 @@ fn root_id(session: &Session) -> &str {
 }
 
 fn project_id(session: &Session) -> Result<Option<String>, ToolError> {
-    match ProjectContextResolver::session_project_identity(session) {
-        SessionProjectIdentity::Unassigned => Ok(None),
-        SessionProjectIdentity::Assigned(id) => Ok(Some(id.to_string())),
-        SessionProjectIdentity::Invalid { .. } => {
-            Err(invalid("invalid persisted Project identity"))
-        }
-    }
+    ProjectContextResolver::checked_project_id(session, |_, _| {
+        invalid("invalid persisted Project identity")
+    })
+    .map(|id| id.map(|id| id.to_string()))
 }
 
 pub(super) async fn control_plane(
@@ -64,11 +57,10 @@ pub(super) async fn control_plane(
         .storage
         .load_runtime_control_plane(id)
         .await
-        .map_err(|error| {
-            ToolError::Execution(format!(
-                "export_context: control-plane read failed: {error}"
-            ))
-        })?
+        .map_err_context(
+            "export_context: control-plane read failed",
+            ToolError::Execution,
+        )?
         .ok_or_else(|| invalid("session not found"))?;
     if session.id != id {
         return Err(invalid("persisted session identity mismatch"));
@@ -229,8 +221,7 @@ fn render(
         source
             .parent_session_id
             .as_deref()
-            .map(id_line)
-            .unwrap_or_else(|| "none".to_string()),
+            .map_or_else(|| "none".to_string(), id_line),
         if source.kind == SessionKind::Root {
             "root"
         } else {
@@ -412,7 +403,7 @@ fn meaningful_fingerprints(
             Kind::Status,
             hash(json!({"status":source.last_persisted_status,
             "run_id":source.root_outcome.as_ref().map(|outcome|outcome.run_id.as_str())
-                .or_else(||target.agent_runtime_state.as_ref().and_then(|runtime|runtime.execution_id.as_deref()))}))?,
+                .or_else(||target.runtime_execution_id())}))?,
         ),
         (
             Kind::NeedsInput,
@@ -459,17 +450,15 @@ async fn publish_source(
         digest(format!("{SCHEMA}:{source_digest}").as_bytes())
     };
     let (status, brief) = render(&source, &source_revision, scoped, root_id(target));
-    if status.lines().count() > 40
-        || brief.lines().count() > 120
-        || status
-            .lines()
-            .chain(brief.lines())
-            .any(|line| line.len() > MAX_LINE_BYTES)
-    {
-        return Err(ToolError::execution(
-            "export_context: rendered file exceeded line budget",
-        ));
-    }
+    ToolError::fail_if(
+        status.lines().count() > 40
+            || brief.lines().count() > 120
+            || status
+                .lines()
+                .chain(brief.lines())
+                .any(|line| line.len() > MAX_LINE_BYTES),
+        "export_context: rendered file exceeded line budget",
+    )?;
     let files = json!({ "status": file_info(&status), "brief": file_info(&brief) });
     let schema = if scoped { SCOPED_SCHEMA } else { SCHEMA };
     // Scoped selectors commit to the scope and every file digest, so editing
@@ -516,7 +505,7 @@ async fn publish_source(
         },
     )
     .await
-    .map_err(|e| ToolError::Execution(format!("export_context: {e}")))?;
+    .map_err_context("export_context", ToolError::Execution)?;
     let mut receipt = json!({
         "schema_version": schema, "revision": revision, "source_digest": source_digest,
         "scope": source.scope, "files": files, "reused": published.reused,

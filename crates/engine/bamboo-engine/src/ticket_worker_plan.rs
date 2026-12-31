@@ -143,13 +143,12 @@ impl TicketWorkerPlan {
         self.service.authorize_tool(&self.authority, "Task")?;
         self.require_session_identity(session)?;
         let identity = WorkSessionIdentity::from_session(session);
-        if self
-            .session_birth
-            .get_or_init(|| WorkSessionIdentity::from_session(session))
-            != &identity
-        {
-            return Err(Error::denied("LocalPlan Session birth changed"));
-        }
+        Error::deny_if(
+            self.session_birth
+                .get_or_init(|| WorkSessionIdentity::from_session(session))
+                != &identity,
+            "LocalPlan Session birth changed",
+        )?;
         self.project_session(session)
     }
 
@@ -170,10 +169,9 @@ impl TicketWorkerPlan {
             && match self.managed_birth {
                 Some(birth) => {
                     session.created_at == birth
-                        && session.kind == SessionKind::Root
+                        && session.has_ordinary_root_authority()
                         && session.parent_session_id.is_none()
                         && session.root_session_id == self.session_id
-                        && session.authority_identity.is_ordinary()
                         && session.conversation_reset == self.managed_conversation
                 }
                 None => {
@@ -192,14 +190,13 @@ impl TicketWorkerPlan {
         self.service.authorize_tool(&self.authority, "Task")?;
         self.require_session_identity(session)?;
         let identity = WorkSessionIdentity::from_session(session);
-        if self.session_birth.get() != Some(&identity)
-            || self.managed_birth.is_none()
-                && (identity.parent_birth.is_none() || identity.root != self.supervisor_session_id)
-        {
-            return Err(Error::denied(
-                "Work workspace requires its bound Session birth",
-            ));
-        }
+        Error::deny_if(
+            self.session_birth.get() != Some(&identity)
+                || self.managed_birth.is_none()
+                    && (identity.parent_birth.is_none()
+                        || identity.root != self.supervisor_session_id),
+            "Work workspace requires its bound Session birth",
+        )?;
         let dispatch = ticket_runtime::read_dispatch(session)?
             .ok_or_else(|| Error::denied("Work dispatch binding missing"))?;
         ticket_runtime::require_dispatch_permission(&self.service, &dispatch)?;
@@ -242,18 +239,16 @@ impl TicketWorkerPlan {
             .transpose()?;
         // Normalize current candidates, never the immutable canonical spec:
         // replacing that original directory with a link must revoke access.
-        if workspace
-            .filter(|path| path.is_absolute())
-            .map(std::path::Path::canonicalize)
-            .transpose()?
-            .as_deref()
-            != Some(expected_path)
-            || recorded_path.as_deref() != Some(expected_path)
-        {
-            return Err(Error::denied(
-                "Work workspace differs from its exact dispatch",
-            ));
-        }
+        Error::deny_if(
+            workspace
+                .filter(|path| path.is_absolute())
+                .map(std::path::Path::canonicalize)
+                .transpose()?
+                .as_deref()
+                != Some(expected_path)
+                || recorded_path.as_deref() != Some(expected_path),
+            "Work workspace differs from its exact dispatch",
+        )?;
         let context_hash = snapshot
             .project
             .assignment_contexts
@@ -278,16 +273,14 @@ impl TicketWorkerPlan {
                     .map(|bytes| bamboo_tickets::content_hash(&bytes))
             })
             .transpose()?;
-        if hash != intent.immutable_spec.project_context_hash
-            || context.as_ref().is_some_and(|context| {
-                snapshot.project.links.get(&assignment.work_id) != Some(&context.project_id)
-                    || context.workspace_binding.path != expected.repo
-            })
-        {
-            return Err(Error::denied(
-                "Work Project context differs from its dispatch",
-            ));
-        }
+        Error::deny_if(
+            hash != intent.immutable_spec.project_context_hash
+                || context.as_ref().is_some_and(|context| {
+                    snapshot.project.links.get(&assignment.work_id) != Some(&context.project_id)
+                        || context.workspace_binding.path != expected.repo
+                }),
+            "Work Project context differs from its dispatch",
+        )?;
         Ok(context)
     }
 
@@ -327,18 +320,13 @@ impl TicketWorkerPlan {
             updated_at: chrono::Utc::now(),
         });
         session.set_task_list_version_meta(projection_revision.to_string());
-        session
-            .metadata
-            .insert(TICKET_LOCAL_PLAN_KEY.into(), self.assignment_id.clone());
+        session.set_raw_metadata(TICKET_LOCAL_PLAN_KEY, self.assignment_id.clone());
         if let Some(request) = assignment
             .awaiting_request
             .as_ref()
             .and_then(|id| snapshot.requests.get(id))
         {
-            session.metadata.insert(
-                TICKET_QUESTION_YIELD_KEY.into(),
-                serde_json::to_string(request)?,
-            );
+            session.set_raw_metadata(TICKET_QUESTION_YIELD_KEY, serde_json::to_string(request)?);
         }
         Ok(())
     }
@@ -350,12 +338,12 @@ impl TicketWorkerPlan {
         args: &serde_json::Value,
     ) -> Result<TaskList> {
         self.require_session_identity(session)?;
-        if tool_call_id.is_empty()
-            || tool_call_id.len() > 128
-            || session.metadata.get(TICKET_LOCAL_PLAN_KEY) != Some(&self.assignment_id)
-        {
-            return Err(Error::denied("LocalPlan execution identity changed"));
-        }
+        Error::deny_if(
+            tool_call_id.is_empty()
+                || tool_call_id.len() > 128
+                || session.metadata.get(TICKET_LOCAL_PLAN_KEY) != Some(&self.assignment_id),
+            "LocalPlan execution identity changed",
+        )?;
         let (_, snapshot) = self.service.published()?;
         let assignment = &snapshot.assignments[&self.assignment_id];
         let op_id = format!("worker-plan/{}/{tool_call_id}", assignment.dispatch_key);
@@ -444,11 +432,10 @@ fn question_prompt(args: &serde_json::Value) -> Result<Option<String>> {
         return Ok(None);
     };
     let q: Question = serde_json::from_value(raw.clone())?;
-    if q.prompt.trim().is_empty() || q.prompt.len() > 2048 {
-        return Err(Error::invalid(
-            "question prompt must be 1..2048 UTF-8 bytes",
-        ));
-    }
+    Error::invalid_if(
+        q.prompt.trim().is_empty() || q.prompt.len() > 2048,
+        "question prompt must be 1..2048 UTF-8 bytes",
+    )?;
     Ok(Some(q.prompt))
 }
 

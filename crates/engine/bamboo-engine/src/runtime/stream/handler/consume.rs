@@ -110,7 +110,7 @@ pub(crate) async fn consume_llm_stream_internal_with_partial(
     update: Option<&StreamUpdateControl>,
     mut reads: Option<&mut crate::runtime::runner::streamed_reads::StreamReads<'_>>,
 ) -> Result<StreamHandlingOutput, StreamHandlingFailure> {
-    let mut state = StreamAccumulationState::new();
+    let mut state = StreamAccumulationState::default();
     let mut calls_changed = false;
     let mut staging = timeout_context.stage_initial_reasoning;
     let mut barrier = "not_staged";
@@ -247,11 +247,15 @@ pub(crate) async fn consume_llm_stream_internal_with_partial(
         if staging && answer_progress {
             barrier = "answer";
             staging = false;
-            flush = !state.reasoning().is_empty();
+            flush = !state.output.reasoning_content.is_empty();
         } else if staging {
             match &chunk_result {
                 Ok(LLMChunk::ReasoningToken(token))
-                    if state.reasoning().len().saturating_add(token.len())
+                    if state
+                        .output
+                        .reasoning_content
+                        .len()
+                        .saturating_add(token.len())
                         <= MAX_STAGED_REASONING_BYTES =>
                 {
                     if !token.is_empty()
@@ -288,7 +292,7 @@ pub(crate) async fn consume_llm_stream_internal_with_partial(
                         _ => "protocol_event",
                     };
                     staging = false;
-                    flush = !state.reasoning().is_empty();
+                    flush = !state.output.reasoning_content.is_empty();
                 }
             }
         } else if matches!(&chunk_result, Err(error) if error.is_stream_disconnect(timeout_context.stream_diagnostics.as_ref()))
@@ -349,7 +353,7 @@ pub(crate) async fn consume_llm_stream_internal_with_partial(
                     }).await;
                 }
                 if let Some(tx) = event_tx.filter(|_| flush) {
-                    let mut rest = state.reasoning();
+                    let mut rest = state.output.reasoning_content.as_str();
                     while !rest.is_empty() {
                         let (chunk, next) = rest.split_at(rest.floor_char_boundary(8192.min(rest.len())));
                         if tx.send(AgentEvent::ReasoningToken {content: chunk.to_owned()}).await.is_err() {

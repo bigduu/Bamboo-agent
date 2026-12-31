@@ -4,13 +4,12 @@ use super::{CacheTtl, LLMRequestOptions, PromptIR, SegmentRole, ToolSchema};
 use bamboo_domain::prompt_frame::{
     FrameFingerprint, FramePolicy, FrameSection, PromptFrame, PROMPT_FRAME_VERSION,
 };
-use sha2::{Digest, Sha256};
 
 fn fingerprint(section: FrameSection, bytes: &[u8]) -> FrameFingerprint {
     FrameFingerprint {
         section,
         bytes: bytes.len(),
-        sha256: hex::encode(Sha256::digest(bytes)),
+        sha256: bamboo_domain::sha256_hex(bytes),
     }
 }
 
@@ -55,7 +54,7 @@ pub(super) fn capture(
             required_tool_sha256: options
                 .required_tool
                 .as_ref()
-                .map(|name| hex::encode(Sha256::digest(name.as_bytes()))),
+                .map(|name| bamboo_domain::sha256_hex(name.as_bytes())),
             cache_tools: ir.cache.cache_tools,
             cache_system: ir.cache.cache_system,
             extended_ttl: ir.cache.ttl == CacheTtl::Extended,

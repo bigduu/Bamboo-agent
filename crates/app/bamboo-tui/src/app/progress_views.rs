@@ -20,9 +20,7 @@ impl App {
 
     pub(super) fn cancel_task_plan_refresh(&mut self) {
         self.task_plan_epoch = self.task_plan_epoch.wrapping_add(1);
-        if let Some(task) = self.task_plan_task.take() {
-            task.abort();
-        }
+        abort_task(&mut self.task_plan_task);
     }
 
     pub(super) fn refresh_task_plan_snapshot(&mut self, session_id: String) {
@@ -111,9 +109,7 @@ impl App {
             self.status_message = "Sub-agent tree is not attached to the event loop".to_string();
             return;
         }
-        if let Some(task) = self.subagent_tree_task.take() {
-            task.abort();
-        }
+        abort_task(&mut self.subagent_tree_task);
         self.subagent_tree_epoch = self.subagent_tree_epoch.wrapping_add(1).max(1);
         let epoch = self.subagent_tree_epoch;
         self.subagent_tree = Some(SubagentTreeState::new(epoch, active_session_id.clone()));
@@ -122,9 +118,7 @@ impl App {
     }
 
     pub(super) fn close_subagent_tree(&mut self) {
-        if let Some(task) = self.subagent_tree_task.take() {
-            task.abort();
-        }
+        abort_task(&mut self.subagent_tree_task);
         self.subagent_tree = None;
     }
 
@@ -136,9 +130,7 @@ impl App {
         else {
             return;
         };
-        if let Some(task) = self.subagent_tree_task.take() {
-            task.abort();
-        }
+        abort_task(&mut self.subagent_tree_task);
         self.subagent_tree_epoch = self.subagent_tree_epoch.wrapping_add(1).max(1);
         let epoch = self.subagent_tree_epoch;
         self.subagent_tree = Some(SubagentTreeState::new(epoch, active_session_id.clone()));
@@ -152,10 +144,7 @@ impl App {
         };
         let client = self.client.clone();
         self.subagent_tree_task = Some(tokio::spawn(async move {
-            let result = client
-                .get_session_tree(&active_session_id)
-                .await
-                .map_err(|error| error.to_string());
+            let result = loaded(client.get_session_tree(&active_session_id).await);
             let _ = tx.send(AppEvent::SubagentTreeRootLoaded {
                 epoch,
                 active_session_id,
@@ -184,10 +173,11 @@ impl App {
         let limit = (tree.page_limit > 0).then_some(tree.page_limit);
         let client = self.client.clone();
         self.subagent_tree_task = Some(tokio::spawn(async move {
-            let result = client
-                .list_session_tree(limit, (offset > 0).then_some(offset))
-                .await
-                .map_err(|error| error.to_string());
+            let result = loaded(
+                client
+                    .list_session_tree(limit, (offset > 0).then_some(offset))
+                    .await,
+            );
             let _ = tx.send(AppEvent::SubagentTreePageLoaded {
                 epoch,
                 offset,

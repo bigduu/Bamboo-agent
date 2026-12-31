@@ -184,6 +184,10 @@
 //! ownership preflight, service shutdown, activation, install, and rollback,
 //! so shared server state has no preflight-to-swap race.
 
+use bamboo_domain::io_error::optional_io;
+use bamboo_domain::io_error::{invalid_data, invalid_input};
+use bamboo_domain::sha256_hex;
+use bamboo_domain::ResultContext;
 use std::path::{Path, PathBuf};
 
 use bamboo_config::PluginTrustConfig;
@@ -196,7 +200,7 @@ use bamboo_plugin::{
 };
 use ed25519_dalek::Verifier;
 
-use crate::plugin_installer::{PluginOperationGuard, ServerPluginInstaller};
+use crate::plugin_installer::{InstallFault, PluginOperationGuard, ServerPluginInstaller};
 use crate::tool_event_policy::{resolve_event_sink_grants, EventSinkGrantRequest};
 
 mod npm;
@@ -346,8 +350,7 @@ fn bundle_handle_identity(handle: &std::fs::File) -> std::io::Result<BundleIdent
 
     let metadata = handle.metadata()?;
     if !metadata.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+        return Err(invalid_data(
             "plugin bundle path must name a real directory",
         ));
     }
@@ -379,38 +382,15 @@ fn capture_bundle_directory(path: &Path) -> std::io::Result<(std::fs::File, Bund
 
 #[cfg(windows)]
 fn bundle_handle_identity(file: &std::fs::File) -> std::io::Result<BundleIdentity> {
-    use std::mem::{size_of, MaybeUninit};
     use std::os::windows::fs::MetadataExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FileIdInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_INFO,
-    };
-
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
     let metadata = file.metadata()?;
     if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+        return Err(invalid_data(
             "plugin bundle path must name a real directory, not a reparse point",
         ));
     }
-    let mut identity = MaybeUninit::<FILE_ID_INFO>::zeroed();
-    // SAFETY: `file` remains open for the call, `identity` points to writable
-    // storage of exactly the advertised size, and FileIdInfo initializes a
-    // FILE_ID_INFO on success.
-    let succeeded = unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileIdInfo,
-            identity.as_mut_ptr().cast(),
-            size_of::<FILE_ID_INFO>() as u32,
-        )
-    };
-    if succeeded == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: a nonzero return from GetFileInformationByHandleEx means the
-    // FILE_ID_INFO output buffer was initialized.
-    let identity = unsafe { identity.assume_init() };
+    let identity = bamboo_domain::windows_path::file_id_info(file)?;
     let identity = BundleIdentity {
         volume: identity.VolumeSerialNumber,
         file_id: identity.FileId.Identifier,
@@ -425,8 +405,7 @@ fn bundle_handle_identity(_: &std::fs::File) -> std::io::Result<BundleIdentity> 
 
 #[cfg(not(any(unix, windows)))]
 fn capture_bundle_directory(_path: &Path) -> std::io::Result<(std::fs::File, BundleIdentity)> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
+    Err(bamboo_domain::io_error::unsupported(
         "identity-bound plugin activation is unavailable on this platform",
     ))
 }
@@ -453,11 +432,7 @@ impl BundleSnapshot {
 }
 
 fn capture_optional_bundle_snapshot(path: &Path) -> std::io::Result<Option<BundleSnapshot>> {
-    match BundleSnapshot::capture(path) {
-        Ok(snapshot) => Ok(Some(snapshot)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+    optional_io(BundleSnapshot::capture(path))
 }
 
 /// Move an identity-bound transaction entry to a fresh sibling name and
@@ -582,6 +557,29 @@ impl PreparedPlugin {
         capture_optional_bundle_snapshot(&self.plugin_dir)
     }
 
+    /// Capture and check the live destination before stopping any service.
+    fn capture_install_target(
+        &self,
+        disposition: InstallDisposition,
+    ) -> PluginResult<Option<BundleSnapshot>> {
+        let expected_live = self.capture_expected_live().map_err(|error| {
+            PluginError::Registration(format!(
+                "could not capture the live plugin bundle before service shutdown: {error}"
+            ))
+        })?;
+        let destination = self.plugin_dir.display();
+        let plugin_id = &self.manifest.id;
+        match disposition {
+            InstallDisposition::Upgrade if expected_live.is_none() => Err(PluginError::Registration(
+                format!("upgrade for '{plugin_id}' requires an exact live bundle at '{destination}', but none existed before service shutdown"),
+            )),
+            InstallDisposition::FailIfInstalled if expected_live.is_some() => Err(PluginError::Registration(
+                format!("fresh install expected no live bundle at '{destination}', but an existing destination was captured; manual bundle recovery is required"),
+            )),
+            _ => Ok(expected_live),
+        }
+    }
+
     /// Atomically make this candidate the plugin's fixed on-disk bundle,
     /// retaining the previous bundle for commit/rollback. Shared ownership
     /// preflight must happen before this test-only convenience call. The
@@ -611,65 +609,61 @@ impl PreparedPlugin {
         expected_live: Option<BundleSnapshot>,
         fault: ActivationFault,
     ) -> Result<StagedPlugin, BundleTransactionFailure> {
+        // Before publication an ambiguous identity always requires retaining the candidate.
+        let preserve = |context: &str, error, detail| {
+            self.retain_candidate(context);
+            BundleTransactionFailure {
+                error,
+                recovery: BundleRecovery::ManualRecoveryRequired(detail),
+            }
+        };
         match bundle_directory_identity(&self.prepared_dir) {
             Ok(identity) if identity == self.candidate_identity => {}
             observed => {
-                self.retain_candidate("prepared candidate changed identity before activation");
-                return Err(BundleTransactionFailure {
-                    error: PluginError::Registration(format!(
+                return Err(preserve(
+                    "prepared candidate changed identity before activation",
+                    PluginError::Registration(format!(
                         "prepared plugin '{}' changed identity before activation ({observed:?})",
                         self.manifest.id
                     )),
-                    recovery: BundleRecovery::ManualRecoveryRequired(
-                        "the expected candidate and its replacement were preserved".to_string(),
-                    ),
-                });
+                    "the expected candidate and its replacement were preserved".to_string(),
+                ));
             }
         }
 
         let backup = match expected_live {
             Some(mut previous) => {
                 if previous.path != self.plugin_dir {
-                    self.retain_candidate("expected live snapshot path was inconsistent");
-                    return Err(BundleTransactionFailure {
-                        error: PluginError::Registration(
+                    return Err(preserve(
+                        "expected live snapshot path was inconsistent",
+                        PluginError::Registration(
                             "expected live snapshot did not name this plugin destination"
                                 .to_string(),
                         ),
-                        recovery: BundleRecovery::ManualRecoveryRequired(format!(
+                        format!(
                             "the candidate at '{}' was retained without touching either live path",
                             self.prepared_dir.display()
-                        )),
-                    });
+                        ),
+                    ));
                 }
                 match bundle_directory_identity(&self.plugin_dir) {
                     Ok(identity) if identity == previous.identity => {}
                     observed => {
-                        self.retain_candidate(
-                            "live bundle changed after its pre-stop snapshot was captured",
-                        );
-                        return Err(BundleTransactionFailure {
-                            error: PluginError::Registration(format!(
+                        return Err(preserve("live bundle changed after its pre-stop snapshot was captured",PluginError::Registration(format!(
                                 "live plugin '{}' no longer matches the exact pre-stop snapshot ({observed:?})",
                                 self.manifest.id
-                            )),
-                            recovery: BundleRecovery::ManualRecoveryRequired(format!(
+                            )),format!(
                                 "the unexpected destination '{}' was left untouched",
                                 self.plugin_dir.display()
-                            )),
-                        });
+                            )));
                     }
                 }
                 let Some(root) = self.plugin_dir.parent() else {
-                    self.retain_candidate("plugin destination had no parent");
-                    return Err(BundleTransactionFailure {
-                        error: PluginError::InvalidManifest(
-                            "plugin directory has no parent".to_string(),
-                        ),
-                        recovery: BundleRecovery::ManualRecoveryRequired(
-                            "the previous bundle path had no parent".to_string(),
-                        ),
-                    });
+                    return Err(preserve(
+                        "plugin destination had no parent",
+                        PluginError::InvalidManifest("plugin directory has no parent".to_string()),
+                        "the previous bundle path had no parent".to_string(),
+                    ));
                 };
                 let backup = root.join(format!(
                     ".backup-{}-{}",
@@ -697,27 +691,27 @@ impl PreparedPlugin {
                 match bundle_directory_identity(&backup) {
                     Ok(identity) if identity == previous.identity => {}
                     Ok(_) => {
-                        self.retain_candidate("moved previous bundle changed identity");
-                        return Err(BundleTransactionFailure {
-                            error: PluginError::Registration(format!(
+                        return Err(preserve(
+                            "moved previous bundle changed identity",
+                            PluginError::Registration(format!(
                                 "the previous plugin bundle changed identity while moving to '{}'",
                                 backup.display()
                             )),
-                            recovery: BundleRecovery::ManualRecoveryRequired(format!(
+                            format!(
                                 "the ambiguous backup was preserved at '{}'",
                                 backup.display()
-                            )),
-                        });
+                            ),
+                        ));
                     }
                     Err(error) => {
-                        self.retain_candidate("moved previous bundle could not be verified");
-                        return Err(BundleTransactionFailure {
-                            error: PluginError::Io(error),
-                            recovery: BundleRecovery::ManualRecoveryRequired(format!(
+                        return Err(preserve(
+                            "moved previous bundle could not be verified",
+                            PluginError::Io(error),
+                            format!(
                                 "the unverified backup was preserved at '{}'",
                                 backup.display()
-                            )),
-                        });
+                            ),
+                        ));
                     }
                 }
                 previous.path = backup;
@@ -726,26 +720,20 @@ impl PreparedPlugin {
             None => match std::fs::symlink_metadata(&self.plugin_dir) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Ok(_) => {
-                    self.retain_candidate("unexpected fresh-install destination appeared");
-                    return Err(BundleTransactionFailure {
-                        error: PluginError::Registration(format!(
+                    return Err(preserve("unexpected fresh-install destination appeared",PluginError::Registration(format!(
                             "plugin destination '{}' appeared after the no-live snapshot was captured",
                             self.plugin_dir.display()
-                        )),
-                        recovery: BundleRecovery::ManualRecoveryRequired(
-                            "the unexpected destination was left untouched".to_string(),
-                        ),
-                    });
+                        )),"the unexpected destination was left untouched".to_string()));
                 }
                 Err(error) => {
-                    self.retain_candidate("fresh-install destination could not be inspected");
-                    return Err(BundleTransactionFailure {
-                        error: PluginError::Io(error),
-                        recovery: BundleRecovery::ManualRecoveryRequired(format!(
+                    return Err(preserve(
+                        "fresh-install destination could not be inspected",
+                        PluginError::Io(error),
+                        format!(
                             "the destination '{}' could not be inspected",
                             self.plugin_dir.display()
-                        )),
-                    });
+                        ),
+                    ));
                 }
             },
         };
@@ -831,7 +819,7 @@ impl PreparedPlugin {
     /// Quarantine and retain an unactivated candidate after path-id or
     /// ownership preflight refuses it. The live plugin bundle is untouched;
     /// path-based recursive deletion is deliberately avoided.
-    pub(crate) async fn discard(self) {
+    pub(crate) fn discard(self) {
         self.retain_candidate("prepared plugin candidate was discarded before activation");
     }
 
@@ -920,8 +908,7 @@ pub(crate) fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Re
         .parent()
         .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     if source_parent != destination_parent {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
+        return Err(invalid_input(
             "prepared plugin activation paths must be siblings",
         ));
     }
@@ -954,8 +941,7 @@ pub(crate) fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Re
         .parent()
         .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     if source_parent != destination_parent {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
+        return Err(invalid_input(
             "prepared plugin activation paths must be siblings",
         ));
     }
@@ -963,8 +949,7 @@ pub(crate) fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Re
     fn nul_terminated(path: &Path) -> std::io::Result<Vec<u16>> {
         let mut wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
         if wide.contains(&0) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
+            return Err(invalid_input(
                 "plugin activation path contains an interior NUL",
             ));
         }
@@ -992,8 +977,7 @@ pub(crate) fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Re
     target_os = "redox"
 )))]
 pub(crate) fn rename_noreplace(_source: &Path, _destination: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
+    Err(bamboo_domain::io_error::unsupported(
         "atomic no-replace plugin activation is unavailable on this platform",
     ))
 }
@@ -1024,12 +1008,9 @@ impl RollbackFault {
             Self::None => Ok(()),
             #[cfg(test)]
             Self::ReplaceDestinationDirectory => {
-                let parent = _plugin_dir.parent().ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "plugin directory has no parent",
-                    )
-                })?;
+                let parent = _plugin_dir
+                    .parent()
+                    .ok_or_else(|| invalid_input("plugin directory has no parent"))?;
                 let displaced = parent.join(format!(
                     ".fault-displaced-candidate-{}",
                     uuid::Uuid::new_v4()
@@ -1362,17 +1343,11 @@ enum ServerSourceFault {
 impl ServerSourceFault {
     fn activation_fault(&self) -> ActivationFault {
         match self {
-            Self::None => ActivationFault::None,
             #[cfg(test)]
             Self::ActivationRenameFailure => ActivationFault::FailCandidateRename,
             #[cfg(test)]
             Self::ActivationDestinationDirectory => ActivationFault::CreateDestinationDirectory,
-            #[cfg(test)]
-            Self::ReplaceLiveAfterStop => ActivationFault::None,
-            #[cfg(test)]
-            Self::RollbackDestinationDirectory => ActivationFault::None,
-            #[cfg(test)]
-            Self::FinalProvenanceCommitFailure => ActivationFault::None,
+            _ => ActivationFault::None,
         }
     }
 
@@ -1380,12 +1355,9 @@ impl ServerSourceFault {
         match self {
             #[cfg(test)]
             Self::ReplaceLiveAfterStop => {
-                let parent = _plugin_dir.parent().ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "plugin directory has no parent",
-                    )
-                })?;
+                let parent = _plugin_dir
+                    .parent()
+                    .ok_or_else(|| invalid_input("plugin directory has no parent"))?;
                 let displaced =
                     parent.join(format!(".fault-displaced-live-{}", uuid::Uuid::new_v4()));
                 rename_noreplace(_plugin_dir, &displaced)?;
@@ -1414,9 +1386,12 @@ impl ServerSourceFault {
         }
     }
 
-    #[cfg(test)]
-    fn fail_final_provenance_commit(&self) -> bool {
-        matches!(self, Self::FinalProvenanceCommitFailure)
+    fn install_fault(&self) -> InstallFault {
+        match self {
+            #[cfg(test)]
+            Self::FinalProvenanceCommitFailure => InstallFault::FinalProvenanceCommit,
+            _ => InstallFault::None,
+        }
     }
 }
 
@@ -1464,8 +1439,7 @@ async fn install_server_plugin_from_source_inner(
     fault: ServerSourceFault,
 ) -> PluginResult<InstalledPlugin> {
     let bound_installer;
-    let mut resolved = None;
-    let installer = if let PluginSourceInput::Npm { package, version } = &input {
+    let (installer, prepared) = if let PluginSourceInput::Npm { package, version } = &input {
         if !official_npm::is_official(package) {
             return npm::install_server_npm_plugin(
                 installer,
@@ -1481,14 +1455,15 @@ async fn install_server_plugin_from_source_inner(
         }
         let release = official_npm::exact(package, version, trust).await?;
         bound_installer = installer.bind_official(&release);
-        resolved = Some(release);
-        &bound_installer
+        (
+            &bound_installer,
+            prepare_resolved(input, plugins_root, trust, release).await?,
+        )
     } else {
-        installer
-    };
-    let prepared = match resolved {
-        Some(release) => prepare_resolved(input, plugins_root, trust, release).await?,
-        None => prepare_plugin_source(input, plugins_root, trust).await?,
+        (
+            installer,
+            prepare_plugin_source(input, plugins_root, trust).await?,
+        )
     };
     let guard = installer.begin_mutation().await.inspect_err(|_| {
         prepared.retain_candidate("could not acquire the plugin mutation lock");
@@ -1528,75 +1503,30 @@ impl PreparedPlugin {
     }
 }
 
-async fn install_prepared(
-    installer: &ServerPluginInstaller,
-    prepared: PreparedPlugin,
-    disposition: InstallDisposition,
-    expected_plugin_id: Option<&str>,
+/// Apply the same sink and upgrade rules to unpacked and npm sources.
+/// Resolve grants first so policy errors still precede provenance errors.
+fn validate_install_grants(
+    manifest: &PluginManifest,
+    previous: Option<&InstalledPlugin>,
     requested_grants: Option<&[EventSinkGrantRequest]>,
-    guard: PluginOperationGuard,
-    fault: ServerSourceFault,
-) -> PluginResult<InstalledPlugin> {
-    if let Some(expected_plugin_id) = expected_plugin_id {
-        if prepared.manifest.id != expected_plugin_id {
-            let manifest_id = prepared.manifest.id.clone();
-            prepared.discard().await;
-            return Err(PluginError::InvalidManifest(format!(
-                "path id '{expected_plugin_id}' does not match the source's manifest id '{manifest_id}'"
-            )));
-        }
-    }
-
-    let plugin_id = prepared.manifest.id.clone();
-    let destination = prepared.plugin_dir.display().to_string();
-    let previous = match installer
-        .preflight_prepared_candidate(
-            &prepared.manifest,
-            &prepared.prepared_dir,
-            disposition,
-            &guard,
-        )
-        .await
-    {
-        Ok(previous) => previous,
-        Err(error) => {
-            prepared.discard().await;
-            return Err(error);
-        }
-    };
-    let migration = match installer
-        .explicit_nova_migration(previous.as_ref(), &prepared.manifest)
-        .await
-    {
-        Ok(migration) => migration,
-        Err(error) => {
-            prepared.discard().await;
-            return Err(error);
-        }
-    };
-    let installer = migration.as_ref().unwrap_or(installer);
-    let event_sink_grants: EventSinkPermissionGrants = match resolve_event_sink_grants(
-        &prepared.manifest,
-        previous.as_ref().map(|entry| &entry.registered),
+    disposition: InstallDisposition,
+    destination: &Path,
+) -> PluginResult<EventSinkPermissionGrants> {
+    let event_sink_grants = resolve_event_sink_grants(
+        manifest,
+        previous.map(|entry| &entry.registered),
         requested_grants,
-    ) {
-        Ok(grants) => grants,
-        Err(error) => {
-            prepared.discard().await;
-            return Err(error);
-        }
-    };
+    )?;
+    let plugin_id = &manifest.id;
     if disposition == InstallDisposition::Upgrade {
-        let Some(previous) = previous.as_ref() else {
-            prepared.discard().await;
+        let Some(previous) = previous else {
             return Err(PluginError::Registration(format!(
                 "upgrade for '{plugin_id}' has no unique previous provenance row"
             )));
         };
-        if previous.plugin_dir != prepared.plugin_dir {
-            let fixed = prepared.plugin_dir.display().to_string();
-            let recorded = previous.plugin_dir.display().to_string();
-            prepared.discard().await;
+        if previous.plugin_dir != destination {
+            let fixed = destination.display();
+            let recorded = previous.plugin_dir.display();
             return Err(PluginError::Registration(format!(
                 "upgrade for '{plugin_id}' requires previous provenance at fixed bundle path '{fixed}', but installed.json records '{recorded}'"
             )));
@@ -1606,40 +1536,60 @@ async fn install_prepared(
     // Capture the exact old directory identity while services are still
     // running. Activation must consume this snapshot rather than blessing
     // whatever happens to occupy the same path after shutdown.
-    let expected_live = match prepared.capture_expected_live() {
-        Ok(snapshot) => snapshot,
+    Ok(event_sink_grants)
+}
+
+async fn install_prepared(
+    installer: &ServerPluginInstaller,
+    prepared: PreparedPlugin,
+    disposition: InstallDisposition,
+    expected_plugin_id: Option<&str>,
+    requested_grants: Option<&[EventSinkGrantRequest]>,
+    guard: PluginOperationGuard,
+    fault: ServerSourceFault,
+) -> PluginResult<InstalledPlugin> {
+    let plugin_id = &prepared.manifest.id;
+    // Keep every rejection before the first service stop on the same
+    // identity-bound quarantine path. Activation has its own recovery below.
+    let preflight = async {
+        let previous = installer
+            .preflight_prepared_candidate(
+                &prepared.manifest,
+                &prepared.prepared_dir,
+                disposition,
+                expected_plugin_id,
+                &guard,
+            )
+            .await?;
+        let migration = installer
+            .explicit_nova_migration(previous.as_ref(), &prepared.manifest)
+            .await?;
+        let grants = validate_install_grants(
+            &prepared.manifest,
+            previous.as_ref(),
+            requested_grants,
+            disposition,
+            &prepared.plugin_dir,
+        )?;
+        let expected_live = prepared.capture_install_target(disposition)?;
+        Ok((migration, grants, expected_live))
+    }
+    .await;
+    let (migration, event_sink_grants, expected_live) = match preflight {
+        Ok(ready) => ready,
         Err(error) => {
-            prepared.discard().await;
-            return Err(PluginError::Registration(format!(
-                "could not capture the live plugin bundle before service shutdown: {error}"
-            )));
+            prepared.discard();
+            return Err(error);
         }
     };
-    match disposition {
-        InstallDisposition::Upgrade if expected_live.is_none() => {
-            prepared.discard().await;
-            return Err(PluginError::Registration(format!(
-                "upgrade for '{plugin_id}' requires an exact live bundle at '{}', but none existed before service shutdown",
-                destination
-            )));
-        }
-        InstallDisposition::FailIfInstalled if expected_live.is_some() => {
-            prepared.discard().await;
-            return Err(PluginError::Registration(format!(
-                "fresh install expected no live bundle at '{}', but an existing destination was captured; manual bundle recovery is required",
-                destination
-            )));
-        }
-        _ => {}
-    }
-
+    let installer = migration.as_ref().unwrap_or(installer);
     let stopped_services = if disposition == InstallDisposition::Upgrade {
-        installer.stop_services_for_upgrade(&plugin_id).await
+        installer.stop_services_for_upgrade(plugin_id).await
     } else {
         Vec::new()
     };
     if let Err(error) = fault.after_stop(&prepared.plugin_dir) {
-        prepared.discard().await;
+        prepared.discard();
         return Err(stopped_upgrade_failure(
             PluginError::Registration(format!(
                 "failed while exercising the post-stop source transaction boundary: {error}; manual bundle recovery is required"
@@ -1647,65 +1597,27 @@ async fn install_prepared(
             &stopped_services,
         ));
     }
-    let staged = match prepared
+    let staged = prepared
         .activate_inner(expected_live, fault.activation_fault())
         .await
-    {
-        Ok(staged) => staged,
-        Err(failure) => {
-            let error = failure.into_plugin_error();
-            return Err(stopped_upgrade_failure(error, &stopped_services));
-        }
-    };
-
-    let manifest = staged.manifest.clone();
-    let plugin_dir = staged.plugin_dir.clone();
-    let source = staged.source.clone();
+        .map_err(|failure| {
+            stopped_upgrade_failure(failure.into_plugin_error(), &stopped_services)
+        })?;
     let install_result = match fault.injected_install_error() {
         Some(error) => Err(error),
         None => {
-            #[cfg(test)]
-            {
-                if fault.fail_final_provenance_commit() {
-                    installer
-                        .install_with_operation_failing_final_commit(
-                            &manifest,
-                            &plugin_dir,
-                            source,
-                            disposition,
-                            chrono::Utc::now(),
-                            Some(&event_sink_grants),
-                            &guard,
-                        )
-                        .await
-                } else {
-                    installer
-                        .install_with_operation_and_event_sink_grants(
-                            &manifest,
-                            &plugin_dir,
-                            source,
-                            disposition,
-                            chrono::Utc::now(),
-                            &event_sink_grants,
-                            &guard,
-                        )
-                        .await
-                }
-            }
-            #[cfg(not(test))]
-            {
-                installer
-                    .install_with_operation_and_event_sink_grants(
-                        &manifest,
-                        &plugin_dir,
-                        source,
-                        disposition,
-                        chrono::Utc::now(),
-                        &event_sink_grants,
-                        &guard,
-                    )
-                    .await
-            }
+            installer
+                .install_with_operation(
+                    &staged.manifest,
+                    &staged.plugin_dir,
+                    staged.source.clone(),
+                    disposition,
+                    chrono::Utc::now(),
+                    Some(&event_sink_grants),
+                    &guard,
+                    fault.install_fault(),
+                )
+                .await
         }
     };
     match install_result {
@@ -2276,15 +2188,11 @@ async fn fetch_and_place_artifact(
     // Check both targets before moving either member. symlink_metadata also
     // sees broken links; create_new below separately closes no-replace races.
     for destination in std::iter::once(&dest_bin).chain(has_license.then_some(&dest_license)) {
-        match tokio::fs::symlink_metadata(destination).await {
-            Ok(_) => {
-                return Err(PluginError::InvalidManifest(format!(
-                    "artifact destination '{}' already exists",
-                    destination.display()
-                )))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        if optional_io(tokio::fs::symlink_metadata(destination).await)?.is_some() {
+            return Err(PluginError::InvalidManifest(format!(
+                "artifact destination '{}' already exists",
+                destination.display()
+            )));
         }
     }
     move_artifact_file(&source_bin, &dest_bin, 0o755).await?;
@@ -2473,13 +2381,6 @@ async fn download_bytes(
     Ok(buffer)
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
-
 // ---------------------------------------------------------------------
 // Archive handling (path-traversal-safe)
 // ---------------------------------------------------------------------
@@ -2522,9 +2423,10 @@ async fn extract_archive(
         ArchiveKind::TarGz => extract_targz_sync(&bytes, &dest_dir, max_decompressed_bytes),
     })
     .await
-    .map_err(|error| {
-        PluginError::Registration(format!("archive extraction task panicked: {error}"))
-    })?
+    .map_err_context(
+        "archive extraction task panicked",
+        PluginError::Registration,
+    )?
 }
 
 /// Binary artifacts have a deliberately narrower layout than plugin bundles.
@@ -2545,21 +2447,19 @@ async fn extract_artifact_archive(
         match kind {
             ArchiveKind::Zip => {
                 let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice()))
-                    .map_err(|error| {
-                        PluginError::InvalidManifest(format!("invalid artifact zip: {error}"))
-                    })?;
+                    .map_err_context("invalid artifact zip", PluginError::InvalidManifest)?;
                 validate_artifact_zip_records(&bytes, &mut archive)?;
                 for index in 0..archive.len() {
-                    let mut file = archive.by_index(index).map_err(|error| {
-                        PluginError::InvalidManifest(format!("invalid artifact zip entry: {error}"))
-                    })?;
+                    let mut file = archive.by_index(index).map_err_context(
+                        "invalid artifact zip entry",
+                        PluginError::InvalidManifest,
+                    )?;
                     let entry_name = file
                         .name()
-                        .map_err(|error| {
-                            PluginError::InvalidManifest(format!(
-                                "invalid artifact zip entry name: {error}"
-                            ))
-                        })?
+                        .map_err_context(
+                            "invalid artifact zip entry name",
+                            PluginError::InvalidManifest,
+                        )?
                         .into_owned();
                     let regular_type = file
                         .unix_mode()
@@ -2628,9 +2528,10 @@ async fn extract_artifact_archive(
         Ok(seen.contains("LICENSE"))
     })
     .await
-    .map_err(|error| {
-        PluginError::Registration(format!("artifact extraction task panicked: {error}"))
-    })?
+    .map_err_context(
+        "artifact extraction task panicked",
+        PluginError::Registration,
+    )?
 }
 
 /// zip 2 indexes central records by filename, hiding exact duplicates from
@@ -2712,7 +2613,7 @@ fn write_artifact_member(
     let out_path = dest_dir.join(name);
     // Besides canonical duplicates, create_new refuses real filesystem aliases
     // (e.g. executable 'license' versus 'LICENSE' on case-insensitive macOS).
-    let mut output = std::fs::OpenOptions::new()
+    let output = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&out_path)
@@ -2722,12 +2623,25 @@ fn write_artifact_member(
                 path.display()
             ))
         })?;
-    if let Err(error) = copy_capped(reader, &mut output, total, max_decompressed_bytes) {
-        drop(output);
-        let _ = std::fs::remove_file(&out_path);
-        return Err(error);
+    write_capped_file(reader, output, &out_path, total, max_decompressed_bytes)
+}
+
+/// The caller chooses whether to require a fresh artifact or allow a regular
+/// bundle entry. On failure, close the file before unlinking even when the
+/// outer transaction will also remove the entire staging directory.
+fn write_capped_file(
+    reader: &mut impl std::io::Read,
+    mut file: std::fs::File,
+    path: &Path,
+    total: &mut u64,
+    max: u64,
+) -> PluginResult<()> {
+    let result = copy_capped(reader, &mut file, total, max);
+    drop(file);
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
     }
-    Ok(())
+    result
 }
 
 /// Copy `reader` into `writer` in small, bounded chunks, tallying bytes into
@@ -2764,6 +2678,32 @@ fn copy_capped(
     }
 }
 
+/// Both archive readers validate their own path and link rules before
+/// reaching this common writer. Directories have no payload to charge.
+fn unpack_bundle_entry(
+    path: &Path,
+    directory: bool,
+    #[cfg(unix)] mode: Option<u32>,
+    reader: &mut impl std::io::Read,
+    total: &mut u64,
+    max: u64,
+) -> PluginResult<()> {
+    if directory {
+        std::fs::create_dir_all(path)?;
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    write_capped_file(reader, std::fs::File::create(path)?, path, total, max)?;
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
 fn zip_entry_has_rooted_path(name: &str) -> bool {
     name.starts_with(['/', '\\'])
         || name
@@ -2780,7 +2720,7 @@ fn extract_zip_sync(
 
     let cursor = Cursor::new(bytes);
     let mut archive = zip::ZipArchive::new(cursor)
-        .map_err(|error| PluginError::InvalidManifest(format!("invalid zip archive: {error}")))?;
+        .map_err_context("invalid zip archive", PluginError::InvalidManifest)?;
 
     let mut total_decompressed_bytes: u64 = 0;
 
@@ -2790,9 +2730,7 @@ fn extract_zip_sync(
         })?;
         let entry_name = file
             .name()
-            .map_err(|error| {
-                PluginError::InvalidManifest(format!("invalid zip entry name: {error}"))
-            })?
+            .map_err_context("invalid zip entry name", PluginError::InvalidManifest)?
             .into_owned();
         // ZIP9 can discard absolute prefixes; reject those in the original name
         // before relying on its containment check for relative traversal.
@@ -2805,39 +2743,15 @@ fn extract_zip_sync(
                 entry_name
             )));
         };
-        let out_path = dest_dir.join(&relative_path);
-        if file.is_dir() {
-            std::fs::create_dir_all(&out_path)?;
-            continue;
-        }
-        if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut out_file = std::fs::File::create(&out_path)?;
-        if let Err(error) = copy_capped(
+        unpack_bundle_entry(
+            &dest_dir.join(&relative_path),
+            file.is_dir(),
+            #[cfg(unix)]
+            file.unix_mode(),
             &mut file,
-            &mut out_file,
             &mut total_decompressed_bytes,
             max_decompressed_bytes,
-        ) {
-            drop(out_file);
-            // Defense in depth: remove the partial file we were just writing
-            // even though the source transaction also wipes the whole
-            // staging directory on any `Err` from this function — a
-            // direct caller of this lower-level helper should never see a
-            // half-written entry either.
-            let _ = std::fs::remove_file(&out_path);
-            return Err(error);
-        }
-        drop(out_file);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Some(mode) = file.unix_mode() {
-                std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(mode))?;
-            }
-        }
+        )?;
     }
     Ok(())
 }
@@ -2908,47 +2822,15 @@ fn extract_targz_sync(
                 relative_path.display()
             )));
         }
-        let out_path = dest_dir.join(&relative_path);
-
-        // Directories carry no content to cap — just create and move on
-        // (mirrors `entry.unpack()`'s own directory handling, which this
-        // function replaces for content-bearing entries below so the
-        // decompressed-size cap can be enforced incrementally; see
-        // `copy_capped`).
-        if entry_type.is_dir() {
-            std::fs::create_dir_all(&out_path)?;
-            continue;
-        }
-
-        if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut out_file = std::fs::File::create(&out_path)?;
-        if let Err(error) = copy_capped(
+        unpack_bundle_entry(
+            &dest_dir.join(&relative_path),
+            entry_type.is_dir(),
+            #[cfg(unix)]
+            entry.header().mode().ok(),
             &mut entry,
-            &mut out_file,
             &mut total_decompressed_bytes,
             max_decompressed_bytes,
-        ) {
-            drop(out_file);
-            // Defense in depth: see the identical cleanup in
-            // `extract_zip_sync` — the whole staging dir is also wiped by
-            // the caller, but a direct caller of this helper shouldn't see
-            // a half-written entry either.
-            let _ = std::fs::remove_file(&out_path);
-            return Err(error);
-        }
-        drop(out_file);
-
-        // Preserve the entry's permission bits (matches `entry.unpack()`'s
-        // own behaviour, which this manual copy replaces).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(mode) = entry.header().mode() {
-                std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(mode))?;
-            }
-        }
+        )?;
     }
     Ok(())
 }

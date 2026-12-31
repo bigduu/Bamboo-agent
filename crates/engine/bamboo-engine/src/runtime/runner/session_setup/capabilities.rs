@@ -370,13 +370,7 @@ impl<'a> RequestRoutes<'a> {
                 tips.push_str("Use start only to dispatch a tracked Ticket. Bind expected_record_revision to the selected preview or inspect result.");
             }
             return (!tips.is_empty()).then(|| {
-                ContextBlock::new(
-                    ContextBlockType::ToolGuide,
-                    ContextBlockPriority::High,
-                    ContextBlockStability::RoundDynamic,
-                    "Project Manager Sessions and Tickets",
-                    tips,
-                )
+                ContextBlock::round_tool_guide("Project Manager Sessions and Tickets", tips)
             });
         }
         if !matches!(self.policy.role, SessionRole::Root | SessionRole::Worker)
@@ -394,13 +388,7 @@ impl<'a> RequestRoutes<'a> {
             Discoverable => "For work needing separate tracking, later follow-up, or handoff, use tool discovery to load SubAgent, then call it with role=ticket-creator and wait for its Ticket receipt.",
             _ => return None,
         };
-        Some(ContextBlock::new(
-            ContextBlockType::ToolGuide,
-            ContextBlockPriority::High,
-            ContextBlockStability::RoundDynamic,
-            "Project Tickets",
-            hint,
-        ))
+        Some(ContextBlock::round_tool_guide("Project Tickets", hint))
     }
 
     fn observation(&self) -> Value {

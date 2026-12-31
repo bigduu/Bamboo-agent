@@ -1,5 +1,6 @@
 //! Current, scoped, read-only objective projections. Never infer authority from
 //! a row or load transcripts, artifact contents, prompts or historic attempts.
+use bamboo_domain::json_size;
 use bamboo_domain::{ProjectId, TaskPriority};
 use bamboo_tickets::{
     canonical_bytes, content_hash, ArtifactVerificationStatus, AssignmentState, Authority, Error,
@@ -144,7 +145,7 @@ pub fn project(
     let mut bytes = 0;
     for ticket in selected.iter().skip(offset).take(request.limit) {
         let row = index.row(snapshot, ticket);
-        bytes += serde_json::to_vec(&row)?.len() + 1;
+        bytes += json_size::measure(&row)? + 1;
         if bytes > MAX_BYTES {
             if rows.is_empty() {
                 return Err(Error::ContextBudgetExceeded);
@@ -238,9 +239,7 @@ impl<'a> Index<'a> {
                 .tickets
                 .get(&request.work_id)
                 .ok_or(Error::ResyncRequired)?;
-            if request.generation != work.generation
-                || request.contract_revision != work.contract_revision
-            {
+            if !request.matches_work_revision(work) {
                 continue;
             }
             let counts = index

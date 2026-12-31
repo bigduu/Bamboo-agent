@@ -582,19 +582,17 @@ async fn work_root_admits_exact_dispatch_before_current_user_peer_at_running_saf
         ..Default::default()
     };
     let mut state = worker.agent_runtime_state.clone().unwrap();
-    let (_, _, messages) =
-        crate::runtime::runner::round_prelude::refresh_round_boundary_with_observation(
-            &mut worker,
-            &mut state,
-            &config,
-            None,
-            &tokio_util::sync::CancellationToken::new(),
-            None,
-            run,
-            true,
-        )
-        .await
-        .unwrap();
+    let (_, _, messages) = crate::runtime::runner::round_prelude::refresh_round_boundary(
+        &mut worker,
+        &mut state,
+        &config,
+        None,
+        &tokio_util::sync::CancellationToken::new(),
+        None,
+        Some((run, true)),
+    )
+    .await
+    .unwrap();
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].id, note.id.as_str());
     assert!(worker.has_pending_injected_messages());

@@ -80,30 +80,24 @@ fn preparation_error(session_id: &str, error: ChatError) -> HttpResponse {
                     "root_orchestration_authority_conflict",
                 ),
             };
-            HttpResponse::build(status).json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": code,
-                    "message": error.to_string(),
-                },
+            HttpResponse::build(status).json(crate::error::api_error_body!(
+                code,
+                error.to_string(),
                 "session_id": session_id,
-            }))
+            ))
         }
 
         ChatError::InvalidProjectIdentity { raw, message } => {
             preview::invalid_identity(session_id, &raw, &message)
         }
         ChatError::ProjectIdentityConflict { expected, actual } => {
-            HttpResponse::Conflict().json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "session_project_changed",
-                    "message": "Session Project membership changed while preparing chat"
-                },
+            HttpResponse::Conflict().json(crate::error::api_error_body!(
+                "session_project_changed",
+                "Session Project membership changed while preparing chat",
                 "session_id": session_id,
                 "expected_project_id": expected,
                 "actual_project_id": actual,
-            }))
+            ))
         }
         error => {
             tracing::error!("Chat turn preparation failed: {error}");
@@ -266,14 +260,13 @@ impl Chat<'_> {
                 .zip(crate::skill_runtime::workspace_identity(session).ok())
                 .is_some_and(|(before, after)| before == after);
             if project != session.project_id_meta() || !same_workspace {
-                return Err(Box::new(HttpResponse::Conflict().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "session_project_running_conflict",
-                "message": "A running or starting session cannot change Project or Workspace"
-            },
-            "session_id": session_id,
-        }))));
+                return Err(Box::new(HttpResponse::Conflict().json(
+                    crate::error::api_error_body!(
+                        "session_project_running_conflict",
+                        "A running or starting session cannot change Project or Workspace",
+                        "session_id": session_id,
+                    ),
+                )));
             }
         }
         // The session lock excludes HTTP startup. Retain the runners read
@@ -345,16 +338,14 @@ impl Chat<'_> {
             .as_ref()
             .is_some_and(has_workflow_authority);
         if input.root_orchestration_only.is_some() && existing_root {
-            return Err(Box::new(HttpResponse::build(StatusCode::PRECONDITION_REQUIRED).json(
-        serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "root_mode_operation_required",
-                "message": "Change an existing Root mode with a recoverable mode operation before chat",
-            },
-            "session_id": session_id,
-        }),
-    )));
+            return Err(Box::new(
+                HttpResponse::build(StatusCode::PRECONDITION_REQUIRED)
+                    .json(crate::error::api_error_body!(
+                        "root_mode_operation_required",
+                        "Change an existing Root mode with a recoverable mode operation before chat",
+                        "session_id": session_id,
+                    )),
+            ));
         }
 
         request::bind_turn_model(
@@ -453,9 +444,8 @@ impl Chat<'_> {
         )
         .map_err(|error| preparation_error(session_id, error))?;
         let session_was_created = session
-            .metadata
-            .get(bamboo_engine::session_app::chat::SESSION_START_SOURCE_METADATA_KEY)
-            .is_some_and(|source| source == "startup");
+            .raw_metadata(bamboo_engine::session_app::chat::SESSION_START_SOURCE_METADATA_KEY)
+            == Some("startup");
         // Explicit Workflow removal retires the snapshot and live pin with
         // admission of the user turn in either ordinary Root thinking mode.
         let retire_workflow = existing_ordinary_root
@@ -466,14 +456,13 @@ impl Chat<'_> {
                 .as_ref()
                 .is_some_and(|ids| ids.iter().all(|id| id.trim().is_empty()));
         if req.workflow_selection.is_some() && session.model_orchestration_only_enabled() {
-            return Err(Box::new(HttpResponse::Conflict().json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "root_orchestration_incompatible_mode",
-                    "message": "Delegate Workflow execution to an authorized Session",
-                },
-                "session_id": session_id,
-            }))));
+            return Err(Box::new(HttpResponse::Conflict().json(
+                crate::error::api_error_body!(
+                    "root_orchestration_incompatible_mode",
+                    "Delegate Workflow execution to an authorized Session",
+                    "session_id": session_id,
+                ),
+            )));
         }
         #[cfg(test)]
         let finish_refresh = begin(barrier, Phase::ProjectRefresh);
@@ -498,14 +487,11 @@ impl Chat<'_> {
                 .is_some_and(|original| changed_root_chat_prompt(&session, original).is_some())
             && goal_command.is_none()
         {
-            return Err(Box::new(HttpResponse::Conflict().json(serde_json::json!({
-        "error": {
-            "type": "api_error",
-            "code": "root_chat_prompt_conflict",
-            "message": "This Root cannot change its system prompt in a referenced turn. Keep the current prompt or send the change separately without message_id, thread_id, in_reply_to or correlation_id.",
-        },
-        "session_id": session_id,
-    }))));
+            return Err(Box::new(HttpResponse::Conflict().json(crate::error::api_error_body!(
+                "root_chat_prompt_conflict",
+                "This Root cannot change its system prompt in a referenced turn. Keep the current prompt or send the change separately without message_id, thread_id, in_reply_to or correlation_id.",
+                "session_id": session_id,
+            ))));
         }
 
         let source_scope_guard = self

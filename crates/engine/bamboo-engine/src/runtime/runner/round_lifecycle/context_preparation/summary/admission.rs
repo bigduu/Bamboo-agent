@@ -139,10 +139,7 @@ impl Request<'_> {
         let fixed_tokens = |session| {
             summary_boundary_fixed_tokens(
                 session,
-                config,
-                model_name,
-                tool_schemas,
-                llm,
+                RequestProjection::new(config, model_name, tool_schemas, llm),
                 budget,
                 counter,
                 None,
@@ -194,10 +191,9 @@ impl Request<'_> {
         // Microcompact-first: estimate how many tokens prompt cache compaction would save.
         // Only skip the model when prompt-side compaction reaches the shared target.
         // Merely falling below the trigger would leave the context near capacity.
-        let summary_tokens = session
-            .summary_for_prompt()
-            .map(|s| counter.count_message(&bamboo_agent_core::Message::system(&s.content)))
-            .unwrap_or(0);
+        let summary_tokens = session.summary_for_prompt().map_or(0, |s| {
+            counter.count_message(&bamboo_agent_core::Message::system(&s.content))
+        });
         let savings = estimate_prompt_cache_savings_with_fixed_tokens(
             session,
             budget,

@@ -4,6 +4,7 @@
 //! using the existing AutoDream predicate. Filenames contain no tool arguments.
 //! Actual tee writes schedule an opportunistic expiry sweep once an hour.
 
+use bamboo_domain::io_error::optional_io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
@@ -289,10 +290,9 @@ async fn cleanup_expired(
             {
                 continue;
             }
-            let metadata = match tokio::fs::symlink_metadata(file.path()).await {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
+            let Some(metadata) = optional_io(tokio::fs::symlink_metadata(file.path()).await)?
+            else {
+                continue;
             };
             if !metadata.is_file() || metadata.file_type().is_symlink() {
                 continue;
@@ -302,12 +302,8 @@ async fn cleanup_expired(
                 .ok()
                 .and_then(|modified| now.duration_since(modified).ok())
                 .is_some_and(|age| age >= retention);
-            if expired {
-                match tokio::fs::remove_file(file.path()).await {
-                    Ok(()) => removed += 1,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
+            if expired && optional_io(tokio::fs::remove_file(file.path()).await)?.is_some() {
+                removed += 1;
             }
         }
     }

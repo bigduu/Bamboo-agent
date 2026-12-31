@@ -94,11 +94,8 @@ pub(super) async fn choose(
     let (current, prepared) = projected_summary_request_tokens(
         session,
         plan,
-        config,
-        model,
+        RequestProjection::new(config, model, tools, llm),
         &session.id,
-        tools,
-        llm,
         budget,
         counter,
         None,
@@ -142,10 +139,9 @@ async fn original_input(
     {
         return None;
     }
-    let Ok(usage) = super::super::stream_execution::project_request_usage(
-        &staged, &prepared, config, tools, model, llm,
-    )
-    .await
+    let Ok(usage) = RequestProjection::new(config, model, tools, llm)
+        .measure(&staged, &prepared, None)
+        .await
     else {
         return None;
     };

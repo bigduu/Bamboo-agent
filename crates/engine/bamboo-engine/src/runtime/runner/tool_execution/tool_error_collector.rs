@@ -52,15 +52,6 @@ pub(crate) struct ToolErrorRecord {
 /// Maximum characters to keep for argument previews and result snippets.
 const PREVIEW_MAX_CHARS: usize = 512;
 
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let truncated: String = s.chars().take(max).collect();
-        format!("{truncated}...")
-    }
-}
-
 fn error_preview(canonical: &str, value: &str) -> String {
     if matches!(
         canonical,
@@ -73,7 +64,7 @@ fn error_preview(canonical: &str, value: &str) -> String {
         // private content. Keep correlation metadata, not those payloads.
         "[redacted]".to_string()
     } else {
-        truncate(value, PREVIEW_MAX_CHARS)
+        bamboo_domain::truncate_with_dots(value, PREVIEW_MAX_CHARS)
     }
 }
 

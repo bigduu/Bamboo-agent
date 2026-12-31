@@ -4,7 +4,6 @@ use super::ensure_no_symlink_components;
 use bamboo_agent_core::ToolCtx;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -24,7 +23,7 @@ pub struct Receipt {
 }
 
 pub fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    bamboo_domain::sha256_hex(bytes)
 }
 
 fn root() -> PathBuf {

@@ -1,7 +1,7 @@
 //! Process-local authority for the bounded ordinary Root update path.
 
 use super::{ParkedUpdateRoot, SessionActivationRouter, SessionUpdateAdmission, UpdateHold};
-use bamboo_domain::{RootActorRuntimeWrite, Session, SessionKind};
+use bamboo_domain::{RootActorRuntimeWrite, Session};
 use bamboo_tools::local_task_resources::{LocalTaskResources, LocalTaskUpdateHold};
 use std::{collections::HashMap, io, sync::Mutex};
 use tokio::sync::watch;
@@ -74,8 +74,7 @@ impl OrdinaryRootRegistry {
         let mut state = self.state()?;
         state.reap_finished();
         let run_id = writer.fence.run_id.clone();
-        if session.kind != SessionKind::Root
-            || !session.authority_identity.is_ordinary()
+        if !session.has_ordinary_root_authority()
             || writer.fence.actor_id.as_str() != session.id
             || writer.created_at != session.created_at
             || state.scopes.contains_key(&run_id)

@@ -20,17 +20,12 @@ pub async fn get_keyword_masking_config(
     } else {
         1
     };
-    let runtime = app_state
-        .config_application
-        .read()
-        .unwrap_or_else(|p| p.into_inner())
+    let runtime = bamboo_domain::poison::recover_silently(app_state.config_application.read())
         .masking_runtime(&config);
-    Ok(HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(serde_json::json!({
-            "entries":config.keyword_masking.entries,
-            "policy_version":version,
-            "activity":app_state.provider_registry.masking_activity(),
-            "provider_runtime":runtime
-        })))
+    Ok(crate::handlers::no_store_json(serde_json::json!({
+        "entries":config.keyword_masking.entries,
+        "policy_version":version,
+        "activity":app_state.provider_registry.masking_activity(),
+        "provider_runtime":runtime
+    })))
 }

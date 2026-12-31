@@ -71,21 +71,7 @@ mod physical {
                 return Err(std::io::Error::other("noncanonical namespace"));
             };
             let name = CString::new(part.as_bytes()).map_err(std::io::Error::other)?;
-            let fd = unsafe {
-                libc::openat(
-                    directory.as_raw_fd(),
-                    name.as_ptr(),
-                    libc::O_RDONLY
-                        | libc::O_DIRECTORY
-                        | libc::O_NOFOLLOW
-                        | libc::O_CLOEXEC
-                        | libc::O_NONBLOCK,
-                )
-            };
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            directory = unsafe { File::from_raw_fd(fd) };
+            directory = bamboo_domain::unix_path::open_read_at(&directory, &name, true)?;
         }
         Ok(directory)
     }

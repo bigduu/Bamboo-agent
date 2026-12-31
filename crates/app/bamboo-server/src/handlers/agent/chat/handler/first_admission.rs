@@ -1,7 +1,4 @@
-use actix_web::{
-    http::{header, StatusCode},
-    web, HttpRequest, HttpResponse, ResponseError,
-};
+use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse, ResponseError};
 use bamboo_domain::{SessionInboxReceipt, SessionMessageEnvelope, SessionMessageId};
 use bamboo_storage::FileSessionInbox;
 use uuid::Uuid;
@@ -48,7 +45,7 @@ pub(crate) async fn recover_first_chat(
     let request = request.into_inner();
     let options = request.execution;
     let request = web::Json(request.input);
-    let mut response = if is_first_chat(&request) {
+    let response = if is_first_chat(&request) {
         let identity = if http.headers().contains_key(IDEMPOTENCY_KEY_HEADER) {
             super::super::turn::fingerprint(&http, &request, options.as_deref())
         } else {
@@ -80,11 +77,7 @@ pub(crate) async fn recover_first_chat(
             "Use the body of the original first chat request.",
         )
     };
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    response
+    crate::handlers::no_store(response)
 }
 
 pub(super) async fn check_key(state: &AppState, key_digest: &str) -> ResponseResult<()> {

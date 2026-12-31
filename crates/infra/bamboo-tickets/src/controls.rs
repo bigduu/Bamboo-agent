@@ -34,8 +34,7 @@ pub(crate) fn matching_attempt<'a>(
     (a.id == submission.assignment_id
         && !submission.stale
         && submission.work_id == work.id
-        && submission.generation == work.generation
-        && submission.contract_revision == work.contract_revision
+        && submission.matches_work_revision(work)
         && a.work_id == work.id
         && a.generation == submission.generation
         && a.contract_revision == submission.contract_revision

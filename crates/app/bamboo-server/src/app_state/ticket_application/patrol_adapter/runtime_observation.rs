@@ -134,7 +134,7 @@ fn lineage(child: &Session, parent: &Session, assignment: &str) -> Result<()> {
         || child.parent_created_at != Some(parent.created_at)
         || child.root_session_id != parent.root_session_id
         || parent.spawn_depth.checked_add(1) != Some(child.spawn_depth)
-        || child.metadata.get(TICKET_LOCAL_PLAN_KEY).map(String::as_str) != Some(assignment)
+        || child.raw_metadata(TICKET_LOCAL_PLAN_KEY) != Some(assignment)
         // Ticket Work Project is independent of the Supervisor's tree Project.
         || project(child)? != project(parent)?
     {
@@ -278,10 +278,7 @@ async fn prepare_inner(
     let wait = (|| -> Result<Option<host::RuntimeWait>> {
         let runtime = child.agent_runtime_state.as_ref().unwrap();
         let evidence_ref = format!("patrol-native-wait-{}", fingerprint(&child)?);
-        let native_state = child
-            .metadata
-            .get("runtime.local_task.state")
-            .map(String::as_str);
+        let native_state = child.raw_metadata("runtime.local_task.state");
         let wait = if let Some(request_id) = assignment.awaiting_request.as_ref() {
             let Some(request) = snapshot.requests.get(request_id) else {
                 return Err(denied());
@@ -291,11 +288,7 @@ async fn prepare_inner(
                 || !assignment.process_stopped
                 || native_state != Some("stopped")
                 || child.last_run_status().as_deref() != Some("completed")
-                || child
-                    .metadata
-                    .get("runtime.completion_reason")
-                    .map(String::as_str)
-                    != Some("ticket_question_yield")
+                || child.raw_metadata("runtime.completion_reason") != Some("ticket_question_yield")
             {
                 return Ok(None);
             }
@@ -388,7 +381,7 @@ async fn prepare_inner(
         return Err(Error::RevisionConflict);
     }
     let (fresh, _) = app.authority(Principal::Runtime).await?;
-    if !Arc::ptr_eq(&fresh, service) || fresh.published()?.0 != commit {
+    if !Arc::ptr_eq(&fresh, service) || fresh.published_commit()? != commit {
         return Err(Error::RevisionConflict);
     }
     let (_, fresh_parent) = ticket_runtime::verified_scope_binding_for_service(

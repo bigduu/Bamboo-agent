@@ -615,7 +615,7 @@ pub async fn legacy_commit(
     let mut binding = binding(&supervisor)?;
     let service = if scope.join("HEAD").exists() {
         let offline = offline_service(data, &supervisor)?;
-        binding = offline.published()?.1.binding;
+        binding = offline.published_binding()?;
         drop(offline);
         TicketService::open(&scope, binding.clone())?
     } else {

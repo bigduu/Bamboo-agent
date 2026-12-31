@@ -5,6 +5,7 @@ use super::{InitializationFailure, InitializationResult};
 use crate::error::{McpError, Result};
 use crate::manager::log_privacy::diagnostic_id;
 use crate::types::{McpCallResult, McpStructuredContent, McpTool};
+use bamboo_domain::ResultContext;
 use futures::future::BoxFuture;
 use rmcp::model::{
     CallToolResult, CancelTaskParams, CancelTaskRequest, ClientCapabilities, ClientConfig,
@@ -16,7 +17,7 @@ use rmcp::service::{
     ClientCacheConfig, NotificationContext, Peer, PeerRequestOptions, RequestContext,
     RunningService, Service, ServiceError,
 };
-use rmcp::transport::{IntoTransport, Transport};
+use rmcp::transport::IntoTransport;
 use rmcp::{ClientLifecycleMode, ClientServiceExt, RoleClient};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -120,13 +121,7 @@ impl McpProtocolClient {
         T: IntoTransport<RoleClient, E, A> + 'static,
         E: std::error::Error + Send + Sync + 'static,
     {
-        Self::from_transport(transport.into_transport())
-    }
-    fn from_transport<T>(transport: T) -> Self
-    where
-        T: Transport<RoleClient> + 'static,
-        T::Error: Send + Sync,
-    {
+        let transport = transport.into_transport();
         let (notification_tx, notification_rx) = mpsc::channel(NOTIFICATION_CHANNEL_CAPACITY);
         let start: StartClient = Box::new(move |handler| {
             Box::pin(async move {
@@ -252,7 +247,7 @@ impl McpProtocolClient {
             service
                 .close_with_timeout(Duration::from_secs(5))
                 .await
-                .map_err(|error| McpError::Connection(error.to_string()))?;
+                .map_err_text(McpError::Connection)?;
         }
         Ok(())
     }
@@ -458,11 +453,10 @@ impl McpProtocolClient {
         let is_error = result.is_error.unwrap_or(false);
         if let Some(validator) = self.output_validators.read().await.get(name).cloned() {
             match &result.structured_content {
-                Some(value) => validator.validate(value).map_err(|error| {
-                    McpError::Protocol(format!(
-                        "MCP structuredContent does not conform to outputSchema: {error}"
-                    ))
-                })?,
+                Some(value) => validator.validate(value).map_err_context(
+                    "MCP structuredContent does not conform to outputSchema",
+                    McpError::Protocol,
+                )?,
                 None if !is_error => {
                     return Err(McpError::Protocol(
                         "MCP tool declared outputSchema but omitted structuredContent".into(),

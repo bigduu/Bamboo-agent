@@ -66,11 +66,7 @@ pub fn history_page_start<T: Borrow<Message>>(messages: &[T], end: usize, limit:
 
 /// Later Tool/System records stay with this assistant until the next User/Assistant.
 pub fn opens_history_tool_group(message: &Message) -> bool {
-    message.role == Role::Assistant
-        && message
-            .tool_calls
-            .as_ref()
-            .is_some_and(|calls| !calls.is_empty())
+    message.role == Role::Assistant && message.has_tool_calls()
 }
 
 /// The lifetime and reset revision of a transcript being read.

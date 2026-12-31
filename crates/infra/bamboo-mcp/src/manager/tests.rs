@@ -232,10 +232,7 @@ async fn prepare_mock_with_config(
     )
     .expect("coherent mock publication");
     let activation = manager.prepare_runtime_tasks(publication.clone(), notification_rx);
-    PreparedServerRuntime {
-        publication: Some(publication),
-        activation: Some(activation),
-    }
+    PreparedServerRuntime::new(publication, activation)
 }
 
 async fn publish_mock(
@@ -258,7 +255,7 @@ async fn publish_mock_inner(
     start_tasks: bool,
 ) -> Arc<ServerPublication> {
     let _reconcile = manager.reconcile_lock.lock().await;
-    let replacement = prepared.publication().clone();
+    let replacement = prepared.publication.clone();
     let base = manager.authority.generation();
     let next = McpRuntimeGeneration::plan(
         &base,
@@ -280,8 +277,8 @@ async fn publish_mock_inner(
                 }
             }
         });
-    let mut commit = prepared.into_commit();
-    let publication = commit.publication().clone();
+    let mut commit = prepared;
+    let publication = commit.publication.clone();
     commit.mark_published();
     if start_tasks {
         commit.activate();
@@ -500,6 +497,36 @@ async fn resolved_calls_are_affine_to_their_manager_authority() {
     ));
     assert_eq!(controls.calls.load(Ordering::SeqCst), 1);
     manager.stop_server("owned").await.unwrap();
+}
+
+#[tokio::test]
+async fn reconcile_returns_commit_receipts_and_keeps_error_domains_distinct() {
+    let manager = McpServerManager::new();
+    let force = std::collections::HashSet::new();
+    let original = manager.authority.generation();
+    let mut config = McpConfig::default();
+    config.servers.push(test_config(" "));
+    let failure = manager
+        .reconcile_and_commit(&config, None, &force, || async { Err::<(), _>(40_u64) })
+        .await;
+    assert!(matches!(
+        failure,
+        Err(ReconcileError::Stage(McpError::InvalidConfig(_)))
+    ));
+    config.servers.clear();
+    let failure = manager
+        .reconcile_and_commit(&config, None, &force, || async { Err::<(), _>(41_u64) })
+        .await;
+    assert!(matches!(failure, Err(ReconcileError::Commit(41))));
+    assert!(manager.authority.is_current(&original));
+    let receipt = manager
+        .reconcile_and_commit(&config, None, &force, || async {
+            Ok::<_, u64>(Box::new(42_u64))
+        })
+        .await
+        .unwrap();
+    assert_eq!(*receipt, 42);
+    assert!(!manager.authority.is_current(&original));
 }
 
 #[tokio::test]
@@ -857,7 +884,7 @@ async fn capacity_one_ready_batch_finishes_writer_and_excludes_successor() {
     )
     .await;
     let first_tools = first_candidate
-        .publication()
+        .publication
         .catalog
         .aliases()
         .into_iter()
@@ -893,7 +920,7 @@ async fn capacity_one_ready_batch_finishes_writer_and_excludes_successor() {
     )
     .await;
     let second_tools = second_candidate
-        .publication()
+        .publication
         .catalog
         .aliases()
         .into_iter()
@@ -1098,14 +1125,11 @@ async fn install_collision_preserves_existing_generation_and_drops_candidate() {
     )
     .unwrap();
     let activation = manager.prepare_runtime_tasks(candidate.clone(), None);
-    let staged = PreparedServerRuntime {
-        publication: Some(candidate),
-        activation: Some(activation),
-    };
+    let staged = PreparedServerRuntime::new(candidate, activation);
     let base = manager.authority.generation();
     let error = McpRuntimeGeneration::plan(
         &base,
-        std::slice::from_ref(staged.publication()),
+        std::slice::from_ref(&staged.publication),
         &[],
         manager.authority.ledger_relationship_limit,
         true,
@@ -2034,8 +2058,8 @@ async fn snapshots_are_old_or_new_during_bulk_publication() {
             transport,
         )
         .await;
-        let mut commit = staged.into_commit();
-        let publication = commit.publication().clone();
+        let mut commit = staged;
+        let publication = commit.publication.clone();
         commit.mark_published();
         commit.discard_activation();
         replacements.push(publication);
@@ -2512,7 +2536,7 @@ async fn rejected_staged_runtime_drops_transport_without_snapshot_retention() {
         transport,
     )
     .await;
-    let runtime = staged.publication().runtime.clone();
+    let runtime = staged.publication.runtime.clone();
     drop(staged);
     assert_eq!(runtime.fence_state(), FenceState::Closed);
     assert_eq!(runtime.active_calls(), 0);

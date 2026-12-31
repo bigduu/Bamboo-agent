@@ -1,5 +1,6 @@
 //! State owned by one chat, including the composer and per-block display caches.
 use super::*;
+use serde_json::Value;
 
 #[derive(Debug, Clone)]
 pub enum MessageRole {
@@ -80,54 +81,27 @@ pub(super) enum ChildStartIntent {
     Any,
 }
 
-fn is_subagent_tool_name(name: &str) -> bool {
-    name.chars()
-        .filter(|character| !matches!(character, '_' | '-'))
-        .flat_map(char::to_lowercase)
-        .eq("subagent".chars())
-}
-
-pub(super) fn child_start_intent(
-    tool_name: &str,
-    arguments: &serde_json::Value,
-) -> Option<ChildStartIntent> {
-    if !is_subagent_tool_name(tool_name) {
+pub(super) fn child_start_intent(tool_name: &str, arguments: &Value) -> Option<ChildStartIntent> {
+    if !crate::subagents::is_subagent_tool_name(tool_name) {
         return None;
     }
     let action = arguments.get("action")?.as_str()?;
     let child_id = || {
         arguments
             .get("child_session_id")
-            .and_then(serde_json::Value::as_str)
+            .and_then(Value::as_str)
             .filter(|id| !id.trim().is_empty())
             .map(|id| ChildStartIntent::Exact(id.to_string()))
     };
     match action {
-        "create"
-            if arguments
-                .get("auto_run")
-                .and_then(serde_json::Value::as_bool)
-                != Some(false) =>
-        {
+        "create" if arguments.get("auto_run").and_then(Value::as_bool) != Some(false) => {
             Some(ChildStartIntent::Any)
         }
         "run" => child_id(),
-        "send_message"
-            if arguments
-                .get("auto_run")
-                .and_then(serde_json::Value::as_bool)
-                != Some(false) =>
-        {
+        "send_message" if arguments.get("auto_run").and_then(Value::as_bool) != Some(false) => {
             child_id()
         }
-        "update"
-            if arguments
-                .get("auto_run")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true) =>
-        {
-            child_id()
-        }
+        "update" if arguments.get("auto_run").and_then(Value::as_bool) == Some(true) => child_id(),
         _ => None,
     }
 }
@@ -140,11 +114,11 @@ pub(super) fn historical_child_start_intent(tool: &ToolCallDisplay) -> Option<Ch
     }
     tool.result
         .as_deref()
-        .and_then(|result| serde_json::from_str::<serde_json::Value>(result).ok())
+        .and_then(|result| serde_json::from_str::<Value>(result).ok())
         .and_then(|result| {
             result
                 .get("child_session_id")
-                .and_then(serde_json::Value::as_str)
+                .and_then(Value::as_str)
                 .filter(|id| !id.trim().is_empty())
                 .map(|id| ChildStartIntent::Exact(id.to_string()))
         })

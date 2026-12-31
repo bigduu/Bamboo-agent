@@ -2,27 +2,63 @@
 use super::*;
 
 impl App {
-    /// Whether an exclusive modal currently owns the keyboard. `F1`/Ctrl+`?`/
-    /// Ctrl+L are gated on this so they can't stack a second overlay on top.
+    /// Dialogs in keyboard priority order. Several may coexist, for example
+    /// when an approval request arrives while a local editor is open.
+    pub(super) fn open_dialogs(&self) -> impl Iterator<Item = ActionContext> {
+        use ActionContext::*;
+        [
+            (self.serve_offer.is_some(), ServeOffer),
+            (
+                self.pending_question.is_some(),
+                self.pending_question_context(),
+            ),
+            (
+                self.permission_rule_confirm.is_some(),
+                PermissionRuleConfirm,
+            ),
+            (self.permission_delete.is_some(), PermissionDeleteConfirm),
+            (
+                self.permission_mode_confirm.is_some(),
+                PermissionModeConfirm,
+            ),
+            (self.pending_delete.is_some(), SessionDeleteConfirm),
+            (
+                self.pending_schedule_delete.is_some(),
+                ScheduleDeleteConfirm,
+            ),
+            (self.subagent_tree.is_some(), SubagentTree),
+            (self.task_plan.is_some(), TaskPlan),
+            (self.session_picker.is_some(), self.session_picker_context()),
+            (self.model_picker.is_some(), ModelPicker),
+            (self.command_palette.is_some(), CommandPalette),
+            (self.schedule_rename.is_some(), ScheduleRename),
+            (self.schedule_cadence.is_some(), ScheduleInterval),
+            (self.schedule_prompt.is_some(), SchedulePrompt),
+            (self.schedule_form.is_some(), ScheduleForm),
+            (self.schedule_sessions.is_some(), ScheduleSessions),
+            (self.schedule_runs.is_some(), ScheduleRuns),
+            (self.fence_copy_picker.is_some(), FenceCopyPicker),
+            (self.config_editor.is_some(), ConfigEditor),
+            (self.permission_editor.is_some(), PermissionEditor),
+            (self.terminal_settings.is_some(), TerminalSettings),
+        ]
+        .into_iter()
+        .filter_map(|(open, context)| open.then_some(context))
+    }
+
+    // Permission controls take focus without disabling global shortcuts.
+    // Check the full stack because another, exclusive dialog can be underneath.
     pub(super) fn any_modal_open(&self) -> bool {
-        self.serve_offer.is_some()
-            || self.pending_question.is_some()
-            || self.pending_delete.is_some()
-            || self.pending_schedule_delete.is_some()
-            || self.subagent_tree.is_some()
-            || self.task_plan.is_some()
-            || self.session_picker.is_some()
-            || self.model_picker.is_some()
-            || self.command_palette.is_some()
-            || self.schedule_form.is_some()
-            || self.schedule_rename.is_some()
-            || self.schedule_cadence.is_some()
-            || self.schedule_prompt.is_some()
-            || self.schedule_runs.is_some()
-            || self.schedule_sessions.is_some()
-            || self.fence_copy_picker.is_some()
-            || self.config_editor.is_some()
-            || self.terminal_settings.is_some()
+        use ActionContext::*;
+        self.open_dialogs().any(|context| {
+            !matches!(
+                context,
+                PermissionRuleConfirm
+                    | PermissionDeleteConfirm
+                    | PermissionModeConfirm
+                    | PermissionEditor
+            )
+        })
     }
 
     pub(super) fn pending_question_context(&self) -> ActionContext {
@@ -34,12 +70,13 @@ impl App {
         }
     }
 
-    fn session_picker_context(&self) -> ActionContext {
-        match self.session_picker.as_ref().map(|picker| &picker.mode) {
-            Some(SessionPickerMode::Rename { .. }) => ActionContext::SessionPickerRename,
-            Some(SessionPickerMode::Pinning { .. }) => ActionContext::SessionPickerPinning,
-            _ => ActionContext::SessionPickerBrowse,
-        }
+    pub(super) fn session_picker_context(&self) -> ActionContext {
+        self.session_picker
+            .as_ref()
+            .and_then(|picker| picker.edit.as_ref())
+            .map_or(ActionContext::SessionPickerBrowse, |edit| {
+                edit.change.intent().context()
+            })
     }
 
     fn tab_context(&self) -> ActionContext {
@@ -57,63 +94,23 @@ impl App {
         }
     }
 
-    /// Build the one authoritative precedence stack used by the resolver.
-    /// The first context with a binding wins; global bindings are therefore
-    /// fallbacks behind the visible modal, overlay, or focused widget.
-    pub(super) fn active_action_contexts(&self) -> Vec<ActionContext> {
-        let primary = if self.notifications_visible {
+    pub(super) fn primary_action_context(&self) -> ActionContext {
+        if self.notifications_visible {
             ActionContext::Notifications
         } else if self.help_visible && !self.any_modal_open() {
             ActionContext::Help
-        } else if self.serve_offer.is_some() {
-            ActionContext::ServeOffer
-        } else if self.pending_question.is_some() {
-            self.pending_question_context()
-        } else if self.permission_rule_confirm.is_some() {
-            ActionContext::PermissionRuleConfirm
-        } else if self.permission_delete.is_some() {
-            ActionContext::PermissionDeleteConfirm
-        } else if self.permission_mode_confirm.is_some() {
-            ActionContext::PermissionModeConfirm
-        } else if self.pending_delete.is_some() {
-            ActionContext::SessionDeleteConfirm
-        } else if self.pending_schedule_delete.is_some() {
-            ActionContext::ScheduleDeleteConfirm
-        } else if self.subagent_tree.is_some() {
-            ActionContext::SubagentTree
-        } else if self.task_plan.is_some() {
-            ActionContext::TaskPlan
-        } else if self.session_picker.is_some() {
-            self.session_picker_context()
-        } else if self.model_picker.is_some() {
-            ActionContext::ModelPicker
-        } else if self.command_palette.is_some() {
-            ActionContext::CommandPalette
-        } else if self.schedule_rename.is_some() {
-            ActionContext::ScheduleRename
-        } else if self.schedule_cadence.is_some() {
-            ActionContext::ScheduleInterval
-        } else if self.schedule_prompt.is_some() {
-            ActionContext::SchedulePrompt
-        } else if self.schedule_form.is_some() {
-            ActionContext::ScheduleForm
-        } else if self.schedule_sessions.is_some() {
-            ActionContext::ScheduleSessions
-        } else if self.schedule_runs.is_some() {
-            ActionContext::ScheduleRuns
-        } else if self.fence_copy_picker.is_some() {
-            ActionContext::FenceCopyPicker
-        } else if self.config_editor.is_some() {
-            ActionContext::ConfigEditor
-        } else if self.permission_editor.is_some() {
-            ActionContext::PermissionEditor
-        } else if self.terminal_settings.is_some() {
-            ActionContext::TerminalSettings
         } else {
-            self.tab_context()
-        };
+            self.open_dialogs()
+                .next()
+                .unwrap_or_else(|| self.tab_context())
+        }
+    }
 
-        let mut contexts = vec![primary];
+    /// Fall back from the focused widget to the tab and global bindings.
+    pub(super) fn active_action_contexts(&self) -> Vec<ActionContext> {
+        let primary = self.primary_action_context();
+        let mut contexts = Vec::with_capacity(3);
+        contexts.push(primary);
         if primary == ActionContext::ConversationBlock {
             contexts.push(ActionContext::Chat);
         }
@@ -327,18 +324,18 @@ impl App {
     }
 
     pub(crate) fn workspace_controls_enabled(&self) -> bool {
-        self.running && self.active_action_contexts()[0] == self.tab_context()
+        self.running && self.primary_action_context() == self.tab_context()
     }
 
     pub(super) fn chat_composer_focused(&self) -> bool {
-        self.active_action_contexts()[0] == ActionContext::Chat
+        self.primary_action_context() == ActionContext::Chat
     }
 
     pub(super) fn cron_editor_focused(&self) -> bool {
         self.schedule_cadence
             .as_ref()
             .is_some_and(|editor| matches!(editor.kind, ScheduleCadenceKind::CronExpression))
-            && self.active_action_contexts()[0] == ActionContext::ScheduleInterval
+            && self.primary_action_context() == ActionContext::ScheduleInterval
     }
 
     pub(super) fn wants_bracketed_paste(&self) -> bool {
@@ -507,18 +504,15 @@ impl App {
         let Some(action) = self.resolve_context_action(ActionContext::Help, key) else {
             return;
         };
-        let max = self.help_max_scroll.get();
-        match action {
-            ActionId::NavigateUp => self.help_scroll = self.help_scroll.saturating_sub(1),
-            ActionId::NavigateDown => {
-                self.help_scroll = self.help_scroll.saturating_add(1).min(max)
-            }
-            ActionId::PageUp => self.help_scroll = self.help_scroll.saturating_sub(10),
-            ActionId::PageDown => self.help_scroll = self.help_scroll.saturating_add(10).min(max),
-            ActionId::JumpFirst => self.help_scroll = 0,
-            ActionId::JumpLast => self.help_scroll = max,
-            ActionId::Cancel => self.help_visible = false,
-            _ => {}
+        if action == ActionId::Cancel {
+            self.help_visible = false;
+        } else {
+            scroll_panel(
+                &mut self.help_scroll,
+                self.help_max_scroll.get(),
+                action,
+                10,
+            );
         }
     }
 
@@ -526,22 +520,7 @@ impl App {
         let Some(action) = self.resolve_context_action(ActionContext::Notifications, key) else {
             return;
         };
-        let max = self.notification_max_scroll.get();
         match action {
-            ActionId::NavigateUp => {
-                self.notification_scroll = self.notification_scroll.saturating_sub(1)
-            }
-            ActionId::NavigateDown => {
-                self.notification_scroll = self.notification_scroll.saturating_add(1).min(max)
-            }
-            ActionId::PageUp => {
-                self.notification_scroll = self.notification_scroll.saturating_sub(10)
-            }
-            ActionId::PageDown => {
-                self.notification_scroll = self.notification_scroll.saturating_add(10).min(max)
-            }
-            ActionId::JumpFirst => self.notification_scroll = 0,
-            ActionId::JumpLast => self.notification_scroll = max,
             ActionId::Activate => {
                 let session_id = self
                     .notifications
@@ -563,7 +542,24 @@ impl App {
                 }
             }
             ActionId::Cancel => self.notifications_visible = false,
-            _ => {}
+            _ => scroll_panel(
+                &mut self.notification_scroll,
+                self.notification_max_scroll.get(),
+                action,
+                10,
+            ),
         }
     }
+}
+
+pub(super) fn scroll_panel(offset: &mut u16, max: u16, action: ActionId, page: u16) {
+    *offset = match action {
+        ActionId::NavigateUp => offset.saturating_sub(1),
+        ActionId::NavigateDown => offset.saturating_add(1).min(max),
+        ActionId::PageUp => offset.saturating_sub(page),
+        ActionId::PageDown => offset.saturating_add(page).min(max),
+        ActionId::JumpFirst => 0,
+        ActionId::JumpLast => max,
+        _ => return,
+    };
 }

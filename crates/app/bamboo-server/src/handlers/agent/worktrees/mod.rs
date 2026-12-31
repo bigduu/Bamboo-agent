@@ -13,7 +13,7 @@ pub(crate) use git::{committed_file_presence, root as checked_root, Worktree};
 use crate::app_state::{AppState, ConfigUpdateEffects};
 use crate::error::AppError;
 use actix_web::{web, HttpResponse};
-use bamboo_domain::{ProjectId, ProjectManifest, ProjectStatus};
+use bamboo_domain::{ProjectId, ProjectManifest, ProjectStatus, ResultContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -22,11 +22,11 @@ use std::path::{Component, Path, PathBuf};
 type Response = Result<HttpResponse, AppError>;
 
 fn project(state: &AppState, id: &str) -> Result<ProjectManifest, AppError> {
-    let id = ProjectId::parse(id).map_err(|e| AppError::BadRequest(e.to_string()))?;
+    let id = ProjectId::parse(id).map_err_text(AppError::BadRequest)?;
     state
         .project_store
         .get(&id)
-        .map_err(|e| AppError::NotFound(e.to_string()))
+        .map_err_text(AppError::NotFound)
 }
 
 async fn blocking<T: Send + 'static>(
@@ -91,7 +91,7 @@ pub async fn set_preferences(
                 })?;
                 probe
                     .close()
-                    .map_err(|e| format!("Could not remove worktree root probe: {e}"))?;
+                    .error_context("Could not remove worktree root probe")?;
                 canonical
                     .to_str()
                     .map(str::to_owned)
@@ -394,7 +394,7 @@ pub(crate) fn create_project_checkout(
 ) -> Result<PathBuf, String> {
     let canonical = repo
         .canonicalize()
-        .map_err(|e| format!("Repository is unavailable: {e}"))?;
+        .error_context("Repository is unavailable")?;
     // Re-run the same bounded discovery used by inventory. A path merely
     // being below a root, or sharing a common .git directory, is insufficient:
     // ignored trees, symlink escapes and stale inventory must not be admitted.
@@ -417,11 +417,10 @@ pub async fn create(
     request: web::Json<CreateRequest>,
 ) -> Response {
     let project = project(&state, &id)?;
-    if project.status != ProjectStatus::Active {
-        return Err(AppError::bad_request(
-            "Archived Projects cannot create worktrees",
-        ));
-    }
+    AppError::bad_request_if(
+        project.status != ProjectStatus::Active,
+        "Archived Projects cannot create worktrees",
+    )?;
     let request = request.into_inner();
     let preferences = state.config.read().await.worktrees.clone();
     let root = request

@@ -1,18 +1,22 @@
+use bamboo_domain::json_size;
+use bamboo_domain::poison::recover_silently;
+use bamboo_domain::JsonFields;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use WorkflowRunError::Preflight;
 
 use async_trait::async_trait;
 use bamboo_agent_core::tools::{
-    Tool, ToolClass, ToolCtx, ToolError, ToolExecutionSessionFlags, ToolOutcome, ToolResult,
+    Tool, ToolClass, ToolCtx, ToolError, ToolExecutionSessionFlags, ToolOutcome,
 };
 use bamboo_domain::{
-    StartWorkflowRun, WorkflowBudgetUsage, WorkflowBudgets, WorkflowDefinitionBundle,
-    WorkflowFailure, WorkflowFailureCode, WorkflowPlan, WorkflowProgress, WorkflowRunDefinition,
-    WorkflowRunEvent, WorkflowRunEventKind, WorkflowRunSnapshot, WorkflowRunStatus,
-    WorkflowStepKind, WorkflowStepSnapshot, WorkflowStepStatus, WorkflowStepTopology,
-    WorkflowSuspensionContext,
+    ResultContext, StartWorkflowRun, WorkflowBudgetUsage, WorkflowBudgets,
+    WorkflowDefinitionBundle, WorkflowFailure, WorkflowFailureCode, WorkflowPlan, WorkflowProgress,
+    WorkflowRunDefinition, WorkflowRunEvent, WorkflowRunEventKind, WorkflowRunSnapshot,
+    WorkflowRunStatus, WorkflowStepKind, WorkflowStepSnapshot, WorkflowStepStatus,
+    WorkflowStepTopology, WorkflowSuspensionContext,
 };
 use bamboo_engine::{
     FileWorkflowRunRepository, PermissionDecision, WorkflowDefinitionPort, WorkflowPolicyPort,
@@ -137,10 +141,7 @@ fn workflow_scope_change_is_blocked(
     engine: &WorkflowRunEngine,
     session_id: &str,
 ) -> bool {
-    let admitting = admissions
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .contains_key(session_id);
+    let admitting = recover_silently(admissions.lock()).contains_key(session_id);
     admitting || engine.is_session_active(session_id)
 }
 
@@ -151,7 +152,7 @@ struct WorkflowScopeAdmission {
 
 impl Drop for WorkflowScopeAdmission {
     fn drop(&mut self) {
-        let mut admissions = self.admissions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut admissions = recover_silently(self.admissions.lock());
         if let Some(count) = admissions.get_mut(&self.session_id) {
             *count -= 1;
             if *count == 0 {
@@ -176,7 +177,7 @@ impl WorkflowSessionPermissionPort for ServerWorkflowSessionPermissions {
             .sessions
             .try_load(session_id)
             .await
-            .map_err(|error| error.to_string())?
+            .stringify_err()?
             .ok_or_else(|| format!("workflow session '{session_id}' does not exist"))?;
         let configured = if session.has_plan_overlay() {
             bamboo_domain::PermissionMode::Plan
@@ -208,7 +209,7 @@ impl WorkflowRunAccess {
     ) -> Result<Self, String> {
         let repository = Arc::new(
             FileWorkflowRunRepository::new(data_dir.join("workflow-runs"))
-                .map_err(|error| format!("failed to initialize workflow journal: {error}"))?,
+                .error_context("failed to initialize workflow journal")?,
         );
         let agents = Arc::new(WorkflowAgentAdapter::default());
         let engine = WorkflowRunEngine::new(
@@ -238,7 +239,7 @@ impl WorkflowRunAccess {
         engine
             .recover()
             .await
-            .map_err(|error| format!("failed to recover workflow journal: {error}"))?;
+            .error_context("failed to recover workflow journal")?;
         Ok(Self {
             engine,
             skills,
@@ -271,10 +272,7 @@ impl WorkflowRunAccess {
             + 'static,
     {
         let permit = self.admit_operation()?;
-        *self
-            .scope_admissions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        *recover_silently(self.scope_admissions.lock())
             .entry(session_id.to_string())
             .or_default() += 1;
         let admission = WorkflowScopeAdmission {
@@ -329,13 +327,13 @@ impl WorkflowRunAccess {
         &self,
         session_id: &str,
     ) -> Result<(Option<PathBuf>, bool), WorkflowRunError> {
+        let session = self
+            .sessions
+            .try_load(session_id)
+            .await
+            .map_err(|_| Preflight("session state is unavailable".to_string()))?;
         let session =
-            self.sessions.try_load(session_id).await.map_err(|_| {
-                WorkflowRunError::Preflight("session state is unavailable".to_string())
-            })?;
-        let session = session.ok_or_else(|| {
-            WorkflowRunError::Preflight("workflow session does not exist".to_string())
-        })?;
+            session.ok_or_else(|| Preflight("workflow session does not exist".to_string()))?;
         let preferred = session.workspace.map(PathBuf::from);
         let workspace =
             bamboo_agent_core::workspace_state::ensure_session_workspace(session_id, preferred)
@@ -480,12 +478,10 @@ impl WorkflowRunAccess {
                 .project_id
                 .as_ref()
                 .map(bamboo_domain::ProjectId::as_str)
-                != args.get("project_id").and_then(Value::as_str)
+                != args.str_field("project_id")
                 || context.project_id.is_none()
             {
-                return Err(WorkflowRunError::Preflight(
-                    "Workflow authoring project changed".into(),
-                ));
+                return Err(Preflight("Workflow authoring project changed".into()));
             }
             let definition = skill_curator_definition()?;
             WorkflowDefinitionBundle {
@@ -501,7 +497,7 @@ impl WorkflowRunAccess {
             }
         } else {
             if workflow_id == bamboo_skills::SKILL_CURATOR_ID {
-                return Err(WorkflowRunError::Preflight(
+                return Err(Preflight(
                     "Start Skill Curator from the Workflow authoring panel".into(),
                 ));
             }
@@ -516,31 +512,27 @@ impl WorkflowRunAccess {
                         && entry.revision == revision
                         && entry.status == bamboo_skills::WorkflowStatus::Valid
                 })
-                .ok_or_else(|| {
-                    WorkflowRunError::Preflight("requested workflow revision is unavailable".into())
-                })?;
+                .ok_or_else(|| Preflight("requested workflow revision is unavailable".into()))?;
             if entry.kind != bamboo_skills::WorkflowKind::Orchestration {
-                return Err(WorkflowRunError::Preflight(
+                return Err(Preflight(
                     "instruction workflows must be activated with load_skill".to_string(),
                 ));
             }
             if automatic && !context.automatic_opted_in {
-                return Err(WorkflowRunError::Preflight(
+                return Err(Preflight(
                     "model-started orchestration requires explicit session opt-in".to_string(),
                 ));
             }
             let bundle = store
                 .pin_workflow_definition_bundle(workflow_id, revision)
                 .await
-                .map_err(|_| {
-                    WorkflowRunError::Preflight("workflow catalog pin failed".to_string())
-                })?;
+                .map_err(|_| Preflight("workflow catalog pin failed".to_string()))?;
             if bundle
                 .definitions
                 .values()
                 .any(|nested| nested.id == bamboo_skills::SKILL_CURATOR_ID)
             {
-                return Err(WorkflowRunError::Preflight(
+                return Err(Preflight(
                     "Skill Curator is unavailable as a nested Workflow".into(),
                 ));
             }
@@ -548,17 +540,17 @@ impl WorkflowRunAccess {
         };
         let policy = if automatic { "automatic" } else { "explicit" };
         if bundle.root_invocation_policy[policy].as_bool() != Some(true) {
-            return Err(WorkflowRunError::Preflight(format!(
+            return Err(Preflight(format!(
                 "pinned workflow invocation policy denies {policy} start"
             )));
         }
-        let bundle_bytes = serde_json::to_vec(&bundle)
-            .map_err(|_| WorkflowRunError::Preflight("workflow bundle is invalid".to_string()))?
-            .len();
+        let bundle_bytes = json_size::measure(&bundle)
+            .map_err(|_| Preflight("workflow bundle is invalid".to_string()))?;
         enforce_pinned_bundle_limits(bundle.definitions.len(), bundle_bytes)?;
-        let mut definition = bundle.root().cloned().ok_or_else(|| {
-            WorkflowRunError::Preflight("pinned workflow root is missing".to_string())
-        })?;
+        let mut definition = bundle
+            .root()
+            .cloned()
+            .ok_or_else(|| Preflight("pinned workflow root is missing".to_string()))?;
         if invoker == WorkflowInvoker::Schedule {
             ensure_scheduled_readonly_workflow(&bundle, &definition)?;
         }
@@ -623,9 +615,7 @@ impl WorkflowRunAccess {
             .map_err(|_| WorkflowRunError::Storage("session state unavailable".to_string()))?
             .ok_or(WorkflowRunError::NotFound)?;
         let ids = session
-            .metadata
-            .get(bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY)
-            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+            .metadata_json::<Vec<String>>(bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY)
             .unwrap_or_default();
         if ids.len() < MAX_WORKFLOW_RUN_IDS_PER_SESSION {
             return Ok(());
@@ -650,13 +640,13 @@ impl WorkflowRunAccess {
                     &[bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY],
                     move |session| {
                         let mut ids = session
-                            .metadata
-                            .get(bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY)
-                            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+                            .metadata_json::<Vec<String>>(
+                                bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY,
+                            )
                             .unwrap_or_default();
                         ids.retain(|id| !evictable.contains(id));
-                        session.metadata.insert(
-                            bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY.to_string(),
+                        session.set_raw_metadata(
+                            bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY,
                             serde_json::to_string(&ids)
                                 .expect("string vector serialization cannot fail"),
                         );
@@ -672,15 +662,12 @@ impl WorkflowRunAccess {
             .await
             .map_err(|_| WorkflowRunError::Storage("session state unavailable".to_string()))?
             .and_then(|session| {
-                session
-                    .metadata
-                    .get(bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY)
-                    .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+                session.metadata_json::<Vec<String>>(bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY)
             })
             .unwrap_or_default()
             .len();
         if remaining >= MAX_WORKFLOW_RUN_IDS_PER_SESSION {
-            return Err(WorkflowRunError::Preflight(
+            return Err(Preflight(
                 "workflow run index is full of active runs".to_string(),
             ));
         }
@@ -701,9 +688,7 @@ impl WorkflowRunAccess {
                 &[bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY],
                 move |session| {
                     let mut ids = session
-                        .metadata
-                        .get(bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY)
-                        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+                        .metadata_json::<Vec<String>>(bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY)
                         .unwrap_or_default();
                     ids.retain(|existing| existing != &run_id);
                     if ids.len() >= MAX_WORKFLOW_RUN_IDS_PER_SESSION {
@@ -711,8 +696,8 @@ impl WorkflowRunAccess {
                         return;
                     }
                     ids.push(run_id);
-                    session.metadata.insert(
-                        bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY.to_string(),
+                    session.set_raw_metadata(
+                        bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY,
                         serde_json::to_string(&ids)
                             .expect("string vector serialization cannot fail"),
                     );
@@ -758,9 +743,7 @@ impl WorkflowRunAccess {
             .map_err(|_| WorkflowRunError::Storage("session state unavailable".to_string()))?
             .ok_or(WorkflowRunError::NotFound)?;
         let run_ids = session
-            .metadata
-            .get(bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY)
-            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+            .metadata_json::<Vec<String>>(bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY)
             .unwrap_or_default();
         let mut snapshots = Vec::new();
         let mut stale = BTreeSet::new();
@@ -783,13 +766,13 @@ impl WorkflowRunAccess {
                     &[bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY],
                     move |session| {
                         let mut ids = session
-                            .metadata
-                            .get(bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY)
-                            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+                            .metadata_json::<Vec<String>>(
+                                bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY,
+                            )
                             .unwrap_or_default();
                         ids.retain(|id| !stale.contains(id));
-                        session.metadata.insert(
-                            bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY.to_string(),
+                        session.set_raw_metadata(
+                            bamboo_skills::WORKFLOW_RUN_IDS_METADATA_KEY,
                             serde_json::to_string(&ids)
                                 .expect("string vector serialization cannot fail"),
                         );
@@ -890,12 +873,12 @@ impl WorkflowRunAccess {
             if progress.snapshot.definition_bundle.root_invocation_policy["automatic"].as_bool()
                 != Some(true)
             {
-                return Err(WorkflowRunError::Preflight(
+                return Err(Preflight(
                     "pinned workflow invocation policy denies automatic restart".to_string(),
                 ));
             }
             if !context.automatic_opted_in {
-                return Err(WorkflowRunError::Preflight(
+                return Err(Preflight(
                     "model-started orchestration restart requires explicit session opt-in"
                         .to_string(),
                 ));
@@ -970,11 +953,8 @@ fn ensure_scheduled_readonly_workflow(
     bundle: &WorkflowDefinitionBundle,
     definition: &WorkflowRunDefinition,
 ) -> Result<(), WorkflowRunError> {
-    let refuse = || {
-        WorkflowRunError::Preflight(
-            "scheduled workflows require a readonly Tool step or flat Sequence".into(),
-        )
-    };
+    let refuse =
+        || Preflight("scheduled workflows require a readonly Tool step or flat Sequence".into());
     if bundle.definitions.len() != 1 {
         return Err(refuse());
     }
@@ -1023,14 +1003,14 @@ fn ensure_workflow_restart_as_new_run_allowed(
             .values()
             .any(|definition| definition.id == bamboo_skills::SKILL_CURATOR_ID)
     {
-        return Err(WorkflowRunError::Preflight(
+        return Err(Preflight(
             "Create a new proposal from the Workflow authoring panel".into(),
         ));
     }
     match (snapshot.status, snapshot.suspension.as_ref()) {
         (WorkflowRunStatus::Suspended, Some(WorkflowSuspensionContext::Recovery { .. })) => Ok(()),
         (status, _) if status.is_terminal() => Err(WorkflowRunError::Terminal),
-        _ => Err(WorkflowRunError::Preflight(
+        _ => Err(Preflight(
             "only recovery-suspended workflows can restart as a new run".to_string(),
         )),
     }
@@ -1053,7 +1033,7 @@ fn ensure_completed_prefix_allowed(snapshot: &WorkflowRunSnapshot) -> Result<(),
                 _ => true,
             })
     {
-        return Err(WorkflowRunError::Preflight(
+        return Err(Preflight(
             "workflow completed-prefix continuation requires explicit readonly authority".into(),
         ));
     }
@@ -1110,12 +1090,12 @@ fn enforce_pinned_bundle_limits(
     serialized_bytes: usize,
 ) -> Result<(), WorkflowRunError> {
     if definition_count > MAX_PINNED_DEFINITIONS_PER_RUN {
-        return Err(WorkflowRunError::Preflight(
+        return Err(Preflight(
             "workflow dependency count exceeds the server limit".to_string(),
         ));
     }
     if serialized_bytes > MAX_PINNED_BUNDLE_BYTES_PER_RUN {
-        return Err(WorkflowRunError::Preflight(
+        return Err(Preflight(
             "workflow definition bundle exceeds the server size limit".to_string(),
         ));
     }
@@ -1355,43 +1335,24 @@ fn public_workflow_failure(failure: WorkflowFailure) -> PublicWorkflowFailure {
     }
 }
 
-// Called only after the unique leaf/address check. This counts static Map
-// ancestors, without consulting item values or parsing an opaque runtime ID.
-fn workflow_step_map_depth(plan: &WorkflowPlan, step_id: &str) -> Option<usize> {
-    match plan {
-        WorkflowPlan::Step { step } => (step == step_id).then_some(0),
-        WorkflowPlan::Sequence { nodes } | WorkflowPlan::Parallel { nodes } => nodes
-            .iter()
-            .find_map(|node| workflow_step_map_depth(node, step_id)),
-        WorkflowPlan::Choice {
-            then_branch,
-            else_branch,
-            ..
-        } => workflow_step_map_depth(then_branch, step_id)
-            .or_else(|| workflow_step_map_depth(else_branch, step_id)),
-        WorkflowPlan::Map { body, .. } => {
-            workflow_step_map_depth(body, step_id).map(|depth| depth + 1)
-        }
-        WorkflowPlan::Retry { node, .. } => workflow_step_map_depth(node, step_id),
-    }
-}
+// Index the pinned plan once, even when a Map produced many runtime steps.
+// None records an ambiguous leaf, which can never authorize a topology.
+type StepPaths<'a> = BTreeMap<&'a str, Option<(Vec<usize>, usize)>>;
 
 fn public_workflow_step(
     step: WorkflowStepSnapshot,
-    plan: &WorkflowPlan,
+    paths: &StepPaths<'_>,
 ) -> PublicWorkflowStepSnapshot {
     PublicWorkflowStepSnapshot {
         id: step.id,
         topology: step.topology.filter(|topology| {
-            if plan
-                .step_topology(&topology.planned_step_id, topology.map_index_path.clone())
-                .as_ref()
-                != Some(topology)
-            {
+            let Some(Some((path, depth))) = paths.get(topology.planned_step_id.as_str()) else {
+                return false;
+            };
+            if path != &topology.plan_node_path || topology.map_index_path.len() > *depth {
                 return false;
             }
-            let complete = workflow_step_map_depth(plan, &topology.planned_step_id)
-                == Some(topology.map_index_path.len());
+            let complete = topology.map_index_path.len() == *depth;
             let unexpanded_placeholder = step.attempts == 0
                 && matches!(
                     step.status,
@@ -1436,6 +1397,16 @@ pub(crate) fn public_workflow_snapshot(snapshot: WorkflowRunSnapshot) -> PublicW
     let can_resume_completed_prefix = ensure_completed_prefix_allowed(&snapshot).is_ok();
     let planned_steps = public_planned_steps(&snapshot.definition);
     let plan = public_workflow_plan(&snapshot.definition.plan);
+    let mut paths = StepPaths::new();
+    snapshot
+        .definition
+        .plan
+        .visit_step_paths(|step, path, depth| {
+            paths
+                .entry(step)
+                .and_modify(|entry| *entry = None)
+                .or_insert_with(|| Some((path.to_vec(), depth)));
+        });
     let child_agent_count = snapshot.usage.agents;
     PublicWorkflowRunSnapshot {
         run_id: snapshot.run_id,
@@ -1454,7 +1425,7 @@ pub(crate) fn public_workflow_snapshot(snapshot: WorkflowRunSnapshot) -> PublicW
         steps: snapshot
             .steps
             .into_iter()
-            .map(|(id, step)| (id, public_workflow_step(step, &snapshot.definition.plan)))
+            .map(|(id, step)| (id, public_workflow_step(step, &paths)))
             .collect(),
         budget: snapshot.definition.budgets,
         usage: snapshot.usage,
@@ -1619,13 +1590,10 @@ impl WorkflowRunTool {
 
 #[async_trait]
 impl Tool for WorkflowRunTool {
-    fn name(&self) -> &str {
-        "workflow_run"
-    }
-
-    fn description(&self) -> &str {
-        "Start, inspect, cancel, or safely restart a catalog-pinned workflow run"
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "workflow_run",
+        "Start, inspect, cancel, or safely restart a catalog-pinned workflow run",
+    );
 
     fn parameters_schema(&self) -> Value {
         json!({
@@ -1669,7 +1637,7 @@ impl Tool for WorkflowRunTool {
     }
 
     fn classify(&self, args: &Value) -> ToolClass {
-        match args.get("action").and_then(Value::as_str) {
+        match args.str_field("action") {
             Some("get" | "list" | "events") => ToolClass::READONLY_PARALLEL,
             _ => ToolClass::MUTATING_SERIAL,
         }
@@ -1740,10 +1708,10 @@ impl Tool for WorkflowRunTool {
             }
         }
         .map_err(ToolError::execution)?;
-        Ok(ToolOutcome::Completed(ToolResult::text(
+        Ok(ToolOutcome::text(
             true,
             serde_json::to_string(&result).map_err(ToolError::execution)?,
-        )))
+        ))
     }
 }
 
@@ -1756,7 +1724,7 @@ fn workflow_tool_error(error: WorkflowRunError) -> ToolError {
             ToolError::invalid_arguments("workflow definition is invalid")
         }
         WorkflowRunError::UnsupportedMonetaryBudget => ToolError::invalid_arguments("workflow_monetary_budget_unsupported: named agents without monetary measurement do not support a finite monetary budget"),
-        WorkflowRunError::Preflight(_) => {
+        Preflight(_) => {
             ToolError::invalid_arguments("workflow preflight failed")
         }
         WorkflowRunError::Storage(details) => {

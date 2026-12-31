@@ -8,20 +8,6 @@ pub(crate) enum ModelPickerHitboxKind {
     Apply,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct ModelPickerHitbox {
-    pub(crate) kind: ModelPickerHitboxKind,
-    pub(crate) x: u16,
-    pub(crate) y: u16,
-    pub(crate) width: u16,
-}
-
-impl ModelPickerHitbox {
-    pub(crate) fn contains(&self, column: u16, row: u16) -> bool {
-        row == self.y && column >= self.x && column < self.x.saturating_add(self.width)
-    }
-}
-
 /// In-progress execution-profile picker (`Ctrl+O` on the Chat tab). Opens
 /// immediately with `loading: true`; catalog capabilities and the active
 /// session's versioned profile are fetched together off the event loop.
@@ -40,11 +26,34 @@ pub struct ModelPicker {
     pub loading: bool,
     pub applying: bool,
     pub error: Option<String>,
-    pub(crate) hitboxes: RefCell<Vec<ModelPickerHitbox>>,
+    pub(crate) hitboxes: RefCell<Vec<RowHitbox<ModelPickerHitboxKind>>>,
     pub(crate) mouse_pressed: Option<ModelPickerHitboxKind>,
 }
 
 impl ModelPicker {
+    /// The keyboard and both picker layouts use the same order. The first
+    /// choice removes the session override, distinct from disabling reasoning.
+    const EFFORTS: [Option<ReasoningEffort>; 7] = [
+        None,
+        Some(ReasoningEffort::Disabled),
+        Some(ReasoningEffort::Low),
+        Some(ReasoningEffort::Medium),
+        Some(ReasoningEffort::High),
+        Some(ReasoningEffort::Xhigh),
+        Some(ReasoningEffort::Max),
+    ];
+
+    pub(crate) fn reasoning_choices() -> [(&'static str, Option<ReasoningEffort>); 7] {
+        Self::EFFORTS.map(|effort| (effort.map_or("default", ReasoningEffort::as_str), effort))
+    }
+
+    pub(crate) fn reasoning_index(&self) -> usize {
+        Self::EFFORTS
+            .iter()
+            .position(|candidate| *candidate == self.reasoning_effort)
+            .unwrap_or_default()
+    }
+
     pub(crate) fn selected_model(&self) -> Option<&CatalogModel> {
         self.visible
             .get(self.selected)
@@ -72,31 +81,18 @@ impl ModelPicker {
             self.set_reasoning_effort(None);
             return;
         }
-        let choices = [
-            None,
-            Some(ReasoningEffort::Disabled),
-            Some(ReasoningEffort::Low),
-            Some(ReasoningEffort::Medium),
-            Some(ReasoningEffort::High),
-            Some(ReasoningEffort::Xhigh),
-            Some(ReasoningEffort::Max),
-        ];
-        let current = choices
-            .iter()
-            .position(|candidate| *candidate == self.reasoning_effort)
-            .unwrap_or_default();
+        let current = self.reasoning_index();
         let next = if delta < 0 {
             current.saturating_sub(1)
         } else {
-            current.saturating_add(1).min(choices.len() - 1)
+            current.saturating_add(1).min(Self::EFFORTS.len() - 1)
         };
-        self.set_reasoning_effort(choices[next]);
+        self.set_reasoning_effort(Self::EFFORTS[next]);
     }
 
     pub(crate) fn reasoning_label(&self) -> String {
         self.reasoning_effort
-            .map(ReasoningEffort::as_str)
-            .unwrap_or("provider default")
+            .map_or("provider default", ReasoningEffort::as_str)
             .to_string()
     }
 
@@ -205,10 +201,8 @@ impl App {
     // ── Searchable model picker (Ctrl+O) ──
 
     pub(super) fn open_model_picker(&mut self) {
-        self.picker_epoch = self.picker_epoch.wrapping_add(1);
-        let epoch = self.picker_epoch;
         self.model_picker = Some(ModelPicker {
-            epoch,
+            epoch: self.picker_epoch,
             session_id: self.chat.session_id.clone(),
             metadata_version: None,
             models: Vec::new(),
@@ -223,54 +217,36 @@ impl App {
             hitboxes: RefCell::new(Vec::new()),
             mouse_pressed: None,
         });
-        self.load_model_catalog(epoch);
+        self.load_model_catalog();
     }
 
-    fn reload_model_catalog(&mut self) {
-        if let Some(task) = self.model_picker_task.take() {
-            task.abort();
-        }
+    fn load_model_catalog(&mut self) {
+        abort_task(&mut self.model_picker_task);
         self.picker_epoch = self.picker_epoch.wrapping_add(1);
         let Some(picker) = self.model_picker.as_mut() else {
             return;
         };
-        picker.epoch = self.picker_epoch;
-        self.load_model_catalog(self.picker_epoch);
-    }
-
-    fn load_model_catalog(&mut self, epoch: u64) {
-        if let Some(task) = self.model_picker_task.take() {
-            task.abort();
-        }
+        let epoch = self.picker_epoch;
+        picker.epoch = epoch;
         let Some(tx) = self.event_tx.clone() else {
-            if let Some(picker) = self.model_picker.as_mut() {
-                picker.loading = false;
-                picker.error = Some("Model picker is not attached to an event loop".to_string());
-            }
+            picker.loading = false;
+            picker.error = Some("Model picker is not attached to an event loop".to_string());
             return;
         };
-        if let Some(picker) = self.model_picker.as_mut() {
-            picker.loading = true;
-            picker.error = None;
-            picker.metadata_version = None;
-            picker.mouse_pressed = None;
-        }
+        picker.loading = true;
+        picker.error = None;
+        picker.metadata_version = None;
+        picker.mouse_pressed = None;
         let client = self.client.clone();
-        let session_id = self
-            .model_picker
-            .as_ref()
-            .and_then(|picker| picker.session_id.clone());
+        let session_id = picker.session_id.clone();
         self.model_picker_task = Some(tokio::spawn(async move {
             let catalog = client.get_provider_catalog();
             let (result, session) = if let Some(id) = session_id.as_deref() {
                 let session = client.get_session_versioned(id);
                 let (catalog, session) = tokio::join!(catalog, session);
-                (
-                    catalog.map_err(|error| error.to_string()),
-                    Some(session.map_err(|error| error.to_string())),
-                )
+                (loaded(catalog), Some(loaded(session)))
             } else {
-                (catalog.await.map_err(|error| error.to_string()), None)
+                (loaded(catalog.await), None)
             };
             let _ = tx.send(AppEvent::CatalogLoaded {
                 epoch,
@@ -282,9 +258,7 @@ impl App {
     }
 
     pub(super) fn close_model_picker(&mut self) {
-        if let Some(task) = self.model_picker_task.take() {
-            task.abort();
-        }
+        abort_task(&mut self.model_picker_task);
         self.model_picker = None;
     }
 
@@ -311,7 +285,7 @@ impl App {
                 Some(ActionId::PreviousReasoningEffort) => picker.cycle_reasoning_effort(-1),
                 Some(ActionId::NextReasoningEffort) => picker.cycle_reasoning_effort(1),
                 Some(ActionId::Cancel) => self.close_model_picker(),
-                Some(ActionId::Refresh) => self.reload_model_catalog(),
+                Some(ActionId::Refresh) => self.load_model_catalog(),
                 _ => {}
             }
         }
@@ -418,9 +392,7 @@ impl App {
         self.chat.provider = Some(model.reference.provider.clone());
         self.chat.reasoning_effort = reasoning_effort;
         self.model_picker = None;
-        let reasoning = reasoning_effort
-            .map(ReasoningEffort::as_str)
-            .unwrap_or("provider default");
+        let reasoning = reasoning_effort.map_or("provider default", ReasoningEffort::as_str);
         self.status_message = format!(
             "Model: {} ({provider_label}) · reasoning {reasoning}",
             model.display_name

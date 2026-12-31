@@ -70,7 +70,7 @@ impl Writer {
         // The private prefix map is published only after COMMIT. Discard the
         // whole connection on any failure, including an ambiguous COMMIT.
         let changes = upsert_with_connection(
-            &writer.conn,
+            &mut writer.conn,
             session,
             Some(revision),
             Some(&mut writer.prefixes),

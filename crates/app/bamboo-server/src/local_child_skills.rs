@@ -1,7 +1,8 @@
 //! Server services bound to the actual same-process ordinary Child execution.
 use super::skill_runtime::{
-    ceiling, is_legacy_skill_tool, is_scoped_skill_tool, mode, permission_mode, scoped_tool_owner,
-    workspace_identity,
+    ceiling, denied as deny, engine_error as agent_error, is_legacy_skill_tool,
+    is_scoped_skill_tool, mode, ordinary_user, scoped_tool_owner, workspace_identity, RunState,
+    RESPONSE_BYTES,
 };
 use async_trait::async_trait;
 use bamboo_agent_core::tools::{
@@ -9,20 +10,19 @@ use bamboo_agent_core::tools::{
     ToolOutcome, ToolResult, ToolSchema,
 };
 use bamboo_agent_core::{AgentError, Session};
-use bamboo_domain::{SessionMessageKind, SessionMessageSource, SessionPermissionMode};
+use bamboo_domain::SessionPermissionMode;
 use bamboo_engine::config::SkillExecutionHost;
 use bamboo_engine::external_agents::local_task::{
     LocalChildSkillAuthority, LocalChildSkillBinding, LocalChildSkillFactory,
 };
 use bamboo_engine::runtime::managers::lifecycle::{
-    with_scoped_input_request_data, BoundedInputRequestBatch, ProjectedInputRequest,
+    with_scoped_input_request_data, BoundedInputRequestBatch,
 };
 use bamboo_server_tools::skill_runtime::{
     skill_response_byte_budget, SkillCatalogCaller, SkillCatalogCallerResolver, SkillScopeLease,
     SkillsListTool, SkillsReadTool,
 };
 use bamboo_server_tools::{OverlayToolExecutor, ToolSurface, ToolSurfaceFactory};
-use bamboo_skills::progressive::{render_skill_usage_instructions, SkillMetadataBudget};
 use bamboo_tools::permission::{PermissionChecker, PermissionConfig};
 use std::{
     collections::BTreeSet,
@@ -33,15 +33,6 @@ use std::{
         Arc, RwLock,
     },
 };
-
-const METADATA_TOKENS: usize = 2000;
-const RESPONSE_BYTES: usize = 4096;
-fn deny(reason: &str) -> ToolError {
-    ToolError::Execution(reason.into())
-}
-fn agent_error(error: impl std::fmt::Display) -> AgentError {
-    AgentError::Tool(error.to_string())
-}
 
 pub(crate) struct ServerChildSkillFactory {
     manager: Arc<bamboo_skills::SkillManager>,
@@ -99,7 +90,7 @@ impl LocalChildSkillFactory for ServerChildSkillFactory {
             policy_enabled: permission.is_enabled(),
             policy_mode: permission.mode(),
             permission,
-            session_mode: permission_mode(session),
+            session_mode: session.runtime_permission_mode(),
             read_only: readonly(session),
             workspace: workspace_identity(session).map_err(agent_error)?,
             project: session.project_id_meta(),
@@ -112,7 +103,7 @@ impl LocalChildSkillFactory for ServerChildSkillFactory {
             skill_scope_lease: Arc::new(SkillScopeLease::default()),
             live: AtomicBool::new(true),
             epoch: AtomicU64::new(0),
-            current: RwLock::new(Current::default()),
+            current: RwLock::new(RunState::default()),
         });
         run.check_owner().await.map_err(agent_error)?;
         let listed: Arc<dyn ToolExecutor> = Arc::new(OverlayToolExecutor::new(
@@ -147,16 +138,7 @@ fn child_ceiling(session: &Session) -> Result<Option<BTreeSet<String>>, ToolErro
     ceiling(session)
 }
 fn readonly(session: &Session) -> bool {
-    session
-        .agent_runtime_state
-        .as_ref()
-        .is_some_and(|r| r.read_only || r.plan_mode.is_some())
-}
-#[derive(Default)]
-struct Current {
-    execution: Option<String>,
-    input: Option<String>,
-    epoch: u64,
+    session.runtime_read_only_or_planning()
 }
 struct ChildRun {
     authority: Arc<LocalChildSkillAuthority>,
@@ -180,7 +162,7 @@ struct ChildRun {
     skill_scope_lease: Arc<SkillScopeLease>,
     live: AtomicBool,
     epoch: AtomicU64,
-    current: RwLock<Current>,
+    current: RwLock<RunState>,
 }
 impl ChildRun {
     fn revoke(&self) {
@@ -214,7 +196,7 @@ impl ChildRun {
             || session.project_id_meta() != self.project
             || child_ceiling(session)? != self.ceiling
             || mode(session) != self.mode
-            || permission_mode(session) != self.session_mode
+            || session.runtime_permission_mode() != self.session_mode
             || readonly(session) != self.read_only
         {
             return Err(deny("local Child Skills scope/restriction changed"));
@@ -260,25 +242,16 @@ impl ChildRun {
                 Ok(phase.dispatch)
             })
             .map_err(|_| deny("Child Skill phase unavailable"))??;
-        let (execution, input) = {
-            let current = self
-                .current
-                .try_read()
-                .map_err(|_| deny("Child input owner busy"))?;
-            if current.epoch != epoch {
-                return Err(deny("Child input owner changed"));
-            }
-            (
-                current
-                    .execution
-                    .clone()
-                    .ok_or_else(|| deny("Child execution unavailable"))?,
-                current
-                    .input
-                    .clone()
-                    .ok_or_else(|| deny("Child current User unavailable"))?,
-            )
-        };
+        let (execution, input) = self
+            .current
+            .try_read()
+            .map_err(|_| deny("Child input owner busy"))?
+            .caller(
+                epoch,
+                "Child input owner changed",
+                "Child execution unavailable",
+                "Child current User unavailable",
+            )?;
         with_scoped_input_request_data(self.authority.session_id(), &execution, |batch| {
             let record = batch
                 .records()
@@ -295,13 +268,8 @@ impl ChildRun {
             Ok(())
         })
         .ok_or_else(|| deny("Child current input scope unavailable"))??;
-        let usage = render_skill_usage_instructions(SkillMetadataBudget::Tokens(METADATA_TOKENS))
+        let tokens = SkillsListTool::catalog_tokens("")
             .ok_or_else(|| deny("Child usage budget unavailable"))?;
-        let tokens = METADATA_TOKENS.saturating_sub(
-            SkillMetadataBudget::Tokens(METADATA_TOKENS)
-                .cost(usage)
-                .saturating_add(1),
-        );
         let caller = SkillCatalogCaller {
             caller_id: format!("native-child:{execution}"),
             session_id: self.authority.session_id().into(),
@@ -322,11 +290,6 @@ impl ChildRun {
         }
         Ok(caller)
     }
-}
-fn ordinary_user(record: &ProjectedInputRequest) -> bool {
-    record.kind == SessionMessageKind::UserInput
-        && matches!(record.source, SessionMessageSource::User)
-        && record.wrapper.is_none()
 }
 struct Phase {
     run: Arc<ChildRun>,
@@ -355,32 +318,24 @@ impl SkillExecutionHost for ChildHost {
         execution_id: &str,
         batch: Option<&BoundedInputRequestBatch>,
     ) -> Result<(), AgentError> {
-        let epoch = self.run.epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        let mut current = self
-            .run
+        let run = &self.run;
+        let epoch = run.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut current = run
             .current
             .try_write()
             .map_err(|_| agent_error("Child input owner busy"))?;
-        current.input = None;
-        current.epoch = epoch;
-        self.run.check_live().map_err(agent_error)?;
-        if session_id != self.run.authority.session_id()
-            || execution_id.is_empty()
-            || current
-                .execution
-                .as_deref()
-                .is_some_and(|id| id != execution_id)
-            || batch
-                .is_some_and(|b| b.session_id() != session_id || b.execution_id() != execution_id)
-        {
-            self.run.revoke();
+        current.invalidate(epoch);
+        run.check_live().map_err(agent_error)?;
+        if !current.bind(
+            run.authority.session_id(),
+            session_id,
+            execution_id,
+            batch,
+            ordinary_user,
+        ) {
+            run.revoke();
             return Err(agent_error("Child current input identity changed"));
         }
-        current.execution = Some(execution_id.into());
-        current.input = batch
-            .and_then(|b| b.records().last())
-            .filter(|r| ordinary_user(r))
-            .map(|r| r.input_id.clone());
         Ok(())
     }
     async fn render_skill_prompt(
@@ -390,17 +345,14 @@ impl SkillExecutionHost for ChildHost {
     ) -> Result<String, AgentError> {
         self.run.check_owner().await.map_err(agent_error)?;
         self.run.check_session(session).map_err(agent_error)?;
-        let present = {
-            let current = self
-                .run
-                .current
-                .try_read()
-                .map_err(|_| agent_error("Child input owner busy"))?;
-            if current.execution.as_deref() != Some(execution_id) {
-                return Err(agent_error("Child metadata execution changed"));
-            }
-            current.input.is_some()
-        };
+        let present = self
+            .run
+            .current
+            .try_read()
+            .map_err(|_| agent_error("Child input owner busy"))?
+            .has_input(execution_id, || {
+                agent_error("Child metadata execution changed")
+            })?;
         if !present || self.run.read_only || !self.run.authority.reader_callable() {
             return Ok(String::new());
         }
@@ -421,14 +373,8 @@ impl SkillExecutionHost for ChildHost {
                         .render_catalog(&ctx)
                         .await
                         .map_err(agent_error)?;
-                    if render.included_count == 0 {
-                        return Ok(String::new());
-                    }
-                    let usage = render_skill_usage_instructions(SkillMetadataBudget::Tokens(
-                        METADATA_TOKENS,
-                    ))
-                    .ok_or_else(|| agent_error("Child Skill usage budget unavailable"))?;
-                    Ok(format!("{}\n\n{usage}", render.text))
+                    SkillsListTool::catalog_prompt(render, "")
+                        .ok_or_else(|| agent_error("Child Skill usage budget unavailable"))
                 },
             )
             .await;
@@ -501,9 +447,6 @@ impl ChildExecutor {
                 .execute_exact_with_context_outcome(call, name, ctx)
                 .await;
         }
-        if ctx.session_id != Some(self.run.authority.session_id()) || ctx.tool_call_id != call.id {
-            return Err(deny("Child actual dispatch changed"));
-        }
         let epoch = self.run.check_owner().await?;
         let result = tokio::select! { biased;
             _ = self.run.authority.cancel_token().cancelled() => Err(deny("Child Skill dispatch cancelled")),
@@ -515,21 +458,8 @@ impl ChildExecutor {
         result
     }
 }
-#[async_trait]
-impl ToolExecutor for ChildExecutor {
-    async fn execute(&self, call: &ToolCall) -> Result<ToolResult, ToolError> {
-        self.execute_with_context(call, ToolExecutionContext::none(&call.id))
-            .await
-    }
-    async fn execute_with_context(
-        &self,
-        call: &ToolCall,
-        ctx: ToolExecutionContext<'_>,
-    ) -> Result<ToolResult, ToolError> {
-        self.execute_with_context_outcome(call, ctx)
-            .await
-            .map(ToolOutcome::into_tool_result)
-    }
+bamboo_server_tools::impl_skill_executor! {
+    ChildExecutor, checked_permissions;
     async fn execute_with_context_outcome(
         &self,
         call: &ToolCall,
@@ -539,14 +469,6 @@ impl ToolExecutor for ChildExecutor {
             .resolve_call(call)
             .ok_or_else(|| ToolError::NotFound(call.function.name.clone()))?;
         self.dispatch(call, &name, ctx).await
-    }
-    async fn execute_exact_with_context_outcome(
-        &self,
-        call: &ToolCall,
-        name: &str,
-        ctx: ToolExecutionContext<'_>,
-    ) -> Result<ToolOutcome, ToolError> {
-        self.dispatch(call, name, ctx).await
     }
     async fn check_permissions_for(
         &self,
@@ -594,7 +516,6 @@ impl ToolExecutor for ChildExecutor {
     fn exact_tool_owner(&self, name: &str) -> Option<&dyn ToolExecutor> {
         scoped_tool_owner(self, self.tools.as_ref(), name)
     }
-    bamboo_server_tools::forward_skill_tool_metadata!(tools);
 }
 
 #[cfg(test)]

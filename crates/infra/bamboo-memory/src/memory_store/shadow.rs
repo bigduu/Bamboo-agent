@@ -1,8 +1,7 @@
 //! Read-only replay over one authoritative, saved Root transcript.
 use bamboo_domain::{
     is_matching_session_message, is_new_user_request, Message, MessagePhase, Role, Session,
-    SessionConversationFence, SessionKind, SessionMessageBody, SessionMessageEnvelope,
-    SessionMessageId,
+    SessionConversationFence, SessionMessageBody, SessionMessageEnvelope, SessionMessageId,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -310,8 +309,7 @@ impl io::Write for Fingerprint {
 
 fn revision(session: &Session) -> Option<String> {
     if !(2..=MAX_MESSAGES).contains(&session.messages.len())
-        || session.kind != SessionKind::Root
-        || !session.authority_identity.is_ordinary()
+        || !session.has_ordinary_root_authority()
         || session.id == bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID
         || session.id.trim().is_empty()
         || session.root_session_id != session.id

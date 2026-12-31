@@ -1,6 +1,8 @@
 //! Explicit, idle-only behavior-stamp migration. This is a Host operation,
 //! never an ordinary checkpoint, model capability, or automatic legacy load.
 use super::*;
+use bamboo_domain::io_error::optional_io;
+use bamboo_domain::io_error::would_block;
 use bamboo_domain::is_lowercase_hex_64;
 use bamboo_domain::{
     ActorDirectoryEntry, ActorLogicalState, AgentRuntimeState, AgentStatusState,
@@ -130,10 +132,7 @@ fn invalid(error: impl std::fmt::Display) -> io::Error {
     crate::invalid_data(format!("Session version migration: {error}"))
 }
 fn pending() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::WouldBlock,
-        "Session version migration recovery is required",
-    )
+    would_block("Session version migration recovery is required")
 }
 
 fn pair_digest(main: &[u8], runtime: &[u8]) -> String {
@@ -324,10 +323,10 @@ impl SessionStoreV2 {
             Err(error) => return Err(error),
             _ => {}
         }
-        let mut entries = match fs::read_dir(self.version_migration_directory()).await {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error),
+        let Some(mut entries) =
+            optional_io(fs::read_dir(self.version_migration_directory()).await)?
+        else {
+            return Ok(Vec::new());
         };
         let mut paths = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
@@ -355,8 +354,7 @@ impl SessionStoreV2 {
         id: &str,
     ) -> io::Result<Arc<DefaultWriterGuards>> {
         validate_session_id(id)?;
-        let lifecycle = self.lock_session_lifecycle_exclusive().await?;
-        let task = self.lock_runtime_task_transaction_exclusive().await?;
+        let (lifecycle, task) = self.lock_exclusive_lifecycle_and_task().await?;
         // Never recover an unrelated protocol on behalf of a refused request.
         if !self.runtime_task_journal_paths().await?.is_empty()
             || !self.session_copy_journal_paths().await?.is_empty()
@@ -408,14 +406,7 @@ impl SessionStoreV2 {
         let main: Session = serde_json::from_str(&pair.main).map_err(invalid)?;
         let mut side: Session = serde_json::from_str(&pair.runtime).map_err(invalid)?;
         if main.id != id
-            || side.id != id
-            || main.created_at != side.created_at
-            || main.kind != side.kind
-            || main.parent_session_id != side.parent_session_id
-            || main.parent_created_at != side.parent_created_at
-            || main.root_session_id != side.root_session_id
-            || main.spawn_depth != side.spawn_depth
-            || main.authority_identity != side.authority_identity
+            || !super::same_runtime_identity(&main, &side)
             || main.project_id_meta() != side.project_id_meta()
             || side.metadata_version < main.metadata_version
             || Self::default_writer_rel_path(&side)? != relative
@@ -572,11 +563,7 @@ impl SessionStoreV2 {
                         .map_err(invalid)?;
                 row.validate().map_err(invalid)?;
                 let evidence = regular(&marker, 4096).await?;
-                let project = session
-                    .project_id_meta()
-                    .map(bamboo_domain::ProjectId::parse)
-                    .transpose()
-                    .map_err(invalid)?;
+                let project = actor_directory::actor_project(session).map_err(invalid)?;
                 actor_directory::validate_census_witnesses(
                     &regular(&actor, MAX_STATE_BYTES).await?,
                     &evidence,
@@ -607,15 +594,15 @@ impl SessionStoreV2 {
         &self,
         relative: &str,
     ) -> io::Result<Option<SessionVersionMigrationReceipt>> {
-        let bytes = match regular(
-            &self.abs_path_from_rel(relative).join(RECEIPT_FILE),
-            32 * 1024,
-        )
-        .await
-        {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(bytes) = optional_io(
+            regular(
+                &self.abs_path_from_rel(relative).join(RECEIPT_FILE),
+                32 * 1024,
+            )
+            .await,
+        )?
+        else {
+            return Ok(None);
         };
         let receipt: SessionVersionMigrationReceipt =
             serde_json::from_slice(&bytes).map_err(invalid)?;
@@ -834,12 +821,7 @@ impl SessionStoreV2 {
         id: &str,
         request: &SessionVersionMigrationRequest,
     ) -> io::Result<SessionVersionMigrationDecision> {
-        if !request.valid() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid Session migration intent",
-            ));
-        }
+        crate::invalid_input_if(!request.valid(), "invalid Session migration intent")?;
         let guards = self.session_maintenance_guards(id).await?;
         let journals = self.session_version_migration_journals().await?;
         let path = self
@@ -914,8 +896,7 @@ impl SessionStoreV2 {
         // Enumeration belongs to the same global gate as the active publisher.
         // Otherwise a constructor can retain a path which a waiting migration
         // has legitimately committed and removed before we acquire authority.
-        let lifecycle = self.lock_session_lifecycle_exclusive().await?;
-        let task = self.lock_runtime_task_transaction_exclusive().await?;
+        let (lifecycle, task) = self.lock_exclusive_lifecycle_and_task().await?;
         let journals = self.session_version_migration_journals().await?;
         if !journals.is_empty()
             && (!self.runtime_task_journal_paths().await?.is_empty()

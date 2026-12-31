@@ -220,27 +220,7 @@ impl TiktokenTokenCounter {
     /// If the o200k encoder is unavailable (the issue #25 fallback path), this
     /// degrades to a conservative char-based cut instead of panicking.
     pub fn truncate_to_token_prefix(&self, text: &str, max_tokens: u32) -> String {
-        if max_tokens == 0 {
-            return String::new();
-        }
-        let Some(encoder) = o200k_encoder() else {
-            return heuristic_char_prefix(text, max_tokens);
-        };
-        // One encode — same encoder `count_text` uses, so the fast-path length
-        // check is consistent with `count_text(text)`.
-        let tokens = encoder.encode_with_special_tokens(text);
-        if (tokens.len() as u32) <= max_tokens {
-            return text.to_string();
-        }
-        let end = max_tokens as usize;
-        match encoder.decode_bytes(&tokens[..end]) {
-            // `decode_bytes` yields exactly the bytes of `text` spanned by the
-            // first `end` tokens — a byte-prefix of `text`. A token boundary can
-            // fall inside a multi-byte UTF-8 char, so trim any partial trailing
-            // char: the result stays a valid-UTF-8 exact prefix of `text`.
-            Ok(bytes) => valid_utf8_prefix(bytes),
-            Err(_) => heuristic_char_prefix(text, max_tokens),
-        }
+        truncate_tokens(text, max_tokens, false)
     }
 
     /// Truncate `text` to at most `max_tokens` tokens, keeping the END.
@@ -250,46 +230,43 @@ impl TiktokenTokenCounter {
     /// fast-path / fallback semantics; the result is a valid-UTF-8 exact suffix
     /// of `text` (its END preserved) that re-counts to ≤ `max_tokens`.
     pub fn truncate_to_token_suffix(&self, text: &str, max_tokens: u32) -> String {
-        if max_tokens == 0 {
-            return String::new();
-        }
-        let Some(encoder) = o200k_encoder() else {
-            return heuristic_char_suffix(text, max_tokens);
-        };
-        let tokens = encoder.encode_with_special_tokens(text);
-        if (tokens.len() as u32) <= max_tokens {
-            return text.to_string();
-        }
-        let start = tokens.len() - (max_tokens as usize);
-        match encoder.decode_bytes(&tokens[start..]) {
-            // The last `max_tokens` tokens span a byte-suffix of `text`; a
-            // boundary may split a *leading* multi-byte char, so drop any partial
-            // leading bytes to keep the result valid UTF-8 (still an exact suffix
-            // of `text`).
-            Ok(bytes) => valid_utf8_suffix(bytes),
-            Err(_) => heuristic_char_suffix(text, max_tokens),
-        }
+        truncate_tokens(text, max_tokens, true)
     }
 }
 
-// ── Encode-once truncation helpers ───────────────────────────────────────────
-//
-// These are used only by `TiktokenTokenCounter::truncate_to_token_{prefix,suffix}`.
-
-/// Conservative char-based prefix used solely when the BPE encoder is
-/// unavailable (the issue #25 fallback). Sized so the `HeuristicTokenCounter`
-/// estimate (chars/4 · 1.1) stays within budget.
-fn heuristic_char_prefix(text: &str, max_tokens: u32) -> String {
-    text.chars()
-        .take(heuristic_char_budget(max_tokens))
-        .collect()
-}
-
-/// Conservative char-based suffix — symmetric to [`heuristic_char_prefix`].
-fn heuristic_char_suffix(text: &str, max_tokens: u32) -> String {
-    let max_chars = heuristic_char_budget(max_tokens);
-    let skip = text.chars().count().saturating_sub(max_chars);
-    text.chars().skip(skip).collect()
+fn truncate_tokens(text: &str, max_tokens: u32, keep_tail: bool) -> String {
+    if max_tokens == 0 {
+        return String::new();
+    }
+    let fallback = || {
+        let chars = heuristic_char_budget(max_tokens);
+        if keep_tail {
+            text.chars()
+                .skip(text.chars().count().saturating_sub(chars))
+                .collect()
+        } else {
+            text.chars().take(chars).collect()
+        }
+    };
+    let Some(encoder) = o200k_encoder() else {
+        return fallback();
+    };
+    let tokens = encoder.encode_with_special_tokens(text);
+    if (tokens.len() as u32) <= max_tokens {
+        return text.to_string();
+    }
+    let limit = max_tokens as usize;
+    let slice = if keep_tail {
+        &tokens[tokens.len() - limit..]
+    } else {
+        &tokens[..limit]
+    };
+    // The cut can split a UTF-8 character on the inner edge of the retained tokens.
+    match encoder.decode_bytes(slice) {
+        Ok(bytes) if keep_tail => valid_utf8_suffix(bytes),
+        Ok(bytes) => valid_utf8_prefix(bytes),
+        Err(_) => fallback(),
+    }
 }
 
 /// Number of chars whose heuristic token estimate (ceil(chars/4 · 1.1)) is

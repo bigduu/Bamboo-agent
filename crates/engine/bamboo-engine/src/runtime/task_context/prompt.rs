@@ -1,22 +1,11 @@
 use bamboo_domain::task::{
-    task_phase_label, task_priority_label, TaskEvidence, TaskPhase, TaskPriority,
+    append_task_feedback, append_task_tags, task_status_icon, truncate_for_prompt,
 };
 use bamboo_domain::TaskItemStatus;
 
 use super::TaskLoopContext;
 
 impl TaskLoopContext {
-    fn truncate_prompt_value(value: &str, max_chars: usize) -> String {
-        let trimmed = value.trim().replace('\n', " ");
-        let char_count = trimmed.chars().count();
-        if char_count <= max_chars {
-            return trimmed;
-        }
-
-        let truncated: String = trimmed.chars().take(max_chars).collect();
-        format!("{}…", truncated.trim_end())
-    }
-
     /// Generate context for prompt injection
     pub fn format_for_prompt(&self) -> String {
         if self.items.is_empty() {
@@ -35,16 +24,11 @@ impl TaskLoopContext {
 
         let graph = self.graph();
         for item in &self.items {
-            let status_icon = match item.status {
-                TaskItemStatus::Pending => "[ ]",
-                TaskItemStatus::InProgress => "[/]",
-                TaskItemStatus::Completed => "[x]",
-                TaskItemStatus::Blocked => "[!]",
-            };
-
             output.push_str(&format!(
                 "\n{} {}: {}",
-                status_icon, item.id, item.description
+                task_status_icon(&item.status),
+                item.id,
+                item.description
             ));
 
             if !item.tool_calls.is_empty() {
@@ -60,21 +44,14 @@ impl TaskLoopContext {
                     tags.push("group".to_string());
                 }
             }
-            if item.phase != TaskPhase::Execution {
-                tags.push(format!("phase={}", task_phase_label(&item.phase)));
-            }
-            if item.priority != TaskPriority::Medium {
-                tags.push(format!("priority={}", task_priority_label(&item.priority)));
-            }
-            if let Some(parent_id) = item.parent_id.as_deref().filter(|value| !value.is_empty()) {
-                tags.push(format!("parent={parent_id}"));
-            }
-            if !item.depends_on.is_empty() {
-                tags.push(format!("depends_on={}", item.depends_on.join(", ")));
-            }
-            if !tags.is_empty() {
-                output.push_str(&format!(" [{}]", tags.join(" | ")));
-            }
+            append_task_tags(
+                &mut output,
+                tags,
+                &item.phase,
+                &item.priority,
+                item.parent_id.as_deref(),
+                &item.depends_on,
+            );
 
             let description = item.description.trim();
             if item.status != TaskItemStatus::Completed {
@@ -90,7 +67,7 @@ impl TaskLoopContext {
                         } else {
                             "Approach"
                         },
-                        Self::truncate_prompt_value(active_form, 140)
+                        truncate_for_prompt(active_form, 140)
                     ));
                 }
             }
@@ -106,31 +83,14 @@ impl TaskLoopContext {
                 output.push_str(&format!("\n    Completion Criteria: {criteria}"));
             }
 
-            if let Some(blocker) = item.blockers.last() {
-                let mut blocker_line = Self::truncate_prompt_value(&blocker.summary, 140);
-                if let Some(waiting_on) = blocker
-                    .waiting_on
-                    .as_deref()
-                    .filter(|value| !value.is_empty())
-                {
-                    blocker_line.push_str(&format!(
-                        " (waiting_on: {})",
-                        Self::truncate_prompt_value(waiting_on, 60)
-                    ));
-                }
-                output.push_str(&format!("\n    Blocked by: {blocker_line}"));
-            }
-
-            TaskEvidence::append_for_prompt(&item.evidence, &mut output);
-
-            let notes = item.notes.trim();
-            let active_form = item.active_form.as_deref().map(str::trim);
-            if !notes.is_empty() && notes != description && Some(notes) != active_form {
-                output.push_str(&format!(
-                    "\n    Notes: {}",
-                    Self::truncate_prompt_value(notes, 160)
-                ));
-            }
+            append_task_feedback(
+                &mut output,
+                &item.blockers,
+                &item.evidence,
+                &item.notes,
+                item.active_form.as_deref(),
+                description,
+            );
         }
 
         let completed = self

@@ -1,20 +1,19 @@
 //! Shared provider request path. Routing and output protocols stay endpoint-specific.
 
-mod complete;
-mod messages;
 mod non_stream;
+mod stream;
 
 use actix_web::{http::StatusCode, web, HttpResponse};
 use bamboo_agent_core::storage::AttachmentReader;
 use bamboo_llm::{api::models::ChatCompletionRequest, LLMRequestOptions};
-use bamboo_metrics::{types::ForwardStatus, MetricsCollector};
+use bamboo_metrics::MetricsCollector;
 
 use super::conversion::{convert_messages, convert_tools};
 use super::errors::{anthropic_error_response, AnthropicError};
 use crate::{
     app_state::AppState,
     error::AppError,
-    handlers::llm_compat::{parse_reasoning_effort, usage},
+    handlers::llm_compat::{output_limit, parse_reasoning_effort, usage},
     services::model_mapping::ModelResolution,
 };
 
@@ -72,11 +71,7 @@ impl Endpoint {
         }
 
         let tools = convert_tools(request.tools)?;
-        let max_tokens = request
-            .parameters
-            .get("max_tokens")
-            .and_then(|value| value.as_u64())
-            .map(|value| value as u32);
+        let max_tokens = output_limit(&request.parameters, "max_tokens");
         let options = LLMRequestOptions {
             reasoning_effort: parse_reasoning_effort(&request.parameters),
             request_purpose: Some("anthropic_compat".into()),
@@ -118,10 +113,7 @@ impl Endpoint {
             }
         };
         if streaming {
-            return Ok(match self {
-                Self::Complete => complete::stream(forward, stream),
-                Self::Messages => messages::stream(forward, stream),
-            });
+            return Ok(forward.stream(self, stream));
         }
         forward.collect(self, stream, mapped_model).await
     }
@@ -129,13 +121,46 @@ impl Endpoint {
 
 impl Forward {
     fn failed(self, message: String) {
-        self.metrics.forward_completed(
-            self.forward_id,
-            chrono::Utc::now(),
-            None,
-            ForwardStatus::Error,
-            None,
-            Some(message),
-        );
+        self.metrics.forward_failed(self.forward_id, message);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bamboo_llm::{provider::LLMError, types::LLMChunk};
+
+    async fn body(endpoint: Endpoint, done_first: bool) -> String {
+        let (metrics, _dir) = crate::handlers::llm_compat::test_metrics();
+        let forward = Forward {
+            metrics,
+            forward_id: "stream-test".into(),
+            response_model: "model".into(),
+            estimated_prompt_tokens: 1,
+        };
+        let chunks = done_first
+            .then_some(Ok(LLMChunk::Done))
+            .into_iter()
+            .chain([Err(LLMError::Stream("broken".into()))]);
+        let response = forward.stream(endpoint, Box::pin(futures::stream::iter(chunks)));
+        let bytes = actix_web::body::to_bytes(response.into_body())
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[actix_web::test]
+    async fn preserve_endpoint_termination_and_error_frames() {
+        let messages = body(Endpoint::Messages, true).await;
+        assert!(messages.contains("event: message_stop"));
+        assert!(!messages.contains("broken"));
+        let failed = body(Endpoint::Messages, false).await;
+        assert!(failed.starts_with("event: error"));
+        assert!(failed.contains("broken"));
+        assert_eq!(failed.matches("data: [DONE]").count(), 1);
+
+        let complete = body(Endpoint::Complete, true).await;
+        assert!(complete.contains("broken"));
+        assert!(complete.ends_with("data: [DONE]\n\ndata: [DONE]\n\n"));
     }
 }

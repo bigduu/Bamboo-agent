@@ -10,12 +10,12 @@ impl SessionCommands {
                 session_id,
                 json,
                 conn,
-            } => admin_cli::session_show(conn.into(), &session_id, json).await,
+            } => admin_cli::session_show(conn, &session_id, json).await,
             Self::Delete {
                 session_id,
                 yes,
                 conn,
-            } => admin_cli::session_delete(conn.into(), &session_id, yes).await,
+            } => admin_cli::session_delete(conn, &session_id, yes).await,
         }
     }
 }
@@ -23,55 +23,24 @@ impl SessionCommands {
 impl SchedulesCommands {
     pub(super) async fn run(self) -> anyhow::Result<()> {
         match self {
-            Self::List { json, conn } => admin_cli::schedules_list(conn.into(), json).await,
+            Self::List { json, conn } => admin_cli::schedules_list(conn, json).await,
             Self::Show {
                 schedule_id,
                 json,
                 conn,
-            } => admin_cli::schedules_show(conn.into(), &schedule_id, json).await,
-            Self::Create {
-                name,
-                cron,
-                every,
-                daily,
-                prompt,
-                model,
-                workspace,
-                timezone,
-                disabled,
-                json,
-                conn,
-            } => {
-                admin_cli::schedules_create(
-                    conn.into(),
-                    admin_cli::ScheduleCreateArgs {
-                        name,
-                        cron,
-                        every,
-                        daily,
-                        prompt,
-                        model,
-                        workspace,
-                        timezone,
-                        disabled,
-                        json,
-                    },
-                )
-                .await
-            }
+            } => admin_cli::schedules_show(conn, &schedule_id, json).await,
+            Self::Create { args, conn } => admin_cli::schedules_create(conn, args).await,
             Self::Delete {
                 schedule_id,
                 yes,
                 conn,
-            } => admin_cli::schedules_delete(conn.into(), &schedule_id, yes).await,
-            Self::Run { schedule_id, conn } => {
-                admin_cli::schedules_run(conn.into(), &schedule_id).await
-            }
+            } => admin_cli::schedules_delete(conn, &schedule_id, yes).await,
+            Self::Run { schedule_id, conn } => admin_cli::schedules_run(conn, &schedule_id).await,
             Self::Runs {
                 schedule_id,
                 json,
                 conn,
-            } => admin_cli::schedules_runs(conn.into(), &schedule_id, json).await,
+            } => admin_cli::schedules_runs(conn, &schedule_id, json).await,
         }
     }
 }
@@ -82,19 +51,15 @@ impl McpCommands {
             // Offline read (no server) — unchanged.
             Self::List { data_dir } => read_cli::mcp_list(data_dir).await,
             // Server-backed verbs over the /api/v1/mcp routes.
-            Self::Status { conn, json } => admin_cli::mcp_status(conn.into(), json).await,
-            Self::Connect { name, conn } => admin_cli::mcp_connect(conn.into(), &name).await,
-            Self::Disconnect { name, conn } => admin_cli::mcp_disconnect(conn.into(), &name).await,
-            Self::Refresh { name, conn } => {
-                admin_cli::mcp_refresh(conn.into(), name.as_deref()).await
-            }
+            Self::Status { conn, json } => admin_cli::mcp_status(conn, json).await,
+            Self::Connect { name, conn } => admin_cli::mcp_connect(conn, &name).await,
+            Self::Disconnect { name, conn } => admin_cli::mcp_disconnect(conn, &name).await,
+            Self::Refresh { name, conn } => admin_cli::mcp_refresh(conn, name.as_deref()).await,
             Self::Tools { name, conn, json } => {
-                admin_cli::mcp_tools(conn.into(), name.as_deref(), json).await
+                admin_cli::mcp_tools(conn, name.as_deref(), json).await
             }
-            Self::Add { json, conn } => admin_cli::mcp_add(conn.into(), &json).await,
-            Self::Remove { name, yes, conn } => {
-                admin_cli::mcp_remove(conn.into(), &name, yes).await
-            }
+            Self::Add { json, conn } => admin_cli::mcp_add(conn, &json).await,
+            Self::Remove { name, yes, conn } => admin_cli::mcp_remove(conn, &name, yes).await,
         }
     }
 }
@@ -116,7 +81,7 @@ impl PluginCommands {
                 conn,
             } => {
                 plugin_cli::install(
-                    conn.into(),
+                    conn,
                     &source,
                     sha256.as_deref(),
                     allow_unverified,
@@ -126,8 +91,8 @@ impl PluginCommands {
                 )
                 .await
             }
-            Self::List { conn, json } => plugin_cli::list(conn.into(), json).await,
-            Self::Remove { id, yes, conn } => plugin_cli::remove(conn.into(), &id, yes).await,
+            Self::List { conn, json } => plugin_cli::list(conn, json).await,
+            Self::Remove { id, yes, conn } => plugin_cli::remove(conn, &id, yes).await,
             Self::Update {
                 id,
                 source,
@@ -139,7 +104,7 @@ impl PluginCommands {
                 conn,
             } => {
                 plugin_cli::update(
-                    conn.into(),
+                    conn,
                     &id,
                     &source,
                     sha256.as_deref(),

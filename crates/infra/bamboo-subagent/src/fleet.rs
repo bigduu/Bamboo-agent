@@ -8,6 +8,8 @@
 //!
 //! The real engine adapter (`SubprocessChildRunner`) builds on these primitives.
 
+use bamboo_domain::io_error::timed_out;
+use bamboo_domain::ResultContext;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::OnceLock;
@@ -96,8 +98,7 @@ pub async fn require_worker_capability(
             TransportError::Protocol(format!(
                 "worker capability probe timed out after {WORKER_CAPABILITY_PROBE_TIMEOUT:?}"
             ))
-        })?
-        .map_err(TransportError::Io)?;
+        })??;
     if !output.status.success() {
         return Err(TransportError::Protocol(format!(
             "worker capability probe failed with status {}; refusing required capability activation",
@@ -218,12 +219,7 @@ impl SpawnedChild {
             process.start_kill()?;
             tokio::time::timeout(Duration::from_secs(5), process.wait())
                 .await
-                .map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "owned process stop not confirmed",
-                    )
-                })??;
+                .map_err(|_| timed_out("owned process stop not confirmed"))??;
         }
         Ok(ConfirmedLocalStop { pid })
     }
@@ -261,6 +257,36 @@ impl SpawnedChild {
     }
 }
 
+async fn spawn_provisioned(
+    worker_bin: &Path,
+    worker_args: &[String],
+    spec: &ProvisionSpec,
+    data_dir: Option<&Path>,
+) -> TransportResult<Child> {
+    let spec_json = provision_for_local_spawn(spec)
+        .to_json()
+        .map_err_context("provision spec encode", TransportError::Protocol)?;
+
+    let mut cmd = Command::new(worker_bin);
+    cmd.args(worker_args);
+    if let Some(data_dir) = data_dir {
+        cmd.env("BAMBOO_DATA_DIR", data_dir);
+    }
+    cmd.stdin(Stdio::piped());
+    cmd.kill_on_drop(true);
+    let mut process = cmd.spawn()?;
+    {
+        let mut stdin = process
+            .stdin
+            .take()
+            .ok_or_else(|| TransportError::Protocol("worker stdin unavailable".to_string()))?;
+        stdin.write_all(spec_json.as_bytes()).await?;
+        stdin.shutdown().await?;
+    }
+
+    Ok(process)
+}
+
 /// Spawn `worker_bin worker_args…`, provision it with `spec` over stdin, then poll the fabric
 /// until the worker self-registers (or `wait` elapses). On timeout the process is killed.
 ///
@@ -276,28 +302,7 @@ pub async fn spawn_worker(
     let fabric_dir = Path::new(&spec.fabric_dir);
     tokio::fs::create_dir_all(fabric_dir).await.ok();
 
-    let spec_json = provision_for_local_spawn(spec)
-        .to_json()
-        .map_err(|e| TransportError::Protocol(format!("provision spec encode: {e}")))?;
-
-    let mut cmd = Command::new(worker_bin);
-    cmd.args(worker_args);
-    cmd.stdin(Stdio::piped());
-    cmd.kill_on_drop(true);
-    let mut process = cmd.spawn().map_err(TransportError::Io)?;
-
-    // Feed the spec, then close stdin so the worker sees EOF.
-    {
-        let mut stdin = process
-            .stdin
-            .take()
-            .ok_or_else(|| TransportError::Protocol("worker stdin unavailable".to_string()))?;
-        stdin
-            .write_all(spec_json.as_bytes())
-            .await
-            .map_err(TransportError::Io)?;
-        stdin.shutdown().await.map_err(TransportError::Io)?;
-    }
+    let mut process = spawn_provisioned(worker_bin, worker_args, spec, None).await?;
 
     let child_id = spec.identity.child_id.clone();
     let fab = Fabric::at(fabric_dir);
@@ -350,29 +355,7 @@ pub async fn spawn_worker_on_bus_in(
     data_dir: Option<&Path>,
 ) -> TransportResult<SpawnedChild> {
     ensure_provision_capabilities(worker_bin, worker_args, spec).await?;
-    let spec_json = provision_for_local_spawn(spec)
-        .to_json()
-        .map_err(|e| TransportError::Protocol(format!("provision spec encode: {e}")))?;
-
-    let mut cmd = Command::new(worker_bin);
-    cmd.args(worker_args);
-    if let Some(data_dir) = data_dir {
-        cmd.env("BAMBOO_DATA_DIR", data_dir);
-    }
-    cmd.stdin(Stdio::piped());
-    cmd.kill_on_drop(true);
-    let mut process = cmd.spawn().map_err(TransportError::Io)?;
-    {
-        let mut stdin = process
-            .stdin
-            .take()
-            .ok_or_else(|| TransportError::Protocol("worker stdin unavailable".to_string()))?;
-        stdin
-            .write_all(spec_json.as_bytes())
-            .await
-            .map_err(TransportError::Io)?;
-        stdin.shutdown().await.map_err(TransportError::Io)?;
-    }
+    let process = spawn_provisioned(worker_bin, worker_args, spec, data_dir).await?;
 
     let record = AgentRecord {
         agent_id: spec.identity.child_id.clone(),

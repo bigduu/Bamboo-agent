@@ -10,31 +10,26 @@ impl Batch<'_> {
         let snapshot = &mut *self.snapshot;
         self.authority.user()?;
         let id = resolve(work_id, &self.ids);
-        let work = snapshot
-            .tickets
-            .get_mut(&id)
-            .ok_or_else(|| Error::invalid("Work not found"))?;
+        let work = snapshot.tickets.get_mut(&id).or_invalid("Work not found")?;
         if work.record_revision != expected_record_revision {
             return Err(Error::RevisionConflict);
         }
-        if work.kind != TicketKind::Work
-            || !matches!(work.state, WorkState::Draft | WorkState::Ready)
-            || work.archived
-            || work.paused
-            || work.blocked.is_some()
-            || work.generation != 0
-            || work.active_assignment.is_some()
-            || work.current_submission.is_some()
-        {
-            return Err(Error::invalid(
-                "Clarification needs an idle, unstarted Draft or Ready Ticket",
-            ));
-        }
+        Error::invalid_if(
+            work.kind != TicketKind::Work
+                || !matches!(work.state, WorkState::Draft | WorkState::Ready)
+                || work.archived
+                || work.paused
+                || work.blocked.is_some()
+                || work.generation != 0
+                || work.active_assignment.is_some()
+                || work.current_submission.is_some(),
+            "Clarification needs an idle, unstarted Draft or Ready Ticket",
+        )?;
         let brief = work
             .draft_brief
             .as_mut()
             .filter(|b| !b.open_questions.is_empty())
-            .ok_or_else(|| Error::invalid("No pending draft questions"))?;
+            .or_invalid("No pending draft questions")?;
         if resolution.trim().is_empty() || resolution.len() > 2048 {
             return Err(Error::invalid("Enter a resolution of 1 to 2048 bytes"));
         }
@@ -49,7 +44,7 @@ impl Batch<'_> {
         if canonical_bytes(brief)?.len() > 8192 {
             return Err(Error::invalid("Resolved brief exceeds the 8192 byte limit"));
         }
-        touch(work, snapshot.seq);
+        work.touch(snapshot.seq);
         Ok(())
     }
 
@@ -60,19 +55,14 @@ impl Batch<'_> {
         if !snapshot.project.links.contains_key(&id) {
             return Err(Error::invalid("Draft brief requires a Project"));
         }
-        let work = snapshot
-            .tickets
-            .get_mut(&id)
-            .ok_or_else(|| Error::invalid("Work not found"))?;
-        if work.kind != TicketKind::Work
-            || work.state != WorkState::Draft
-            || work.generation != 0
-            || work.draft_brief.is_some()
-        {
-            return Err(Error::invalid(
-                "Draft brief must be adopted once on a new Draft",
-            ));
-        }
+        let work = snapshot.tickets.get_mut(&id).or_invalid("Work not found")?;
+        Error::invalid_if(
+            work.kind != TicketKind::Work
+                || work.state != WorkState::Draft
+                || work.generation != 0
+                || work.draft_brief.is_some(),
+            "Draft brief must be adopted once on a new Draft",
+        )?;
         if brief.source_session_id.is_empty()
             || brief.sources.is_empty()
             || brief.sources.len() > 16
@@ -102,7 +92,7 @@ impl Batch<'_> {
             ));
         }
         work.draft_brief = Some(brief.clone());
-        touch(work, snapshot.seq);
+        work.touch(snapshot.seq);
         Ok(())
     }
 
@@ -116,9 +106,7 @@ impl Batch<'_> {
     ) -> Result<()> {
         let snapshot = &mut *self.snapshot;
         self.authority.supervisor()?;
-        if kind == TicketKind::Step {
-            return Err(Error::invalid("Steps belong to Worker LocalPlan"));
-        }
+        Error::invalid_if(kind == TicketKind::Step, "Steps belong to Worker LocalPlan")?;
         validate_contract(contract)?;
         let id = allocate(temp_id, &mut self.ids)?;
         let mut ticket = new_ticket(snapshot, id.clone(), kind, contract);
@@ -145,16 +133,15 @@ impl Batch<'_> {
         let work = snapshot
             .tickets
             .get_mut(&id)
-            .ok_or_else(|| Error::invalid("ticket not found"))?;
-        if work.state != WorkState::Draft && !(work.paused && work.active_assignment.is_none()) {
-            return Err(Error::invalid(
-                "ready requires draft or a stopped explicit pause",
-            ));
-        }
+            .or_invalid("ticket not found")?;
+        Error::invalid_if(
+            work.state != WorkState::Draft && !(work.paused && work.active_assignment.is_none()),
+            "ready requires draft or a stopped explicit pause",
+        )?;
         work.state = WorkState::Ready;
         work.paused = false;
         work.blocked = None;
-        touch(work, snapshot.seq);
+        work.touch(snapshot.seq);
         Ok(())
     }
 
@@ -177,7 +164,7 @@ impl Batch<'_> {
             let a = snapshot
                 .assignments
                 .get_mut(&id)
-                .ok_or_else(|| Error::invalid("assignment missing"))?;
+                .or_invalid("assignment missing")?;
             a.request_cancellation(seq);
         }
         let work = snapshot.tickets.get_mut(&work_id).expect("work");
@@ -186,21 +173,19 @@ impl Batch<'_> {
         work.accepted_submission = None;
         work.current_submission = None;
         if waits_for_stop || paused {
-            work.state = WorkState::Blocked;
-            work.blocked = Some(BlockReason {
-                reason: if paused {
+            work.block(
+                if paused {
                     "explicitly paused; contract changed"
                 } else {
                     "contract changed; waiting for old run to stop"
-                }
-                .into(),
-                resume_state: WorkState::Ready,
-            });
+                },
+                WorkState::Ready,
+            );
         } else {
             work.state = WorkState::Ready;
             work.blocked = None;
         }
-        touch(work, seq);
+        work.touch(seq);
         invalidate_work(snapshot, &work_id);
         Ok(())
     }
@@ -213,20 +198,15 @@ impl Batch<'_> {
         let snapshot = &mut *self.snapshot;
         self.authority.supervisor()?;
         let id = resolve(work_id, &self.ids);
-        let work = snapshot
-            .tickets
-            .get_mut(&id)
-            .ok_or_else(|| Error::invalid("work not found"))?;
-        if work.active_assignment.is_some()
-            || !matches!(work.state, WorkState::Draft | WorkState::Ready)
-        {
-            return Err(Error::invalid(
-                "dependencies frozen during execution/review",
-            ));
-        }
+        let work = snapshot.tickets.get_mut(&id).or_invalid("work not found")?;
+        Error::invalid_if(
+            work.active_assignment.is_some()
+                || !matches!(work.state, WorkState::Draft | WorkState::Ready),
+            "dependencies frozen during execution/review",
+        )?;
         work.depends_on = depends_on.iter().map(|id| resolve(id, &self.ids)).collect();
         work.contract_revision += 1;
-        touch(work, snapshot.seq);
+        work.touch(snapshot.seq);
         snapshot.graph_revision += 1;
         invalidate_requests(snapshot, &id);
         Ok(())
@@ -262,13 +242,10 @@ impl Batch<'_> {
         }
         let id = allocate(temp_id, &mut self.ids)?;
         let mut ticket = new_ticket(snapshot, id.clone(), TicketKind::Work, contract);
-        ticket.state = WorkState::Blocked;
-        ticket.blocked = Some(BlockReason {
-            reason:
-                "imported legacy task requires explicit review; no runtime ownership transferred"
-                    .into(),
-            resume_state: WorkState::Submitted,
-        });
+        ticket.block(
+            "imported legacy task requires explicit review; no runtime ownership transferred",
+            WorkState::Submitted,
+        );
         ticket.import_source = Some(source.clone());
         snapshot.tickets.insert(id, ticket);
         snapshot.graph_revision += 1;
@@ -278,14 +255,12 @@ impl Batch<'_> {
     pub(super) fn attach_legacy(&mut self, source: &ImportSource) -> Result<()> {
         let snapshot = &mut *self.snapshot;
         self.authority.user()?;
-        if source.session_id != snapshot.binding.supervisor_session_id
-            || source.task_id != "_scope_attach"
-            || source.artifact.is_none()
-        {
-            return Err(Error::invalid(
-                "attach requires a verified complete Supervisor snapshot",
-            ));
-        }
+        Error::invalid_if(
+            source.session_id != snapshot.binding.supervisor_session_id
+                || source.task_id != "_scope_attach"
+                || source.artifact.is_none(),
+            "attach requires a verified complete Supervisor snapshot",
+        )?;
         if let Some(prior) = &snapshot.legacy_attachment {
             if canonical_bytes(prior)? != canonical_bytes(source)? {
                 return Err(Error::IdempotencyConflict);

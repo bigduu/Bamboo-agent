@@ -1,5 +1,8 @@
 //! One opt-in scope over the existing canonical Supervisor and Child Runtime.
 //! Authority always comes from Host storage; client JSON never selects a role.
+use bamboo_domain::io_error;
+use bamboo_domain::io_error::would_block;
+use bamboo_domain::JsonFields;
 use std::{
     collections::BTreeSet,
     io,
@@ -235,12 +238,11 @@ impl TicketApplication {
             "Waiting for Ticket dispatch admission",
             "This Host has admitted Ticket activity without an update checkpoint",
         )?;
-        let initialization = self.initializing.clone().try_lock_owned().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Waiting for Ticket scope initialization",
-            )
-        })?;
+        let initialization = self
+            .initializing
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| would_block("Waiting for Ticket scope initialization"))?;
         self.confirm_idle_for_planned_update()?;
         Ok(TicketUpdatePreparation {
             dispatch: Some(dispatch),
@@ -252,20 +254,14 @@ impl TicketApplication {
     // lock. A durable business status alone cannot prove that Work stopped.
     fn confirm_idle_for_planned_update(&self) -> io::Result<()> {
         if !self.cancellation_tasks.lock().is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Waiting for Ticket cancellation tasks",
-            ));
+            return Err(would_block("Waiting for Ticket cancellation tasks"));
         }
-        let policy_active = self.ready_scheduler.policy_is_active().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Waiting for Ready Work policy inspection",
-            )
-        })?;
+        let policy_active = self
+            .ready_scheduler
+            .policy_is_active()
+            .ok_or_else(|| would_block("Waiting for Ready Work policy inspection"))?;
         if policy_active || self.patrol_calls.needs_accounting() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
+            return Err(io_error::unsupported(
                 "Active Ready Work or Patrol state prevents a planned update",
             ));
         }
@@ -273,8 +269,7 @@ impl TicketApplication {
             if initialization::scope_is_empty(&self.root.join("tickets"))? {
                 return Ok(());
             }
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
+            return Err(io_error::unsupported(
                 "The persisted Ticket scope could not prove that Work stopped",
             ));
         };
@@ -291,8 +286,7 @@ impl TicketApplication {
             .any(|work| !work.process_stopped)
             || pending_accounting
         {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
+            return Err(io_error::unsupported(
                 "Managed Work termination or provider accounting is unconfirmed",
             ));
         }
@@ -338,11 +332,10 @@ impl TicketApplication {
                         .map_err(Error::unavailable)?;
                 // Only this atomic Storage port can confer Supervisor identity.
                 let receipt = storage.get_or_create_default_supervisor(&model).await?;
-                if !receipt.created {
-                    return Err(Error::unavailable(
-                        "Supervisor was concurrently created; explicit scope recovery required",
-                    ));
-                }
+                Error::unavailable_if(
+                    !receipt.created,
+                    "Supervisor was concurrently created; explicit scope recovery required",
+                )?;
                 let supervisor = storage
                     .load_root_authority(&receipt.session_id)
                     .await?
@@ -358,11 +351,10 @@ impl TicketApplication {
         let scope_root = root.join("tickets").join(incarnation_id.to_string());
         // Existing Supervisors are never silently attached, even with the flag
         // enabled. A new empty bootstrap has no legacy history to take over.
-        if !scope_root.join("HEAD").exists() && !freshly_created {
-            return Err(Error::unavailable(
-                "existing Supervisor needs explicit attach/import; no automatic takeover",
-            ));
-        }
+        Error::unavailable_if(
+            !scope_root.join("HEAD").exists() && !freshly_created,
+            "existing Supervisor needs explicit attach/import; no automatic takeover",
+        )?;
         drop(config);
         let binding = if freshly_created {
             // The strict Host reader verified this new Supervisor's identity.
@@ -529,11 +521,7 @@ impl TicketApplication {
             return Ok(None);
         };
         if child.last_run_status().as_deref() != Some("completed")
-            || child
-                .metadata
-                .get("runtime.local_task.state")
-                .map(String::as_str)
-                != Some("stopped")
+            || child.raw_metadata("runtime.local_task.state") != Some("stopped")
         {
             return Ok(None);
         }
@@ -566,16 +554,14 @@ impl TicketApplication {
             .metadata
             .get("ticket.runtime.owned_stop.v1")
             .ok_or_else(|| Error::unavailable("canonical native Ticket stop missing"))?;
-        if raw.len() > 4096 {
-            return Err(Error::denied("stop checkpoint exceeds limit"));
-        }
+        Error::deny_if(raw.len() > 4096, "stop checkpoint exceeds limit")?;
         let stop: Value = serde_json::from_str(raw)?;
-        if !stop.get("pid").is_none_or(Value::is_null)
-            || stop.get("completed").and_then(Value::as_bool) != Some(true)
-            || stop.get("task_instance").and_then(Value::as_str).is_none()
-        {
-            return Err(Error::denied("completed native Ticket stop required"));
-        }
+        Error::deny_if(
+            !stop.get("pid").is_none_or(Value::is_null)
+                || stop.bool_field("completed") != Some(true)
+                || stop.str_field("task_instance").is_none(),
+            "completed native Ticket stop required",
+        )?;
         ticket_runtime::checkpoint_ticket_result(
             service,
             self.storage.as_ref(),
@@ -620,16 +606,15 @@ impl TicketApplication {
         {
             return Err(Error::denied("Start requires the dispatch endpoint"));
         }
-        if command.operations.iter().any(|op| {
-            matches!(
-                op,
-                Operation::Import { .. } | Operation::AttachLegacy { .. }
-            )
-        }) {
-            return Err(Error::denied(
-                "legacy attach/import requires the explicit verified offline Host port",
-            ));
-        }
+        Error::deny_if(
+            command.operations.iter().any(|op| {
+                matches!(
+                    op,
+                    Operation::Import { .. } | Operation::AttachLegacy { .. }
+                )
+            }),
+            "legacy attach/import requires the explicit verified offline Host port",
+        )?;
         self.require_ticket_mutation().await?;
         let receipt = {
             // Hold the mutation through retained cancellation registration.
@@ -798,32 +783,28 @@ impl TicketApplication {
         if workspaces.len() > 64 {
             return Err(Error::ContextBudgetExceeded);
         }
-        if self.service()?.published()?.1.execution_budget.is_some()
-            && self
-                .adapter
-                .get()
-                .is_none_or(|adapter| !adapter.supports_native_ticket_budget())
-        {
-            return Err(Error::blocked(
-                "configured token accounting requires the assembled Native backend",
-            ));
-        }
+        Error::block_if(
+            self.service()?.published()?.1.execution_budget.is_some()
+                && self
+                    .adapter
+                    .get()
+                    .is_none_or(|adapter| !adapter.supports_native_ticket_budget()),
+            "configured token accounting requires the assembled Native backend",
+        )?;
         {
             let config = self.config.read().await;
             let subagents = config.subagents();
-            if subagents
-                .remote_placements
-                .iter()
-                .any(|placement| placement.role == "worker")
-                || subagents
-                    .schedulable_placements
+            Error::deny_if(
+                subagents
+                    .remote_placements
                     .iter()
                     .any(|placement| placement.role == "worker")
-            {
-                return Err(Error::denied(
-                    "Ticket execution requires local placement and owned stop proof",
-                ));
-            }
+                    || subagents
+                        .schedulable_placements
+                        .iter()
+                        .any(|placement| placement.role == "worker"),
+                "Ticket execution requires local placement and owned stop proof",
+            )?;
         }
         for workspace in workspaces.into_iter().flatten() {
             bamboo_engine::ticket_worker_plan::files::verify_workspace(workspace).await?;
@@ -1046,11 +1027,10 @@ impl TicketApplication {
         let service = self.service()?;
         self.record_update_dispatch().await?;
         if spec.managed_root.is_some() {
-            if max_rounds.is_some() || fence.is_some() {
-                return Err(Error::denied(
-                    "managed Work requires its explicit dispatch route",
-                ));
-            }
+            Error::deny_if(
+                max_rounds.is_some() || fence.is_some(),
+                "managed Work requires its explicit dispatch route",
+            )?;
             return self.ensure_managed_work(&service, key, spec).await;
         }
         let (enabled, reasoning_effort, highest_reasoning) = {

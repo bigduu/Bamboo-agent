@@ -9,6 +9,7 @@ use crate::providers::{
 use bamboo_config::paths::bamboo_dir;
 use bamboo_config::provider_instance::provider_display_label;
 use bamboo_config::{Config, ProviderInstanceConfig};
+use bamboo_domain::JsonFields;
 use std::sync::Arc;
 
 /// Provider types offered when creating a new instance.
@@ -21,17 +22,13 @@ pub const LITELLM_WIRE_TYPES_CONFIG_KEY: &str = "litellm_wire_types";
 pub use bamboo_config::provider_instance::is_provider_alias as is_configured_provider_type;
 
 fn litellm_wire_types_override(instance: &ProviderInstanceConfig) -> Option<bool> {
-    instance
-        .extra
-        .get(LITELLM_WIRE_TYPES_CONFIG_KEY)
-        .and_then(serde_json::Value::as_bool)
+    instance.extra.bool_field(LITELLM_WIRE_TYPES_CONFIG_KEY)
 }
 
 fn bodhi_target(instance: &ProviderInstanceConfig) -> &str {
     instance
         .extra
-        .get("target_provider")
-        .and_then(serde_json::Value::as_str)
+        .str_field("target_provider")
         .unwrap_or("openai")
 }
 
@@ -181,9 +178,7 @@ pub async fn create_provider_from_instance(
             }
 
             let tool_search_execution = instance
-                .extra
-                .get("tool_search_execution")
-                .and_then(serde_json::Value::as_str)
+                .extra.str_field("tool_search_execution")
                 .and_then(
                     crate::providers::common::openai_responses::ResponsesToolSearchExecution::from_config,
                 );
@@ -193,8 +188,7 @@ pub async fn create_provider_from_instance(
             provider = provider.with_explicit_prompt_cache(
                 instance
                     .extra
-                    .get(bamboo_config::OPENAI_EXPLICIT_PROMPT_CACHE_CONFIG_KEY)
-                    .and_then(serde_json::Value::as_bool)
+                    .bool_field(bamboo_config::OPENAI_EXPLICIT_PROMPT_CACHE_CONFIG_KEY)
                     .unwrap_or(true),
             );
             Arc::new(provider)
@@ -209,8 +203,7 @@ pub async fn create_provider_from_instance(
 
             if let Some(max_tokens) = instance
                 .extra
-                .get("max_tokens")
-                .and_then(serde_json::Value::as_u64)
+                .u64_field("max_tokens")
                 .and_then(|value| u32::try_from(value).ok())
             {
                 provider = provider.with_max_tokens(max_tokens);
@@ -219,8 +212,7 @@ pub async fn create_provider_from_instance(
             provider = provider.with_thinking_replay_always(
                 instance
                     .extra
-                    .get("thinking_replay_always")
-                    .and_then(serde_json::Value::as_bool)
+                    .bool_field("thinking_replay_always")
                     .unwrap_or(false),
             );
 
@@ -324,18 +316,14 @@ pub fn validate_provider_config(config: &Config) -> Result<(), LLMError> {
         }
     }
 
-    let providers = config.providers();
-    let key = match provider_name {
-        "openai" => providers.openai.as_ref().map(|p| &p.api_key),
-        "anthropic" => providers.anthropic.as_ref().map(|p| &p.api_key),
-        "gemini" => providers.gemini.as_ref().map(|p| &p.api_key),
-        "bodhi" => providers.bodhi.as_ref().map(|p| &p.api_key),
-        _ => return Err(LLMError::Auth(format!("Unknown provider: {provider_name}"))),
-    };
+    if !is_configured_provider_type(provider_name) {
+        return Err(LLMError::Auth(format!("Unknown provider: {provider_name}")));
+    }
+    let key = config.providers().builtin(provider_name).map(|p| p.api_key);
     let label = provider_display_label(provider_name);
     match key {
         None => Err(LLMError::Auth(format!("{label} configuration required"))),
-        Some(key) if key.is_empty() => Err(LLMError::Auth(format!("{label} API key is required"))),
+        Some("") => Err(LLMError::Auth(format!("{label} API key is required"))),
         Some(_) => Ok(()),
     }
 }

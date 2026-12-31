@@ -1,6 +1,7 @@
 //! JSONL transcripts. Main is the commit point for BOTH streams and the Inbox
 //! cursor. A reader uses exactly the committed prefix, never the physical EOF.
 //! All mutations run inside the existing physical session writer.
+use bamboo_domain::io_error::optional_io;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -21,10 +22,8 @@ pub(crate) fn save_legacy(path: &Path, bytes: &[u8]) -> io::Result<()> {
     super::replace_blocking(path, bytes, Some(prepare(path, bytes)?), |_| Ok(()))
 }
 pub(crate) fn delete_legacy(path: &Path) -> io::Result<bool> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
+    let Some(bytes) = optional_io(fs::read(path))? else {
+        return Ok(false);
     };
     let mut logs = Vec::new();
     // Explicit deletion also works for damaged legacy files. Only follow

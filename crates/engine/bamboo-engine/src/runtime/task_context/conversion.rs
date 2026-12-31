@@ -3,41 +3,44 @@ use sha2::{Digest, Sha256};
 
 use super::{TaskLoopContext, TaskLoopItem};
 
-fn clone_loop_item_into_task_item(loop_item: &TaskLoopItem) -> TaskItem {
-    TaskItem {
-        id: loop_item.id.clone(),
-        description: loop_item.description.clone(),
-        status: loop_item.status.clone(),
-        depends_on: loop_item.depends_on.clone(),
-        notes: loop_item.notes.clone(),
-        active_form: loop_item.active_form.clone(),
-        parent_id: loop_item.parent_id.clone(),
-        phase: loop_item.phase.clone(),
-        priority: loop_item.priority.clone(),
-        completion_criteria: loop_item.completion_criteria.clone(),
-        evidence: loop_item.evidence.clone(),
-        blockers: loop_item.blockers.clone(),
-        transitions: loop_item.transitions.clone(),
-    }
+// These are the durable fields in both public layouts. All three projections
+// are exhaustive; snapshotting never clones the loop-only tool call history.
+macro_rules! task_projections {
+    ($($field:ident),+ $(,)?) => {
+        fn task_snapshot(item: &TaskLoopItem) -> TaskItem {
+            TaskItem { $($field: item.$field.clone()),+ }
+        }
+        fn into_task_item(item: TaskLoopItem) -> TaskItem {
+            TaskItem { $($field: item.$field),+ }
+        }
+        fn resume_task(item: &TaskItem) -> TaskLoopItem {
+            TaskLoopItem {
+                $($field: item.$field.clone(),)+
+                tool_calls: Vec::new(),
+                started_at_round: item.transitions.iter()
+                    .find(|t| t.to_status == TaskItemStatus::InProgress).and_then(|t| t.round),
+                completed_at_round: item.transitions.iter()
+                    .rfind(|t| t.to_status == TaskItemStatus::Completed).and_then(|t| t.round),
+            }
+        }
+    };
 }
 
-fn into_task_item(loop_item: TaskLoopItem) -> TaskItem {
-    TaskItem {
-        id: loop_item.id,
-        description: loop_item.description,
-        status: loop_item.status,
-        depends_on: loop_item.depends_on,
-        notes: loop_item.notes,
-        active_form: loop_item.active_form,
-        parent_id: loop_item.parent_id,
-        phase: loop_item.phase,
-        priority: loop_item.priority,
-        completion_criteria: loop_item.completion_criteria,
-        evidence: loop_item.evidence,
-        blockers: loop_item.blockers,
-        transitions: loop_item.transitions,
-    }
-}
+task_projections!(
+    id,
+    description,
+    status,
+    depends_on,
+    notes,
+    active_form,
+    parent_id,
+    phase,
+    priority,
+    completion_criteria,
+    evidence,
+    blockers,
+    transitions,
+);
 
 fn task_plan_digest(session: &bamboo_agent_core::Session) -> Option<[u8; 32]> {
     let task_list = session.task_list.as_ref()?;
@@ -61,7 +64,7 @@ impl TaskLoopContext {
         self.items
             .iter()
             .find(|item| item.id == item_id)
-            .map(clone_loop_item_into_task_item)
+            .map(task_snapshot)
     }
 
     /// Create the ordinary session's automatic Task tracker. A Work Child's
@@ -83,42 +86,7 @@ impl TaskLoopContext {
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0);
 
-            let items: Vec<TaskLoopItem> = task_list
-                .items
-                .iter()
-                .map(|item| TaskLoopItem {
-                    id: item.id.clone(),
-                    description: item.description.clone(),
-                    status: item.status.clone(),
-                    depends_on: item.depends_on.clone(),
-                    notes: item.notes.clone(),
-                    active_form: item.active_form.clone(),
-                    parent_id: item.parent_id.clone(),
-                    phase: item.phase.clone(),
-                    priority: item.priority.clone(),
-                    completion_criteria: item.completion_criteria.clone(),
-                    evidence: item.evidence.clone(),
-                    blockers: item.blockers.clone(),
-                    transitions: item.transitions.clone(),
-                    tool_calls: Vec::new(),
-                    started_at_round: item
-                        .transitions
-                        .iter()
-                        .find(|transition| {
-                            matches!(transition.to_status, TaskItemStatus::InProgress)
-                        })
-                        .and_then(|transition| transition.round),
-                    completed_at_round: item
-                        .transitions
-                        .iter()
-                        .rev()
-                        .find(|transition| {
-                            matches!(transition.to_status, TaskItemStatus::Completed)
-                        })
-                        .and_then(|transition| transition.round),
-                })
-                .collect();
-
+            let items: Vec<_> = task_list.items.iter().map(resume_task).collect();
             let graph = bamboo_domain::TaskGraph::new(&task_list.items);
             Self {
                 session_id: task_list.session_id.clone(),
@@ -146,11 +114,7 @@ impl TaskLoopContext {
         TaskList {
             session_id: self.session_id.clone(),
             title: title.into(),
-            items: self
-                .items
-                .iter()
-                .map(clone_loop_item_into_task_item)
-                .collect(),
+            items: self.items.iter().map(task_snapshot).collect(),
             created_at: self.created_at,
             updated_at: self.updated_at,
         }

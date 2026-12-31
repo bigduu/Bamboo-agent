@@ -1,5 +1,6 @@
 //! Strict, deliberately small portable command-hook contract.
 use crate::{PluginError, PluginManifest, PluginResult};
+use bamboo_domain::ResultContext;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -110,11 +111,8 @@ pub fn bundle_path(root: &Path, relative: &str) -> PluginResult<PathBuf> {
     {
         return Err(invalid(format!("unsafe hook bundle path: {relative}")));
     }
-    let canonical_root = root.canonicalize().map_err(|e| invalid(e.to_string()))?;
-    let target = root
-        .join(path)
-        .canonicalize()
-        .map_err(|e| invalid(e.to_string()))?;
+    let canonical_root = root.canonicalize().map_err_text(invalid)?;
+    let target = root.join(path).canonicalize().map_err_text(invalid)?;
     if !target.starts_with(canonical_root) {
         return Err(invalid("hook path escapes plugin root"));
     }
@@ -125,8 +123,8 @@ impl PortableConfig {
         if bytes.len() > 64 * 1024 {
             return Err(invalid("hook config exceeds 64 KiB"));
         }
-        let config: Self = serde_json::from_slice(bytes)
-            .map_err(|e| invalid(format!("unsupported hook config: {e}")))?;
+        let config: Self =
+            serde_json::from_slice(bytes).map_err_context("unsupported hook config", invalid)?;
         let mut count = 0;
         for (event, groups) in &config.hooks {
             for group in groups {
@@ -142,7 +140,7 @@ impl PortableConfig {
                         return Err(invalid("matcher is only supported for tool events"));
                     }
                     regex::Regex::new(matcher)
-                        .map_err(|e| invalid(format!("unsupported portable matcher: {e}")))?;
+                        .map_err_context("unsupported portable matcher", invalid)?;
                 }
                 if group.hooks.is_empty() {
                     return Err(invalid("empty hook group"));
@@ -176,7 +174,7 @@ fn hash_permissions(metadata: &std::fs::Metadata, hash: &mut Sha256) {
 }
 
 fn hash_tree(root: &Path, dir: &Path, hash: &mut Sha256, total: &mut u64) -> PluginResult<()> {
-    let directory = std::fs::symlink_metadata(dir).map_err(|e| invalid(e.to_string()))?;
+    let directory = std::fs::symlink_metadata(dir).map_err_text(invalid)?;
     if !directory.is_dir() {
         return Err(invalid(
             "hook bundle directory cannot be a symlink or special file",
@@ -184,13 +182,13 @@ fn hash_tree(root: &Path, dir: &Path, hash: &mut Sha256, total: &mut u64) -> Plu
     }
     hash_permissions(&directory, hash);
     let mut paths = std::fs::read_dir(dir)
-        .map_err(|e| invalid(e.to_string()))?
+        .map_err_text(invalid)?
         .map(|entry| entry.map(|e| e.path()))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| invalid(e.to_string()))?;
+        .map_err_text(invalid)?;
     paths.sort();
     for path in paths {
-        let metadata = std::fs::symlink_metadata(&path).map_err(|e| invalid(e.to_string()))?;
+        let metadata = std::fs::symlink_metadata(&path).map_err_text(invalid)?;
         if metadata.is_dir() {
             let name = path
                 .strip_prefix(root)
@@ -211,7 +209,7 @@ fn hash_tree(root: &Path, dir: &Path, hash: &mut Sha256, total: &mut u64) -> Plu
                 .unwrap()
                 .to_str()
                 .ok_or_else(|| invalid("hook bundle paths must be Unicode"))?;
-            let bytes = std::fs::read(&path).map_err(|e| invalid(e.to_string()))?;
+            let bytes = std::fs::read(&path).map_err_text(invalid)?;
             hash.update(b"file");
             hash_permissions(&metadata, hash);
             hash.update((name.len() as u64).to_le_bytes());
@@ -253,7 +251,7 @@ pub fn registrations(
             }
         }
         let path = bundle_path(root, &declaration.config)?;
-        PortableConfig::parse(&std::fs::read(path).map_err(|e| invalid(e.to_string()))?)?;
+        PortableConfig::parse(&std::fs::read(path).map_err_text(invalid)?)?;
         if registrations
             .iter()
             .any(|r: &HookRegistration| r.config == declaration.config)

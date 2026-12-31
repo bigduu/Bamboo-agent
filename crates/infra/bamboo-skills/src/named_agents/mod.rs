@@ -14,6 +14,7 @@ pub use scoped::{
     ScopedNamedAgentCatalogStatus,
 };
 
+use bamboo_domain::json_size;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
@@ -328,7 +329,7 @@ impl NamedAgentCatalog {
         };
         // The publication budget also covers the actual serialized metadata and
         // all retained definition strings; anonymous invalid rows have a cost.
-        let publication_bytes = serde_json::to_vec(&metadata).map_or(usize::MAX, |v| v.len());
+        let publication_bytes = json_size::measure(&metadata).unwrap_or(usize::MAX);
         let publication_bytes = published
             .values()
             .fold(publication_bytes, |sum, definition| {

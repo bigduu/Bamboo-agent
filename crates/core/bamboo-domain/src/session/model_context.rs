@@ -23,43 +23,34 @@ pub const MAX_MODEL_CONTEXT_RENDERED_BYTES: usize = 2 * 1024 * 1024;
 const EVENT_ID_DOMAIN: &[u8] = b"bamboo/model-context-event/v1\0";
 const REMOVED_CONTENT_DOMAIN: &[u8] = b"bamboo/model-context-removed/v1\0";
 
-fn default_schema_version() -> u32 {
-    MODEL_CONTEXT_SCHEMA_VERSION
-}
-
 /// Durable, provider-neutral state for one append-only model-input epoch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ModelContextState {
-    #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     /// Monotonic ordering fence for durable merge/CAS decisions. Every semantic
     /// change to this state advances the revision, including transcript-only
     /// extensions whose context-event sequence does not change.
-    #[serde(default)]
     pub state_revision: u64,
-    #[serde(default)]
     pub prefix_epoch: u64,
-    #[serde(default)]
     pub next_sequence: u64,
-    #[serde(default)]
     pub baselines: BTreeMap<ContextBlockType, ContextBlockBaseline>,
-    #[serde(default)]
     pub events: Vec<ModelContextEvent>,
     /// Fingerprint of cache-affecting top-level prompt properties used to
     /// recognize an intentional incompatible prefix boundary.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_scope_sha256: Option<String>,
     /// Per-message fingerprints for the last prepared real transcript.  Keeping
     /// individual hashes (rather than raw messages) lets the engine distinguish
     /// exact extension from rollback/compression/truncation without persisting
     /// prompt text here.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub transcript_item_sha256: Vec<String>,
     /// Saved renderings of old tool results. The source message remains in the
     /// canonical transcript and these renderings survive a prefix epoch reset.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub tool_output_previews: BTreeMap<String, ToolOutputPreview>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_reset_reason: Option<ModelContextResetReason>,
 }
 
@@ -206,45 +197,24 @@ impl ModelContextEvent {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelContextEventKind {
-    Snapshot,
-    Removed,
-}
-
-impl ModelContextEventKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Snapshot => "snapshot",
-            Self::Removed => "removed",
-        }
+crate::wire_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum ModelContextEventKind {
+        Snapshot => "snapshot",
+        Removed => "removed",
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelContextResetReason {
-    Compression,
-    Rollback,
-    HardTruncation,
-    CacheScopeChanged,
-    RetentionLimit,
-    ExplicitHistoryRewrite,
-    ProviderSwitch,
-}
-
-impl ModelContextResetReason {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Compression => "compression",
-            Self::Rollback => "rollback",
-            Self::HardTruncation => "hard_truncation",
-            Self::CacheScopeChanged => "cache_scope_changed",
-            Self::RetentionLimit => "retention_limit",
-            Self::ExplicitHistoryRewrite => "explicit_history_rewrite",
-            Self::ProviderSwitch => "provider_switch",
-        }
+crate::wire_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum ModelContextResetReason {
+        Compression => "compression",
+        Rollback => "rollback",
+        HardTruncation => "hard_truncation",
+        CacheScopeChanged => "cache_scope_changed",
+        RetentionLimit => "retention_limit",
+        ExplicitHistoryRewrite => "explicit_history_rewrite",
+        ProviderSwitch => "provider_switch",
     }
 }
 
@@ -318,9 +288,8 @@ fn snapshot_text(
     revision: u64,
     supersedes_revision: Option<u64>,
 ) -> String {
-    let supersedes = supersedes_revision
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| "none".to_string());
+    let supersedes =
+        supersedes_revision.map_or_else(|| "none".to_string(), |value| value.to_string());
     format!(
         "<!-- BAMBOO_MODEL_CONTEXT_EVENT_START -->\n\
 {provenance}sequence: {sequence}\n\

@@ -530,6 +530,15 @@ pub struct Patrol {
     model: Option<Model>,
 }
 
+// A checkpoint transition is shared by program-only and diagnostic patrols.
+// Only tick_inner owns the capabilities to perform the side effects below.
+enum TickStep {
+    Report(Status),
+    Prepare,
+    Reconcile,
+    Deliver,
+}
+
 impl Patrol {
     pub fn new(policy: Policy, model: Option<Model>) -> Result<Self, Error> {
         if [
@@ -571,253 +580,227 @@ impl Patrol {
         provider: &mut dyn ReadOnlyDiagnosticProvider,
         mut stage: Option<&mut staged::Stage>,
     ) -> Result<Report, Error> {
-        let (mut cp, mut version, observation, now) = self.begin_tick(scope, clock, host)?;
-        if needs_resync(&cp, &observation) {
-            self.save(host, &mut version, &mut cp)?;
-            return Ok(report(&cp, Status::ResyncRequired));
-        }
-        cp.cursor = observation.cursor;
-        cp.source_revision = observation.source_revision;
-        let detected = self.assess_observation(&observation, &mut cp);
-        let staged_status = stage.is_some();
-        // An active diagnosis has a reservation but no completed usage yet.
-        // Only drain completed/legacy debt here, once per pass and with the
-        // original receipt. A retry never authorizes another provider call.
-        let retried_settlement = if let Some(incident) = cp.incident.as_mut() {
-            if !matches!(incident.phase, Phase::Diagnosing { .. }) {
-                if let Some(reservation) = incident.pending_settlement.clone() {
-                    reconcile_usage_without_advice(
-                        incident,
-                        &reservation,
-                        host,
-                        provider,
-                        staged_status,
-                    );
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        let sequence = observation.progress.map_or(0, |p| p.sequence);
-        if let Some(incident) = cp.incident.as_mut() {
-            let resumed = observation.progress.is_some_and(|p| {
-                p.sequence > incident.id.progress_sequence && p.at_ms >= incident.opened_at_ms
-            }) && !observation.execution_unknown;
-            if !matches!(incident.phase, Phase::Resolved { .. })
-                && (observation.terminal || resumed)
-            {
-                // A late diagnostic can never change current Ticket facts. Unknown
-                // pending usage remains charged even when execution has recovered.
-                if let Phase::Diagnosing { reservation, .. } = incident.phase.clone() {
-                    reconcile_usage_without_advice(
-                        incident,
-                        &reservation,
-                        host,
-                        provider,
-                        staged_status,
-                    );
-                }
-                incident.phase = Phase::Resolved {
-                    at_ms: now,
-                    cursor: cp.cursor,
-                };
-                self.save(host, &mut version, &mut cp)?;
-                return Ok(report(&cp, Status::Resolved));
-            }
-        }
-        if retried_settlement
-            && cp
-                .incident
-                .as_ref()
-                .is_some_and(|i| matches!(i.phase, Phase::Resolved { .. }))
-        {
-            // Persist clearing the old receipt before a later pass may open a
-            // new incident. Failed or ambiguous CAS will retry the same pair.
-            self.save(host, &mut version, &mut cp)?;
-            return Ok(report(
-                &cp,
-                if detected.is_some() {
-                    Status::Blocked
-                } else {
-                    Status::Resolved
-                },
-            ));
-        }
-        if detected.is_none()
-            && cp
-                .incident
-                .as_ref()
-                .is_none_or(|i| matches!(i.phase, Phase::Resolved { .. }))
-        {
-            self.save(host, &mut version, &mut cp)?;
-            return Ok(report(
-                &cp,
-                if observation.expected_wait.is_some() {
-                    Status::ExpectedWait
-                } else {
-                    Status::Healthy
-                },
-            ));
-        }
-        let reason = detected
-            .or_else(|| cp.incident.as_ref().map(|i| i.reason))
-            .ok_or(Error::InvalidCheckpoint)?;
-        if !retried_settlement
-            && (cp.incident.is_none()
-                || cp.incident.as_ref().is_some_and(|i| {
-                    matches!(i.phase, Phase::Resolved { .. }) && sequence > i.id.progress_sequence
-                }))
-        {
-            cp.incident = Some(open_incident(reason, &observation, now));
-            self.save(host, &mut version, &mut cp)?;
-            return Ok(report(&cp, Status::Incident));
-        }
-        let mut incident = cp.incident.take().ok_or(Error::InvalidCheckpoint)?;
-        if matches!(incident.phase, Phase::Resolved { .. }) {
-            cp.incident = Some(incident);
-            self.save(host, &mut version, &mut cp)?;
-            return Ok(report(&cp, Status::Resolved));
-        }
-        incident.reason = reason;
-        // Unknown side effects always require original-receipt reconciliation,
-        // regardless of an earlier semantic diagnosis or expected wait.
-        if observation.execution_unknown && incident.escalation.is_none() {
-            if let Phase::Diagnosing { reservation, .. } = incident.phase.clone() {
-                reconcile_usage_without_advice(
-                    &mut incident,
-                    &reservation,
+        let (mut cp, mut version) = self.begin_tick(scope, clock, host)?;
+        let observation = host.observation(scope, cp.cursor)?;
+        let now = cp.last_check_ms;
+        let staged = stage.is_some();
+        let step = self.advance(
+            &mut cp,
+            &observation,
+            Some(&mut |incident, reservation| {
+                reconcile_usage_without_advice(incident, reservation, host, provider, staged);
+            }),
+        )?;
+        let outcome = match step {
+            TickStep::Report(status) => status,
+            TickStep::Prepare => {
+                self.prepare(
+                    cp.incident.as_mut().ok_or(Error::InvalidCheckpoint)?,
+                    &observation,
+                    now,
                     host,
                     provider,
-                    staged_status,
-                );
+                    stage.as_deref_mut(),
+                )?;
+                if stage.as_ref().is_some_and(|stage| stage.demand.is_some()) {
+                    // Staging an input demand returns without saving.
+                    cp.next_check_ms = self.next_check_ms(&cp);
+                    return Ok(report(&cp, status(&cp)));
+                }
+                // Persist the operation and its attempt before any provider side effect.
+                self.save(host, &mut version, &mut cp)?;
+                let incident = cp.incident.as_mut().ok_or(Error::InvalidCheckpoint)?;
+                if let Phase::Diagnosing {
+                    request,
+                    reservation,
+                } = &incident.phase
+                {
+                    if let Some(stage) = stage {
+                        stage.submission = Some(reservation.clone());
+                    } else if provider.submit(request).is_err() {
+                        let receipt = reservation.clone();
+                        settle_usage(incident, &receipt, Usage::Unknown, host);
+                        block_diagnostic(incident, Block::Provider, &observation, now);
+                    }
+                }
+                status(&cp)
             }
-            incident.phase = Phase::Blocked(Block::UnknownUsage);
-            escalate(
-                &mut incident,
-                SupervisorReason::ReconcileReceipt,
-                &observation,
-                now,
-            );
-        }
-        if !retried_settlement && incident.escalation.is_none() {
-            match incident.phase.clone() {
-                Phase::Diagnosing { .. } => {
+            TickStep::Reconcile | TickStep::Deliver => {
+                if matches!(step, TickStep::Reconcile) {
                     self.reconcile_diagnostic(
-                        &mut incident,
+                        cp.incident.as_mut().ok_or(Error::InvalidCheckpoint)?,
                         &observation,
                         now,
                         host,
                         provider,
-                        staged_status,
+                        staged,
                     )?;
                 }
-                Phase::Blocked(_) | Phase::Resolved { .. } => {}
-                Phase::Cooldown { until_ms } if now < until_ms => {}
-                Phase::Open | Phase::Cooldown { .. } if detected.is_some() => {
-                    let supervisor = match reason {
-                        Reason::ExecutionUnknown | Reason::MissingHeartbeat => {
-                            Some(SupervisorReason::ReconcileReceipt)
-                        }
-                        Reason::WaitExpired | Reason::EvidenceUnknown => {
-                            Some(SupervisorReason::DeterministicAnomaly)
-                        }
-                        _ if self.model.is_none() => Some(SupervisorReason::DiagnosticUnavailable),
-                        _ if incident.attempts >= self.policy.max_diagnostic_attempts => {
-                            incident.phase = Phase::Blocked(Block::AttemptLimit);
-                            Some(SupervisorReason::PersistentAnomaly)
-                        }
-                        _ if incident.last_diagnostic_evidence_revision
-                            == Some(observation.evidence_revision) =>
-                        {
-                            Some(SupervisorReason::PersistentAnomaly)
-                        }
-                        _ => None,
-                    };
-                    if let Some(reason) = supervisor {
-                        escalate(&mut incident, reason, &observation, now);
-                    } else {
-                        self.prepare(
-                            &mut incident,
-                            &observation,
-                            now,
-                            host,
-                            provider,
-                            stage.as_deref_mut(),
-                        )?;
-                        if stage.as_ref().is_some_and(|stage| stage.demand.is_some()) {
-                            cp.incident = Some(incident);
-                            // Staging this input demand returns without saving.
-                            cp.next_check_ms = self.next_check_ms(&cp);
-                            return Ok(report(&cp, status(&cp)));
-                        }
-                        // Persist incident/operation/attempt BEFORE any provider side effect.
-                        cp.incident = Some(incident);
-                        self.save(host, &mut version, &mut cp)?;
-                        let mut incident = cp.incident.take().ok_or(Error::InvalidCheckpoint)?;
-                        if let Phase::Diagnosing {
-                            request,
-                            reservation,
-                        } = incident.phase.clone()
-                        {
-                            let submitted = if let Some(stage) = stage.as_mut() {
-                                stage.submission = Some(reservation.clone());
-                                Ok(())
-                            } else {
-                                provider.submit(&request)
-                            };
-                            if submitted.is_err() {
-                                settle_usage(&mut incident, &reservation, Usage::Unknown, host);
-                                incident.phase = Phase::Blocked(Block::Provider);
-                                escalate(
-                                    &mut incident,
-                                    SupervisorReason::DiagnosticUnavailable,
-                                    &observation,
-                                    now,
-                                );
-                            }
-                        }
-                        cp.incident = Some(incident);
-                        self.save(host, &mut version, &mut cp)?;
-                        return Ok(report(&cp, status(&cp)));
-                    }
+                if !staged {
+                    self.deliver_escalation(&mut cp, &mut version, host)?;
                 }
-                Phase::Open | Phase::Cooldown { .. } => {}
+                status(&cp)
             }
-        }
-        // Save outbox intent and its bounded attempt before queue delivery. A
-        // restart retries the SAME key; the Host queue must deduplicate it.
-        if let Some(escalation) = incident.escalation.as_mut().filter(|_| stage.is_none()) {
-            if !escalation.queued
-                && now >= escalation.next_delivery_ms
-                && escalation.deliveries < self.policy.max_escalation_deliveries
-            {
-                escalation.deliveries += 1;
-                escalation.next_delivery_ms = now.saturating_add(self.policy.cooldown_ms);
-                // Persist a retry deadline before enqueueing, but recompute
-                // from the program deadline once the outcome is known.
-                let before_delivery = cp.next_check_ms;
-                cp.incident = Some(incident);
-                self.save(host, &mut version, &mut cp)?;
-                let mut incident = cp.incident.take().ok_or(Error::InvalidCheckpoint)?;
-                let escalation = incident
-                    .escalation
-                    .as_mut()
-                    .ok_or(Error::InvalidCheckpoint)?;
-                escalation.queued = host.queue_escalation(escalation).is_ok();
-                cp.next_check_ms = before_delivery;
-                cp.incident = Some(incident);
-                self.save(host, &mut version, &mut cp)?;
-                return Ok(report(&cp, status(&cp)));
-            }
-        }
-        cp.incident = Some(incident);
+        };
         self.save(host, &mut version, &mut cp)?;
-        Ok(report(&cp, status(&cp)))
+        Ok(report(&cp, outcome))
+    }
+
+    fn deliver_escalation(
+        &self,
+        cp: &mut Checkpoint,
+        version: &mut Option<u64>,
+        host: &mut dyn Host,
+    ) -> Result<(), Error> {
+        let now = cp.last_check_ms;
+        let Some(escalation) = cp.incident.as_mut().and_then(|i| i.escalation.as_mut()) else {
+            return Ok(());
+        };
+        if escalation.queued
+            || now < escalation.next_delivery_ms
+            || escalation.deliveries >= self.policy.max_escalation_deliveries
+        {
+            return Ok(());
+        }
+        escalation.deliveries += 1;
+        escalation.next_delivery_ms = now.saturating_add(self.policy.cooldown_ms);
+        // Save the bounded attempt before queue delivery. A restart retries the
+        // same key. Recompute the deadline once the delivery outcome is known.
+        let before_delivery = cp.next_check_ms;
+        self.save(host, version, cp)?;
+        let escalation = cp
+            .incident
+            .as_mut()
+            .and_then(|i| i.escalation.as_mut())
+            .ok_or(Error::InvalidCheckpoint)?;
+        escalation.queued = host.queue_escalation(escalation).is_ok();
+        cp.next_check_ms = before_delivery;
+        Ok(())
+    }
+
+    fn advance(
+        &self,
+        cp: &mut Checkpoint,
+        o: &Observation,
+        mut settle: Option<&mut dyn FnMut(&mut Incident, &Reservation)>,
+    ) -> Result<TickStep, Error> {
+        use TickStep::*;
+        let now = cp.last_check_ms;
+        validate_observation(o, &cp.scope, now)?;
+        if needs_resync(cp, o) {
+            return Ok(Report(Status::ResyncRequired));
+        }
+        cp.cursor = o.cursor;
+        cp.source_revision = o.source_revision;
+        let detected = self.assess_observation(o, cp);
+        let program_only = settle.is_none();
+        let mut retried = false;
+        if let Some(incident) = cp.incident.as_mut() {
+            let diagnosing = matches!(incident.phase, Phase::Diagnosing { .. });
+            // A program pass cannot settle a reservation or overwrite a live
+            // diagnostic, even when the new observation shows progress.
+            if program_only && (diagnosing || incident.pending_settlement.is_some()) {
+                return Ok(Report(Status::NeedsSupervisor));
+            }
+            if !diagnosing {
+                if let (Some(reconcile), Some(reservation)) =
+                    (settle.as_mut(), incident.pending_settlement.clone())
+                {
+                    reconcile(incident, &reservation);
+                    retried = true;
+                }
+            }
+            let resumed = o.progress.is_some_and(|p| {
+                p.sequence > incident.id.progress_sequence && p.at_ms >= incident.opened_at_ms
+            }) && !o.execution_unknown;
+            let resolved = matches!(incident.phase, Phase::Resolved { .. });
+            let recovering = !resolved && (o.terminal || resumed);
+            let unknown = !resolved && o.execution_unknown && incident.escalation.is_none();
+            if recovering || unknown {
+                // Settle the original receipt without applying a late diagnosis.
+                if let (Some(reconcile), Phase::Diagnosing { reservation, .. }) =
+                    (settle, &incident.phase)
+                {
+                    let receipt = reservation.clone();
+                    reconcile(incident, &receipt);
+                }
+                if recovering {
+                    incident.phase = Phase::Resolved {
+                        at_ms: now,
+                        cursor: cp.cursor,
+                    };
+                    return Ok(Report(Status::Resolved));
+                }
+            }
+            if resolved && retried {
+                // Persist clearing the old receipt before opening another incident.
+                return Ok(Report(if detected.is_some() {
+                    Status::Blocked
+                } else {
+                    Status::Resolved
+                }));
+            }
+        }
+        let resolved = cp
+            .incident
+            .as_ref()
+            .is_none_or(|i| matches!(i.phase, Phase::Resolved { .. }));
+        if detected.is_none() {
+            if o.expected_wait.is_some() && (program_only || resolved) {
+                return Ok(Report(Status::ExpectedWait));
+            }
+            if resolved {
+                return Ok(Report(Status::Healthy));
+            }
+        }
+        let reason = detected
+            .or_else(|| cp.incident.as_ref().map(|i| i.reason))
+            .ok_or(Error::InvalidCheckpoint)?;
+        if resolved {
+            let sequence = o.progress.map_or(0, |p| p.sequence);
+            if cp
+                .incident
+                .as_ref()
+                .is_none_or(|i| sequence > i.id.progress_sequence)
+            {
+                cp.incident = Some(open_incident(reason, o, now));
+                return Ok(Report(Status::Incident));
+            }
+            return Ok(Report(Status::Resolved));
+        }
+        let incident = cp.incident.as_mut().ok_or(Error::InvalidCheckpoint)?;
+        incident.reason = reason;
+        // Unknown side effects always require original-receipt reconciliation.
+        if o.execution_unknown && incident.escalation.is_none() {
+            block_diagnostic(incident, Block::UnknownUsage, o, now);
+        }
+        if retried || incident.escalation.is_some() {
+            return Ok(Deliver);
+        }
+        match incident.phase {
+            Phase::Diagnosing { .. } => return Ok(Reconcile),
+            Phase::Blocked(_) if !program_only => return Ok(Deliver),
+            Phase::Cooldown { until_ms } if now < until_ms => return Ok(Deliver),
+            _ if detected.is_none() => return Ok(Deliver),
+            _ => {}
+        }
+        let supervisor = match reason {
+            Reason::ExecutionUnknown | Reason::MissingHeartbeat => {
+                SupervisorReason::ReconcileReceipt
+            }
+            Reason::WaitExpired | Reason::EvidenceUnknown => SupervisorReason::DeterministicAnomaly,
+            _ if program_only || self.model.is_none() => SupervisorReason::DiagnosticUnavailable,
+            _ if incident.attempts >= self.policy.max_diagnostic_attempts => {
+                block_diagnostic(incident, Block::AttemptLimit, o, now);
+                return Ok(Deliver);
+            }
+            _ if incident.last_diagnostic_evidence_revision == Some(o.evidence_revision) => {
+                SupervisorReason::PersistentAnomaly
+            }
+            _ => return Ok(Prepare),
+        };
+        escalate(incident, supervisor, o, now);
+        Ok(Deliver)
     }
 
     fn save<H: CheckpointPort + ?Sized>(
@@ -855,12 +838,12 @@ impl Patrol {
         next
     }
 
-    fn begin_tick<H: CheckpointPort + ObservationPort + ?Sized>(
+    fn begin_tick<H: CheckpointPort + ?Sized>(
         &self,
         scope: &Scope,
         clock: &dyn Clock,
         host: &mut H,
-    ) -> Result<(Checkpoint, Option<u64>, Observation, u64), Error> {
+    ) -> Result<(Checkpoint, Option<u64>), Error> {
         if !valid_scope(scope) {
             return Err(Error::InvalidObservation);
         }
@@ -879,11 +862,9 @@ impl Patrol {
         if now < cp.last_check_ms {
             return Err(Error::ClockRegression);
         }
-        let observation = host.observation(scope, cp.cursor)?;
-        validate_observation(&observation, scope, now)?;
         cp.last_check_ms = now;
         cp.next_check_ms = now.saturating_add(self.policy.check_interval_ms);
-        Ok((cp, version, observation, now))
+        Ok((cp, version))
     }
 
     fn assess_observation(&self, o: &Observation, cp: &mut Checkpoint) -> Option<Reason> {
@@ -957,8 +938,7 @@ impl Patrol {
     ) -> Result<(), Error> {
         let model = self.model.as_ref().ok_or(Error::InvalidConfiguration)?;
         if provider.identity() != (model.provider.as_str(), model.model.as_str()) {
-            incident.phase = Phase::Blocked(Block::Provider);
-            escalate(incident, SupervisorReason::DiagnosticUnavailable, o, now);
+            block_diagnostic(incident, Block::Provider, o, now);
             return Ok(());
         }
         let input = if let Some(stage) = stage {
@@ -972,8 +952,7 @@ impl Patrol {
         let input = match input {
             Ok(input) if valid_input(&input, model, o, incident.last_diagnostic_cursor) => input,
             _ => {
-                incident.phase = Phase::Blocked(Block::Input);
-                escalate(incident, SupervisorReason::InvalidDiagnostic, o, now);
+                block_diagnostic(incident, Block::Input, o, now);
                 return Ok(());
             }
         };
@@ -999,8 +978,7 @@ impl Patrol {
                     // Retain its charge and reconcile it, never reuse its token
                     // ceiling/model/input for this now-different request.
                     settle_usage(incident, &reservation, Usage::Unknown, host);
-                    incident.phase = Phase::Blocked(Block::UnknownUsage);
-                    escalate(incident, SupervisorReason::ReconcileReceipt, o, now);
+                    block_diagnostic(incident, Block::UnknownUsage, o, now);
                     return Ok(());
                 }
                 incident.last_diagnostic_evidence_revision = Some(o.evidence_revision);
@@ -1012,8 +990,7 @@ impl Patrol {
             }
             Ok(_) => return Err(Error::InvalidCheckpoint),
             Err(reason) => {
-                incident.phase = Phase::Blocked(Block::Budget(reason));
-                escalate(incident, SupervisorReason::BudgetBlocked, o, now);
+                block_diagnostic(incident, Block::Budget(reason), o, now);
             }
         }
         Ok(())
@@ -1031,88 +1008,92 @@ impl Patrol {
         let Phase::Diagnosing {
             request,
             reservation,
-        } = incident.phase.clone()
+        } = &incident.phase
         else {
             return Err(Error::InvalidCheckpoint);
         };
-        if now >= request.deadline_ms {
-            reconcile_usage_without_advice(incident, &reservation, host, provider, staged_status);
-            incident.phase = Phase::Blocked(Block::SessionTimeout);
-            escalate(incident, SupervisorReason::DiagnosticTimeout, o, now);
-            return Ok(());
-        }
-        if self.model.as_ref() != Some(&request.model)
+        let unavailable = if now >= request.deadline_ms {
+            Some(Block::SessionTimeout)
+        } else if self.model.as_ref() != Some(&request.model)
             || provider.identity()
                 != (
                     request.model.provider.as_str(),
                     request.model.model.as_str(),
                 )
         {
-            reconcile_usage_without_advice(incident, &reservation, host, provider, staged_status);
-            incident.phase = Phase::Blocked(Block::Provider);
-            escalate(incident, SupervisorReason::DiagnosticUnavailable, o, now);
+            Some(Block::Provider)
+        } else {
+            None
+        };
+        if let Some(block) = unavailable {
+            let receipt = reservation.clone();
+            reconcile_usage_without_advice(incident, &receipt, host, provider, staged_status);
+            block_diagnostic(incident, block, o, now);
             return Ok(());
         }
-        let status = match provider.status(&request.operation) {
-            Ok(status) => status,
-            Err(_) if staged_status => DiagnosticStatus::Pending,
-            Err(_) => DiagnosticStatus::OutcomeUnknown,
+
+        let (usage, result) = match provider.status(&request.operation) {
+            Ok(DiagnosticStatus::Pending) => return Ok(()),
+            Err(_) if staged_status => return Ok(()),
+            Ok(DiagnosticStatus::Finished { diagnosis, usage }) => (usage, Ok(diagnosis)),
+            Ok(DiagnosticStatus::Failed { usage }) => (usage, Err(Block::Provider)),
+            Ok(DiagnosticStatus::OutcomeUnknown) | Err(_) => {
+                (Usage::Unknown, Err(Block::UnknownUsage))
+            }
         };
-        match status {
-            DiagnosticStatus::Pending => {}
-            DiagnosticStatus::Finished { diagnosis, usage } => {
-                let usage_valid = matches!(usage, Usage::Known { input_tokens, output_tokens }
-                    if !request.model.exceeds_token_caps(input_tokens, output_tokens));
-                if !settle_usage(incident, &reservation, usage, host) {
-                    incident.phase = Phase::Blocked(Block::Budget(BudgetBlock::Unavailable));
-                    escalate(incident, SupervisorReason::BudgetBlocked, o, now);
-                    return Ok(());
-                }
-                let valid = !diagnosis.note.is_empty()
-                    && diagnosis.note.len() <= 4096
-                    && !diagnosis.evidence.is_empty()
-                    && diagnosis.evidence.len() <= request.model.max_evidence_refs
-                    && diagnosis
-                        .evidence
-                        .iter()
-                        .all(|id| request.input.references.iter().any(|r| r.id == *id));
-                incident.last_diagnostic_cursor = request.input.through_cursor;
-                if !usage_valid || !valid {
-                    incident.phase = Phase::Blocked(if usage_valid {
-                        Block::Input
-                    } else {
-                        Block::UnknownUsage
-                    });
-                    escalate(incident, SupervisorReason::InvalidDiagnostic, o, now);
-                } else {
-                    incident.last_diagnosis = Some(DiagnosticRecord {
-                        operation: request.operation.clone(),
-                        source_revision: request.input.source_revision,
-                        through_cursor: request.input.through_cursor,
-                        at_ms: now,
-                        diagnosis: diagnosis.clone(),
-                    });
-                    incident.phase = Phase::Cooldown {
-                        until_ms: now.saturating_add(self.policy.cooldown_ms),
-                    };
-                    if diagnosis.uncertain {
-                        escalate(incident, SupervisorReason::Uncertain, o, now);
-                    } else if let Advice::Escalate(reason) = diagnosis.advice {
-                        escalate(incident, reason, o, now);
-                    }
-                }
+        // Checkpoint validation binds the receipt to this exact request. Keep
+        // one copy only when settling, including when the charge must be retried.
+        let reservation = reservation.clone();
+        let settled = settle_usage(incident, &reservation, usage, host);
+        let diagnosis = match result {
+            Err(block) => {
+                block_diagnostic(incident, block, o, now);
+                return Ok(());
             }
-            DiagnosticStatus::Failed { usage } => {
-                settle_usage(incident, &reservation, usage, host);
-                incident.phase = Phase::Blocked(Block::Provider);
-                escalate(incident, SupervisorReason::DiagnosticUnavailable, o, now);
+            Ok(_) if !settled => {
+                block_diagnostic(incident, Block::Budget(BudgetBlock::Unavailable), o, now);
+                return Ok(());
             }
-            DiagnosticStatus::OutcomeUnknown => {
-                settle_usage(incident, &reservation, Usage::Unknown, host);
-                incident.phase = Phase::Blocked(Block::UnknownUsage);
-                escalate(incident, SupervisorReason::ReconcileReceipt, o, now);
-            }
+            Ok(value) => value,
+        };
+        let request = reservation.request;
+        let usage_valid = matches!(usage, Usage::Known{input_tokens,output_tokens} if !request.model.exceeds_token_caps(input_tokens,output_tokens));
+        let valid = !diagnosis.note.is_empty()
+            && diagnosis.note.len() <= 4096
+            && !diagnosis.evidence.is_empty()
+            && diagnosis.evidence.len() <= request.model.max_evidence_refs
+            && diagnosis
+                .evidence
+                .iter()
+                .all(|id| request.input.references.iter().any(|r| r.id == *id));
+        incident.last_diagnostic_cursor = request.input.through_cursor;
+        if !usage_valid || !valid {
+            // Invalid reported usage is a diagnostic failure even though its
+            // charge is treated as unknown.
+            incident.phase = Phase::Blocked(if usage_valid {
+                Block::Input
+            } else {
+                Block::UnknownUsage
+            });
+            escalate(incident, SupervisorReason::InvalidDiagnostic, o, now);
+            return Ok(());
         }
+
+        if diagnosis.uncertain {
+            escalate(incident, SupervisorReason::Uncertain, o, now);
+        } else if let Advice::Escalate(reason) = diagnosis.advice {
+            escalate(incident, reason, o, now);
+        }
+        incident.last_diagnosis = Some(DiagnosticRecord {
+            operation: request.operation,
+            source_revision: request.input.source_revision,
+            through_cursor: request.input.through_cursor,
+            at_ms: now,
+            diagnosis,
+        });
+        incident.phase = Phase::Cooldown {
+            until_ms: now.saturating_add(self.policy.cooldown_ms),
+        };
         Ok(())
     }
 }
@@ -1337,6 +1318,19 @@ fn open_incident(reason: Reason, observation: &Observation, now: u64) -> Inciden
         phase: Phase::Open,
         escalation: None,
     }
+}
+
+fn block_diagnostic(incident: &mut Incident, block: Block, o: &Observation, now: u64) {
+    let reason = match block {
+        Block::Budget(_) => SupervisorReason::BudgetBlocked,
+        Block::Provider => SupervisorReason::DiagnosticUnavailable,
+        Block::Input => SupervisorReason::InvalidDiagnostic,
+        Block::SessionTimeout => SupervisorReason::DiagnosticTimeout,
+        Block::UnknownUsage => SupervisorReason::ReconcileReceipt,
+        Block::AttemptLimit => SupervisorReason::PersistentAnomaly,
+    };
+    incident.phase = Phase::Blocked(block);
+    escalate(incident, reason, o, now);
 }
 
 fn escalate(incident: &mut Incident, reason: SupervisorReason, o: &Observation, now: u64) {

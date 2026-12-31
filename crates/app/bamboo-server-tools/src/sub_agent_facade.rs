@@ -9,10 +9,10 @@ mod wait_tests;
 pub(super) use terminal_wait::observe_terminal_wait;
 
 use bamboo_agent_core::tools::{ToolError, ToolOutcome, ToolResult};
+use bamboo_domain::json_size;
 use bamboo_domain::{
     is_matching_session_message, ActorSession, Message, ParentRequest, ReasoningEffort, Session,
     SessionKind, SessionMessageBody, SessionMessageEnvelope, SessionMessageId, SessionMessageKind,
-    SessionMessageSource,
 };
 use bamboo_engine::session_app::child_session::{self, ChildSessionPort};
 use bamboo_tools::permission::{PermissionReasonCode, PermissionType};
@@ -569,13 +569,14 @@ fn copy_fields(output: &mut Value, input: &Value, fields: &[&str]) {
     }
 }
 
-pub(super) fn message_page_fits(
+pub(super) fn projection_fits(
+    projection: Projection,
     page: &Value,
     output_cap: Option<u32>,
     counter: &impl bamboo_compression::TokenCounter,
 ) -> bool {
-    super::sub_agent::tool_result(project(Projection::Messages, page)).is_ok_and(|result| {
-        serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() <= MAX_RESULT_BYTES)
+    super::sub_agent::tool_result(project(projection, page)).is_ok_and(|result| {
+        json_size::fits(&result, MAX_RESULT_BYTES)
             && output_cap.is_none_or(|cap| counter.count_text(&result.result) <= cap)
     })
 }
@@ -847,7 +848,7 @@ fn bounded_result_with_limit(
 ) -> Result<ToolOutcome, ToolError> {
     result.result = value.to_string();
     result.images.clear();
-    if serde_json::to_vec(&result).map_or(true, |bytes| bytes.len() > limit) {
+    if !json_size::fits(&result, limit) {
         return Err(invalid(OBSERVATION_LIMIT_ERROR));
     }
     Ok(ToolOutcome::Completed(result))
@@ -908,10 +909,7 @@ fn forced_audit_marker(
     }
     let envelope: SessionMessageEnvelope =
         serde_json::from_value(marker.clone()).map_err(|_| invalid_audit())?;
-    if envelope.source
-        != (SessionMessageSource::Runtime {
-            subsystem: AUDIT_SUBSYSTEM.into(),
-        })
+    if !envelope.source.is_runtime(AUDIT_SUBSYSTEM)
         || envelope.kind != SessionMessageKind::RuntimeInstruction
         || envelope.target_session_id != root.id
         || envelope.thread_id.is_some()
@@ -985,11 +983,12 @@ fn forced_audit_marker(
     {
         return Err(invalid_audit());
     }
-    let expected_id = SessionMessageId::stable(
-        "direct-parent-forced-approval-v1",
-        &json!({"child":child.actor_id, "birth":child.session_created_at,
-            "parent":root.id, "parent_birth":root.created_at,
-            "generation":data.request_generation}),
+    let expected_id = ParentRequest::forced_permission_id(
+        &child.actor_id,
+        child.session_created_at,
+        &root.id,
+        root.created_at,
+        &data.request_generation,
     );
     if envelope.id != expected_id {
         return Err(invalid_audit());
@@ -1150,12 +1149,11 @@ pub(super) async fn inspect_forced_permission_audit(
         .load_root_session(caller_id)
         .await
         .map_err(|_| ToolError::execution("The current Root session is unavailable"))?;
-    if current.created_at != root.created_at || current.project_id_meta() != root.project_id_meta()
-    {
-        return Err(ToolError::execution(
-            "The current Root lifetime or Project changed; start a new inspection",
-        ));
-    }
+    ToolError::fail_if(
+        current.created_at != root.created_at
+            || current.project_id_meta() != root.project_id_meta(),
+        "The current Root lifetime or Project changed; start a new inspection",
+    )?;
     bounded_result(
         ToolResult::text(true, String::new()),
         audit_output(&records, truncated),

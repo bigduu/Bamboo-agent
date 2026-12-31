@@ -9,6 +9,8 @@ use bamboo_agent_core::{
     AgentError, ContextBlock, ContextBlockPriority, ContextBlockStability, ContextBlockType,
     Session,
 };
+use bamboo_domain::JsonFields;
+use bamboo_domain::ResultContext;
 use bamboo_skills::runtime_metadata::{
     LAST_LOADED_SKILL_ID_METADATA_KEY, LAST_LOADED_SKILL_SUMMARY_METADATA_KEY,
     LOADED_SKILL_IDS_METADATA_KEY, SKILL_RUNTIME_ACTIVATION_ERROR_KEY,
@@ -43,7 +45,7 @@ pub(super) fn validate_execution_selection(session: &Session) -> super::super::R
     };
     session
         .validate_root_orchestration_compatibility()
-        .map_err(|error| blocker(error.to_string()))?;
+        .map_err_text(blocker)?;
     if [
         bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY,
         bamboo_skills::ACTIVE_WORKFLOW_SNAPSHOT_METADATA_KEY,
@@ -84,10 +86,7 @@ pub(crate) async fn prepare_context(
     {
         Ok(result) => result,
         Err(error) => {
-            session.metadata.insert(
-                SKILL_RUNTIME_ACTIVATION_ERROR_KEY.to_string(),
-                error.clone(),
-            );
+            session.set_raw_metadata(SKILL_RUNTIME_ACTIVATION_ERROR_KEY, error.clone());
             if let Some(persistence) = config.persistence.as_ref() {
                 if let Err(save_error) = persistence.save_runtime_session(session).await {
                     tracing::warn!(
@@ -129,8 +128,8 @@ The user explicitly selected `{skill_id}`. Your first response step MUST be exac
     };
 
     if let Some(diagnostic) = skill_result.activation_diagnostic.as_ref() {
-        session.metadata.insert(
-            SKILL_RUNTIME_ACTIVATION_ERROR_KEY.to_string(),
+        session.set_raw_metadata(
+            SKILL_RUNTIME_ACTIVATION_ERROR_KEY,
             serde_json::to_string(diagnostic).unwrap_or_else(|_| diagnostic.message.clone()),
         );
         session
@@ -140,11 +139,10 @@ The user explicitly selected `{skill_id}`. Your first response step MUST be exac
             persistence
                 .save_runtime_session(session)
                 .await
-                .map_err(|error| {
-                    AgentError::Tool(format!(
-                        "Workflow degraded state could not be persisted: {error}"
-                    ))
-                })?;
+                .map_err_context(
+                    "Workflow degraded state could not be persisted",
+                    AgentError::Tool,
+                )?;
         }
     }
 
@@ -159,23 +157,20 @@ The user explicitly selected `{skill_id}`. Your first response step MUST be exac
                 "request_hint_present": skill_result.request_hint_present
             }),
         );
-        session.metadata.insert(
-            SKILL_RUNTIME_SELECTION_SOURCE_KEY.to_string(),
-            source.to_string(),
-        );
-        session.metadata.insert(
-            SKILL_RUNTIME_SELECTED_CATALOG_KEY.to_string(),
+        session.set_raw_metadata(SKILL_RUNTIME_SELECTION_SOURCE_KEY, source.to_string());
+        session.set_raw_metadata(
+            SKILL_RUNTIME_SELECTED_CATALOG_KEY,
             serde_json::to_string(&skill_result.catalog_entries)
                 .unwrap_or_else(|_| "[]".to_string()),
         );
-        session.metadata.insert(
-            bamboo_skills::WORKFLOW_CATALOG_DIAGNOSTIC_METADATA_KEY.to_string(),
+        session.set_raw_metadata(
+            bamboo_skills::WORKFLOW_CATALOG_DIAGNOSTIC_METADATA_KEY,
             serde_json::to_string(&skill_result.catalog_diagnostic)
                 .unwrap_or_else(|_| "null".to_string()),
         );
         if let Some(snapshot) = skill_result.durable_snapshot.as_ref() {
-            session.metadata.insert(
-                SKILL_RUNTIME_PINNED_SNAPSHOT_KEY.to_string(),
+            session.set_raw_metadata(
+                SKILL_RUNTIME_PINNED_SNAPSHOT_KEY,
                 serde_json::to_string(snapshot).map_err(|_| {
                     AgentError::Tool(
                         "Workflow activation snapshot could not be serialized".to_string(),
@@ -187,17 +182,17 @@ The user explicitly selected `{skill_id}`. Your first response step MUST be exac
             // candidate resource snapshot from a prior selection.
             session.metadata.remove(SKILL_RUNTIME_PINNED_SNAPSHOT_KEY);
         }
-        session.metadata.insert(
-            SKILL_RUNTIME_SELECTION_COUNT_KEY.to_string(),
+        session.set_raw_metadata(
+            SKILL_RUNTIME_SELECTION_COUNT_KEY,
             skill_result.selected_skill_ids.len().to_string(),
         );
-        session.metadata.insert(
-            SKILL_RUNTIME_SELECTED_SKILL_IDS_KEY.to_string(),
+        session.set_raw_metadata(
+            SKILL_RUNTIME_SELECTED_SKILL_IDS_KEY,
             serde_json::to_string(&skill_result.selected_skill_ids).unwrap_or("[]".to_string()),
         );
         if let Some(revision) = skill_result.catalog_revision {
-            session.metadata.insert(
-                SKILL_RUNTIME_ACTIVATION_GENERATION_KEY.to_string(),
+            session.set_raw_metadata(
+                SKILL_RUNTIME_ACTIVATION_GENERATION_KEY,
                 revision.to_string(),
             );
         } else {
@@ -205,12 +200,12 @@ The user explicitly selected `{skill_id}`. Your first response step MUST be exac
                 .metadata
                 .remove(SKILL_RUNTIME_ACTIVATION_GENERATION_KEY);
         }
-        session.metadata.insert(
-            SKILL_RUNTIME_SELECTED_SKILL_REVISIONS_KEY.to_string(),
+        session.set_raw_metadata(
+            SKILL_RUNTIME_SELECTED_SKILL_REVISIONS_KEY,
             serde_json::to_string(&skill_result.skill_revisions).unwrap_or("{}".to_string()),
         );
-        session.metadata.insert(
-            SKILL_RUNTIME_SELECTION_TRACE_KEY.to_string(),
+        session.set_raw_metadata(
+            SKILL_RUNTIME_SELECTION_TRACE_KEY,
             serde_json::json!({
                 "source": source,
                 "selected_skill_ids": skill_result.selected_skill_ids,
@@ -220,10 +215,7 @@ The user explicitly selected `{skill_id}`. Your first response step MUST be exac
             .to_string(),
         );
         if let Some(mode) = skill_result.selected_skill_mode.as_ref() {
-            session.metadata.insert(
-                SKILL_RUNTIME_SELECTED_SKILL_MODE_KEY.to_string(),
-                mode.clone(),
-            );
+            session.set_raw_metadata(SKILL_RUNTIME_SELECTED_SKILL_MODE_KEY, mode.clone());
         } else {
             session
                 .metadata
@@ -266,14 +258,10 @@ pub(super) fn selection_matches_loaded_activation(
     }
     let skill_id = selection.selected_skill_ids[0].as_str();
     let loaded_matches = session
-        .metadata
-        .get(LOADED_SKILL_IDS_METADATA_KEY)
-        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        .metadata_json::<Vec<String>>(LOADED_SKILL_IDS_METADATA_KEY)
         .is_some_and(|loaded| loaded == selection.selected_skill_ids);
     let active_matches = session
-        .metadata
-        .get(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY)
-        .and_then(|raw| serde_json::from_str::<bamboo_skills::ActiveWorkflow>(raw).ok())
+        .metadata_json::<bamboo_skills::ActiveWorkflow>(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY)
         .is_some_and(|active| {
             active.id == skill_id
                 && active.status == bamboo_skills::WorkflowActivationStatus::Active
@@ -317,14 +305,9 @@ pub(crate) fn explicit_activation_pending(session: &Session) -> bool {
     }
 
     let selected_skill_ids = session
-        .metadata
-        .get(SKILL_RUNTIME_SELECTED_SKILL_IDS_KEY)
-        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        .metadata_json::<Vec<String>>(SKILL_RUNTIME_SELECTED_SKILL_IDS_KEY)
         .unwrap_or_default();
-    if session
-        .metadata
-        .get(SKILL_RUNTIME_SELECTION_SOURCE_KEY)
-        .is_none_or(|source| source != "explicit")
+    if session.raw_metadata(SKILL_RUNTIME_SELECTION_SOURCE_KEY) != Some("explicit")
         || selected_skill_ids.len() != 1
         || session
             .metadata
@@ -349,9 +332,9 @@ pub(crate) fn active_context_block(session: &Session) -> Option<ContextBlock> {
     }
 
     let durable = session
-        .metadata
-        .get(bamboo_skills::ACTIVE_WORKFLOW_SNAPSHOT_METADATA_KEY)
-        .and_then(|raw| serde_json::from_str::<bamboo_skills::DurableWorkflowActivation>(raw).ok())
+        .metadata_json::<bamboo_skills::DurableWorkflowActivation>(
+            bamboo_skills::ACTIVE_WORKFLOW_SNAPSHOT_METADATA_KEY,
+        )
         .filter(|durable| {
             durable.active.status == bamboo_skills::WorkflowActivationStatus::Active
         })?;
@@ -426,9 +409,9 @@ pub(crate) fn validate_first_step(
     }
 
     let selected_skill_id = session
-        .metadata
-        .get(bamboo_skills::runtime_metadata::SKILL_RUNTIME_SELECTED_SKILL_IDS_KEY)
-        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        .metadata_json::<Vec<String>>(
+            bamboo_skills::runtime_metadata::SKILL_RUNTIME_SELECTED_SKILL_IDS_KEY,
+        )
         .and_then(|ids| ids.into_iter().next())
         .ok_or_else(|| {
             AgentError::Tool(format!(
@@ -450,8 +433,7 @@ pub(crate) fn validate_first_step(
             .ok()
             .and_then(|arguments| {
                 arguments
-                    .get("skill_id")
-                    .and_then(serde_json::Value::as_str)
+                    .str_field("skill_id")
                     .map(str::trim)
                     .map(str::to_string)
             });
@@ -517,19 +499,12 @@ pub(crate) fn retain_terminal_activation_tools(
     // Once the model has chosen an automatic candidate, it can read that
     // Skill's resources through the separate resource tool.
     let loaded_skill_ids = session
-        .metadata
-        .get(LOADED_SKILL_IDS_METADATA_KEY)
-        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        .metadata_json::<Vec<String>>(LOADED_SKILL_IDS_METADATA_KEY)
         .unwrap_or_default();
     let selected_skill_ids = session
-        .metadata
-        .get(SKILL_RUNTIME_SELECTED_SKILL_IDS_KEY)
-        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        .metadata_json::<Vec<String>>(SKILL_RUNTIME_SELECTED_SKILL_IDS_KEY)
         .unwrap_or_default();
-    let selection_source = session
-        .metadata
-        .get(SKILL_RUNTIME_SELECTION_SOURCE_KEY)
-        .map(String::as_str);
+    let selection_source = session.raw_metadata(SKILL_RUNTIME_SELECTION_SOURCE_KEY);
     let explicit_selection = selection_source == Some("explicit");
     let explicit_activation_is_current = explicit_selection
         && !loaded_skill_ids.is_empty()
@@ -540,9 +515,9 @@ pub(crate) fn retain_terminal_activation_tools(
             .contains_key(bamboo_skills::runtime_metadata::SKILL_RUNTIME_ACTIVATION_ERROR_KEY);
     let automatic_activation_is_current = selection_source == Some("auto")
         && session
-            .metadata
-            .get(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY)
-            .and_then(|raw| serde_json::from_str::<bamboo_skills::ActiveWorkflow>(raw).ok())
+            .metadata_json::<bamboo_skills::ActiveWorkflow>(
+                bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY,
+            )
             .is_some_and(|active| {
                 active.status == bamboo_skills::WorkflowActivationStatus::Active
                     && selected_skill_ids.contains(&active.id)
@@ -588,13 +563,7 @@ pub(crate) async fn refresh_load_side_effects(
     match persistence.load_runtime_session(session_id).await {
         Ok(Some(latest)) => {
             for key in WORKFLOW_TOOL_METADATA_KEYS {
-                if let Some(value) = latest.metadata.get(*key) {
-                    session
-                        .metadata
-                        .insert((*key).to_string(), value.clone());
-                } else {
-                    session.metadata.remove(*key);
-                }
+                session.copy_raw_metadata_from(&latest, key);
             }
         }
         Ok(None) => tracing::warn!(

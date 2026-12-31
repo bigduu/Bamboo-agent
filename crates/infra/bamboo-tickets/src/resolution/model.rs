@@ -94,6 +94,15 @@ pub struct RequestReference {
     pub prompt_revision: u64,
 }
 impl RequestReference {
+    /// The caller looks up the pending request by request_id first.
+    pub fn matches_revision(&self, q: &PendingRequest) -> bool {
+        self.work_id == q.work_id
+            && self.assignment_id == q.assignment_id
+            && self.generation == q.generation
+            && self.contract_revision == q.contract_revision
+            && self.prompt_revision == q.prompt_revision
+    }
+
     pub fn from_request(request: &PendingRequest) -> Self {
         Self {
             request_id: request.id.clone(),

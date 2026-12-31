@@ -59,7 +59,7 @@ pub(super) mod read_adoption {
             Some(&projection),
         );
         let mut envelope =
-            child_completion_envelope(&completion, child.created_at, result, &message);
+            child_completion_envelope(&completion, child.created_at, result.as_deref(), &message);
         assert!(bound_typed_child_delivery(
             &mut envelope,
             &mut message,
@@ -134,8 +134,12 @@ pub(super) mod read_adoption {
             assert_eq!(msg.content.matches("Total is 451").count(), 1);
             assert!(fits_child_result_budget(&msg));
             if let Some(mut value) = projection {
-                let mut envelope =
-                    child_completion_envelope(&completion, child.created_at, answer, &msg);
+                let mut envelope = child_completion_envelope(
+                    &completion,
+                    child.created_at,
+                    answer.as_deref(),
+                    &msg,
+                );
                 assert!(bound_typed_child_delivery(
                     &mut envelope,
                     &mut msg,
@@ -603,7 +607,7 @@ pub(super) mod read_adoption {
                 answer.as_deref(),
                 None,
             );
-            child_completion_envelope(&completion, child.created_at, answer, &message)
+            child_completion_envelope(&completion, child.created_at, answer.as_deref(), &message)
                 .to_provider_message()
                 .unwrap()
                 .content
@@ -805,7 +809,7 @@ pub(super) mod read_adoption {
             Some(&projection),
         );
         let mut envelope =
-            child_completion_envelope(&completion, child.created_at, answer, &report);
+            child_completion_envelope(&completion, child.created_at, answer.as_deref(), &report);
         assert!(bound_typed_child_delivery(
             &mut envelope,
             &mut report,

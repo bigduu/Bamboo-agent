@@ -142,19 +142,17 @@ pub fn validate_ready_retry_transition(
     next: &ReadyRetryRecord,
 ) -> Result<()> {
     validate_ready_retry_record(next)?;
-    if previous.identity_hash != next.identity_hash
-        || previous.created_at_ms != next.created_at_ms
-        || previous.expires_at_ms != next.expires_at_ms
-        || next.attempts < previous.attempts
-        || next.last_seen_at_ms < previous.last_seen_at_ms
-        || next.authority_epoch < previous.authority_epoch
-        || previous.phase == ReadyRetryPhase::Quarantined
-            && next.phase != ReadyRetryPhase::Quarantined
-    {
-        return Err(Error::invalid(
-            "durable retry identity/count/deadline cannot be reset",
-        ));
-    }
+    Error::invalid_if(
+        previous.identity_hash != next.identity_hash
+            || previous.created_at_ms != next.created_at_ms
+            || previous.expires_at_ms != next.expires_at_ms
+            || next.attempts < previous.attempts
+            || next.last_seen_at_ms < previous.last_seen_at_ms
+            || next.authority_epoch < previous.authority_epoch
+            || previous.phase == ReadyRetryPhase::Quarantined
+                && next.phase != ReadyRetryPhase::Quarantined,
+        "durable retry identity/count/deadline cannot be reset",
+    )?;
     Ok(())
 }
 
@@ -193,11 +191,10 @@ pub(crate) struct RetryDeadline {
 impl RetryDeadline {
     pub fn check(&self) -> Result<()> {
         let now = self.clock.now_ms()?;
-        if now < self.floor_ms || now >= self.expires_ms {
-            return Err(Error::blocked(
-                "durable retry deadline/floor no longer permits admission",
-            ));
-        }
+        Error::block_if(
+            now < self.floor_ms || now >= self.expires_ms,
+            "durable retry deadline/floor no longer permits admission",
+        )?;
         Ok(())
     }
 }
@@ -225,18 +222,16 @@ impl ReadyRecovery {
                 permit.value.record.clone(),
             )
             .await?;
-        if next.revision
-            != permit
-                .value
-                .revision
-                .checked_add(1)
-                .ok_or_else(|| Error::unavailable("retry revision overflow"))?
-            || next.record != permit.value.record
-        {
-            return Err(Error::unavailable(
-                "retry store returned a mismatched CAS receipt",
-            ));
-        }
+        Error::unavailable_if(
+            next.revision
+                != permit
+                    .value
+                    .revision
+                    .checked_add(1)
+                    .ok_or_else(|| Error::unavailable("retry revision overflow"))?
+                || next.record != permit.value.record,
+            "retry store returned a mismatched CAS receipt",
+        )?;
         permit.value = next;
         Ok(())
     }
@@ -291,9 +286,7 @@ impl ReadyRecovery {
             }
         };
         validate_ready_retry_record(&value.record)?;
-        if value.revision == 0 {
-            return Err(Error::unavailable("invalid retry revision"));
-        }
+        Error::unavailable_if(value.revision == 0, "invalid retry revision")?;
         // Storage can await a competing writer. Compare its clock floor to a
         // fresh sample, not the stale sample taken before that await.
         let now = self.clock.now_ms()?;
@@ -462,11 +455,10 @@ impl ReadyRecovery {
     /// Must run again after durable reservation and immediately before runtime.
     pub fn check_time(&self, permit: &RetryPermit) -> Result<u64> {
         let now = self.clock.now_ms()?;
-        if now < permit.value.record.last_seen_at_ms || now >= permit.value.record.expires_at_ms {
-            return Err(Error::blocked(
-                "durable retry clock/deadline no longer permits admission",
-            ));
-        }
+        Error::block_if(
+            now < permit.value.record.last_seen_at_ms || now >= permit.value.record.expires_at_ms,
+            "durable retry clock/deadline no longer permits admission",
+        )?;
         Ok(now)
     }
 
@@ -615,13 +607,7 @@ fn backoff(attempts: u8) -> u64 {
     1000u64 << attempts.saturating_sub(1).min(5)
 }
 fn truncate_reason(mut reason: String) -> String {
-    if reason.len() > READY_RETRY_REASON_LIMIT {
-        let mut end = READY_RETRY_REASON_LIMIT;
-        while !reason.is_char_boundary(end) {
-            end -= 1;
-        }
-        reason.truncate(end);
-    }
+    reason.truncate(reason.floor_char_boundary(READY_RETRY_REASON_LIMIT));
     reason
 }
 fn blocked(permit: &RetryPermit, kind: ReadyBlockKind, reason: &str) -> ReadyReconcile {

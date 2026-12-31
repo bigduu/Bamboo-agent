@@ -1,6 +1,7 @@
 //! Owner planning metadata over the existing Ticket snapshot and audit receipts.
 //! This never changes execution identity, claims, contracts, or acceptance.
 
+use crate::TransitionInput;
 use bamboo_domain::TaskPriority;
 use serde::{Deserialize, Deserializer};
 
@@ -82,20 +83,18 @@ pub(crate) fn set(
     let ticket = snapshot
         .tickets
         .get_mut(ticket_id)
-        .ok_or_else(|| Error::invalid("ticket not found"))?;
+        .or_invalid("ticket not found")?;
     if ticket.record_revision != expected_record_revision {
         return Err(Error::RevisionConflict);
     }
-    if ticket.archived {
-        return Err(Error::invalid(
-            "unarchive the Ticket before editing planning metadata",
-        ));
-    }
+    Error::invalid_if(
+        ticket.archived,
+        "unarchive the Ticket before editing planning metadata",
+    )?;
     ticket.priority = priority.clone();
     // Preserve the explicit owner-supplied offset; do not infer a local timezone.
     ticket.expected_completion_at = expected_completion_at.map(str::to_owned);
-    ticket.record_revision += 1;
-    ticket.updated_seq = snapshot.seq;
+    ticket.touch(snapshot.seq);
     // Older writers must reject even a clearing command's new audit payload.
     snapshot.schema = snapshot.schema.max(7);
     Ok(())

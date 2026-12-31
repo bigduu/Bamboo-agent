@@ -126,33 +126,32 @@ impl TicketApplication {
             }
             return Ok(control.receipts[&request.operation_id].receipt.clone());
         }
-        if control.pending_revoke.is_some() {
-            return Err(Error::blocked(
-                "retry the pending revoke operation to finish its admission drain",
-            ));
-        }
+        Error::block_if(
+            control.pending_revoke.is_some(),
+            "retry the pending revoke operation to finish its admission drain",
+        )?;
         if request.expected_revision != control.revision {
             return Err(Error::RevisionConflict);
         }
         // Never evict receipts and accidentally turn an old retry into a grant.
         // A restart rotates process_id and discards all executable permission.
-        if control.receipts.len() >= RECEIPT_LIMIT
-            || (matches!(request.action, ReadyPolicyAction::Install { .. })
-                && control.receipts.len() >= RECEIPT_LIMIT - 1)
-        {
-            return Err(Error::blocked("process policy receipt limit reached"));
-        }
+        Error::block_if(
+            control.receipts.len() >= RECEIPT_LIMIT
+                || (matches!(request.action, ReadyPolicyAction::Install { .. })
+                    && control.receipts.len() >= RECEIPT_LIMIT - 1),
+            "process policy receipt limit reached",
+        )?;
         let revision = control
             .revision
             .checked_add(1)
             .ok_or(Error::RevisionConflict)?;
         let (action, expires_at) = match &request.action {
             ReadyPolicyAction::Install { policy } => {
-                if control.policy.is_some()
-                    || self.ready_scheduler.policy_is_active() != Some(false)
-                {
-                    return Err(Error::blocked("revoke the previous Host policy first"));
-                }
+                Error::block_if(
+                    control.policy.is_some()
+                        || self.ready_scheduler.policy_is_active() != Some(false),
+                    "revoke the previous Host policy first",
+                )?;
                 self.validate_owner_ready_policy(policy).await?;
                 self.install_ready_work_policy(ReadyWorkPolicy {
                     project_id: policy.project_id.clone(),

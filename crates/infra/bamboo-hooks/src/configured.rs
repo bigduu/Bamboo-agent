@@ -12,7 +12,7 @@ use bamboo_config::{
     LifecycleScriptRunner,
 };
 use bamboo_domain::{
-    AgentHookPoint, HookPayload, HookResult, SessionEndStatus, SessionStartSource,
+    AgentHookPoint, HookPayload, HookResult, ResultContext, SessionEndStatus, SessionStartSource,
 };
 use bamboo_infrastructure::{build_command_environment, preferred_bash_shell};
 use chrono::Utc;
@@ -95,15 +95,8 @@ impl LifecycleHookEvent {
 
 /// One config-driven lifecycle shell command.
 pub struct ShellCommandHook {
-    event: LifecycleHookEvent,
-    event_name_override: Option<&'static str>,
-    command: String,
-    timeout: Duration,
-    matcher: Option<Regex>,
-    fallback_cwd: Option<PathBuf>,
-    name: String,
+    inner: ConfiguredHook,
 }
-
 impl ShellCommandHook {
     pub fn new(
         event: LifecycleHookEvent,
@@ -113,21 +106,115 @@ impl ShellCommandHook {
         fallback_cwd: Option<PathBuf>,
         sequence: usize,
     ) -> Result<Self, regex::Error> {
-        let matcher = matcher.map(Regex::new).transpose()?;
+        let handler = LifecycleHookHandler::command(command, timeout_ms);
+        Ok(Self {
+            inner: ConfiguredHook::new(event, handler, matcher, fallback_cwd, sequence)?,
+        })
+    }
+}
+
+#[async_trait]
+impl AgentHook for ShellCommandHook {
+    fn point(&self) -> AgentHookPoint {
+        self.inner.point()
+    }
+    async fn run(
+        &self,
+        point: AgentHookPoint,
+        payload: &HookPayload,
+        session: &Session,
+    ) -> HookResult {
+        self.inner.run(point, payload, session).await
+    }
+    fn matches(&self, payload: &HookPayload) -> bool {
+        self.inner.matches(payload)
+    }
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+}
+
+/// One config-driven lifecycle script executed by an installed system runtime.
+///
+/// Scripts receive Bamboo's versioned hook envelope on stdin and emit the same
+/// JSON response protocol as command hooks on stdout.
+pub struct ScriptHook {
+    inner: ConfiguredHook,
+}
+impl ScriptHook {
+    pub fn new(
+        event: LifecycleHookEvent,
+        path: impl Into<String>,
+        runner: LifecycleScriptRunner,
+        timeout_ms: u64,
+        matcher: Option<&str>,
+        fallback_cwd: Option<PathBuf>,
+        sequence: usize,
+    ) -> Result<Self, regex::Error> {
+        let handler = LifecycleHookHandler::script(path, runner, timeout_ms);
+        Ok(Self {
+            inner: ConfiguredHook::new(event, handler, matcher, fallback_cwd, sequence)?,
+        })
+    }
+}
+
+#[async_trait]
+impl AgentHook for ScriptHook {
+    fn point(&self) -> AgentHookPoint {
+        self.inner.point()
+    }
+    async fn run(
+        &self,
+        point: AgentHookPoint,
+        payload: &HookPayload,
+        session: &Session,
+    ) -> HookResult {
+        self.inner.run(point, payload, session).await
+    }
+    fn matches(&self, payload: &HookPayload) -> bool {
+        self.inner.matches(payload)
+    }
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+}
+
+/// Shared execution policy for native lifecycle handlers. The two public
+/// constructors retain the command- and script-specific call signatures.
+struct ConfiguredHook {
+    event: LifecycleHookEvent,
+    handler: LifecycleHookHandler,
+    matcher: Option<Regex>,
+    fallback_cwd: Option<PathBuf>,
+    name: String,
+}
+
+impl ConfiguredHook {
+    fn new(
+        event: LifecycleHookEvent,
+        handler: LifecycleHookHandler,
+        matcher: Option<&str>,
+        fallback_cwd: Option<PathBuf>,
+        sequence: usize,
+    ) -> Result<Self, regex::Error> {
+        let kind = match &handler {
+            LifecycleHookHandler::Command { .. } => "shell",
+            LifecycleHookHandler::Script { .. } => "script",
+        };
         Ok(Self {
             event,
-            event_name_override: None,
-            command: command.into(),
-            timeout: Duration::from_millis(timeout_ms.max(1)),
-            matcher,
+            handler,
+            matcher: matcher.map(Regex::new).transpose()?,
             fallback_cwd,
-            name: format!("lifecycle_shell:{}:{sequence}", event.as_str()),
+            name: format!("lifecycle_{kind}:{}:{sequence}", event.as_str()),
         })
     }
 
-    fn event_name(&self) -> &'static str {
-        self.event_name_override
-            .unwrap_or_else(|| self.event.as_str())
+    fn label(&self) -> &'static str {
+        match &self.handler {
+            LifecycleHookHandler::Command { .. } => "lifecycle hook",
+            LifecycleHookHandler::Script { .. } => "lifecycle script",
+        }
     }
 
     fn effective_cwd(&self, session: &Session) -> Option<PathBuf> {
@@ -146,7 +233,56 @@ impl ShellCommandHook {
         session: &Session,
         cwd: Option<&PathBuf>,
     ) -> HookEnvelope {
-        build_hook_envelope(self.event_name(), payload, session, cwd)
+        build_hook_envelope(self.event.as_str(), payload, session, cwd)
+    }
+
+    async fn resolve_path(path: &str, cwd: Option<&PathBuf>) -> Result<PathBuf, String> {
+        let configured = PathBuf::from(path.trim());
+        let resolved = if configured.is_absolute() {
+            configured
+        } else {
+            let cwd = cwd.ok_or_else(|| {
+                format!(
+                    "cannot resolve relative lifecycle script path '{}' without a working directory",
+                    path
+                )
+            })?;
+            cwd.join(configured)
+        };
+        let metadata = tokio::fs::metadata(&resolved).await.map_err(|error| {
+            format!(
+                "lifecycle script '{}' is not accessible: {error}",
+                resolved.display()
+            )
+        })?;
+        if !metadata.is_file() {
+            return Err(format!(
+                "lifecycle script '{}' is not a file",
+                resolved.display()
+            ));
+        }
+        Ok(resolved)
+    }
+
+    fn command(
+        &self,
+        program: impl AsRef<std::ffi::OsStr>,
+        env: &bamboo_infrastructure::PreparedCommandEnvironment,
+        cwd: Option<&PathBuf>,
+        session: &Session,
+    ) -> Command {
+        let mut command = Command::new(program);
+        env.apply_to_tokio_command(&mut command);
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        command
+            .env("BAMBOO_SESSION_ID", &session.id)
+            .env("BAMBOO_HOOK_EVENT", self.event.as_str())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
     }
 
     async fn execute(
@@ -155,35 +291,84 @@ impl ShellCommandHook {
         cwd: Option<&PathBuf>,
         session: &Session,
     ) -> Result<CommandOutput, String> {
-        let shell = preferred_bash_shell();
-        let overrides = bamboo_llm::Config::current_env_vars();
-        let prepared_env = build_command_environment(&overrides).await;
-        let mut command = Command::new(&shell.program);
-        prepared_env.apply_to_tokio_command(&mut command);
-        if let Some(cwd) = cwd {
-            command.current_dir(cwd);
+        let timeout = Duration::from_millis(self.handler.timeout_ms().max(1));
+        match &self.handler {
+            LifecycleHookHandler::Command {
+                command: source, ..
+            } => {
+                let shell = preferred_bash_shell();
+                let env = build_command_environment(&bamboo_llm::Config::current_env_vars()).await;
+                let mut command = self.command(shell.program, &env, cwd, session);
+                command.arg(shell.arg).arg(source);
+                if let Some(executor) = crate::command_executor::current() {
+                    return executor
+                        .execute(command, input, timeout)
+                        .await
+                        .stringify_err();
+                }
+                configure_hook_process(&mut command);
+                let child = command
+                    .spawn()
+                    .error_context("failed to spawn lifecycle hook")?;
+                capture_hook_child(HookChild::new(child)?, input, timeout, &self.name).await
+            }
+            LifecycleHookHandler::Script { path, runner, .. } => {
+                self.execute_script(path, *runner, timeout, input, cwd, session)
+                    .await
+            }
         }
-        command
-            .arg(shell.arg)
-            .arg(&self.command)
-            .env("BAMBOO_SESSION_ID", &session.id)
-            .env("BAMBOO_HOOK_EVENT", self.event_name())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(executor) = crate::command_executor::current() {
-            return executor
-                .execute(command, input, self.timeout)
-                .await
-                .map_err(|e| e.to_string());
-        }
-        configure_hook_process(&mut command);
+    }
 
-        let child = command
-            .spawn()
-            .map_err(|error| format!("failed to spawn lifecycle hook: {error}"))?;
-        let child = HookChild::new(child)?;
-        capture_hook_child(child, input, self.timeout, &self.name).await
+    async fn execute_script(
+        &self,
+        path: &str,
+        runner: LifecycleScriptRunner,
+        timeout: Duration,
+        input: Vec<u8>,
+        cwd: Option<&PathBuf>,
+        session: &Session,
+    ) -> Result<CommandOutput, String> {
+        let resolved = Self::resolve_path(path, cwd).await?;
+        let invocations = script_invocations(path.trim(), &resolved, runner)?;
+        let env = build_command_environment(&bamboo_llm::Config::current_env_vars()).await;
+        let mut missing_runtimes = Vec::new();
+        for invocation in invocations {
+            let mut command = self.command(&invocation.program, &env, cwd, session);
+            command
+                .args(&invocation.args)
+                .env("BAMBOO_HOOK_SCRIPT", &resolved);
+            let (operation, error) = if let Some(executor) = crate::command_executor::current() {
+                match executor.execute(command, input.clone(), timeout).await {
+                    Ok(output) => return Ok(output),
+                    Err(error) => ("execute owned", error),
+                }
+            } else {
+                configure_hook_process(&mut command);
+                match command.spawn() {
+                    Ok(child) => {
+                        return capture_hook_child(
+                            HookChild::new(child)?,
+                            input,
+                            timeout,
+                            &self.name,
+                        )
+                        .await
+                    }
+                    Err(error) => ("spawn", error),
+                }
+            };
+            let runtime = invocation.program.to_string_lossy();
+            if error.kind() != ErrorKind::NotFound {
+                return Err(format!(
+                    "failed to {operation} lifecycle script runtime '{runtime}': {error}"
+                ));
+            }
+            missing_runtimes.push(runtime.into_owned());
+        }
+        Err(format!(
+            "no lifecycle script runtime was found for '{path}'; tried {}",
+            missing_runtimes.join(", ")
+        ))
     }
 
     fn interpret(&self, output: CommandOutput) -> HookResult {
@@ -192,11 +377,11 @@ impl ShellCommandHook {
                 hook = %self.name,
                 stdout_truncated = output.stdout.truncated,
                 stderr_truncated = output.stderr.truncated,
-                "lifecycle hook output exceeded capture limit"
+                "{} output exceeded capture limit", self.label()
             );
         }
         if output.timed_out {
-            warn!(hook = %self.name, "lifecycle hook timed out and was killed");
+            warn!(hook = %self.name, "{} timed out and was killed", self.label());
             return HookResult::Continue;
         }
 
@@ -213,14 +398,14 @@ impl ShellCommandHook {
                     .to_string();
                 HookResult::Deny {
                     reason: if reason.is_empty() {
-                        "lifecycle hook exited with blocking status 2".to_string()
+                        format!("{} exited with blocking status 2", self.label())
                     } else {
                         reason
                     },
                 }
             }
             exit_code => {
-                warn!(hook = %self.name, ?exit_code, "lifecycle hook failed non-blocking");
+                warn!(hook = %self.name, ?exit_code, "{} failed non-blocking", self.label());
                 HookResult::Continue
             }
         }
@@ -236,7 +421,7 @@ impl ShellCommandHook {
         let response: HookResponse = match serde_json::from_str(stdout) {
             Ok(response) => response,
             Err(error) => {
-                warn!(hook = %self.name, error = %error, "ignoring malformed lifecycle hook response");
+                warn!(hook = %self.name, error = %error, "ignoring malformed {} response", self.label());
                 return HookResult::Continue;
             }
         };
@@ -250,16 +435,74 @@ impl ShellCommandHook {
     ) -> Result<LifecycleHookTestOutput, String> {
         let cwd = self.effective_cwd(session);
         let input = serde_json::to_vec(&self.envelope(payload, session, cwd.as_ref()))
-            .map_err(|error| format!("failed serializing lifecycle hook test payload: {error}"))?;
-        let output = self.execute(input, cwd.as_ref(), session).await?;
-        Ok(LifecycleHookTestOutput {
-            exit_code: output.exit_code,
-            stdout: String::from_utf8_lossy(&output.stdout.bytes).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr.bytes).into_owned(),
-            timed_out: output.timed_out,
-            stdout_truncated: output.stdout.truncated,
-            stderr_truncated: output.stderr.truncated,
-        })
+            .error_context("failed serializing lifecycle hook test payload")?;
+        match self.execute(input, cwd.as_ref(), session).await {
+            Ok(output) => Ok(LifecycleHookTestOutput {
+                exit_code: output.exit_code,
+                stdout: String::from_utf8_lossy(&output.stdout.bytes).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr.bytes).into_owned(),
+                timed_out: output.timed_out,
+                stdout_truncated: output.stdout.truncated,
+                stderr_truncated: output.stderr.truncated,
+            }),
+            Err(error) if matches!(self.handler, LifecycleHookHandler::Script { .. }) => {
+                let (stderr, stderr_truncated) = cap_text(error);
+                Ok(LifecycleHookTestOutput {
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr,
+                    timed_out: false,
+                    stdout_truncated: false,
+                    stderr_truncated,
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[async_trait]
+impl AgentHook for ConfiguredHook {
+    fn point(&self) -> AgentHookPoint {
+        self.event.point()
+    }
+
+    async fn run(
+        &self,
+        _point: AgentHookPoint,
+        payload: &HookPayload,
+        session: &Session,
+    ) -> HookResult {
+        let cwd = self.effective_cwd(session);
+        let input = match serde_json::to_vec(&self.envelope(payload, session, cwd.as_ref())) {
+            Ok(input) => input,
+            Err(error) => {
+                warn!(hook = %self.name, error = %error, "failed serializing {} payload", self.label());
+                return HookResult::Continue;
+            }
+        };
+        match self.execute(input, cwd.as_ref(), session).await {
+            Ok(output) => self.interpret(output),
+            Err(error) => {
+                warn!(hook = %self.name, error = %error, "{} execution failed non-blocking", self.label());
+                HookResult::Continue
+            }
+        }
+    }
+
+    fn matches(&self, payload: &HookPayload) -> bool {
+        let Some(matcher) = &self.matcher else {
+            return true;
+        };
+        match payload {
+            HookPayload::ToolExecution { tool_name, .. }
+            | HookPayload::ToolResult { tool_name, .. } => matcher.is_match(tool_name),
+            _ => false,
+        }
+    }
+
+    fn name(&self) -> &str {
+        &self.name
     }
 }
 
@@ -274,29 +517,14 @@ pub async fn test_lifecycle_handler(
     let (event, payload) = synthetic_test_payload(event_name)?;
     let session = Session::new("lifecycle-hook-test", "hook-test");
 
-    match handler {
-        LifecycleHookHandler::Command {
-            command,
-            timeout_ms,
-        } => {
-            let mut hook =
-                ShellCommandHook::new(event, command, *timeout_ms, None, fallback_cwd, 0)
-                    .map_err(|error| format!("invalid lifecycle hook matcher: {error}"))?;
-            hook.name = format!("lifecycle_shell_test:{event_name}");
-            hook.test(&payload, &session).await
-        }
-        LifecycleHookHandler::Script {
-            path,
-            runner,
-            timeout_ms,
-        } => {
-            let mut hook =
-                ScriptHook::new(event, path, *runner, *timeout_ms, None, fallback_cwd, 0)
-                    .map_err(|error| format!("invalid lifecycle hook matcher: {error}"))?;
-            hook.name = format!("lifecycle_script_test:{event_name}");
-            hook.test(&payload, &session).await
-        }
-    }
+    let mut hook = ConfiguredHook::new(event, handler.clone(), None, fallback_cwd, 0)
+        .error_context("invalid lifecycle hook matcher")?;
+    let kind = match handler {
+        LifecycleHookHandler::Command { .. } => "shell",
+        LifecycleHookHandler::Script { .. } => "script",
+    };
+    hook.name = format!("lifecycle_{kind}_test:{event_name}");
+    hook.test(&payload, &session).await
 }
 
 /// Backward-compatible command-only dry-run entry point.
@@ -468,7 +696,7 @@ async fn capture_hook_child(
             receive_hook_io(&mut io_rx, &mut io_results)
         );
         io_result?;
-        status.map_err(|error| format!("failed waiting for lifecycle hook: {error}"))
+        status.error_context("failed waiting for lifecycle hook")
     };
     let (status, timed_out) = match tokio::time::timeout(timeout, completion).await {
         Ok(Ok(status)) => (Some(status), false),
@@ -553,7 +781,7 @@ impl HookChild {
             .ok_or_else(|| "lifecycle hook exited before process isolation".to_string())?;
         #[cfg(windows)]
         let job = WindowsJob::assign_and_resume(&child, process_id)
-            .map_err(|error| format!("failed isolating lifecycle hook process tree: {error}"))?;
+            .error_context("failed isolating lifecycle hook process tree")?;
         Ok(Self {
             child,
             #[cfg(unix)]
@@ -622,10 +850,7 @@ impl WindowsJob {
             },
         };
         let process_handle = child.raw_handle().ok_or_else(|| {
-            std::io::Error::new(
-                ErrorKind::NotFound,
-                "lifecycle hook exited before Job Object assignment",
-            )
+            bamboo_domain::io_error::not_found("lifecycle hook exited before Job Object assignment")
         })?;
         if unsafe { AssignProcessToJobObject(job.raw_handle(), process_handle.cast()) } == 0 {
             return Err(std::io::Error::last_os_error());
@@ -684,8 +909,7 @@ fn resume_suspended_process(process_id: u32) -> std::io::Result<()> {
         }
         has_entry = unsafe { Thread32Next(snapshot.as_raw_handle().cast(), &mut entry) } != 0;
     }
-    Err(std::io::Error::new(
-        ErrorKind::NotFound,
+    Err(bamboo_domain::io_error::not_found(
         "suspended lifecycle hook primary thread was not found",
     ))
 }
@@ -740,10 +964,10 @@ impl HookIoResults {
         }
         let stdout = stdout
             .ok_or_else(|| "lifecycle hook stdout task ended unexpectedly".to_string())?
-            .map_err(|error| format!("failed reading lifecycle hook stdout: {error}"))?;
+            .error_context("failed reading lifecycle hook stdout")?;
         let stderr = stderr
             .ok_or_else(|| "lifecycle hook stderr task ended unexpectedly".to_string())?
-            .map_err(|error| format!("failed reading lifecycle hook stderr: {error}"))?;
+            .error_context("failed reading lifecycle hook stderr")?;
         Ok((stdout, stderr))
     }
 
@@ -788,341 +1012,6 @@ async fn receive_hook_io(
         results.record(event)?;
     }
     Ok(())
-}
-
-#[async_trait]
-impl AgentHook for ShellCommandHook {
-    fn point(&self) -> AgentHookPoint {
-        self.event.point()
-    }
-
-    async fn run(
-        &self,
-        _point: AgentHookPoint,
-        payload: &HookPayload,
-        session: &Session,
-    ) -> HookResult {
-        let cwd = self.effective_cwd(session);
-        let input = match serde_json::to_vec(&self.envelope(payload, session, cwd.as_ref())) {
-            Ok(input) => input,
-            Err(error) => {
-                warn!(hook = %self.name, error = %error, "failed serializing lifecycle hook payload");
-                return HookResult::Continue;
-            }
-        };
-        match self.execute(input, cwd.as_ref(), session).await {
-            Ok(output) => self.interpret(output),
-            Err(error) => {
-                warn!(hook = %self.name, error = %error, "lifecycle hook execution failed non-blocking");
-                HookResult::Continue
-            }
-        }
-    }
-
-    fn matches(&self, payload: &HookPayload) -> bool {
-        let Some(matcher) = &self.matcher else {
-            return true;
-        };
-        match payload {
-            HookPayload::ToolExecution { tool_name, .. }
-            | HookPayload::ToolResult { tool_name, .. } => matcher.is_match(tool_name),
-            _ => false,
-        }
-    }
-
-    fn name(&self) -> &str {
-        &self.name
-    }
-}
-
-/// One config-driven lifecycle script executed by an installed system runtime.
-///
-/// Scripts receive Bamboo's versioned hook envelope on stdin and emit the same
-/// JSON response protocol as command hooks on stdout.
-pub struct ScriptHook {
-    event: LifecycleHookEvent,
-    path: String,
-    runner: LifecycleScriptRunner,
-    timeout: Duration,
-    matcher: Option<Regex>,
-    fallback_cwd: Option<PathBuf>,
-    name: String,
-}
-
-impl ScriptHook {
-    pub fn new(
-        event: LifecycleHookEvent,
-        path: impl Into<String>,
-        runner: LifecycleScriptRunner,
-        timeout_ms: u64,
-        matcher: Option<&str>,
-        fallback_cwd: Option<PathBuf>,
-        sequence: usize,
-    ) -> Result<Self, regex::Error> {
-        Ok(Self {
-            event,
-            path: path.into(),
-            runner,
-            timeout: Duration::from_millis(timeout_ms.max(1)),
-            matcher: matcher.map(Regex::new).transpose()?,
-            fallback_cwd,
-            name: format!("lifecycle_script:{}:{sequence}", event.as_str()),
-        })
-    }
-
-    fn effective_cwd(&self, session: &Session) -> Option<PathBuf> {
-        session
-            .workspace
-            .as_deref()
-            .filter(|workspace| !workspace.trim().is_empty())
-            .map(PathBuf::from)
-            .or_else(|| self.fallback_cwd.clone())
-            .or_else(|| std::env::current_dir().ok())
-    }
-
-    fn envelope(
-        &self,
-        payload: &HookPayload,
-        session: &Session,
-        cwd: Option<&PathBuf>,
-    ) -> HookEnvelope {
-        build_hook_envelope(self.event.as_str(), payload, session, cwd)
-    }
-
-    async fn resolve_path(&self, cwd: Option<&PathBuf>) -> Result<PathBuf, String> {
-        let configured = PathBuf::from(self.path.trim());
-        let resolved = if configured.is_absolute() {
-            configured
-        } else {
-            let cwd = cwd.ok_or_else(|| {
-                format!(
-                    "cannot resolve relative lifecycle script path '{}' without a working directory",
-                    self.path
-                )
-            })?;
-            cwd.join(configured)
-        };
-        let metadata = tokio::fs::metadata(&resolved).await.map_err(|error| {
-            format!(
-                "lifecycle script '{}' is not accessible: {error}",
-                resolved.display()
-            )
-        })?;
-        if !metadata.is_file() {
-            return Err(format!(
-                "lifecycle script '{}' is not a file",
-                resolved.display()
-            ));
-        }
-        Ok(resolved)
-    }
-
-    async fn execute(
-        &self,
-        input: Vec<u8>,
-        cwd: Option<&PathBuf>,
-        session: &Session,
-    ) -> Result<CommandOutput, String> {
-        let path = self.resolve_path(cwd).await?;
-        let configured_path = self.path.trim();
-        let invocations = script_invocations(configured_path, &path, self.runner)?;
-        let overrides = bamboo_llm::Config::current_env_vars();
-        let prepared_env = build_command_environment(&overrides).await;
-        let mut missing_runtimes = Vec::new();
-
-        for invocation in invocations {
-            let mut command = Command::new(&invocation.program);
-            prepared_env.apply_to_tokio_command(&mut command);
-            if let Some(cwd) = cwd {
-                command.current_dir(cwd);
-            }
-            command
-                .args(&invocation.args)
-                .env("BAMBOO_SESSION_ID", &session.id)
-                .env("BAMBOO_HOOK_EVENT", self.event.as_str())
-                .env("BAMBOO_HOOK_SCRIPT", &path)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            if let Some(executor) = crate::command_executor::current() {
-                match executor.execute(command, input.clone(), self.timeout).await {
-                    Ok(output) => return Ok(output),
-                    Err(error) if error.kind() == ErrorKind::NotFound => {
-                        missing_runtimes.push(invocation.program.to_string_lossy().into_owned());
-                        continue;
-                    }
-                    Err(error) => {
-                        return Err(format!(
-                            "failed to execute owned lifecycle script runtime '{}': {error}",
-                            invocation.program.to_string_lossy()
-                        ))
-                    }
-                }
-            }
-            configure_hook_process(&mut command);
-
-            match command.spawn() {
-                Ok(child) => {
-                    let child = HookChild::new(child)?;
-                    return capture_hook_child(child, input, self.timeout, &self.name).await;
-                }
-                Err(error) if error.kind() == ErrorKind::NotFound => {
-                    missing_runtimes.push(invocation.program.to_string_lossy().into_owned());
-                }
-                Err(error) => {
-                    return Err(format!(
-                        "failed to spawn lifecycle script runtime '{}': {error}",
-                        invocation.program.to_string_lossy()
-                    ));
-                }
-            }
-        }
-
-        Err(format!(
-            "no lifecycle script runtime was found for '{}'; tried {}",
-            self.path,
-            missing_runtimes.join(", ")
-        ))
-    }
-
-    fn interpret(&self, output: CommandOutput) -> HookResult {
-        if output.stdout.truncated || output.stderr.truncated {
-            warn!(
-                hook = %self.name,
-                stdout_truncated = output.stdout.truncated,
-                stderr_truncated = output.stderr.truncated,
-                "lifecycle script output exceeded capture limit"
-            );
-        }
-        if output.timed_out {
-            warn!(hook = %self.name, "lifecycle script timed out and was killed");
-            return HookResult::Continue;
-        }
-
-        match output.exit_code {
-            Some(0) => {
-                if output.stdout.truncated {
-                    return HookResult::Continue;
-                }
-                let stdout = String::from_utf8_lossy(&output.stdout.bytes);
-                let stdout = stdout.trim();
-                if stdout.is_empty() {
-                    return HookResult::Continue;
-                }
-                match serde_json::from_str::<HookResponse>(stdout) {
-                    Ok(response) => interpret_response(response),
-                    Err(error) => {
-                        warn!(
-                            hook = %self.name,
-                            error = %error,
-                            "ignoring malformed lifecycle script response"
-                        );
-                        HookResult::Continue
-                    }
-                }
-            }
-            Some(2) => {
-                let reason = String::from_utf8_lossy(&output.stderr.bytes)
-                    .trim()
-                    .to_string();
-                HookResult::Deny {
-                    reason: if reason.is_empty() {
-                        "lifecycle script exited with blocking status 2".to_string()
-                    } else {
-                        reason
-                    },
-                }
-            }
-            exit_code => {
-                warn!(hook = %self.name, ?exit_code, "lifecycle script failed non-blocking");
-                HookResult::Continue
-            }
-        }
-    }
-
-    async fn test(
-        &self,
-        payload: &HookPayload,
-        session: &Session,
-    ) -> Result<LifecycleHookTestOutput, String> {
-        let cwd = self.effective_cwd(session);
-        let input = serde_json::to_vec(&self.envelope(payload, session, cwd.as_ref()))
-            .map_err(|error| format!("failed serializing lifecycle hook test payload: {error}"))?;
-        match self.execute(input, cwd.as_ref(), session).await {
-            Ok(output) => Ok(LifecycleHookTestOutput {
-                exit_code: output.exit_code,
-                stdout: String::from_utf8_lossy(&output.stdout.bytes).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr.bytes).into_owned(),
-                timed_out: output.timed_out,
-                stdout_truncated: output.stdout.truncated,
-                stderr_truncated: output.stderr.truncated,
-            }),
-            Err(error) => {
-                let (stderr, stderr_truncated) = cap_text(error);
-                Ok(LifecycleHookTestOutput {
-                    exit_code: None,
-                    stdout: String::new(),
-                    stderr,
-                    timed_out: false,
-                    stdout_truncated: false,
-                    stderr_truncated,
-                })
-            }
-        }
-    }
-}
-
-#[async_trait]
-impl AgentHook for ScriptHook {
-    fn point(&self) -> AgentHookPoint {
-        self.event.point()
-    }
-
-    async fn run(
-        &self,
-        _point: AgentHookPoint,
-        payload: &HookPayload,
-        session: &Session,
-    ) -> HookResult {
-        let cwd = self.effective_cwd(session);
-        let input = match serde_json::to_vec(&self.envelope(payload, session, cwd.as_ref())) {
-            Ok(input) => input,
-            Err(error) => {
-                warn!(
-                    hook = %self.name,
-                    error = %error,
-                    "failed serializing lifecycle script payload"
-                );
-                return HookResult::Continue;
-            }
-        };
-        match self.execute(input, cwd.as_ref(), session).await {
-            Ok(output) => self.interpret(output),
-            Err(error) => {
-                warn!(
-                    hook = %self.name,
-                    error = %error,
-                    "lifecycle script execution failed non-blocking"
-                );
-                HookResult::Continue
-            }
-        }
-    }
-
-    fn matches(&self, payload: &HookPayload) -> bool {
-        let Some(matcher) = &self.matcher else {
-            return true;
-        };
-        match payload {
-            HookPayload::ToolExecution { tool_name, .. }
-            | HookPayload::ToolResult { tool_name, .. } => matcher.is_match(tool_name),
-            _ => false,
-        }
-    }
-
-    fn name(&self) -> &str {
-        &self.name
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1412,15 +1301,12 @@ struct HookEnvelope {
     timestamp: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Default, Debug, Deserialize)]
+#[serde(default)]
 struct HookResponse {
-    #[serde(default)]
     decision: Option<HookDecision>,
-    #[serde(default)]
     reason: Option<String>,
-    #[serde(default)]
     additional_context: Option<String>,
-    #[serde(default)]
     suppress_output: bool,
 }
 
@@ -1520,36 +1406,14 @@ pub(super) fn register_configured_hooks(
                 None
             };
             for handler in &group.hooks {
-                let hook: Result<Arc<dyn AgentHook>, regex::Error> = match handler {
-                    LifecycleHookHandler::Command {
-                        command,
-                        timeout_ms,
-                    } => ShellCommandHook::new(
-                        event,
-                        command,
-                        *timeout_ms,
-                        matcher,
-                        fallback_cwd.clone(),
-                        sequence,
-                    )
-                    .map(|hook| Arc::new(hook) as Arc<dyn AgentHook>),
-                    LifecycleHookHandler::Script {
-                        path,
-                        runner,
-                        timeout_ms,
-                    } => ScriptHook::new(
-                        event,
-                        path,
-                        *runner,
-                        *timeout_ms,
-                        matcher,
-                        fallback_cwd.clone(),
-                        sequence,
-                    )
-                    .map(|hook| Arc::new(hook) as Arc<dyn AgentHook>),
-                };
-                match hook {
-                    Ok(hook) => dispatcher.register(hook),
+                match ConfiguredHook::new(
+                    event,
+                    handler.clone(),
+                    matcher,
+                    fallback_cwd.clone(),
+                    sequence,
+                ) {
+                    Ok(hook) => dispatcher.register(Arc::new(hook)),
                     Err(error) => {
                         warn!(
                             event = event.as_str(),
@@ -1594,10 +1458,10 @@ pub(crate) async fn execute_portable_command(
         executor
             .execute(command, input, Duration::from_secs(timeout_seconds))
             .await
-            .map_err(|e| e.to_string())?
+            .stringify_err()?
     } else {
         configure_hook_process(&mut command);
-        let child = HookChild::new(command.spawn().map_err(|e| e.to_string())?)?;
+        let child = HookChild::new(command.spawn().stringify_err()?)?;
         capture_hook_child(
             child,
             input,
@@ -1608,8 +1472,8 @@ pub(crate) async fn execute_portable_command(
     };
     Ok(LifecycleHookTestOutput {
         exit_code: output.exit_code,
-        stdout: String::from_utf8(output.stdout.bytes).map_err(|e| e.to_string())?,
-        stderr: String::from_utf8(output.stderr.bytes).map_err(|e| e.to_string())?,
+        stdout: String::from_utf8(output.stdout.bytes).stringify_err()?,
+        stderr: String::from_utf8(output.stderr.bytes).stringify_err()?,
         timed_out: output.timed_out,
         stdout_truncated: output.stdout.truncated,
         stderr_truncated: output.stderr.truncated,
@@ -1907,7 +1771,7 @@ mod tests {
             timed_out: false,
         };
 
-        assert_eq!(hook.interpret(output), HookResult::Continue);
+        assert_eq!(hook.inner.interpret(output), HookResult::Continue);
     }
 
     #[tokio::test]
@@ -2286,6 +2150,7 @@ $null = [Console]::In.ReadToEnd()
             HookResult::Continue
         );
         let output = hook
+            .inner
             .test(&HookPayload::None, &session(dir.path()))
             .await
             .unwrap();
@@ -2306,6 +2171,7 @@ $null = [Console]::In.ReadToEnd()
         );
         let started = Instant::now();
         let output = hook
+            .inner
             .test(&HookPayload::None, &session(dir.path()))
             .await
             .unwrap();
@@ -2350,6 +2216,7 @@ child.unref();
         );
         let started = Instant::now();
         let output = hook
+            .inner
             .test(&HookPayload::None, &session(dir.path()))
             .await
             .unwrap();
@@ -2400,6 +2267,7 @@ child.unref();
         );
         let started = Instant::now();
         let output = hook
+            .inner
             .test(&HookPayload::None, &session(dir.path()))
             .await
             .unwrap();
@@ -2482,8 +2350,11 @@ child.unref();
             None,
         );
         let synthetic_session = session(dir.path());
-        let task =
-            tokio::spawn(async move { hook.test(&HookPayload::None, &synthetic_session).await });
+        let task = tokio::spawn(async move {
+            hook.inner
+                .test(&HookPayload::None, &synthetic_session)
+                .await
+        });
         let pid = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Ok(value) = tokio::fs::read_to_string(&pid_path).await {
@@ -2541,6 +2412,7 @@ child.unref();
             None,
         );
         let output = hook
+            .inner
             .test(&HookPayload::None, &session(dir.path()))
             .await
             .unwrap();
@@ -2581,6 +2453,7 @@ child.unref();
             HookResult::Continue
         );
         let output = hook
+            .inner
             .test(&HookPayload::None, &session(dir.path()))
             .await
             .unwrap();
@@ -2660,10 +2533,10 @@ process.stdin.on("end", () => {
             tool_call_id: "call-1".to_string(),
             parsed_args: json!({"command": "pwd"}),
         };
-        let value = serde_json::to_value(hook.envelope(
+        let value = serde_json::to_value(hook.inner.envelope(
             &payload,
             &session,
-            hook.effective_cwd(&session).as_ref(),
+            hook.inner.effective_cwd(&session).as_ref(),
         ))
         .unwrap();
         assert_eq!(value["schema_version"], 1);
@@ -2707,10 +2580,10 @@ process.stdin.on("end", () => {
             ),
         ] {
             let hook = shell_hook(event, "true", 1_000, None, 0);
-            let value = serde_json::to_value(hook.envelope(
+            let value = serde_json::to_value(hook.inner.envelope(
                 &payload,
                 &session,
-                hook.effective_cwd(&session).as_ref(),
+                hook.inner.effective_cwd(&session).as_ref(),
             ))
             .unwrap();
             assert_eq!(value["hook_event_name"], event.as_str());

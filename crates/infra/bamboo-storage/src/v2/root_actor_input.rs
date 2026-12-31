@@ -1,7 +1,8 @@
 //! Ordinary Root input uses the existing full writer and owned Maildir lease.
 use super::root_actor_runtime::{conflict, RootActorWriteProof};
 use super::*;
-use crate::session_inbox::{FileSessionInbox, InboxAuthority, OwnedFilesystem};
+use crate::session_inbox::{FileSessionInbox, OwnedFilesystem};
+use bamboo_domain::io_error::{unsupported, would_block};
 use bamboo_domain::{
     RootActorRuntimePublisher, RootActorRuntimeWrite, RootChatModePin, SessionActivationPolicy,
     SessionInboxActivationIntent, SessionInboxError, SessionInboxOwnedClaim, SessionInboxPort,
@@ -42,14 +43,6 @@ struct LiveBootstrapCapture {
     consumed: AtomicBool,
 }
 
-impl LiveBootstrapCapture {
-    fn matches_owner(&self, owner: &RootActorRuntimeWrite) -> bool {
-        self.owner.fence == owner.fence
-            && self.owner.created_at == owner.created_at
-            && self.owner.conversation_generation == owner.conversation_generation
-    }
-}
-
 fn ensure_live_bootstrap_canonical_file_sizes(directory: &Path) -> io::Result<()> {
     for name in [
         "session.json",
@@ -58,13 +51,11 @@ fn ensure_live_bootstrap_canonical_file_sizes(directory: &Path) -> io::Result<()
         "actor-authority.initialized.json",
     ] {
         let meta = std::fs::symlink_metadata(directory.join(name))?;
-        if !meta.file_type().is_file()
-            || meta.len() > crate::session_merge::LIVE_BOOTSTRAP_SESSION_JSON_LIMIT as u64
-        {
-            return Err(crate::invalid_data(
-                "live bootstrap canonical file exceeds limit or is invalid",
-            ));
-        }
+        crate::invalid_data_if(
+            !meta.file_type().is_file()
+                || meta.len() > crate::session_merge::LIVE_BOOTSTRAP_SESSION_JSON_LIMIT as u64,
+            "live bootstrap canonical file exceeds limit or is invalid",
+        )?;
         if name == "session.json" {
             crate::v2::cold_main::read_blocking(
                 &directory.join(name),
@@ -77,7 +68,7 @@ fn ensure_live_bootstrap_canonical_file_sizes(directory: &Path) -> io::Result<()
 
 fn input_claim_error(error: SessionInboxError) -> io::Error {
     match error {
-        SessionInboxError::OwnedLeaseExpired => io::Error::new(io::ErrorKind::WouldBlock, error),
+        SessionInboxError::OwnedLeaseExpired => would_block(error),
         _ => conflict(error),
     }
 }
@@ -96,11 +87,7 @@ pub(super) fn retain_managed_workspace_bindings(
         .metadata
         .retain(|key, _| !key.starts_with(MANAGED_WORKSPACE_BINDING_PREFIX));
     let Some(durable) = durable else { return };
-    let Some(outcomes) = durable
-        .runtime_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.supervised_root_outcomes.as_ref())
-    else {
+    let Some(outcomes) = durable.supervised_root_outcomes() else {
         return;
     };
     for fact in &outcomes.facts {
@@ -394,10 +381,7 @@ impl RootActorInputProof {
         {
             return Err(conflict("Root input origin differs from its owned claim"));
         }
-        let previous = durable
-            .runtime_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.supervised_root_outcomes.clone());
+        let previous = durable.supervised_root_outcomes().cloned();
         if let Some(binding) = &self.work_peer_binding {
             // A queued note cannot create a Work run or follow a reassignment.
             // Confirm the dispatch and its first input at the durable checkpoint.
@@ -554,12 +538,7 @@ impl SessionStoreV2 {
         inbox
             .as_any()
             .and_then(|any| any.downcast_ref::<FileSessionInbox>())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "Root admission requires the concrete owned Inbox",
-                )
-            })?
+            .ok_or_else(|| unsupported("Root admission requires the concrete owned Inbox"))?
             .bind_root_owner(owner, &self.sessions_dir)
     }
 
@@ -581,19 +560,11 @@ impl SessionStoreV2 {
             return Err(conflict("Root Inbox target changed"));
         }
         validate_session_id(target)?;
-        let lifecycle = self.lock_default_writer_lifecycle().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
-        let session = self
-            .acquire_session_write_lock(target, SaveKind::Full)
-            .await?;
         let directory = self.sessions_dir.join(target);
         let proof = RootActorWriteProof::new(directory.clone(), owner.clone());
-        let guards = DefaultWriterGuards::shared_with_root_actor(
-            lifecycle,
-            task,
-            session,
-            Some(proof.clone()),
-        );
+        let guards = self
+            .lock_writer_with_proof(target, SaveKind::Full, || Some(proof.clone()))
+            .await?;
         Self::default_writer_job(&guards, move || {
             if limit_recovery_files {
                 ensure_live_bootstrap_canonical_file_sizes(&directory)?;
@@ -612,13 +583,8 @@ impl SessionStoreV2 {
     ) -> io::Result<(PathBuf, OwnedFilesystem)> {
         let guards = self.root_input_guards(target, owner).await?;
         let proof = guards.root_actor.clone().expect("bound Root proof");
-        let (directory, filesystem) = inbox
-            .filesystem_with_authority(
-                target,
-                InboxAuthority::Root {
-                    _guard: guards.physical.clone(),
-                },
-            )
+        let (directory, filesystem) = guards
+            .inbox_filesystem(inbox, target)
             .await
             .map_err(conflict)?;
         Ok((
@@ -634,8 +600,7 @@ impl SessionStoreV2 {
         owner: &RootActorRuntimeWrite,
         envelope: &SessionMessageEnvelope,
     ) -> Arc<dyn Fn() -> io::Result<()> + Send + Sync> {
-        let proof =
-            RootActorWriteProof::new(self.sessions_dir.join(&owner.fence.actor_id), owner.clone());
+        let proof = self.new_root_proof(&owner.fence.actor_id, owner);
         let envelope = envelope.clone();
         Arc::new(move || {
             let durable = proof.validate()?;
@@ -676,13 +641,8 @@ impl SessionStoreV2 {
             .root_input_guards_inner(&session.id, owner, true)
             .await?;
         let root = guards.root_actor.clone().expect("bound Root proof");
-        let (directory, filesystem) = inbox
-            .filesystem_with_authority(
-                &session.id,
-                InboxAuthority::Root {
-                    _guard: guards.physical.clone(),
-                },
-            )
+        let (directory, filesystem) = guards
+            .inbox_filesystem(&inbox, &session.id)
             .await
             .map_err(conflict)?;
         if directory != self.sessions_dir.join(&session.id).join("inbox") {
@@ -782,7 +742,7 @@ impl SessionStoreV2 {
         // effect once; it cannot create a provider continuation. The private
         // Host must supply that effect only for a live provider-created offer
         // whose gate matches this proof.
-        if !captured.matches_owner(owner) {
+        if &captured.owner != owner {
             return Err(conflict("live bootstrap owner unavailable"));
         }
         let inbox = self.bound_root_inbox(owner, &inbox)?;
@@ -790,13 +750,8 @@ impl SessionStoreV2 {
             .root_input_guards_inner(&owner.fence.actor_id, owner, true)
             .await?;
         let root = guards.root_actor.clone().expect("bound Root proof");
-        let (directory, filesystem) = inbox
-            .filesystem_with_authority(
-                &owner.fence.actor_id,
-                InboxAuthority::Root {
-                    _guard: guards.physical.clone(),
-                },
-            )
+        let (directory, filesystem) = guards
+            .inbox_filesystem(&inbox, &owner.fence.actor_id)
             .await
             .map_err(conflict)?;
         if directory != self.sessions_dir.join(&owner.fence.actor_id).join("inbox")
@@ -870,13 +825,8 @@ impl SessionStoreV2 {
         let inbox = self.bound_root_inbox(owner, &inbox)?;
         let mut guards = self.root_input_guards(&session.id, owner).await?;
         let root_proof = guards.root_actor.clone().expect("bound Root proof");
-        let (directory, filesystem) = inbox
-            .filesystem_with_authority(
-                &session.id,
-                InboxAuthority::Root {
-                    _guard: guards.physical.clone(),
-                },
-            )
+        let (directory, filesystem) = guards
+            .inbox_filesystem(&inbox, &session.id)
             .await
             .map_err(conflict)?;
         let input = {

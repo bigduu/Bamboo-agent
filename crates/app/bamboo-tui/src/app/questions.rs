@@ -102,14 +102,6 @@ impl QuestionDraftKey {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct QuestionOptionHitbox {
-    pub x: u16,
-    pub y: u16,
-    pub width: u16,
-    pub index: usize,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionStage {
     Decision,
@@ -463,12 +455,6 @@ pub(super) fn build_permission_decision(
     })
 }
 
-impl QuestionOptionHitbox {
-    pub(super) fn contains(self, column: u16, row: u16) -> bool {
-        row == self.y && column >= self.x && column < self.x.saturating_add(self.width)
-    }
-}
-
 /// An agent question awaiting the operator's answer, driven by the modal.
 pub struct ActiveQuestion {
     /// Immutable render/focus identity. Protocol identity may hydrate from a
@@ -507,7 +493,7 @@ pub struct ActiveQuestion {
     /// Last submission error, rendered in the modal until the next retry.
     pub error: Option<String>,
     /// Option rows recorded by the renderer for click hit-testing.
-    pub option_hitboxes: RefCell<Vec<QuestionOptionHitbox>>,
+    pub option_hitboxes: RefCell<Vec<RowHitbox<usize>>>,
     pub mouse_pressed_option: Option<usize>,
     /// An answer POST is in flight for this question: the modal renders a
     /// "Submitting answer…" state and `handle_question_key` swallows every

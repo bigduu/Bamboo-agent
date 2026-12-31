@@ -1,5 +1,6 @@
 //! Durable handoff between two desktop-owned Bamboo processes.
 
+use bamboo_domain::io_error::invalid_data;
 use bamboo_domain::session::model_context::sha256_hex;
 use bamboo_domain::{
     is_root_planned_update_attempt, ActorActivationStatus, ActorDirectoryPort, AgentStatusState,
@@ -37,8 +38,7 @@ impl PublishedHandoff {
     pub(super) fn authorize(&self) -> io::Result<()> {
         let bytes = read_bounded(&record_path(&self.directory, self.request), MAX_BYTES)?;
         if sha256_hex(&bytes) != self.digest {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(invalid_data(
                 "Planned update intent changed before authorization",
             ));
         }
@@ -72,10 +72,7 @@ impl UpdateHandoff {
                     || !targets.insert(&root.session_id)
             })
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Invalid planned update handoff",
-            ));
+            return Err(invalid_data("Invalid planned update handoff"));
         }
         Ok(())
     }
@@ -93,10 +90,7 @@ fn directory(profile: &Path, create: bool) -> io::Result<PathBuf> {
         }
     }
     if !fs::symlink_metadata(&path)?.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Invalid planned update directory",
-        ));
+        return Err(invalid_data("Invalid planned update directory"));
     }
     Ok(path)
 }
@@ -132,10 +126,7 @@ pub(super) fn publish(
     handoff.validate(request)?;
     let bytes = serde_json::to_vec(&handoff)?;
     if bytes.len() as u64 > MAX_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Planned update handoff is too large",
-        ));
+        return Err(invalid_data("Planned update handoff is too large"));
     }
     let directory = directory(profile, true)?;
     persist_immutable(&directory, &record_path(&directory, request), &bytes)?;
@@ -179,14 +170,14 @@ pub(super) fn read_update_file(
 ) -> io::Result<Vec<u8>> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_file() || metadata.len() > max_bytes {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, invalid));
+        return Err(invalid_data(invalid));
     }
     let mut bytes = Vec::new();
     File::open(path)?
         .take(max_bytes + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_bytes {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, too_large));
+        return Err(invalid_data(too_large));
     }
     Ok(bytes)
 }
@@ -240,8 +231,7 @@ fn read(profile: &Path, request: Uuid) -> io::Result<VerifiedHandoff> {
     )?;
     let digest = sha256_hex(&bytes);
     if digest.as_bytes() != authorization.as_slice() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+        return Err(invalid_data(
             "Planned update authorization does not match its intent",
         ));
     }

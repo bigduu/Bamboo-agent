@@ -3,6 +3,7 @@
 //! These traits define the boundary between the domain layer and storage
 //! implementations. Concrete implementations live in infrastructure crates.
 
+use crate::io_error;
 use std::collections::HashSet;
 
 mod peer_directory;
@@ -18,12 +19,12 @@ use crate::{
 // Unsupported operations must fail closed for both Storage and runtime-only
 // persisters. Keep the original diagnostic for each missing capability.
 pub(crate) fn unsupported_storage<T>(reason: &'static str) -> std::io::Result<T> {
-    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, reason))
+    Err(io_error::unsupported(reason))
 }
 
 /// A concrete ordinary Root execution's write capability. This is never read
 /// from Session metadata or an HTTP request.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootActorRuntimeWrite {
     pub fence: crate::ActorActivationFence,
     pub created_at: chrono::DateTime<chrono::Utc>,
@@ -479,8 +480,7 @@ pub trait Storage: Send + Sync {
     /// under their writer guards and reject stale or incomplete observations.
     /// This must not initialize, refresh or repair any authority. The default
     /// preserves title behavior for stores without Actor observations.
-    async fn validate_title_observations(&self, expected: &Session) -> std::io::Result<()> {
-        let _ = expected;
+    async fn validate_title_observations(&self, _expected: &Session) -> std::io::Result<()> {
         Ok(())
     }
 
@@ -739,10 +739,9 @@ pub trait Storage: Send + Sync {
     /// Main and runtime are durable before a retry can dispatch its handoff.
     async fn confirm_root_response_checkpoint(
         &self,
-        owner: &RootActorRuntimeWrite,
-        approval: Option<&SupervisorApprovalCommit>,
+        _owner: &RootActorRuntimeWrite,
+        _approval: Option<&SupervisorApprovalCommit>,
     ) -> std::io::Result<Session> {
-        let _ = (owner, approval);
         unsupported_storage("Root response checkpoint recovery is unsupported")
     }
 
@@ -750,11 +749,10 @@ pub trait Storage: Send + Sync {
     /// tool or provider side effect. A stale or already claimed handoff fails.
     async fn claim_once_response_handoff(
         &self,
-        session: &Session,
-        owner: Option<&RootActorRuntimeWrite>,
-        approval: Option<&SupervisorApprovalCommit>,
+        _session: &Session,
+        _owner: Option<&RootActorRuntimeWrite>,
+        _approval: Option<&SupervisorApprovalCommit>,
     ) -> std::io::Result<()> {
-        let _ = (session, owner, approval);
         unsupported_storage("Once response handoff claim is unsupported")
     }
 
@@ -899,9 +897,8 @@ pub trait Storage: Send + Sync {
     /// A backend without this authority protocol fails closed.
     async fn root_mode_operation(
         &self,
-        request: &RootModeOperationRequest,
+        _request: &RootModeOperationRequest,
     ) -> std::io::Result<RootModeOperationDecision> {
-        let _ = request;
         unsupported_storage("storage backend does not support recoverable Root mode operations")
     }
 
@@ -912,10 +909,9 @@ pub trait Storage: Send + Sync {
     /// This is a host/SDK port, never a model-callable creation capability.
     async fn recreate_root_session(
         &self,
-        session_id: &str,
-        initial_model: &str,
+        _session_id: &str,
+        _initial_model: &str,
     ) -> std::io::Result<Session> {
-        let _ = (session_id, initial_model);
         unsupported_storage("storage backend does not support trusted Root recreation")
     }
 
@@ -926,9 +922,8 @@ pub trait Storage: Send + Sync {
     /// from ordinary writers, and return a receipt rather than a partial Session.
     async fn get_or_create_default_supervisor(
         &self,
-        initial_model: &str,
+        _initial_model: &str,
     ) -> std::io::Result<SupervisorBootstrapReceipt> {
-        let _ = initial_model;
         unsupported_storage("storage backend does not support trusted Supervisor bootstrap")
     }
 
@@ -941,8 +936,7 @@ pub trait Storage: Send + Sync {
         _after: Option<&str>,
         _limit: usize,
     ) -> std::io::Result<SessionPeerPage> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
+        Err(io_error::unsupported(
             "current_user_peer_directory_unsupported",
         ))
     }
@@ -951,9 +945,8 @@ pub trait Storage: Send + Sync {
     /// final authority; consumers must use the integrated reads/admission port.
     async fn find_host_session_scope(
         &self,
-        caller: &crate::SessionCallerReference,
+        _caller: &crate::SessionCallerReference,
     ) -> std::io::Result<Option<crate::HostSessionScopeToken>> {
-        let _ = caller;
         unsupported_storage("host_session_scope_unsupported")
     }
 
@@ -961,10 +954,9 @@ pub trait Storage: Send + Sync {
     /// No global index or transcript is returned. Pagination is a tool concern.
     async fn list_host_scoped_targets(
         &self,
-        token: &crate::HostSessionScopeToken,
-        caller: &crate::SessionCallerReference,
+        _token: &crate::HostSessionScopeToken,
+        _caller: &crate::SessionCallerReference,
     ) -> std::io::Result<Vec<crate::HostSessionTargetScope>> {
-        let _ = (token, caller);
         unsupported_storage("host_session_scope_unsupported")
     }
 
@@ -972,11 +964,10 @@ pub trait Storage: Send + Sync {
     /// A public lookup followed by load_session cannot replace this boundary.
     async fn load_host_scoped_target(
         &self,
-        token: &crate::HostSessionScopeToken,
-        caller: &crate::SessionCallerReference,
-        target_id: &str,
+        _token: &crate::HostSessionScopeToken,
+        _caller: &crate::SessionCallerReference,
+        _target_id: &str,
     ) -> std::io::Result<Session> {
-        let _ = (token, caller, target_id);
         unsupported_storage("host_session_scope_unsupported")
     }
 
@@ -1017,11 +1008,10 @@ pub trait Storage: Send + Sync {
     /// Authority validation may inspect Main; this is not a total-I/O cap.
     async fn load_host_scoped_context_target(
         &self,
-        token: &crate::HostSessionScopeToken,
-        caller: &crate::SessionCallerReference,
-        target_id: &str,
+        _token: &crate::HostSessionScopeToken,
+        _caller: &crate::SessionCallerReference,
+        _target_id: &str,
     ) -> std::io::Result<Session> {
-        let _ = (token, caller, target_id);
         unsupported_storage("host_context_view_unsupported")
     }
 
@@ -1030,9 +1020,8 @@ pub trait Storage: Send + Sync {
     /// Project list, ordinary load or missing capability is not a fallback.
     async fn inspect_supervisor_current_user_scope(
         &self,
-        supervisor: &SupervisorReference,
+        _supervisor: &SupervisorReference,
     ) -> std::io::Result<crate::SupervisorCurrentUserScope> {
-        let _ = supervisor;
         unsupported_storage("supervisor_current_user_scope_unsupported")
     }
 
@@ -1040,12 +1029,11 @@ pub trait Storage: Send + Sync {
     /// Target observations include birth/generation, never an acting grant.
     async fn list_supervisor_current_user_targets(
         &self,
-        supervisor: &SupervisorReference,
-        query: Option<&str>,
-        after: Option<&str>,
-        limit: usize,
+        _supervisor: &SupervisorReference,
+        _query: Option<&str>,
+        _after: Option<&str>,
+        _limit: usize,
     ) -> std::io::Result<crate::SupervisorCurrentUserPage> {
-        let _ = (supervisor, query, after, limit);
         unsupported_storage("supervisor_current_user_directory_unsupported")
     }
 
@@ -1053,10 +1041,9 @@ pub trait Storage: Send + Sync {
     /// The final reader/writer must revalidate this lifetime under its guards.
     async fn inspect_supervisor_current_user_target(
         &self,
-        supervisor: &SupervisorReference,
-        target: &str,
+        _supervisor: &SupervisorReference,
+        _target: &str,
     ) -> std::io::Result<crate::SupervisorCurrentUserTarget> {
-        let _ = (supervisor, target);
         unsupported_storage("supervisor_current_user_target_unsupported")
     }
 
@@ -1104,9 +1091,8 @@ pub trait Storage: Send + Sync {
     /// Legacy host scope metadata, retained for compatibility and Observer CAS.
     async fn inspect_supervisor_scope(
         &self,
-        supervisor: &SupervisorReference,
+        _supervisor: &SupervisorReference,
     ) -> std::io::Result<SupervisorScopeObservation> {
-        let _ = supervisor;
         unsupported_storage("storage backend does not support Supervisor management")
     }
 
@@ -1116,9 +1102,8 @@ pub trait Storage: Send + Sync {
     /// revision returns WouldBlock; the caller must reload before a fresh retry.
     async fn mutate_supervisor_management(
         &self,
-        request: &SupervisorManagementRequest,
+        _request: &SupervisorManagementRequest,
     ) -> std::io::Result<SupervisorManagementReceipt> {
-        let _ = request;
         unsupported_storage("storage backend does not support Supervisor management")
     }
 
@@ -1127,10 +1112,9 @@ pub trait Storage: Send + Sync {
     /// command needs an integrated final authorization + durable admission fence.
     async fn inspect_supervisor_link(
         &self,
-        supervisor: &SupervisorReference,
-        target_session_id: &str,
+        _supervisor: &SupervisorReference,
+        _target_session_id: &str,
     ) -> std::io::Result<SupervisorLinkObservation> {
-        let _ = (supervisor, target_session_id);
         unsupported_storage("storage backend does not support Supervisor management")
     }
 
@@ -1139,10 +1123,9 @@ pub trait Storage: Send + Sync {
     /// not equivalent: its observation expires before the read starts.
     async fn load_supervisor_managed_session(
         &self,
-        supervisor: &SupervisorReference,
-        target_session_id: &str,
+        _supervisor: &SupervisorReference,
+        _target_session_id: &str,
     ) -> std::io::Result<Option<Session>> {
-        let _ = (supervisor, target_session_id);
         unsupported_storage("storage backend does not support scoped Supervisor history")
     }
 
@@ -1151,17 +1134,15 @@ pub trait Storage: Send + Sync {
     /// only their original Child and parent lifetimes.
     async fn is_supervisor_observer_child(
         &self,
-        parent: &Session,
-        child_id: &str,
+        _parent: &Session,
+        _child_id: &str,
     ) -> std::io::Result<bool> {
-        let _ = (parent, child_id);
         Ok(false)
     }
 
     /// Current admission, separate from historical classification. A disabled
     /// or stale registered Observer returns an error, never ordinary fallback.
-    async fn supervisor_observer_activation(&self, child: &Session) -> std::io::Result<bool> {
-        let _ = child;
+    async fn supervisor_observer_activation(&self, _child: &Session) -> std::io::Result<bool> {
         Ok(false)
     }
 
@@ -1169,10 +1150,9 @@ pub trait Storage: Send + Sync {
     /// Called only after the Host namespace proves never-installed absence.
     async fn load_supervisor_observer_context_target(
         &self,
-        caller: &crate::SessionCallerReference,
-        target_id: &str,
+        _caller: &crate::SessionCallerReference,
+        _target_id: &str,
     ) -> std::io::Result<(Session, crate::SupervisorObserverContext)> {
-        let _ = (caller, target_id);
         unsupported_storage("storage backend does not support Supervisor Observer context")
     }
 
@@ -1181,10 +1161,9 @@ pub trait Storage: Send + Sync {
     /// The projection receives no messages; strict authority checks may read Main.
     async fn load_supervisor_context_target(
         &self,
-        supervisor: &SupervisorReference,
-        target_id: &str,
+        _supervisor: &SupervisorReference,
+        _target_id: &str,
     ) -> std::io::Result<(Session, SupervisorLinkObservation)> {
-        let _ = (supervisor, target_id);
         unsupported_storage("supervisor_context_view_unsupported")
     }
 
@@ -1207,8 +1186,7 @@ pub trait Storage: Send + Sync {
     /// `None` means absent; partial/corrupt/mismatched published authority is an
     /// error, never a fallback to stale session.json. Returned messages are empty;
     /// this observation must not replace a full Session in a history cache.
-    async fn load_root_authority(&self, session_id: &str) -> std::io::Result<Option<Session>> {
-        let _ = session_id;
+    async fn load_root_authority(&self, _session_id: &str) -> std::io::Result<Option<Session>> {
         unsupported_storage("storage backend does not support strict Root authority reads")
     }
 
@@ -1367,10 +1345,9 @@ pub trait Storage: Send + Sync {
     /// child/root Task generation in the same process.
     async fn recover_task_control_plane_transaction(
         &self,
-        first_session_id: &str,
-        second_session_id: &str,
+        _first_session_id: &str,
+        _second_session_id: &str,
     ) -> std::io::Result<()> {
-        let _ = (first_session_id, second_session_id);
         Ok(())
     }
 
@@ -1386,10 +1363,9 @@ pub trait Storage: Send + Sync {
     /// both publishing candidates staged from the same generation.
     async fn save_task_control_plane_if_matches(
         &self,
-        original: &Session,
-        updated: &Session,
+        _original: &Session,
+        _updated: &Session,
     ) -> std::io::Result<bool> {
-        let _ = (original, updated);
         unsupported_storage("storage backend does not support atomic Task control-plane CAS")
     }
 
@@ -1408,17 +1384,11 @@ pub trait Storage: Send + Sync {
     /// `Unsupported` before writing.
     async fn save_task_control_planes_atomically(
         &self,
-        first_original: &Session,
-        first_updated: &Session,
-        second_original: &Session,
-        second_updated: &Session,
+        _first_original: &Session,
+        _first_updated: &Session,
+        _second_original: &Session,
+        _second_updated: &Session,
     ) -> std::io::Result<bool> {
-        let _ = (
-            first_original,
-            first_updated,
-            second_original,
-            second_updated,
-        );
         unsupported_storage(
             "storage backend does not support recoverable paired Task control-plane writes",
         )
@@ -1433,9 +1403,8 @@ pub trait Storage: Send + Sync {
     /// without a child-aware index return an empty list by default.
     async fn list_child_run_statuses(
         &self,
-        parent_session_id: &str,
+        _parent_session_id: &str,
     ) -> std::io::Result<Vec<(String, Option<String>)>> {
-        let _ = parent_session_id;
         Ok(Vec::new())
     }
 
@@ -1465,9 +1434,8 @@ pub trait Storage: Send + Sync {
     /// by default, which degrades the watchdog to a no-op (never an error).
     async fn list_sessions_by_run_status(
         &self,
-        status: &str,
+        _status: &str,
     ) -> std::io::Result<Vec<(String, Option<String>)>> {
-        let _ = status;
         Ok(Vec::new())
     }
 
@@ -1479,8 +1447,7 @@ pub trait Storage: Send + Sync {
     /// Bind a reserved Host run before executing it. Implementations with
     /// durable runtime state must CAS the old Host identity under their physical
     /// Session lock; ordinary final-save cannot replace this identity.
-    async fn begin_host_run(&self, expected: &Session, run_id: &str) -> std::io::Result<()> {
-        let _ = (expected, run_id);
+    async fn begin_host_run(&self, _expected: &Session, _run_id: &str) -> std::io::Result<()> {
         Ok(())
     }
 
@@ -1507,11 +1474,10 @@ pub trait Storage: Send + Sync {
     /// logical closure, never physical Worker termination.
     async fn reconcile_child_runtime(
         &self,
-        expected: &Session,
-        before: chrono::DateTime<chrono::Utc>,
-        error: Option<&str>,
+        _expected: &Session,
+        _before: chrono::DateTime<chrono::Utc>,
+        _error: Option<&str>,
     ) -> std::io::Result<Option<Session>> {
-        let _ = (expected, before, error);
         Ok(None)
     }
 
@@ -1552,10 +1518,9 @@ pub trait Storage: Send + Sync {
     /// no-op, so this is always safe to call.
     async fn append_token_usage_record(
         &self,
-        session_id: &str,
-        json_line: &str,
+        _session_id: &str,
+        _json_line: &str,
     ) -> std::io::Result<()> {
-        let _ = (session_id, json_line);
         Ok(())
     }
 }

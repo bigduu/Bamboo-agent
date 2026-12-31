@@ -1,8 +1,8 @@
 //! Feishu/Lark REST calls: `tenant_access_token` cache, send/update message,
-//! bot self-info, and the per-chat outgoing rate limiter — the counterpart
+//! and bot self-info — the counterpart
 //! to `ws.rs`'s event long-connection.
 
-use std::collections::HashMap;
+use super::super::sanitize_reqwest_error;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -29,23 +29,6 @@ pub(super) fn http_client() -> &'static reqwest::Client {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
-}
-
-/// Formats a `reqwest::Error` for logs/errors WITHOUT `app_secret` or the
-/// current `tenant_access_token`. Both live in a request body/header (never
-/// the URL), so a plain `error.without_url()` is already secret-free for
-/// THIS adapter's error paths — but redact any literal occurrence anyway,
-/// belt-and-braces, the same way `telegram.rs::sanitize_error` does for the
-/// bot token (e.g. a misbehaving proxy that echoes the request body into its
-/// own error text).
-pub(super) fn sanitize_reqwest_error(error: reqwest::Error, secrets: &[&str]) -> String {
-    let mut text = error.without_url().to_string();
-    for secret in secrets {
-        if !secret.is_empty() {
-            text = text.replace(secret, "[REDACTED]");
-        }
-    }
-    text
 }
 
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(30 * 60);
@@ -173,37 +156,6 @@ async fn refresh_locked(
     Ok(())
 }
 
-/// Per-chat outgoing token bucket — identical shape/semantics to
-/// `telegram.rs::RateLimiter` (blocks, never drops; a waiting chat never
-/// blocks a send to a different chat).
-pub(super) struct RateLimiter {
-    next_allowed: AsyncMutex<HashMap<String, Instant>>,
-    min_interval: Duration,
-}
-
-impl RateLimiter {
-    pub fn new(min_interval: Duration) -> Self {
-        Self {
-            next_allowed: AsyncMutex::new(HashMap::new()),
-            min_interval,
-        }
-    }
-
-    pub async fn wait(&self, key: &str) {
-        let now = Instant::now();
-        let scheduled = {
-            let mut guard = self.next_allowed.lock().await;
-            let earliest = guard.get(key).copied().unwrap_or(now);
-            let scheduled = earliest.max(now);
-            guard.insert(key.to_string(), scheduled + self.min_interval);
-            scheduled
-        };
-        if scheduled > now {
-            tokio::time::sleep(scheduled - now).await;
-        }
-    }
-}
-
 #[derive(Debug, serde::Deserialize)]
 struct FeishuEnvelope<T> {
     code: i64,
@@ -228,8 +180,7 @@ fn rate_limit_wait_from_headers(headers: &reqwest::header::HeaderMap) -> Duratio
         .get(RATE_LIMIT_HEADER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(DEFAULT_RATE_LIMIT_WAIT)
+        .map_or(DEFAULT_RATE_LIMIT_WAIT, Duration::from_secs)
         .min(MAX_RATE_LIMIT_WAIT)
 }
 

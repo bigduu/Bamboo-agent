@@ -60,10 +60,7 @@ fn first_plan<'a>(
         || receipt.tool_success != Some(true)
         || assistant.role != Role::Assistant
         || assistant.compressed
-        || assistant
-            .metadata
-            .as_ref()
-            .is_some_and(|m| m.get("invalid_tool_notice_id").is_some())
+        || assistant.metadata_value("invalid_tool_notice_id").is_some()
     {
         return None;
     }
@@ -76,10 +73,7 @@ fn first_plan<'a>(
     {
         return None;
     }
-    let list = parent
-        .task_list
-        .as_ref()
-        .filter(|list| list.session_id == parent.id)?;
+    let list = parent.own_task_list()?;
     let selected =
         parent.root_orchestration_prompt_enabled() || parent.root_orchestration_only_enabled();
     let id = receipt.id.as_str();
@@ -112,11 +106,7 @@ pub(crate) fn first_plan_receipt(parent: &Session) -> Option<PlanReceipt<'_>> {
 }
 
 pub(crate) fn confirmed_input(parent: &Session, msg: &Message) -> bool {
-    if msg
-        .metadata
-        .as_ref()
-        .is_some_and(|m| m.get("session_message").is_some())
-    {
+    if msg.metadata_value("session_message").is_some() {
         return super::child_completion_recovery::inbox_envelope(msg).is_some_and(|envelope| {
             envelope.target_session_id == parent.id
                 && envelope.id.as_str() == msg.id
@@ -228,7 +218,7 @@ fn matching_role(parent: &Session, child: &Session, msg: &Message) -> Option<&'s
     if !source.matches_parent(child, parent)
         || (meta["child_completion_source"] != json!(source)
             && meta["child_completion_source_sha256"]
-                != hex::encode(Sha256::digest(serde_json::to_vec(&source).ok()?)))
+                != bamboo_domain::sha256_hex(&serde_json::to_vec(&source).ok()?))
     {
         return None;
     }
@@ -481,7 +471,7 @@ mod tests {
         let envelope = child_completion_envelope(
             &completion,
             child.created_at,
-            Some("private result".into()),
+            Some("private result"),
             &presentation,
         );
         let mut msg = envelope.to_provider_message().unwrap();

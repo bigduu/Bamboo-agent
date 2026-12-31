@@ -19,6 +19,8 @@ mod api;
 mod pbbp2;
 mod ws;
 
+use bamboo_domain::JsonFields;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,7 +54,7 @@ pub struct FeishuPlatform {
     app_secret: String,
     base_url: String,
     tokens: api::TokenCache,
-    rate_limiter: api::RateLimiter,
+    rate_limiter: super::RateLimiter,
     /// This app's own `open_id`, fetched once in `start()` via
     /// `GET /open-apis/bot/v3/info` — used for @mention detection in group
     /// chats. `None` until fetched (or forever, if the fetch failed — group
@@ -61,7 +63,7 @@ pub struct FeishuPlatform {
     /// `card.action.trigger` events parked here (keyed by `event_id`,
     /// Feishu's `callback_query_id`) while `start()`'s WS event handler
     /// waits for the bridge to call `answer_callback`.
-    pending_acks: Arc<AsyncMutex<HashMap<String, oneshot::Sender<serde_json::Value>>>>,
+    pending_acks: Arc<AsyncMutex<HashMap<String, oneshot::Sender<Value>>>>,
     /// Test seam: skip the real WS client entirely (`start()` returns
     /// `Ok(())` immediately) so REST-only tests (reply/edit/rate-limit)
     /// never touch the network for the long-connection.
@@ -101,24 +103,22 @@ impl FeishuPlatform {
             app_secret,
             base_url,
             tokens: api::TokenCache::new(),
-            rate_limiter: api::RateLimiter::new(rate_limit_interval),
+            rate_limiter: super::RateLimiter::new(rate_limit_interval),
             bot_open_id: Arc::new(AsyncMutex::new(None)),
             pending_acks: Arc::new(AsyncMutex::new(HashMap::new())),
             ws_disabled,
         }
     }
 
-    fn extract_chat_id(ctx: &serde_json::Value) -> PlatformResult<String> {
-        ctx.get("chat_id")
-            .and_then(|v| v.as_str())
+    fn extract_chat_id(ctx: &Value) -> PlatformResult<String> {
+        ctx.str_field("chat_id")
             .map(|s| s.to_string())
             .ok_or_else(|| PlatformError::other("reply_ctx is missing chat_id"))
     }
 
-    fn extract_message_id(msg_ref: &serde_json::Value) -> PlatformResult<String> {
+    fn extract_message_id(msg_ref: &Value) -> PlatformResult<String> {
         msg_ref
-            .get("message_id")
-            .and_then(|v| v.as_str())
+            .str_field("message_id")
             .map(|s| s.to_string())
             .ok_or_else(|| PlatformError::other("message_ref is missing message_id"))
     }
@@ -305,7 +305,7 @@ fn escape_feishu_markdown(text: &str) -> String {
 /// — when present — one `column_set` element per button row (one weighted
 /// column per button). Callback buttons store the response identifier in
 /// `behaviors[].value.cb`.
-fn build_card(text: &str, buttons: Option<&[Vec<Button>]>) -> serde_json::Value {
+fn build_card(text: &str, buttons: Option<&[Vec<Button>]>) -> Value {
     let mut elements = vec![serde_json::json!({
         "tag": "markdown",
         "element_id": MAIN_TEXT_ELEMENT_ID,
@@ -318,7 +318,7 @@ fn build_card(text: &str, buttons: Option<&[Vec<Button>]>) -> serde_json::Value 
             // real API rejects it with `200861 unsupported tag action` —
             // Magpie e2e 2026-07-15, bigduu/Magpie#7): rows are laid out as
             // a `column_set` with one weighted column per button instead.
-            let columns: Vec<serde_json::Value> = row
+            let columns: Vec<Value> = row
                 .iter()
                 .map(|button| {
                     serde_json::json!({
@@ -363,7 +363,7 @@ struct EventEnvelope {
     // documents the wire shape; not branched on (only "2.0" is ever sent on this transport)
     schema: Option<String>,
     header: EventHeader,
-    event: serde_json::Value,
+    event: Value,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -435,7 +435,7 @@ struct CardContext {
 
 #[derive(Debug, serde::Deserialize)]
 struct CardAction {
-    value: serde_json::Value,
+    value: Value,
 }
 
 /// Replaces `@_user_N` placeholders in `text` per `mentions[].key`: the
@@ -503,13 +503,9 @@ fn map_message_event(
         return None;
     }
 
-    let raw_text: String = serde_json::from_str::<serde_json::Value>(&event.message.content)
+    let raw_text: String = serde_json::from_str::<Value>(&event.message.content)
         .ok()
-        .and_then(|v| {
-            v.get("text")
-                .and_then(|t| t.as_str())
-                .map(|s| s.to_string())
-        })
+        .and_then(|v| v.str_field("text").map(|s| s.to_string()))
         .unwrap_or_default();
 
     if !passes_group_gate(
@@ -549,12 +545,7 @@ fn map_message_event(
 /// [`CallbackQuery`]. Returns `None` when `action.value` doesn't carry our
 /// `"cb"` key (not a button this adapter produced — nothing to route).
 fn map_card_action_event(event_id: &str, event: &CardActionEvent) -> Option<CallbackQuery> {
-    let data = event
-        .action
-        .value
-        .get("cb")
-        .and_then(|v| v.as_str())?
-        .to_string();
+    let data = event.action.value.str_field("cb")?.to_string();
     Some(CallbackQuery {
         platform: "feishu".to_string(),
         chat_id: event.context.open_chat_id.clone(),
@@ -571,13 +562,13 @@ fn map_card_action_event(event_id: &str, event: &CardActionEvent) -> Option<Call
 /// per WS connection lifetime from `self`'s `Arc`-wrapped fields.
 struct FeishuEventSink {
     bot_open_id: Arc<AsyncMutex<Option<String>>>,
-    pending_acks: Arc<AsyncMutex<HashMap<String, oneshot::Sender<serde_json::Value>>>>,
+    pending_acks: Arc<AsyncMutex<HashMap<String, oneshot::Sender<Value>>>>,
     inbound: mpsc::Sender<Inbound>,
     ack_soft_deadline: Duration,
 }
 
 impl FeishuEventSink {
-    async fn handle_message_event(&self, event: serde_json::Value) {
+    async fn handle_message_event(&self, event: Value) {
         let parsed: MessageReceiveEvent = match serde_json::from_value(event) {
             Ok(parsed) => parsed,
             Err(error) => {
@@ -601,11 +592,7 @@ impl FeishuEventSink {
     /// bridge-supplied toast (or `{}`) if `answer_callback` resolved the
     /// pending-ack before `ack_soft_deadline`, otherwise `None` (a bare
     /// `{"code":200}` ack with null `data`).
-    async fn handle_card_action_event(
-        &self,
-        event_id: String,
-        event: serde_json::Value,
-    ) -> Option<serde_json::Value> {
+    async fn handle_card_action_event(&self, event_id: String, event: Value) -> Option<Value> {
         let parsed: CardActionEvent = match serde_json::from_value(event) {
             Ok(parsed) => parsed,
             Err(error) => {
@@ -644,7 +631,7 @@ impl FeishuEventSink {
 
 #[async_trait::async_trait]
 impl ws::EventSink for FeishuEventSink {
-    async fn handle_event(&self, payload: Vec<u8>) -> Option<serde_json::Value> {
+    async fn handle_event(&self, payload: Vec<u8>) -> Option<Value> {
         let envelope: EventEnvelope = match serde_json::from_slice(&payload) {
             Ok(envelope) => envelope,
             Err(error) => {

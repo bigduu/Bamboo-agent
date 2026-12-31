@@ -92,10 +92,7 @@ pub(in crate::runtime::runner) fn strip_existing_env_context(prompt: &str) -> St
 }
 
 fn wrap_generated_section(section: &str, start_marker: &str, end_marker: &str) -> Option<String> {
-    let section = section.trim();
-    if section.is_empty() {
-        return None;
-    }
+    let section = bamboo_domain::trim_nonempty(section)?;
     Some(format!("{start_marker}\n{section}\n{end_marker}"))
 }
 

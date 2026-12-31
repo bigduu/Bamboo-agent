@@ -3,6 +3,7 @@
 //! every publication and undo also locks the actual targets.
 
 use super::*;
+use bamboo_domain::io_error::would_block;
 use bamboo_domain::{RootActorRuntimePublisher, TaskControlPlaneWriter};
 
 pub(super) enum TaskActorProof {
@@ -79,8 +80,7 @@ impl SessionStoreV2 {
         for path in self.session_copy_journal_paths().await? {
             match self.read_session_copy_journal(&path).await {
                 Ok(journal) if journal.target_id == id => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
+                    return Err(would_block(
                         "session copy recovery is required for this Task target",
                     ));
                 }
@@ -112,11 +112,10 @@ impl SessionStoreV2 {
             return Err(Self::runtime_task_recovery_error());
         }
         let current = self.load_runtime_control_plane_unchecked(id).await?;
-        if current.as_ref().is_some_and(|current| current.id != id) {
-            return Err(crate::invalid_data(
-                "Task snapshot does not match its Session ID",
-            ));
-        }
+        crate::invalid_data_if(
+            current.as_ref().is_some_and(|current| current.id != id),
+            "Task snapshot does not match its Session ID",
+        )?;
         if let Some(mut side) = current {
             if task_status_update::task_edit_guard().is_some() {
                 // Compare the same Main-owned clear marker on both sides

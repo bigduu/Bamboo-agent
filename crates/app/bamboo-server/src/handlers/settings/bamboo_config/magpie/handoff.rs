@@ -252,9 +252,7 @@ pub async fn get_magpie_handoff(
         }
         response["handoff_digest"] = json!(selection.digest);
     }
-    Ok(HttpResponse::Ok()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .json(response))
+    Ok(crate::handlers::no_store_json(response))
 }
 
 #[derive(Deserialize)]
@@ -280,11 +278,10 @@ pub async fn apply_magpie_handoff(
     let grant = authorize(&http, &*state.config.read().await)?;
     let request = request.into_inner();
     check_incarnation(&state, request.host_incarnation)?;
-    if request.follow_model && !request.use_for_chat {
-        return Err(AppError::bad_request(
-            "Following Magpie requires making it the chat default",
-        ));
-    }
+    AppError::bad_request_if(
+        request.follow_model && !request.use_for_chat,
+        "Following Magpie requires making it the chat default",
+    )?;
     let path = handoff_path(&http).ok_or(AppError::MagpieHandoffChanged)?;
     let selection = read_selection(&path)
         .ok()
@@ -299,11 +296,10 @@ pub async fn apply_magpie_handoff(
         return Err(AppError::bad_request("This protocol was not reported as native; explicitly allow Magpie translation to use it"));
     };
     if let (Some(limit), Some(chosen)) = (selection.output_cap, request.max_output_tokens) {
-        if chosen > limit {
-            return Err(AppError::bad_request(
-                "Output cap cannot exceed Magpie's reported maximum",
-            ));
-        }
+        AppError::bad_request_if(
+            chosen > limit,
+            "Output cap cannot exceed Magpie's reported maximum",
+        )?;
     }
     let review = ReviewedHandoff {
         digest: selection.digest,

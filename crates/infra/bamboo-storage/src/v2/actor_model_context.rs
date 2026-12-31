@@ -15,7 +15,6 @@ use bamboo_domain::{
     MAX_MODEL_CONTEXT_RENDERED_BYTES,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 
 const LEDGER: &str = "model_context_state";
 const LEAF_LIMIT: usize = 4 * 1024 * 1024;
@@ -145,39 +144,10 @@ fn preflight(main: &str, side: &[u8]) -> std::result::Result<(), ActorTranscript
 fn source(directory: &Path, id: &str, kind: SessionKind, root: &str) -> Result<Source> {
     Ok(Source::read_checked(directory, id, kind, root, preflight)?)
 }
-struct BoundedBytes {
-    bytes: Vec<u8>,
-    limit: usize,
-    used: usize,
-}
-impl Write for BoundedBytes {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let next = self
-            .used
-            .checked_add(bytes.len())
-            .filter(|n| *n <= self.limit)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "model-context JSON cap exceeded",
-                )
-            })?;
-        self.bytes.extend_from_slice(bytes);
-        self.used = next;
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 fn bounded_json(state: &ModelContextState) -> Result<String> {
-    let mut output = BoundedBytes {
-        bytes: Vec::new(),
-        limit: LEAF_LIMIT,
-        used: 0,
-    };
-    serde_json::to_writer(&mut output, state).map_err(|_| Error::Unsupported)?;
-    String::from_utf8(output.bytes).map_err(|_| Error::Unsupported)
+    let bytes =
+        bamboo_domain::json_size::encode(state, LEAF_LIMIT).map_err(|_| Error::Unsupported)?;
+    String::from_utf8(bytes).map_err(|_| Error::Unsupported)
 }
 fn anchor(index: usize, hash: &str) -> Result<String> {
     let mut bytes = b"bamboo/model-context-anchor/v1\0".to_vec();

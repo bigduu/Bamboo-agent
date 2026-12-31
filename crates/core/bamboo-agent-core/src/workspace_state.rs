@@ -1,3 +1,4 @@
+use bamboo_domain::io_error::{not_found, permission_denied};
 use dashmap::DashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -83,8 +84,7 @@ fn materialize_workspace_under_root(workspace: &Path, root: &Path) -> std::io::R
     if !candidate.starts_with(&root) {
         // A configured default may disappear after preview. Never recreate a
         // missing arbitrary path outside the authoritative root.
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
+        return Err(permission_denied(
             "validated workspace is outside the authoritative workspace root",
         ));
     }
@@ -97,7 +97,13 @@ fn materialize_workspace_under_root(workspace: &Path, root: &Path) -> std::io::R
 /// conflict checks against the confinement-adjusted destination before the
 /// workspace change becomes visible.
 pub fn resolve_workspace_path(workspace: PathBuf) -> PathBuf {
-    pin_via_provider(workspace)
+    match WORKSPACE_ROOT_PROVIDER.get() {
+        Some(provider) => {
+            let cfg = provider();
+            pin_workspace_path(&workspace, &cfg.root, cfg.confine)
+        }
+        None => workspace,
+    }
 }
 
 /// Preview the confinement-adjusted workspace without creating the workspace
@@ -369,12 +375,9 @@ impl WorkspaceResolver {
         if workspace.exists() {
             return Ok(workspace.to_path_buf());
         }
-        let config = self.workspace_root_config().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "workspace root is unavailable for materialization",
-            )
-        })?;
+        let config = self
+            .workspace_root_config()
+            .ok_or_else(|| not_found("workspace root is unavailable for materialization"))?;
         materialize_workspace_under_root(workspace, &config.root)
     }
 
@@ -395,16 +398,6 @@ impl WorkspaceResolver {
             || self.workspace_root_config(),
             source,
         )
-    }
-}
-
-fn pin_via_provider(path: PathBuf) -> PathBuf {
-    match WORKSPACE_ROOT_PROVIDER.get() {
-        Some(provider) => {
-            let cfg = provider();
-            pin_workspace_path(&path, &cfg.root, cfg.confine)
-        }
-        None => path,
     }
 }
 

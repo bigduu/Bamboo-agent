@@ -45,14 +45,13 @@ pub fn classify_candidate(
 }
 
 fn is_approval_target(supervisor: &SupervisorReference, target: &Session) -> bool {
-    target.kind == SessionKind::Root
+    target.has_ordinary_root_authority()
         && target.id != supervisor.session_id
-        && target.authority_identity.is_ordinary()
         && target.validate_conversation_state().is_ok()
 }
 
 fn was_created_by_supervisor(target: &Session) -> bool {
-    target.metadata.get("session.origin.v1").map(String::as_str) == Some(SUPERVISOR_CREATED)
+    target.raw_metadata("session.origin.v1") == Some(SUPERVISOR_CREATED)
 }
 
 fn same_supervisor_input(
@@ -79,9 +78,7 @@ pub fn resolved_approval_continuation(
         return None;
     }
     let question = target
-        .runtime_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.supervised_root_outcomes.as_ref())
+        .supervised_root_outcomes()
         .filter(|outcomes| {
             outcomes.root_session_id == target.id
                 && outcomes.root_created_at == target.created_at
@@ -149,11 +146,7 @@ impl PendingApproval {
         if was_created_by_supervisor(target) {
             return true;
         }
-        let Some(outcomes) = target
-            .runtime_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.supervised_root_outcomes.as_ref())
-        else {
+        let Some(outcomes) = target.supervised_root_outcomes() else {
             return false;
         };
         let Some(fact) = outcomes.facts.last() else {

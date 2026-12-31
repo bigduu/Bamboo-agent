@@ -274,18 +274,15 @@ pub fn needs_forge(state: MergeState) -> bool {
 
 const API_TIMEOUT: Duration = Duration::from_secs(6);
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 pub(super) struct PullRequest {
-    #[serde(default)]
     pub(super) merged_at: Option<String>,
-    #[serde(default)]
     pub(super) state: Option<String>,
     /// The branch this PR was opened against.
-    #[serde(default)]
     pub(super) base: Option<PullRequestRef>,
     /// The head commit this PR carried. Comparing it with the checkout head is
     /// what makes a merged PR evidence about *this* work.
-    #[serde(default)]
     pub(super) head: Option<PullRequestRef>,
 }
 

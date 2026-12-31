@@ -1,3 +1,4 @@
+use crate::error::or_respond;
 use actix_web::{http::StatusCode, web, HttpResponse, Result};
 use chrono::{DateTime, Utc};
 
@@ -25,21 +26,10 @@ pub async fn create_schedule(
     req: web::Json<CreateScheduleRequest>,
 ) -> Result<HttpResponse> {
     let req = req.into_inner();
-    let name = match validate_schedule_name(&req.name) {
-        Ok(name) => name,
-        Err(response) => return Ok(*response),
-    };
-    let definition = match resolve_create_schedule_definition(&req) {
-        Ok(value) => value,
-        Err(response) => return Ok(*response),
-    };
-    if let Err(response) = validate_workflow_target(&req.trigger, &req.run_config) {
-        return Ok(*response);
-    }
-    let run_config = match validate_auto_execute_run_config(&state, req.run_config).await {
-        Ok(run_config) => run_config,
-        Err(response) => return Ok(*response),
-    };
+    let name = or_respond!(validate_schedule_name(&req.name));
+    let definition = or_respond!(resolve_create_schedule_definition(&req));
+    or_respond!(validate_workflow_target(&req.trigger, &req.run_config));
+    let run_config = or_respond!(validate_auto_execute_run_config(&state, req.run_config).await);
 
     let created = state
         .schedule_store
@@ -61,12 +51,10 @@ pub async fn patch_schedule(
     let Some(existing) = state.schedule_store.get_schedule(&id).await else {
         return Ok(schedule_not_found(&id));
     };
-    if let Err(response) = validate_workflow_target(
+    or_respond!(validate_workflow_target(
         req.trigger.as_ref().unwrap_or(&existing.trigger),
         req.run_config.as_ref().unwrap_or(&existing.run_config),
-    ) {
-        return Ok(*response);
-    }
+    ));
 
     let mut req = req.into_inner();
     let run_config = match req.run_config.take() {
@@ -78,18 +66,14 @@ pub async fn patch_schedule(
             if run_config.project_id.is_none() {
                 run_config.project_id = existing.run_config.project_id;
             }
-            match validate_auto_execute_run_config(&state, run_config).await {
-                Ok(run_config) => Some(run_config),
-                Err(response) => return Ok(*response),
-            }
+            Some(or_respond!(
+                validate_auto_execute_run_config(&state, run_config).await
+            ))
         }
         None => None,
     };
 
-    let definition = match resolve_patch_schedule_definition(&req) {
-        Ok(value) => value,
-        Err(response) => return Ok(*response),
-    };
+    let definition = or_respond!(resolve_patch_schedule_definition(&req));
 
     match state
         .schedule_store
@@ -429,14 +413,11 @@ pub async fn run_now(state: web::Data<AppState>, path: web::Path<String>) -> Res
     let Some(schedule) = state.schedule_store.get_schedule(&id).await else {
         return Ok(schedule_not_found(&id));
     };
-    if let Err(response) = validate_workflow_target(&schedule.trigger, &schedule.run_config) {
-        return Ok(*response);
-    }
-    if let Err(response) =
-        validate_auto_execute_run_config(&state, schedule.run_config.clone()).await
-    {
-        return Ok(*response);
-    }
+    or_respond!(validate_workflow_target(
+        &schedule.trigger,
+        &schedule.run_config
+    ));
+    or_respond!(validate_auto_execute_run_config(&state, schedule.run_config.clone()).await);
     let submitted = match state
         .schedule_manager
         .submit_run_now(id.clone(), schedule.run_config)

@@ -44,9 +44,7 @@ pub async fn orchestration(
             "reference":reference,"delivery_task":w.delivery_task,"id":w.delivery_v3.as_ref().map(|s|&s.id)
         })).collect::<Vec<_>>());
     }
-    Ok(HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(view))
+    Ok(crate::handlers::no_store_json(view))
 }
 
 #[derive(serde::Deserialize)]

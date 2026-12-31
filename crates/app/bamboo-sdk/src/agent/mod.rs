@@ -57,6 +57,7 @@ mod counted_test_command_stop_tests;
 #[cfg(test)]
 mod counted_workspace_file_stop_tests;
 
+use bamboo_domain::ResultContext;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -284,7 +285,7 @@ impl Agent {
     ) -> Result<(), SdkError> {
         session
             .check_execution_compatibility()
-            .map_err(|error| AgentError::Tool(error.to_string()))?;
+            .map_err_text(AgentError::Tool)?;
         self.sdk_bound_session_target(session)?;
         let skills = self.sdk_skills.as_ref().ok_or_else(|| {
             SdkError::Unsupported(
@@ -393,31 +394,28 @@ impl Agent {
     ) -> Result<(), AgentError> {
         session
             .check_execution_compatibility()
-            .map_err(|error| AgentError::Tool(error.to_string()))?;
+            .map_err_text(AgentError::Tool)?;
         self.sdk_bound_session_target(session)?;
         let durable = self
             .inner
             .persistence()
             .load_runtime_admission_snapshot(&session.id)
             .await
-            .map_err(|error| {
-                AgentError::Tool(format!(
-                    "cannot inspect retained Session compatibility: {error}"
-                ))
-            })?;
+            .map_err_context(
+                "cannot inspect retained Session compatibility",
+                AgentError::Tool,
+            )?;
         if let Some(durable) = durable {
             durable
                 .check_execution_compatibility()
-                .map_err(|error| AgentError::Tool(error.to_string()))?;
+                .map_err_text(AgentError::Tool)?;
             session
                 .check_conversation_generation(&durable)
-                .map_err(|error| {
-                    AgentError::Tool(format!("session_conversation_changed: {error}"))
-                })?;
+                .map_err_context("session_conversation_changed", AgentError::Tool)?;
         } else {
-            session.validate_conversation_state().map_err(|error| {
-                AgentError::Tool(format!("session_conversation_changed: {error}"))
-            })?;
+            session
+                .validate_conversation_state()
+                .map_err_context("session_conversation_changed", AgentError::Tool)?;
             if session.conversation_reset.is_some() {
                 return Err(AgentError::Tool(
                     "session_conversation_changed: canonical conversation unavailable; reload required".into(),
@@ -648,7 +646,7 @@ impl Agent {
             .as_deref()
             .ok_or_else(|| Self::sdk_binding_error("provider scope is unavailable"))?;
         sdk_provider_guard::validate_binding(&binding, config, scope, model)
-            .map_err(|error| Self::sdk_binding_error(error.to_string()))
+            .map_err_text(Self::sdk_binding_error)
     }
 
     fn sdk_guarded_inner(&self, inner: &bamboo_engine::Agent) -> bamboo_engine::Agent {
@@ -710,30 +708,15 @@ impl Agent {
                 "unknown provider instance or type '{requested}'"
             )));
         }
-        if let Some(id) = config.default_provider_instance.as_deref() {
-            if let Some(instance) = config.provider_instances.get(id) {
-                if instance.provider_type == requested {
-                    if !instance.enabled {
-                        return Err(Self::sdk_binding_error(format!(
-                            "default provider instance '{id}' is disabled"
-                        )));
-                    }
-                    return Ok(id.to_string());
-                }
-            }
-        }
-        let mut matching = config
-            .provider_instances
-            .iter()
-            .filter(|(_, instance)| instance.enabled && instance.provider_type == requested)
-            .map(|(id, _)| id.as_str())
-            .collect::<Vec<_>>();
-        matching.sort_unstable();
-        matching.first().map(|id| (*id).to_string()).ok_or_else(|| {
-            Self::sdk_binding_error(format!(
+        match config.preferred_instance_for_type(requested) {
+            Some((id, entry)) if entry.enabled => Ok(id.to_owned()),
+            Some((id, _)) => Err(Self::sdk_binding_error(format!(
+                "default provider instance '{id}' is disabled"
+            ))),
+            None => Err(Self::sdk_binding_error(format!(
                 "no enabled provider instance is available for type '{requested}'"
-            ))
-        })
+            ))),
+        }
     }
 
     /// A caller-provided client is authoritative for its declared name.
@@ -785,11 +768,11 @@ impl Agent {
         &self,
         session: &Session,
     ) -> Result<Option<bamboo_domain::ProviderModelRef>, AgentError> {
-        if session.model_ref.as_ref().is_some_and(|target| {
-            target.provider.trim().is_empty()
-                || target.model.trim().is_empty()
-                || target.model.trim() == "unknown"
-        }) {
+        if session
+            .model_ref
+            .as_ref()
+            .is_some_and(bamboo_domain::ProviderModelRef::is_placeholder)
+        {
             return Err(Self::sdk_binding_error(
                 "the saved Session model reference is invalid",
             ));
@@ -1037,7 +1020,7 @@ impl Agent {
         Box::pin(async move {
             session
                 .check_execution_compatibility()
-                .map_err(|error| AgentError::Tool(error.to_string()))?;
+                .map_err_text(AgentError::Tool)?;
             let (routing_snapshot, session_target) =
                 match self.sdk_routing_snapshot().and_then(|snapshot| {
                     let target =
@@ -1063,7 +1046,7 @@ impl Agent {
                     Some(inherited) => self
                         .persistence()
                         .bind_inherited_child_wait(inherited)
-                        .map_err(|error| AgentError::LLM(error.to_string()))?,
+                        .map_err_text(AgentError::LLM)?,
                     None => self.persistence().clone(),
                 }
             } else {
@@ -1149,7 +1132,7 @@ impl Agent {
                                     input.request(),
                                     cancel_token.clone(),
                                 )
-                                .map_err(|error| AgentError::Tool(error.to_string()))?,
+                                .map_err_text(AgentError::Tool)?,
                         )
                     } else {
                         Some(skills.begin_without_input(session, cancel_token.clone()))
@@ -1172,7 +1155,7 @@ impl Agent {
                             }
                             result => result,
                         }
-                        .map_err(|error| AgentError::ProjectContext(error.to_string()))?
+                        .map_err_text(AgentError::ProjectContext)?
                     } else {
                         None
                     };
@@ -1226,7 +1209,7 @@ impl Agent {
                         } else {
                             execution.storage().save_runtime_state(&candidate).await
                         }
-                        .map_err(|error| AgentError::ProjectContext(error.to_string()))?;
+                        .map_err_text(AgentError::ProjectContext)?;
                         *session = candidate;
                     } else {
                         // First creation keeps its existing revision and persistence
@@ -1313,10 +1296,7 @@ impl Agent {
             // The last user message in the session drives execution (the engine
             // skips echoing `initial_message`, so we surface it for logging only).
             let initial_message = session
-                .messages
-                .iter()
-                .rev()
-                .find(|m| matches!(m.role, Role::User))
+                .last_user_message()
                 .map(|m| m.content.clone())
                 .unwrap_or_default();
 
@@ -1356,12 +1336,7 @@ impl Agent {
                 // Unlike a legacy Session reference, a configured role must
                 // already be a valid exact reference before it can lend its
                 // model-specific reasoning setting to this run.
-                if target.provider.trim().is_empty()
-                    || target.provider.trim() != target.provider
-                    || target.model.trim().is_empty()
-                    || target.model.trim() != target.model
-                    || target.model != session.model.trim()
-                {
+                if !target.has_canonical_names() || target.model != session.model.trim() {
                     return None;
                 }
                 let scope = execution.provider_scope.as_deref()?;
@@ -1725,7 +1700,7 @@ impl SessionAccess for Agent {
         self.storage()
             .load_session(id)
             .await
-            .map_err(|e| SessionLoadError::StorageError(e.to_string()))
+            .map_err_text(SessionLoadError::StorageError)
     }
 
     async fn load_or_create(&self, id: &str, model: &str) -> Result<Session, SessionLoadError> {
@@ -1744,7 +1719,7 @@ impl SessionAccess for Agent {
         self.persistence()
             .save_runtime_session(session)
             .await
-            .map_err(|e| SessionSaveError::StorageError(e.to_string()))
+            .map_err_text(SessionSaveError::StorageError)
     }
 
     async fn save_and_cache(&self, session: &mut Session) -> Result<(), SessionSaveError> {

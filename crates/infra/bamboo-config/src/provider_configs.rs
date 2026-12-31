@@ -1,10 +1,12 @@
 //! Independently persisted legacy provider configuration (`providers.json`).
 
+use crate::provider_instance::PROVIDER_ALIASES;
 use crate::{
     config_module::{save_sidecar_locked, with_legacy_module_write},
     AtomicJsonStore, Config, ProviderConfigs,
 };
 use anyhow::Result;
+use bamboo_domain::io_error::optional_io;
 use std::path::Path;
 
 pub const FILE_NAME: &str = "providers.json";
@@ -13,6 +15,162 @@ pub const FILE_NAME: &str = "providers.json";
 pub struct ProviderConfigsModule(pub ProviderConfigs);
 
 crate::config_module::impl_config_module!(ProviderConfigsModule(ProviderConfigs), "providers");
+
+// Borrow only the fields that participate in credential storage. The four
+// provider wire types, including Bodhi's lack of an env flag, stay independent.
+pub(crate) struct BuiltinKeyMut<'a> {
+    pub encryption_error: &'static str,
+    pub plaintext: &'a mut String,
+    pub ciphertext: &'a mut Option<String>,
+    pub reference: &'a mut Option<crate::CredentialRef>,
+    pub from_env: bool,
+}
+
+/// Shared fields of a configured legacy slot. This is a raw, borrowed view,
+/// with no instance resolution, retirement check or credential fallback.
+/// It contains secrets and must never implement Debug or Serialize.
+pub struct BuiltinProviderRef<'a> {
+    pub api_key: &'a str,
+    pub api_key_encrypted: Option<&'a str>,
+    pub credential_ref: Option<&'a crate::CredentialRef>,
+    pub api_key_from_env: bool,
+    pub base_url: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub fast_model: Option<&'a str>,
+    pub vision_model: Option<&'a str>,
+    pub reasoning_effort: Option<bamboo_domain::ReasoningEffort>,
+    pub(crate) extra: &'a std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// Settings shared by the three direct providers supported by CLI and SDK setup.
+pub struct KeyedProviderMut<'a> {
+    pub api_key: &'a mut String,
+    pub model: &'a mut Option<String>,
+    pub base_url: &'a mut Option<String>,
+}
+
+impl ProviderConfigs {
+    /// Initialize only the selected stanza. Gateway credentials have no model here.
+    pub fn keyed_or_insert_default(&mut self, name: &str) -> Option<KeyedProviderMut<'_>> {
+        macro_rules! fields {
+            ($field:ident) => {{
+                let p = self.$field.get_or_insert_default();
+                KeyedProviderMut {
+                    api_key: &mut p.api_key,
+                    model: &mut p.model,
+                    base_url: &mut p.base_url,
+                }
+            }};
+        }
+        Some(match name {
+            "openai" => fields!(openai),
+            "anthropic" => fields!(anthropic),
+            "gemini" => fields!(gemini),
+            _ => return None,
+        })
+    }
+    pub fn builtin(&self, name: &str) -> Option<BuiltinProviderRef<'_>> {
+        macro_rules! standard {
+            ($field:ident) => {{
+                let p = self.$field.as_ref()?;
+                BuiltinProviderRef {
+                    api_key: &p.api_key,
+                    api_key_encrypted: p.api_key_encrypted.as_deref(),
+                    credential_ref: p.credential_ref.as_ref(),
+                    api_key_from_env: p.api_key_from_env,
+                    base_url: p.base_url.as_deref(),
+                    model: p.model.as_deref(),
+                    fast_model: p.fast_model.as_deref(),
+                    vision_model: p.vision_model.as_deref(),
+                    reasoning_effort: p.reasoning_effort,
+                    extra: &p.extra,
+                }
+            }};
+        }
+        Some(match name {
+            "openai" => standard!(openai),
+            "anthropic" => standard!(anthropic),
+            "gemini" => standard!(gemini),
+            "bodhi" => {
+                let p = self.bodhi.as_ref()?;
+                BuiltinProviderRef {
+                    api_key: &p.api_key,
+                    api_key_encrypted: p.api_key_encrypted.as_deref(),
+                    credential_ref: p.credential_ref.as_ref(),
+                    api_key_from_env: false,
+                    base_url: p.base_url.as_deref(),
+                    model: None,
+                    fast_model: None,
+                    vision_model: None,
+                    reasoning_effort: p.reasoning_effort,
+                    extra: &p.extra,
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    /// Only present slots, in legacy provider order.
+    pub fn builtins(&self) -> impl Iterator<Item = (&'static str, BuiltinProviderRef<'_>)> {
+        PROVIDER_ALIASES
+            .into_iter()
+            .filter_map(|name| self.builtin(name).map(|provider| (name, provider)))
+    }
+
+    // Keep missing providers in the intent plan: clearing an absent provider
+    // can still retire the credential owned by its previous disk entry.
+    pub(crate) fn builtin_key_slots(&mut self) -> [(&'static str, Option<BuiltinKeyMut<'_>>); 4] {
+        macro_rules! slot {
+            ($field:ident, $label:literal, |$p:ident| $env:expr) => {
+                (
+                    stringify!($field),
+                    self.$field.as_mut().map(|$p| BuiltinKeyMut {
+                        encryption_error: concat!("Failed to encrypt ", $label, " api_key"),
+                        plaintext: &mut $p.api_key,
+                        ciphertext: &mut $p.api_key_encrypted,
+                        reference: &mut $p.credential_ref,
+                        from_env: $env,
+                    }),
+                )
+            };
+        }
+        [
+            slot!(openai, "OpenAI", |p| p.api_key_from_env),
+            slot!(anthropic, "Anthropic", |p| p.api_key_from_env),
+            slot!(gemini, "Gemini", |p| p.api_key_from_env),
+            slot!(bodhi, "Bodhi", |p| false),
+        ]
+    }
+
+    pub(crate) fn builtin_keys_mut(&mut self) -> impl Iterator<Item = BuiltinKeyMut<'_>> {
+        self.builtin_key_slots()
+            .into_iter()
+            .filter_map(|(_, key)| key)
+    }
+
+    /// Strip inline API keys from a metadata projection, keeping credential
+    /// references, environment provenance and all non-secret settings intact.
+    pub fn clear_inline_api_keys(&mut self) {
+        for key in self.builtin_keys_mut() {
+            key.plaintext.clear();
+            *key.ciphertext = None;
+        }
+    }
+
+    pub(crate) fn prepare_credential_refs(&mut self, error: &'static str) -> Result<bool> {
+        let mut has_legacy_ciphertext = false;
+        for key in self.builtin_keys_mut() {
+            if !key.plaintext.trim().is_empty() && !key.from_env && key.reference.is_none() {
+                anyhow::bail!(error);
+            }
+            has_legacy_ciphertext |= key
+                .ciphertext
+                .take()
+                .is_some_and(|value| !value.trim().is_empty());
+        }
+        Ok(has_legacy_ciphertext)
+    }
+}
 
 impl ProviderConfigsModule {
     pub(crate) fn load_sync(&mut self, data_dir: &Path) -> Result<bool> {
@@ -44,39 +202,9 @@ impl ProviderConfigsModule {
         // cleared. A new non-environment secret must be written through the
         // credential API so the credential + section transaction is explicit.
         let mut providers = self.0.clone();
-        let mut has_legacy_ciphertext = false;
-        macro_rules! sanitize {
-            ($field:ident) => {
-                if let Some(provider) = providers.$field.as_mut() {
-                    if !provider.api_key.trim().is_empty()
-                        && !provider.api_key_from_env
-                        && provider.credential_ref.is_none()
-                    {
-                        anyhow::bail!(
-                            "provider secret requires credential API before section persistence"
-                        );
-                    }
-                    has_legacy_ciphertext |= provider
-                        .api_key_encrypted
-                        .as_deref()
-                        .is_some_and(|value| !value.trim().is_empty());
-                    provider.api_key_encrypted = None;
-                }
-            };
-        }
-        sanitize!(openai);
-        sanitize!(anthropic);
-        sanitize!(gemini);
-        if let Some(provider) = providers.bodhi.as_mut() {
-            if !provider.api_key.trim().is_empty() && provider.credential_ref.is_none() {
-                anyhow::bail!("provider secret requires credential API before section persistence");
-            }
-            has_legacy_ciphertext |= provider
-                .api_key_encrypted
-                .as_deref()
-                .is_some_and(|value| !value.trim().is_empty());
-            provider.api_key_encrypted = None;
-        }
+        let has_legacy_ciphertext = providers.prepare_credential_refs(
+            "provider secret requires credential API before section persistence",
+        )?;
         Ok(PreparedProviderSidecar {
             providers,
             has_legacy_ciphertext,
@@ -147,10 +275,8 @@ fn persist_provider_sidecar_locked(path: &Path, mut providers: ProviderConfigs) 
 }
 
 fn existing_sidecar_has_legacy_provider_secret(path: &Path) -> Result<bool> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
+    let Some(bytes) = optional_io(std::fs::read(path))? else {
+        return Ok(false);
     };
     let value: serde_json::Value = match serde_json::from_slice(&bytes) {
         Ok(value) => value,
@@ -170,7 +296,7 @@ fn existing_sidecar_has_legacy_provider_secret(path: &Path) -> Result<bool> {
     if serde_json::from_value::<ProviderConfigs>(serde_json::Value::Object(data.clone())).is_err() {
         return Ok(true);
     }
-    Ok(["openai", "anthropic", "gemini", "bodhi"]
+    Ok(PROVIDER_ALIASES
         .into_iter()
         .filter_map(|provider| data.get(provider).and_then(serde_json::Value::as_object))
         .any(|provider| {
@@ -193,6 +319,32 @@ fn is_complete_envelope_object(object: &serde_json::Map<String, serde_json::Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyed_setup_keeps_unrelated_provider_settings() {
+        for name in ["openai", "anthropic", "gemini"] {
+            let original = serde_json::json!({(name):{
+                "base_url":"https://provider.invalid", "model":"old", "fast_model":"fast",
+                "api_key_encrypted":"existing", "other": 42
+            }});
+            let mut providers: ProviderConfigs = serde_json::from_value(original).unwrap();
+            *providers.keyed_or_insert_default(name).unwrap().api_key = "test".into();
+            *providers.keyed_or_insert_default(name).unwrap().model = Some("new".into());
+            let settings = providers.builtin(name).unwrap();
+            assert_eq!(settings.api_key, "test");
+            assert_eq!(settings.api_key_encrypted, Some("existing"));
+            assert_eq!(settings.fast_model, Some("fast"));
+            assert_eq!(settings.model, Some("new"));
+            assert_eq!(settings.base_url, Some("https://provider.invalid"));
+            assert_eq!(settings.extra["other"], 42);
+            assert_eq!(providers.builtins().count(), 1);
+        }
+        let mut providers = ProviderConfigs::default();
+        for name in ["bodhi", "copilot", "other"] {
+            assert!(providers.keyed_or_insert_default(name).is_none());
+        }
+        assert_eq!(providers.builtins().count(), 0);
+    }
 
     #[test]
     fn validation_runs_before_migration_or_sidecar_writes() {

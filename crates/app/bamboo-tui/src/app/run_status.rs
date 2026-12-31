@@ -211,6 +211,10 @@ pub(crate) struct RunStatusState {
 }
 
 impl RunStatusState {
+    pub(crate) fn has_typed_run(&self) -> bool {
+        self.generation > 0 || self.phase != RunPhase::Idle || self.run_id.is_some()
+    }
+
     fn reset_for_successor(&mut self, phase: RunPhase) {
         let plan = self.plan.clone();
         let connection = self.connection;

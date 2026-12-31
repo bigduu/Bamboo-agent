@@ -33,7 +33,6 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
-    "Win32_Storage_FileSystem",
     "Win32_System_Threading",
 ] }
 

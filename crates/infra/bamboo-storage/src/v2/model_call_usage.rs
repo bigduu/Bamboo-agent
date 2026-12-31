@@ -1,3 +1,4 @@
+use bamboo_domain::io_error::{already_exists, invalid_input, not_found};
 use std::{io, path::Path};
 
 use bamboo_domain::{
@@ -83,8 +84,7 @@ fn commit_receipt<T: DeserializeOwned + Serialize + PartialEq>(
 ) -> io::Result<()> {
     if let Some(existing) = read_receipt(path, schema_version)? {
         if &existing != receipt {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
+            return Err(already_exists(
                 "model call ID already has a different usage receipt",
             ));
         }
@@ -133,7 +133,7 @@ fn collect_run_usage<T: DeserializeOwned>(
             continue;
         }
         let receipt = read_receipt(&entry.path(), schema_version)?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing usage receipt"))?;
+            .ok_or_else(|| not_found("missing usage receipt"))?;
         // The writer publishes one canonical file per call ID. Verify the
         // actor and filename before including a call in the requested run.
         if let Some(call) = select(receipt, name)? {
@@ -221,10 +221,7 @@ impl SessionStoreV2 {
     ) -> io::Result<ModelUsageSummary> {
         validate_session_id(root_session_id)?;
         if !bamboo_domain::valid_session_run_id(run_id) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid run ID",
-            ));
+            return Err(invalid_input("invalid run ID"));
         }
         let directory = self.sessions_dir.join(root_session_id);
         let root_session_id = root_session_id.to_owned();
@@ -235,11 +232,11 @@ impl SessionStoreV2 {
                 ROOT_RECEIPT_PREFIX,
                 |receipt: &RootModelCallUsageReceipt| receipt.schema_version,
                 |receipt, name| {
-                    if receipt.root_session_id != root_session_id
-                        || name != root_receipt_filename(receipt.call.call_id)
-                    {
-                        return Err(crate::invalid_data("usage receipt identity mismatch"));
-                    }
+                    crate::invalid_data_if(
+                        receipt.root_session_id != root_session_id
+                            || name != root_receipt_filename(receipt.call.call_id),
+                        "usage receipt identity mismatch",
+                    )?;
                     Ok((receipt.session_created_at == session_created_at
                         && receipt.run_id == run_id)
                         .then_some(receipt.call))
@@ -332,10 +329,7 @@ impl SessionStoreV2 {
         validate_session_id(root_session_id)?;
         validate_session_id(child_session_id)?;
         if !bamboo_domain::valid_session_run_id(run_id) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid run ID",
-            ));
+            return Err(invalid_input("invalid run ID"));
         }
         let directory =
             self.abs_path_from_rel(&Self::child_rel_path(root_session_id, child_session_id));

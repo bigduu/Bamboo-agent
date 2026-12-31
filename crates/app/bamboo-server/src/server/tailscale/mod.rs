@@ -501,9 +501,7 @@ async fn handle(
     } else {
         update.await?
     };
-    Ok(HttpResponse::Ok()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .json(status))
+    Ok(crate::handlers::no_store_json(status))
 }
 
 #[cfg(test)]

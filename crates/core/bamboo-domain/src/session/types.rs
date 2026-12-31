@@ -8,6 +8,7 @@ use crate::session::supervisor_management::SupervisorManagementState;
 use crate::session::task::{TaskItemStatus, TaskList};
 use crate::session::tool_types::ToolCall;
 use crate::tool_types::ToolResultImage;
+use crate::JsonFields;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -194,6 +195,12 @@ fn is_zero_usize(value: &usize) -> bool {
 }
 
 impl Message {
+    pub fn has_tool_calls(&self) -> bool {
+        self.tool_calls
+            .as_ref()
+            .is_some_and(|calls| !calls.is_empty())
+    }
+
     /// Read one field of the optional raw JSON metadata, including explicit nulls.
     pub fn metadata_value(&self, key: &str) -> Option<&serde_json::Value> {
         self.metadata.as_ref()?.get(key)
@@ -345,18 +352,12 @@ pub fn is_system_resume_message(message: &Message) -> bool {
         return false;
     };
 
-    if metadata
-        .get("hidden_from_ui")
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false)
-    {
+    if metadata.bool_field("hidden_from_ui").unwrap_or(false) {
         return true;
     }
 
     matches!(
-        metadata
-            .get("runtime_kind")
-            .and_then(|value| value.as_str()),
+        metadata.str_field("runtime_kind"),
         Some("child_completion_resume")
             | Some("retry_resume")
             | Some("conclusion_with_options_resume")
@@ -835,7 +836,7 @@ pub struct PromptMemoryObservability {
 }
 
 /// Structured snapshot of the effective system prompt and its major sections.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PromptSnapshot {
     pub base_system_prompt: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1039,6 +1040,46 @@ pub enum SessionKind {
 }
 
 impl Session {
+    /// A session ID may be reused. A lifetime also requires its creation time.
+    pub fn same_birth(&self, other: &Self) -> bool {
+        self.id == other.id && self.created_at == other.created_at
+    }
+
+    /// Compare this lifetime and tree position. Callers independently enforce
+    /// kind, parent birth, authority, project and generation when required.
+    pub fn same_birth_and_position(&self, other: &Self) -> bool {
+        self.same_birth(other)
+            && self.parent_session_id == other.parent_session_id
+            && self.root_session_id == other.root_session_id
+            && self.spawn_depth == other.spawn_depth
+    }
+
+    /// Borrow the exact value in the string map without consulting typed runtime fields.
+    pub fn raw_metadata(&self, key: &str) -> Option<&str> {
+        self.metadata.get(key).map(String::as_str)
+    }
+
+    /// Decode optional, best-effort metadata. Missing or malformed values give None.
+    /// Callers that distinguish corrupt data must parse the raw entry directly.
+    pub fn metadata_json<'a, T: serde::Deserialize<'a>>(&'a self, key: &str) -> Option<T> {
+        serde_json::from_str(self.raw_metadata(key)?).ok()
+    }
+
+    /// Replace a string entry. Use the typed setters for fields with a runtime mirror.
+    pub fn set_raw_metadata(&mut self, key: &str, value: impl Into<String>) {
+        self.metadata.insert(key.to_owned(), value.into());
+    }
+
+    /// Copy exactly one legacy entry, clearing stale data if it is absent.
+    /// This never copies or creates a typed mirror.
+    pub fn copy_raw_metadata_from(&mut self, source: &Self, key: &str) {
+        if let Some(value) = source.metadata.get(key) {
+            self.set_raw_metadata(key, value.clone());
+        } else {
+            self.metadata.remove(key);
+        }
+    }
+
     /// Resolve the stored permission mode, including legacy bypass state.
     /// Configured policy and the plan overlay are applied separately.
     pub fn runtime_permission_mode(&self) -> super::runtime_state::SessionPermissionMode {
@@ -1055,11 +1096,48 @@ impl Session {
             .is_some_and(|state| state.plan_mode.is_some())
     }
 
+    // Like has_plan_overlay these reads use only the typed runtime. Do not
+    // resurrect stale waits, execution ids, or flags from a legacy mirror.
+    pub fn child_wait(&self) -> Option<&super::runtime_state::WaitingForChildrenState> {
+        self.agent_runtime_state
+            .as_ref()?
+            .waiting_for_children
+            .as_ref()
+    }
+
+    pub fn runtime_execution_id(&self) -> Option<&str> {
+        self.agent_runtime_state.as_ref()?.execution_id.as_deref()
+    }
+
+    pub fn runtime_read_only(&self) -> bool {
+        self.agent_runtime_state
+            .as_ref()
+            .is_some_and(|state| state.read_only)
+    }
+
+    pub fn runtime_read_only_or_planning(&self) -> bool {
+        self.runtime_read_only() || self.has_plan_overlay()
+    }
+
     /// The original suspension marker, without trimming or rewriting it.
     pub fn suspend_reason(&self) -> Option<&str> {
-        self.metadata
-            .get("runtime.suspend_reason")
-            .map(String::as_str)
+        self.raw_metadata("runtime.suspend_reason")
+    }
+
+    /// Last User role in the full transcript, including system resumes.
+    /// A human turn boundary instead requires is_new_user_request.
+    pub fn last_user_message_index(&self) -> Option<usize> {
+        self.messages
+            .iter()
+            .rposition(|message| message.role == Role::User)
+    }
+
+    pub fn last_user_message(&self) -> Option<&Message> {
+        self.messages.get(self.last_user_message_index()?)
+    }
+
+    pub fn uncompressed_messages(&self) -> impl DoubleEndedIterator<Item = &Message> + Clone {
+        self.messages.iter().filter(|message| !message.compressed)
     }
 
     /// Copy the control state without allocating copies of either transcript.
@@ -1512,6 +1590,13 @@ impl Session {
         }
     }
 
+    /// Ignore task lists belonging to a different session.
+    pub fn own_task_list(&self) -> Option<&TaskList> {
+        self.task_list
+            .as_ref()
+            .filter(|tasks| tasks.session_id == self.id)
+    }
+
     pub fn set_task_list(&mut self, task_list: TaskList) {
         self.task_list = Some(task_list);
         self.updated_at = Utc::now();
@@ -1680,6 +1765,66 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn typed_session_reads_do_not_reactivate_the_legacy_mirror() {
+        use crate::session::runtime_state::{AgentRuntimeState, WaitingForChildrenState};
+        let mut session = Session::new("parent", "model");
+        let mut state = AgentRuntimeState::new("run");
+        state.read_only = true;
+        state.execution_id = Some("execution".into());
+        state.waiting_for_children = Some(WaitingForChildrenState {
+            child_session_ids: vec!["child".into()],
+            provisional_deliveries: Default::default(),
+            wait_for: Default::default(),
+            registered_at: Utc::now(),
+            registered_by_tool_call_id: None,
+            timeout_at: None,
+        });
+        session.agent_runtime_state = Some(state);
+        session.sync_runtime_state_mirror();
+        assert!(session.runtime_read_only_or_planning());
+        assert_eq!(session.runtime_execution_id(), Some("execution"));
+        assert_eq!(session.child_wait().unwrap().child_session_ids, ["child"]);
+        session.agent_runtime_state = None;
+        assert!(session.runtime_state().unwrap().read_only);
+        assert!(!session.runtime_read_only_or_planning());
+        assert_eq!(session.runtime_execution_id(), None);
+        assert!(session.child_wait().is_none());
+    }
+
+    #[test]
+    fn task_ownership_and_transcript_filters_are_independent() {
+        let mut session = Session::new("here", "model");
+        session.set_task_list(TaskList::for_test(
+            "elsewhere".into(),
+            "same".into(),
+            Vec::new(),
+        ));
+        assert!(session.own_task_list().is_none());
+        session.task_list.as_mut().unwrap().session_id = session.id.clone();
+        assert_eq!(session.own_task_list().unwrap().title, "same");
+        let mut resume = Message::user("continue");
+        resume.metadata = Some(json!({"runtime_kind":"retry_resume"}));
+        resume.compressed = true;
+        session.messages = vec![
+            Message::user("request"),
+            resume,
+            Message::assistant("reply", None),
+        ];
+        assert_eq!(session.last_user_message_index(), Some(1));
+        assert!(is_system_resume_message(
+            session.last_user_message().unwrap()
+        ));
+        assert_eq!(
+            session
+                .uncompressed_messages()
+                .rev()
+                .map(|row| row.content.as_str())
+                .collect::<Vec<_>>(),
+            ["reply", "request"]
+        );
+    }
+
+    #[test]
     fn tool_result_with_images_puts_images_in_content_parts() {
         let msg = Message::tool_result_with_images(
             "call-1",
@@ -1786,6 +1931,34 @@ mod tests {
                 assert!(wire.get(key).is_none(), "{key}: {wire}");
             }
         }
+    }
+
+    #[test]
+    fn raw_metadata_preserves_whitespace_and_never_updates_the_typed_mirror() {
+        let mut session = Session::new("metadata", "model");
+        session.set_last_run_status("running");
+        session.set_raw_metadata("last_run_status", "  done ");
+        assert_eq!(session.raw_metadata("last_run_status"), Some("  done "));
+        assert_eq!(session.last_run_status().as_deref(), Some("running"));
+
+        session.set_raw_metadata("key", r#"{"active":true}"#);
+        assert_eq!(
+            session.metadata_json::<serde_json::Value>("key"),
+            Some(serde_json::json!({"active":true}))
+        );
+        session.set_raw_metadata("key", "{");
+        assert_eq!(session.metadata_json::<serde_json::Value>("key"), None);
+        assert_eq!(session.raw_metadata("key"), Some("{"));
+        assert_eq!(session.raw_metadata("absent"), None);
+
+        let mut copy = Session::new("copy", "model");
+        copy.set_last_run_status("waiting");
+        copy.copy_raw_metadata_from(&session, "last_run_status");
+        assert_eq!(copy.raw_metadata("last_run_status"), Some("  done "));
+        session.metadata.remove("last_run_status");
+        copy.copy_raw_metadata_from(&session, "last_run_status");
+        assert_eq!(copy.raw_metadata("last_run_status"), None);
+        assert_eq!(copy.last_run_status().as_deref(), Some("waiting"));
     }
 
     #[test]

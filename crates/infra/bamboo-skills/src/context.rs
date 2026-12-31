@@ -33,22 +33,10 @@ pub fn build_skill_context(skills: &[SkillDefinition]) -> String {
             shadowed_candidates: Vec::new(),
         })
         .collect::<Vec<_>>();
-    let chars = crate::DEFAULT_WORKFLOW_CATALOG_MAX_CHARS;
     build_workflow_catalog_context(
         skills,
         &entries,
-        &WorkflowCatalogDiagnostic {
-            total_candidates: skills.len(),
-            advertised_candidates: skills.len(),
-            initial_chars: 0,
-            final_chars: 0,
-            char_budget: chars,
-            token_budget: chars / 4,
-            compressed_descriptions: false,
-            shortlisted: false,
-            omitted_ids: Vec::new(),
-            automatic_outcome: None,
-        },
+        &WorkflowCatalogDiagnostic::explicit(skills.len(), 0),
     )
 }
 

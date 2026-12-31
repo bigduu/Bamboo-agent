@@ -4,6 +4,7 @@
 //! successful publication records an applied receipt. Future-use readers report
 //! readiness, and consumers without a publication receipt remain unknown.
 
+use bamboo_config::provider_instance::PROVIDER_ALIASES;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bamboo_config::{Config, ConfigFacade, SectionId, SectionStatus};
@@ -448,15 +449,6 @@ impl ConfigApplicationState {
         }
     }
 
-    pub(super) fn record_failure(&mut self, consumer: ConfigConsumer, error: ConfigApplyError) {
-        let section = if consumer == ConfigConsumer::ProviderRuntime {
-            SectionId::Providers
-        } else {
-            SectionId::Mcp
-        };
-        self.record_section_failure(consumer, error, section);
-    }
-
     pub(super) fn record_section_failure(
         &mut self,
         consumer: ConfigConsumer,
@@ -685,8 +677,7 @@ impl AppState {
         let mut desired = self
             .config_facade
             .as_ref()
-            .map(|f| f.effective_config())
-            .unwrap_or_else(|| live.clone());
+            .map_or_else(|| live.clone(), |f| f.effective_config());
         let mut unavailable = BTreeSet::new();
         desired.apply_runtime_env_overrides();
         // Reuse the existing hydration boundary without publishing environment
@@ -712,10 +703,12 @@ impl AppState {
                 }
             }
         }
-        self.config_application
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .diagnostics(self.config_facade.as_deref(), &desired, &live, &unavailable)
+        bamboo_domain::poison::recover_silently(self.config_application.read()).diagnostics(
+            self.config_facade.as_deref(),
+            &desired,
+            &live,
+            &unavailable,
+        )
     }
 }
 
@@ -733,15 +726,10 @@ pub(super) fn boot_provider_is_complete(
             .filter(|(_, instance)| instance.enabled)
             .all(|(name, _)| registry.get(name).is_some());
     }
-    let providers = config.providers();
-    [
-        ("openai", providers.openai.is_some()),
-        ("anthropic", providers.anthropic.is_some()),
-        ("gemini", providers.gemini.is_some()),
-        ("bodhi", providers.bodhi.is_some()),
-    ]
-    .iter()
-    .all(|(name, configured)| !configured || registry.get(name).is_some())
+    config
+        .providers()
+        .builtins()
+        .all(|(name, _)| registry.get(name).is_some())
 }
 
 fn consumer_revisions(consumer: ConfigConsumer, revisions: &RevisionVector) -> RevisionVector {
@@ -869,20 +857,16 @@ fn provider_input(config: &Config) -> Value {
         "providers": providers,
         "instances": config.provider_instances,
         "default_instance": config.default_provider_instance,
-        "keys": {
-            "openai": providers.openai.as_ref().map(|p| &p.api_key),
-            "anthropic": providers.anthropic.as_ref().map(|p| &p.api_key),
-            "gemini": providers.gemini.as_ref().map(|p| &p.api_key),
-            "bodhi": providers.bodhi.as_ref().map(|p| &p.api_key),
-            "instances": keys,
-        },
+        "keys": {},
     });
-    for name in ["openai", "anthropic", "gemini", "bodhi"] {
+    for name in PROVIDER_ALIASES {
+        input["keys"][name] = json!(providers.builtin(name).map(|p| p.api_key));
         remove_storage_fields(
             &mut input["providers"][name],
             &["credential_ref", "api_key_encrypted"],
         );
     }
+    input["keys"]["instances"] = json!(keys);
     if let Some(instances) = input["instances"].as_object_mut() {
         for instance in instances.values_mut() {
             remove_storage_fields(instance, &["credential_ref", "api_key_encrypted"]);
@@ -895,7 +879,7 @@ fn credential_digest(consumer: ConfigConsumer, config: &Config) -> InputDigest {
     let providers = config.providers();
     let projection = match consumer {
         ConfigConsumer::ProviderRuntime => json!({
-            "keys": [providers.openai.as_ref().map(|p| &p.api_key), providers.anthropic.as_ref().map(|p| &p.api_key), providers.gemini.as_ref().map(|p| &p.api_key), providers.bodhi.as_ref().map(|p| &p.api_key)],
+            "keys": PROVIDER_ALIASES.map(|name| providers.builtin(name).map(|p| p.api_key)),
             "instances": config.provider_instances.iter().map(|(id, p)| (id, &p.api_key)).collect::<BTreeMap<_, _>>(),
             "proxy_auth": config.proxy_auth,
         }),
@@ -938,21 +922,8 @@ fn requires_credential_document(consumer: ConfigConsumer, config: &Config) -> bo
         ConfigConsumer::ProviderRuntime => {
             proxy
                 || providers
-                    .openai
-                    .as_ref()
-                    .is_some_and(|p| p.credential_ref.is_some() && !p.api_key_from_env)
-                || providers
-                    .anthropic
-                    .as_ref()
-                    .is_some_and(|p| p.credential_ref.is_some() && !p.api_key_from_env)
-                || providers
-                    .gemini
-                    .as_ref()
-                    .is_some_and(|p| p.credential_ref.is_some() && !p.api_key_from_env)
-                || providers
-                    .bodhi
-                    .as_ref()
-                    .is_some_and(|p| p.credential_ref.is_some())
+                    .builtins()
+                    .any(|(_, p)| p.credential_ref.is_some() && !p.api_key_from_env)
                 || config.provider_instances.values().any(|p| {
                     p.credential_ref.is_some()
                         && !bamboo_config::provider_instance_environment_override_active(p)
@@ -1015,7 +986,7 @@ fn model_selection_input(config: &Config) -> Value {
         .provider_instances
         .keys()
         .map(String::as_str)
-        .chain(["openai", "anthropic", "gemini", "bodhi"])
+        .chain(PROVIDER_ALIASES)
         .filter(|id| {
             !config.is_retired_provider_alias(id)
                 && bamboo_config::has_runtime_model_inputs_for_provider_key(config, id)

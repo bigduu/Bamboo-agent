@@ -3,6 +3,8 @@
 //! Cancellation requests are never receipts. A receipt is produced only after
 //! every registered task has been joined. This covers registered tool invocations
 //! and Bash processes, not arbitrary tasks spawned by third-party tool code.
+use bamboo_domain::io_error::{timed_out, would_block};
+use bamboo_domain::poison::recover_silently;
 use chrono::{DateTime, Utc};
 use futures::FutureExt;
 use std::{
@@ -80,8 +82,7 @@ impl State {
             return Err(io::Error::other("local execution resource scope is closed"));
         }
         if self.held_for_update {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
+            return Err(would_block(
                 "local execution resources are held for an update",
             ));
         }
@@ -157,12 +158,7 @@ impl LocalTaskUpdateHold {
 
 impl Drop for LocalTaskUpdateHold {
     fn drop(&mut self) {
-        let mut state = self
-            .resources
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut state = recover_silently(self.resources.0.state.lock());
         state.held_for_update = false;
     }
 }
@@ -312,7 +308,7 @@ impl LocalTaskResources {
     /// exact registry against new work. A pending task keeps running.
     /// The caller must independently account for work outside this registry.
     pub fn try_hold_for_update(&self) -> io::Result<Option<LocalTaskUpdateHold>> {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = recover_silently(self.0.state.lock());
         if state.closed || state.held_for_update {
             return Err(io::Error::other(
                 "local execution resources are unavailable",
@@ -334,7 +330,7 @@ impl LocalTaskResources {
     /// Sample activity from this exact execution's bounded shell waits.
     /// A dropped or overdue wait cannot defer the idle timeout.
     pub fn shell_wait_activity_at(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = recover_silently(self.0.state.lock());
         if state.closed {
             return None;
         }
@@ -358,7 +354,7 @@ impl LocalTaskResources {
     ) -> F::Output {
         let deadline = Arc::new(deadline);
         {
-            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = recover_silently(self.0.state.lock());
             state
                 .shell_wait_deadlines
                 .retain(|wait| wait.strong_count() > 0);
@@ -367,18 +363,14 @@ impl LocalTaskResources {
         let output = wait.await;
         // Begin the idle interval when the wait yields. This also covers the
         // gap before the runner can publish the tool result.
-        self.0
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_shell_wait_finished_at = Some(Utc::now());
+        recover_silently(self.0.state.lock()).last_shell_wait_finished_at = Some(Utc::now());
         drop(deadline);
         output
     }
     /// Poison this resource domain when external/blocking work cannot be
     /// proved stopped. This can only deny a receipt, never manufacture one.
     pub fn record_unconfirmed(&self, error: impl Into<String>) {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = recover_silently(self.0.state.lock());
         let failure = state.failure.get_or_insert(error.into()).clone();
         let already_drained = self.0.drained.borrow().is_some();
         if already_drained {
@@ -407,7 +399,7 @@ impl LocalTaskResources {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = recover_silently(self.0.state.lock());
         state.admit_task()?;
         let (tx, rx) = oneshot::channel();
         let scope = self.clone();
@@ -443,7 +435,7 @@ impl LocalTaskResources {
     pub async fn close_and_drain(&self) -> io::Result<DrainedLocalTaskResources> {
         let mut completed = self.0.drained.subscribe();
         {
-            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = recover_silently(self.0.state.lock());
             if !state.closed {
                 state.closed = true;
                 self.0.stop.send_replace(true);
@@ -471,7 +463,7 @@ impl LocalTaskResources {
                     // Serialize the final publication with poisoning; a
                     // concurrent record_unconfirmed must never be overwritten
                     // by a stale successful drain snapshot.
-                    let state = scope.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let state = recover_silently(scope.0.state.lock());
                     let failure = state.failure.clone();
                     scope
                         .0
@@ -519,7 +511,7 @@ where
     let Some(scope) = LocalTaskResources::current() else {
         return tokio::spawn(future);
     };
-    let mut state = scope.0.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = recover_silently(scope.0.state.lock());
     if let Err(error) = state.admit_task() {
         return tokio::spawn(async move { panic!("{error}") });
     }
@@ -676,13 +668,13 @@ impl ManagedBashChild {
         #[cfg(not(any(unix, windows)))]
         {
             let _ = (scope, command);
-            return Err(io::Error::new(io::ErrorKind::Unsupported, "local task Bash resource ownership requires Unix process groups or Windows Job Objects; legacy Bash remains available"));
+            return Err(bamboo_domain::io_error::unsupported("local task Bash resource ownership requires Unix process groups or Windows Job Objects; legacy Bash remains available"));
         }
         #[cfg(unix)]
         {
             // Admission and spawn share the registry lock: close cannot certify
             // an empty registry while a process is being created.
-            let mut state = scope.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = recover_silently(scope.0.state.lock());
             state.admit_task()?;
             command.process_group(0).kill_on_drop(true);
             let mut child = command.spawn()?;
@@ -912,10 +904,7 @@ async fn signal_owned_group(pid: u32) -> io::Result<()> {
                         return Ok(());
                     }
                     if tokio::time::Instant::now() >= deadline {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            format!("Darwin owned process group {pid} stop remains unconfirmed after SIGKILL EPERM"),
-                        ));
+                        return Err(timed_out(format!("Darwin owned process group {pid} stop remains unconfirmed after SIGKILL EPERM")));
                     }
                 }
                 Err(error) => return Err(error),
@@ -933,10 +922,7 @@ async fn drain_group(pid: u32) -> io::Result<()> {
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "owned Bash process group did not stop",
-            ));
+            return Err(timed_out("owned Bash process group did not stop"));
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }

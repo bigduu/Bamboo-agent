@@ -34,13 +34,9 @@ pub fn has_pending_user_message(session: &Session) -> bool {
     if has_pending_clarification_resume(session) || has_pending_retry_resume(session) {
         return true;
     }
-    session
-        .messages
-        .last()
-        .map(|message| {
-            matches!(message.role, Role::User) && !is_paced_loop_iteration_message(message)
-        })
-        .unwrap_or(false)
+    session.messages.last().is_some_and(|message| {
+        matches!(message.role, Role::User) && !is_paced_loop_iteration_message(message)
+    })
 }
 
 /// A scheduled input can only start the exact run that reserved it. If that
@@ -93,10 +89,7 @@ pub fn has_pending_conclusion_with_options_resume(session: &Session) -> bool {
 }
 
 pub fn has_pending_retry_resume(session: &Session) -> bool {
-    session
-        .metadata
-        .get("retry_resume_pending")
-        .is_some_and(|value| value == "true")
+    session.raw_metadata("retry_resume_pending") == Some("true")
 }
 
 pub fn consume_pending_conclusion_with_options_resume(session: &mut Session) {

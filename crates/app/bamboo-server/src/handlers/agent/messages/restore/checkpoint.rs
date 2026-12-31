@@ -84,9 +84,7 @@ async fn process(
     }
     // Keep the lock and compensation logic alive if the HTTP client disconnects.
     match tokio::spawn(async move { run(state, id, target, token).await }).await {
-        Ok(Ok(data)) => HttpResponse::Ok()
-            .insert_header(("Cache-Control", "no-store"))
-            .json(data),
+        Ok(Ok(data)) => crate::handlers::no_store_json(data),
         Ok(Err(message)) => error(StatusCode::CONFLICT, message),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, UNKNOWN),
     }
@@ -115,10 +113,7 @@ fn boundary(session: &Session, target: &str) -> Result<usize> {
     if target.trim().is_empty()
         || matches.next().is_some()
         || !matches!(message.role, Role::User | Role::Assistant)
-        || message
-            .tool_calls
-            .as_ref()
-            .is_some_and(|calls| !calls.is_empty())
+        || message.has_tool_calls()
     {
         return Err("Select a saved user message or a completed assistant reply.");
     }

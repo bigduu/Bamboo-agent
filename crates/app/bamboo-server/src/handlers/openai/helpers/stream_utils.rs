@@ -1,3 +1,4 @@
+use bamboo_llm::types::LLMChunk;
 use std::time::SystemTime;
 
 use bamboo_llm::api::models::{
@@ -7,8 +8,7 @@ use bamboo_llm::api::models::{
 pub(in crate::handlers::openai) fn now_unix_ts() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |duration| duration.as_secs())
 }
 
 /// Build a chat-completion tool-call chunk carrying deltas at the GIVEN indices.
@@ -35,6 +35,21 @@ pub(crate) fn tool_call_stream_chunk(
             }),
         })
         .collect();
+    stream_chunk(
+        model,
+        StreamDelta {
+            tool_calls: Some(stream_tool_calls),
+            ..Default::default()
+        },
+        None,
+    )
+}
+
+fn stream_chunk(
+    model: &str,
+    delta: StreamDelta,
+    finish_reason: Option<String>,
+) -> ChatCompletionStreamChunk {
     ChatCompletionStreamChunk {
         id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
         object: Some("chat.completion.chunk".to_string()),
@@ -42,45 +57,32 @@ pub(crate) fn tool_call_stream_chunk(
         model: Some(model.to_string()),
         choices: vec![StreamChoice {
             index: 0,
-            delta: StreamDelta {
-                tool_calls: Some(stream_tool_calls),
-                ..Default::default()
-            },
-            finish_reason: None,
+            delta,
+            finish_reason,
         }],
         usage: None,
     }
 }
 
 pub(in crate::handlers) fn convert_chunk_to_openai(
-    chunk: bamboo_llm::types::LLMChunk,
+    chunk: LLMChunk,
     model: &str,
 ) -> Option<ChatCompletionStreamChunk> {
     match chunk {
-        bamboo_llm::types::LLMChunk::ResponseId(_) => None,
-        bamboo_llm::types::LLMChunk::Token(text) => Some(ChatCompletionStreamChunk {
-            id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
-            object: Some("chat.completion.chunk".to_string()),
-            created: chrono::Utc::now().timestamp() as u64,
-            model: Some(model.to_string()),
-            choices: vec![StreamChoice {
-                index: 0,
-                delta: StreamDelta {
-                    content: Some(text),
-                    ..Default::default()
-                },
-                finish_reason: None,
-            }],
-            usage: None,
-        }),
+        LLMChunk::Token(text) => Some(stream_chunk(
+            model,
+            StreamDelta {
+                content: Some(text),
+                ..Default::default()
+            },
+            None,
+        )),
         // Preserve the provider's REAL tool-call index so a downstream client can
         // route interleaved argument fragments to the right call. Re-deriving it
         // via `.enumerate()` over a single-fragment chunk always yields 0 and
         // silently corrupts multi-tool-call streams. #379.
-        bamboo_llm::types::LLMChunk::ToolCallsIndexed(tool_calls) => {
-            Some(tool_call_stream_chunk(tool_calls, model))
-        }
-        bamboo_llm::types::LLMChunk::ToolCalls(tool_calls) => {
+        LLMChunk::ToolCallsIndexed(tool_calls) => Some(tool_call_stream_chunk(tool_calls, model)),
+        LLMChunk::ToolCalls(tool_calls) => {
             // No per-fragment index carried (Gemini / Responses API) → the
             // positional index within the chunk is the correct value.
             let indexed = tool_calls
@@ -90,27 +92,21 @@ pub(in crate::handlers) fn convert_chunk_to_openai(
                 .collect();
             Some(tool_call_stream_chunk(indexed, model))
         }
-        bamboo_llm::types::LLMChunk::ReasoningToken(_) => None,
-        bamboo_llm::types::LLMChunk::Done => Some(ChatCompletionStreamChunk {
-            id: format!("chatcmpl-{}", uuid::Uuid::new_v4()),
-            object: Some("chat.completion.chunk".to_string()),
-            created: chrono::Utc::now().timestamp() as u64,
-            model: Some(model.to_string()),
-            choices: vec![StreamChoice {
-                index: 0,
-                delta: StreamDelta::default(),
-                finish_reason: Some("stop".to_string()),
-            }],
-            usage: None,
-        }),
-        bamboo_llm::types::LLMChunk::TransportActivity
-        | bamboo_llm::types::LLMChunk::ResponsesEvent { .. }
-        | bamboo_llm::types::LLMChunk::ProviderTranscriptItem(_)
-        | bamboo_llm::types::LLMChunk::CacheUsage { .. }
-        | bamboo_llm::types::LLMChunk::ProviderUsage { .. }
-        | bamboo_llm::types::LLMChunk::ProviderUsageReplace(_)
-        | bamboo_llm::types::LLMChunk::UsageSummary { .. }
-        | bamboo_llm::types::LLMChunk::ReasoningSignature(_) => None,
+        LLMChunk::Done => Some(stream_chunk(
+            model,
+            StreamDelta::default(),
+            Some("stop".to_string()),
+        )),
+        LLMChunk::ResponseId(_)
+        | LLMChunk::ReasoningToken(_)
+        | LLMChunk::TransportActivity
+        | LLMChunk::ResponsesEvent { .. }
+        | LLMChunk::ProviderTranscriptItem(_)
+        | LLMChunk::CacheUsage { .. }
+        | LLMChunk::ProviderUsage { .. }
+        | LLMChunk::ProviderUsageReplace(_)
+        | LLMChunk::UsageSummary { .. }
+        | LLMChunk::ReasoningSignature(_) => None,
     }
 }
 

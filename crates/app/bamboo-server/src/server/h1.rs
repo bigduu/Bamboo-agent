@@ -10,6 +10,7 @@
 //! invariant: a TLS listener must never advertise `h2` and then hand the stream
 //! to an H1-only dispatcher.
 
+use bamboo_domain::io_error::invalid_input;
 use std::{fmt, io, net::TcpListener, time::Duration};
 
 use actix_http::{body::MessageBody, HttpService, Request, Response};
@@ -45,8 +46,7 @@ where
 {
     if let Some(config) = &tls {
         if config.alpn_protocols.len() != 1 || config.alpn_protocols[0].as_slice() != HTTP11_ALPN {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+            return Err(invalid_input(
                 "Bamboo's inbound TLS config must advertise only ALPN http/1.1",
             ));
         }

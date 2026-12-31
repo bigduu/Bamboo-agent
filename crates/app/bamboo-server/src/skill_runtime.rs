@@ -25,7 +25,6 @@ use bamboo_server_tools::skill_runtime::{
     SkillsReadTool,
 };
 use bamboo_server_tools::OverlayToolExecutor;
-use bamboo_skills::progressive::{render_skill_usage_instructions, SkillMetadataBudget};
 use bamboo_storage::session_merge::SessionLockGuard;
 use bamboo_tools::permission::PermissionConfig;
 use std::collections::BTreeSet;
@@ -41,26 +40,24 @@ mod workspace_handoff;
 pub(crate) use workspace_handoff::WorkspaceHandoffs;
 use workspace_handoff::{NativeSource, SourceBinding};
 
-const METADATA_TOKENS: usize = 2_000;
 const SKILL_GUIDANCE: &str = "Check Skill applicability. Select a candidate only when it clearly applies. If the candidates are insufficient, use skills_list when further discovery could help. Otherwise continue normally.";
 // Producer page ceiling, further narrowed by the actual dispatch cap.
-const RESPONSE_BYTES: usize = 4 * 1024;
+pub(super) const RESPONSE_BYTES: usize = 4 * 1024;
 
-fn denied(reason: &str) -> ToolError {
+pub(super) fn denied(reason: &str) -> ToolError {
     ToolError::Execution(reason.into())
 }
-fn engine_error(error: ToolError) -> AgentError {
+pub(super) fn engine_error(error: impl std::fmt::Display) -> AgentError {
     AgentError::Tool(error.to_string())
 }
 
 // Both thinking modes use the registered Main runtime. Binding still
 // requires the actual reservation and registered Root executor.
 pub(crate) fn registered_main(session: &Session) -> bool {
-    session.kind == bamboo_domain::SessionKind::Root
+    session.has_ordinary_root_authority()
         && session.parent_session_id.is_none()
         && session.root_session_id == session.id
         && session.spawn_depth == 0
-        && session.authority_identity.is_ordinary()
         && (!session.root_orchestration_only_enabled() || session.root_tool_authority_revision > 0)
 }
 
@@ -98,12 +95,8 @@ pub(super) fn mode(session: &Session) -> Option<String> {
         .metadata
         .get("skill_mode")
         .or_else(|| session.metadata.get("mode"))
-        .map(|mode| mode.trim())
-        .filter(|mode| !mode.is_empty())
+        .and_then(|mode| bamboo_domain::trim_nonempty(mode))
         .map(str::to_owned)
-}
-pub(super) fn permission_mode(session: &Session) -> SessionPermissionMode {
-    session.runtime_permission_mode()
 }
 
 #[derive(Clone)]
@@ -241,7 +234,7 @@ impl Policy {
             session_id: session.id.clone(),
             root_revision: session.root_tool_authority_revision,
             thinking_mode: session.root_thinking_mode(),
-            permission_mode: permission_mode(session),
+            permission_mode: session.runtime_permission_mode(),
             plan: session.has_plan_overlay(),
             workspace: workspace_identity(session)?,
             project: session.project_id_meta(),
@@ -280,15 +273,24 @@ impl Policy {
     }
     fn check_execution_session(&self, session: &Session) -> Result<(), ToolError> {
         self.check_execution_identity(session)?;
-        if permission_mode(session) != self.permission_mode
-            || session.has_plan_overlay() != self.plan
-        {
-            return Err(denied("Native Session permission policy changed"));
-        }
-        if ceiling(session)? != self.ceiling || mode(session) != self.mode {
-            return Err(denied("Native Session Skill restriction changed"));
-        }
-        Ok(())
+        self.check_restrictions(
+            session,
+            session.runtime_permission_mode() == self.permission_mode,
+        )
+    }
+    fn check_restrictions(&self, session: &Session, mode_matches: bool) -> Result<(), ToolError> {
+        ToolError::fail_if(
+            !mode_matches || session.has_plan_overlay() != self.plan,
+            "Native Session permission policy changed",
+        )?;
+        ToolError::fail_if(
+            ceiling(session)? != self.ceiling || mode(session) != self.mode,
+            "Native Session Skill restriction changed",
+        )
+    }
+    fn bypass_removed(&self, mode: SessionPermissionMode) -> bool {
+        self.permission_mode == SessionPermissionMode::Bypass
+            && mode == SessionPermissionMode::Default
     }
     fn check_session(&self, session: &Session) -> Result<(), ToolError> {
         self.check_execution_session(session)?;
@@ -308,16 +310,9 @@ impl Policy {
     // No other policy or uncommitted Source change is accepted here.
     fn check_ordinary_session(&self, session: &Session) -> Result<bool, ToolError> {
         self.check_execution_identity(session)?;
-        let tightened = self.permission_mode == SessionPermissionMode::Bypass
-            && permission_mode(session) == SessionPermissionMode::Default;
-        if (!tightened && permission_mode(session) != self.permission_mode)
-            || session.has_plan_overlay() != self.plan
-        {
-            return Err(denied("Native Session permission policy changed"));
-        }
-        if ceiling(session)? != self.ceiling || mode(session) != self.mode {
-            return Err(denied("Native Session Skill restriction changed"));
-        }
+        let current = session.runtime_permission_mode();
+        let tightened = self.bypass_removed(current);
+        self.check_restrictions(session, tightened || current == self.permission_mode)?;
         self.check_source_scope(session)?;
         Ok(tightened)
     }
@@ -361,13 +356,18 @@ impl SkillCatalogCallerResolver for Submission {
         expected: &SkillCatalogCaller,
     ) -> Result<(), ToolError> {
         let current = self.resolve_preappend(ctx)?;
-        if serde_json::to_value(current).map_err(|e| denied(&e.to_string()))?
-            != serde_json::to_value(expected).map_err(|e| denied(&e.to_string()))?
-        {
-            return Err(denied("Native preappend caller changed"));
-        }
-        Ok(())
+        require_same_json(&current, expected, "Native preappend caller changed")
     }
+}
+
+fn require_same_json<T: serde::Serialize>(
+    a: &T,
+    b: &T,
+    reason: &'static str,
+) -> Result<(), ToolError> {
+    let a = serde_json::to_value(a).map_err(ToolError::execution)?;
+    let b = serde_json::to_value(b).map_err(ToolError::execution)?;
+    ToolError::fail_if(a != b, reason)
 }
 
 pub(crate) async fn prepare_envelope(
@@ -390,7 +390,7 @@ pub(crate) async fn prepare_envelope(
     )?;
     let user = envelope
         .to_provider_message()
-        .map_err(|e| denied(&e.to_string()))?;
+        .map_err(ToolError::execution)?;
     let call_id = format!("native-submit:{}", user.id);
     let caller = SkillCatalogCaller {
         caller_id: call_id.clone(),
@@ -405,7 +405,7 @@ pub(crate) async fn prepare_envelope(
         }),
         mode: policy.mode.clone(),
         context_window: None,
-        metadata_tokens: NonZeroUsize::new(METADATA_TOKENS),
+        metadata_tokens: NonZeroUsize::new(SkillsListTool::METADATA_TOKENS),
         response_bytes: RESPONSE_BYTES,
     };
     let resolver = Arc::new(Submission { policy, caller });
@@ -433,13 +433,78 @@ pub(crate) async fn prepare_envelope(
     };
     content.text = prepared.message.content;
     content.parts = prepared.message.content_parts.unwrap_or_default();
-    envelope.validate().map_err(|e| denied(&e.to_string()))
+    envelope.validate().map_err(ToolError::execution)
 }
 
-struct RunState {
+#[derive(Default)]
+pub(super) struct RunState {
     execution_id: Option<String>,
     current_input_id: Option<String>,
     epoch: u64,
+}
+
+impl RunState {
+    // Clear before checking liveness. Even a rejected update must invalidate
+    // the previous user, but must not switch an already bound execution.
+    pub(super) fn invalidate(&mut self, epoch: u64) {
+        self.current_input_id = None;
+        self.epoch = epoch;
+    }
+
+    pub(super) fn bind(
+        &mut self,
+        owner: &str,
+        session: &str,
+        execution: &str,
+        batch: Option<&BoundedInputRequestBatch>,
+        eligible: fn(&ProjectedInputRequest) -> bool,
+    ) -> bool {
+        if session != owner
+            || execution.is_empty()
+            || matches!(&self.execution_id, Some(id) if id != execution)
+            || batch.is_some_and(|b| b.session_id() != session || b.execution_id() != execution)
+        {
+            return false;
+        }
+        self.execution_id = Some(execution.into());
+        self.current_input_id = batch
+            .and_then(|b| b.records().last())
+            .filter(|r| eligible(r))
+            .map(|r| r.input_id.clone());
+        true
+    }
+
+    pub(super) fn caller(
+        &self,
+        epoch: u64,
+        changed: &str,
+        missing_execution: &str,
+        missing_input: &str,
+    ) -> Result<(String, String), ToolError> {
+        if self.epoch != epoch {
+            return Err(denied(changed));
+        }
+        let execution = self
+            .execution_id
+            .as_ref()
+            .ok_or_else(|| denied(missing_execution))?;
+        let input = self
+            .current_input_id
+            .as_ref()
+            .ok_or_else(|| denied(missing_input))?;
+        Ok((execution.clone(), input.clone()))
+    }
+
+    pub(super) fn has_input(
+        &self,
+        execution: &str,
+        mismatch: impl FnOnce() -> AgentError,
+    ) -> Result<bool, AgentError> {
+        if self.execution_id.as_deref() != Some(execution) {
+            return Err(mismatch());
+        }
+        Ok(self.current_input_id.is_some())
+    }
 }
 struct NativeRun {
     policy: Policy,
@@ -535,16 +600,19 @@ impl NativeRun {
         }
         Ok(())
     }
-    async fn check_ordinary_durable_session(&self) -> Result<(), ToolError> {
-        let session = self
-            .policy
+    async fn durable_session(&self) -> Result<Session, ToolError> {
+        self.policy
             .state
             .storage
             .load_session(&self.policy.session_id)
             .await
-            .map_err(|e| denied(&e.to_string()))?
-            .ok_or_else(|| denied("Native Session disappeared"))?;
-        self.check_ordinary_runtime_session(session).await
+            .map_err(ToolError::execution)?
+            .ok_or_else(|| denied("Native Session disappeared"))
+    }
+
+    async fn check_ordinary_durable_session(&self) -> Result<(), ToolError> {
+        self.check_ordinary_runtime_session(self.durable_session().await?)
+            .await
     }
     fn caller(&self, ctx: &ToolCtx) -> Result<SkillCatalogCaller, ToolError> {
         self.check_skills_active()?;
@@ -560,29 +628,7 @@ impl NativeRun {
                 Ok(phase.purpose)
             })
             .map_err(|_| denied("Native Skill dispatch scope is unavailable"))??;
-        let (execution_id, input_id) = {
-            let current = self
-                .current
-                .try_read()
-                .map_err(|_| denied("Native current input owner is busy"))?;
-            if current.epoch != epoch {
-                return Err(denied("Native input owner changed"));
-            }
-            (
-                current
-                    .execution_id
-                    .clone()
-                    .ok_or_else(|| denied("Native execution is unavailable"))?,
-                current
-                    .current_input_id
-                    .clone()
-                    .ok_or_else(|| {
-                        denied(
-                            "Native current User is unavailable. Wait for a new User request before calling skills_list or skills_read again.",
-                        )
-                    })?,
-            )
-        };
+        let (execution_id, input_id) = self.current.try_read().map_err(|_| denied("Native current input owner is busy"))?.caller(epoch,"Native input owner changed","Native execution is unavailable","Native current User is unavailable. Wait for a new User request before calling skills_list or skills_read again.")?;
         let invocation =
             with_scoped_input_request_data(&self.policy.session_id, &execution_id, |batch| {
                 let record = batch
@@ -611,15 +657,8 @@ impl NativeRun {
         } else {
             RESPONSE_BYTES
         };
-        let usage = render_skill_usage_instructions(SkillMetadataBudget::Tokens(METADATA_TOKENS))
+        let tokens = SkillsListTool::catalog_tokens(SKILL_GUIDANCE)
             .ok_or_else(|| denied("Native Skill usage does not fit"))?;
-        let budget = SkillMetadataBudget::Tokens(METADATA_TOKENS);
-        let tokens = METADATA_TOKENS.saturating_sub(
-            budget
-                .cost(usage)
-                .saturating_add(budget.cost(SKILL_GUIDANCE))
-                .saturating_add(1),
-        );
         let generation = self.source.binding()?.generation;
         let caller = SkillCatalogCaller {
             // Source generation is independent of Q's per-round epoch. A
@@ -643,12 +682,16 @@ impl NativeRun {
         Ok(caller)
     }
 }
-fn is_skill_input(record: &ProjectedInputRequest) -> bool {
-    (record.kind == SessionMessageKind::UserInput
+pub(super) fn ordinary_user(record: &ProjectedInputRequest) -> bool {
+    record.kind == SessionMessageKind::UserInput
         && matches!(record.source, SessionMessageSource::User)
-        && record.wrapper.is_none())
+        && record.wrapper.is_none()
+}
+
+fn is_skill_input(record: &ProjectedInputRequest) -> bool {
+    ordinary_user(record)
         || (record.kind == SessionMessageKind::RuntimeInstruction
-            && matches!(&record.source, SessionMessageSource::Runtime { subsystem } if subsystem == "chat")
+            && record.source.is_runtime("chat")
             && match record.wrapper.as_deref() {
                 Some("root_chat_turn_v1") => true,
                 Some(bamboo_engine::config::GOAL_KICKOFF_KIND) => record.request.is_none(),
@@ -684,16 +727,10 @@ impl SkillCatalogCallerResolver for NativeResolver {
         let caller = run.caller(ctx)?;
         // Direct durable read, never cache/owner reentry. The Reader also
         // validates current canonical Source scope and Config for each page.
-        let session = run
+        let session = run.durable_session().await?;
+        if self
             .policy
-            .state
-            .storage
-            .load_session(&run.policy.session_id)
-            .await
-            .map_err(|error| denied(&error.to_string()))?
-            .ok_or_else(|| denied("Native Session disappeared"))?;
-        if self.policy.permission_mode == SessionPermissionMode::Bypass
-            && permission_mode(&session) == SessionPermissionMode::Default
+            .bypass_removed(session.runtime_permission_mode())
         {
             // Retain the strict Reader rejection below, and make its observed
             // revocation sticky even if the Host later restores bypass.
@@ -731,33 +768,24 @@ impl SkillExecutionHost for NativeHost {
         execution_id: &str,
         batch: Option<&BoundedInputRequestBatch>,
     ) -> Result<(), AgentError> {
-        let epoch = self.run.epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        let mut current = self
-            .run
+        let run = &self.run;
+        let epoch = run.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut current = run
             .current
             .try_write()
             .map_err(|_| engine_error(denied("Native input owner is busy")))?;
-        current.current_input_id = None;
-        current.epoch = epoch;
-        self.run.check_live().map_err(engine_error)?;
-        if session_id != self.run.policy.session_id
-            || execution_id.is_empty()
-            || current
-                .execution_id
-                .as_deref()
-                .is_some_and(|id| id != execution_id)
-            || batch.is_some_and(|batch| {
-                batch.session_id() != session_id || batch.execution_id() != execution_id
-            })
-        {
-            self.run.revoke();
+        current.invalidate(epoch);
+        run.check_live().map_err(engine_error)?;
+        if !current.bind(
+            &run.policy.session_id,
+            session_id,
+            execution_id,
+            batch,
+            is_skill_input,
+        ) {
+            run.revoke();
             return Err(engine_error(denied("Native execution/Q identity changed")));
         }
-        current.execution_id = Some(execution_id.into());
-        current.current_input_id = batch
-            .and_then(|batch| batch.records().last())
-            .filter(|r| is_skill_input(r))
-            .map(|r| r.input_id.clone());
         Ok(())
     }
     async fn render_skill_prompt(
@@ -794,17 +822,14 @@ impl NativeHost {
             .check_ordinary_runtime_session(session.clone())
             .await
             .map_err(engine_error)?;
-        let has_input = {
-            let current = self
-                .run
-                .current
-                .try_read()
-                .map_err(|_| engine_error(denied("Native input owner is busy")))?;
-            if current.execution_id.as_deref() != Some(execution_id) {
-                return Err(engine_error(denied("Native metadata execution changed")));
-            }
-            current.current_input_id.is_some()
-        };
+        let has_input = self
+            .run
+            .current
+            .try_read()
+            .map_err(|_| engine_error(denied("Native input owner is busy")))?
+            .has_input(execution_id, || {
+                engine_error(denied("Native metadata execution changed"))
+            })?;
         if !has_input {
             return Ok(String::new());
         }
@@ -856,14 +881,8 @@ impl NativeHost {
                             return Err(engine_error(error));
                         }
                     };
-                    if render.included_count == 0 {
-                        return Ok(SKILL_GUIDANCE.into());
-                    }
-                    let usage = render_skill_usage_instructions(SkillMetadataBudget::Tokens(
-                        METADATA_TOKENS,
-                    ))
-                    .ok_or_else(|| engine_error(denied("Native Skill usage does not fit")))?;
-                    Ok::<_, AgentError>(format!("{}\n\n{}\n\n{usage}", SKILL_GUIDANCE, render.text))
+                    SkillsListTool::catalog_prompt(render, SKILL_GUIDANCE)
+                        .ok_or_else(|| engine_error(denied("Native Skill usage does not fit")))
                 },
             )
             .await?;
@@ -914,11 +933,7 @@ fn bind_registered_execution(
         live: AtomicBool::new(true),
         skills_revoked: AtomicBool::new(false),
         epoch: AtomicU64::new(0),
-        current: SyncRwLock::new(RunState {
-            execution_id: None,
-            current_input_id: None,
-            epoch: 0,
-        }),
+        current: SyncRwLock::new(RunState::default()),
         root_writer: reservation.root_actor_writer(),
         persistence: reservation.execution_persistence(),
         source: NativeSource::new(session),
@@ -1033,21 +1048,8 @@ impl NativeExecutor {
         result
     }
 }
-#[async_trait]
-impl ToolExecutor for NativeExecutor {
-    async fn execute(&self, call: &ToolCall) -> Result<ToolResult, ToolError> {
-        self.execute_with_context(call, ToolExecutionContext::none(&call.id))
-            .await
-    }
-    async fn execute_with_context(
-        &self,
-        call: &ToolCall,
-        ctx: ToolExecutionContext<'_>,
-    ) -> Result<ToolResult, ToolError> {
-        self.execute_with_context_outcome(call, ctx)
-            .await
-            .map(ToolOutcome::into_tool_result)
-    }
+bamboo_server_tools::impl_skill_executor! {
+    NativeExecutor, forward_permissions;
     async fn execute_with_context_outcome(
         &self,
         call: &ToolCall,
@@ -1075,42 +1077,6 @@ impl ToolExecutor for NativeExecutor {
             }
         }
     }
-    async fn execute_exact_with_context_outcome(
-        &self,
-        call: &ToolCall,
-        name: &str,
-        ctx: ToolExecutionContext<'_>,
-    ) -> Result<ToolOutcome, ToolError> {
-        self.dispatch(call, name, ctx).await
-    }
-    async fn check_permissions_for(
-        &self,
-        call: &ToolCall,
-        ctx: &ToolExecutionContext<'_>,
-    ) -> Result<Option<ToolOutcome>, ToolError> {
-        self.tools.check_permissions_for(call, ctx).await
-    }
-    async fn check_permissions_for_exact(
-        &self,
-        call: &ToolCall,
-        name: &str,
-        ctx: &ToolExecutionContext<'_>,
-    ) -> Result<Option<ToolOutcome>, ToolError> {
-        self.tools
-            .check_permissions_for_exact(call, name, ctx)
-            .await
-    }
-    async fn check_permissions_for_resolved(
-        &self,
-        call: &ToolCall,
-        name: &str,
-        args: &serde_json::Value,
-        ctx: &ToolExecutionContext<'_>,
-    ) -> Result<Option<ToolOutcome>, ToolError> {
-        self.tools
-            .check_permissions_for_resolved(call, name, args, ctx)
-            .await
-    }
     fn list_tools(&self) -> Vec<ToolSchema> {
         self.tools
             .list_tools()
@@ -1128,7 +1094,6 @@ impl ToolExecutor for NativeExecutor {
     fn exact_tool_owner(&self, name: &str) -> Option<&dyn ToolExecutor> {
         scoped_tool_owner(self, self.tools.as_ref(), name)
     }
-    bamboo_server_tools::forward_skill_tool_metadata!(tools);
 }
 
 #[cfg(test)]

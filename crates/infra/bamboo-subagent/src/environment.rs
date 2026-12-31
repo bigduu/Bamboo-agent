@@ -102,8 +102,7 @@ impl EnvironmentLease {
                 != run
                     .logical_session
                     .as_ref()
-                    .map(|id| id.session_id.as_str())
-                    .unwrap_or("")
+                    .map_or("", |id| id.session_id.as_str())
             || self.activation_run_id != run.activation_run_id.as_deref().unwrap_or("")
             || self.execution_epoch == 0
             || self.execution_epoch != run.execution_epoch

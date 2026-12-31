@@ -1,5 +1,6 @@
 //! Git is the only worktree registry. This module deliberately has no runtime
 //! dependencies, so its real filesystem/Git regressions can run without Cargo.
+use bamboo_domain::ResultContext;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -79,7 +80,7 @@ fn bounded_output(mut command: Command, deadline_at: Instant) -> Result<Output, 
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Cannot run git: {e}"))?;
+        .error_context("Cannot run git")?;
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let (stdout_tx, stdout_rx) = mpsc::channel();
@@ -220,7 +221,7 @@ pub(super) fn command_by(
         let mut probe = git_command(repo);
         probe.args(["config", "--includes", "--null", "--name-only", "--list"]);
         let configured = bounded_output(probe, deadline_at)
-            .map_err(|e| format!("Cannot inspect Git filter configuration: {e}"))?;
+            .error_context("Cannot inspect Git filter configuration")?;
         if !configured.status.success() {
             return Err(format!(
                 "Cannot inspect Git filter configuration: {}",
@@ -322,8 +323,7 @@ fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf, String> {
 /// escaped label for unsupported bytes, never a lossy path that could be opened.
 pub fn path_label(path: &Path) -> String {
     path.to_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("{:?}", path.as_os_str()))
+        .map_or_else(|| format!("{:?}", path.as_os_str()), str::to_owned)
 }
 
 pub fn repository(repo: &Path) -> Result<PathBuf, String> {
@@ -338,7 +338,7 @@ pub fn repository_until(repo: &Path, deadline_at: Instant) -> Result<PathBuf, St
 
 pub(super) fn is_primary_checkout_until(repo: &Path, common: &Path, deadline_at: Instant) -> bool {
     git_path_by(repo, &["rev-parse", "--absolute-git-dir"], deadline_at)
-        .and_then(|path| fs::canonicalize(path).map_err(|error| error.to_string()))
+        .and_then(|path| fs::canonicalize(path).stringify_err())
         .is_ok_and(|path| path == common)
 }
 
@@ -349,7 +349,7 @@ pub(super) fn is_linked_checkout_until(
 ) -> Result<bool, String> {
     let registry = common.join("worktrees");
     let git_dir = git_path_by(path, &["rev-parse", "--absolute-git-dir"], deadline_at)?;
-    let git_dir = fs::canonicalize(git_dir).map_err(|error| error.to_string())?;
+    let git_dir = fs::canonicalize(git_dir).stringify_err()?;
     Ok(git_dir.parent() == Some(registry.as_path()))
 }
 
@@ -359,7 +359,7 @@ fn repository_by(repo: &Path, deadline_at: Instant) -> Result<PathBuf, String> {
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         deadline_at,
     )?;
-    fs::canonicalize(value).map_err(|e| format!("Repository metadata is unavailable: {e}"))
+    fs::canonicalize(value).error_context("Repository metadata is unavailable")
 }
 
 // Observe actual resolver calls without changing process-global PATH. Each
@@ -394,7 +394,7 @@ fn workspace_root_by(path: &Path, deadline_at: Instant) -> Result<PathBuf, Strin
         .unwrap()
         .push(path.to_path_buf());
     let value = git_path_by(path, &["rev-parse", "--show-toplevel"], deadline_at)?;
-    fs::canonicalize(value).map_err(|e| e.to_string())
+    fs::canonicalize(value).stringify_err()
 }
 
 /// Read regular-file membership from one exact local commit in the assigned checkout.
@@ -832,7 +832,7 @@ fn configured_main_worktree_by(
     let configured = path_from_bytes(bytes)?;
     fs::canonicalize(common.join(configured))
         .map(Some)
-        .map_err(|error| format!("Configured Git checkout is unavailable: {error}"))
+        .error_context("Configured Git checkout is unavailable")
 }
 
 /// Verify a main checkout whose native Git list entry names its metadata.
@@ -866,7 +866,7 @@ pub(super) fn main_worktree_by(
             // no reverse config. Its own Git directory proves it is the main
             // caller; a linked worktree must never impersonate that record.
             let main_caller = git_path_by(repo, &["rev-parse", "--absolute-git-dir"], deadline_at)
-                .and_then(|path| fs::canonicalize(path).map_err(|error| error.to_string()))
+                .and_then(|path| fs::canonicalize(path).stringify_err())
                 .is_ok_and(|path| path == common);
             if main_caller {
                 workspace_root_by(repo, deadline_at).and_then(verify)
@@ -925,8 +925,8 @@ pub fn root(path: &Path) -> Result<PathBuf, String> {
             .ok_or("Select a mounted volume directory")?;
         let mount = Path::new("/Volumes").join(volume.as_os_str());
         if !canonical.starts_with(&mount)
-            || fs::metadata(&mount).map_err(|e| e.to_string())?.dev()
-                == fs::metadata("/Volumes").map_err(|e| e.to_string())?.dev()
+            || fs::metadata(&mount).stringify_err()?.dev()
+                == fs::metadata("/Volumes").stringify_err()?.dev()
         {
             return Err(format!(
                 "External volume {} is not mounted at the selected path",
@@ -1354,18 +1354,18 @@ pub fn create(
     git(repo, &["check-ref-format", &format!("refs/heads/{branch}")])?;
     let common = repository(repo)?;
     let root = root(destination_root)?;
-    let root_identity = fs::metadata(&root).map_err(|e| e.to_string())?;
-    let repo_identity = fs::metadata(&common).map_err(|e| e.to_string())?;
+    let root_identity = fs::metadata(&root).stringify_err()?;
+    let repo_identity = fs::metadata(&common).stringify_err()?;
     let lock = CreateLock::acquire(common.join("bodhi-worktree-create.lock"))?;
     let target = root.join(name);
     // create_dir reserves the exact destination across processes/repositories.
     // Existing directories (including empty ones and symlinks) are never reused.
     fs::create_dir(&target)
         .map_err(|e| format!("Cannot reserve worktree path {}: {e}", target.display()))?;
-    let target_identity = fs::symlink_metadata(&target).map_err(|e| e.to_string())?;
+    let target_identity = fs::symlink_metadata(&target).stringify_err()?;
     let create = || -> Result<(), String> {
         if self::root(destination_root)? != root
-            || fs::canonicalize(&target).map_err(|e| e.to_string())? != target
+            || fs::canonicalize(&target).stringify_err()? != target
             || repository(repo)? != common
             || !retains_identity(&root, &root_identity)
             || !retains_identity(&target, &target_identity)

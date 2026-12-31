@@ -7,6 +7,7 @@ use super::super::{
     },
     TicketApplication,
 };
+use bamboo_domain::json_size;
 use bamboo_domain::{ProjectManifest, Session, SessionCallerReference};
 use bamboo_engine::auto_dream::extraction_sources_are_secret_safe;
 use bamboo_tickets::{Error, Health, Result, Snapshot};
@@ -194,12 +195,7 @@ fn project_view(
     let manager_pending = manager.is_some_and(|m| {
         bamboo_orchestration::managed_session::project_worker::progress::pending_input(m).is_some()
     });
-    let manager = manager.filter(|manager| {
-        !manager
-            .agent_runtime_state
-            .as_ref()
-            .is_some_and(|s| s.read_only || s.plan_mode.is_some())
-    });
+    let manager = manager.filter(|manager| !manager.runtime_read_only_or_planning());
     let origin = manager
         .zip(board)
         .filter(|_| dispatch)
@@ -249,12 +245,12 @@ fn project_view(
     });
     // Budget the exact JSON encoding. A hidden or truncated row must never
     // become a model-selectable Start, even if the rest of its ID is known.
-    let mut budget = MAX_BYTES.saturating_sub(serde_json::to_vec(&data)?.len());
+    let mut budget = MAX_BYTES.saturating_sub(json_size::measure(&data)?);
     let mut candidates = vec![];
     let mut tickets = vec![];
     let mut ids = vec![];
     for row in summary.rows {
-        let bytes = serde_json::to_vec(&row.data)?.len() + 1;
+        let bytes = json_size::measure(&row.data)? + 1;
         if bytes > budget {
             continue;
         }

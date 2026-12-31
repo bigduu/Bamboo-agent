@@ -251,11 +251,7 @@ impl ParentQuestionCoordinator {
         let Some(parent_id) = child.parent_session_id.as_deref() else {
             return Err("ParentQuestion Child has no direct parent".into());
         };
-        let question: ParentQuestion = match child
-            .metadata
-            .get(PARENT_QUESTION_REQUEST_KEY)
-            .and_then(|raw| serde_json::from_str(raw).ok())
-        {
+        let question: ParentQuestion = match child.metadata_json(PARENT_QUESTION_REQUEST_KEY) {
             Some(question) => question,
             None => return Ok(ReconcileDisposition::Done),
         };
@@ -519,24 +515,9 @@ pub(super) enum ReconcileDisposition {
 }
 
 fn request_envelope(parent: &Session, id: &SessionMessageId) -> Option<SessionMessageEnvelope> {
-    let mut found = None;
-    for message in &parent.messages {
-        if message.id != id.as_str() {
-            continue;
-        }
-        if found.is_some() {
-            return None;
-        }
-        let marker = message.metadata.as_ref()?.get("session_message")?;
-        let envelope: SessionMessageEnvelope = serde_json::from_value(marker.clone()).ok()?;
-        if ParentQuestion::from_envelope(&envelope).is_none()
-            || !super::persistence::is_canonical_session_message(message, &envelope)
-        {
-            return None;
-        }
-        found = Some(envelope);
-    }
-    found
+    let envelope = SessionMessageEnvelope::from_unique_provider_message(parent, id)?;
+    ParentQuestion::from_envelope(&envelope)?;
+    Some(envelope)
 }
 
 #[cfg(test)]

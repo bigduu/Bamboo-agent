@@ -1,5 +1,6 @@
 //! Read the retained disposition of one managed permission occurrence.
 
+use crate::error::or_respond;
 use std::io;
 
 use actix_web::{http::header, web, HttpRequest, HttpResponse};
@@ -118,10 +119,7 @@ pub async fn read_approval_receipt(
         .into());
     }
 
-    let supervisor = match canonical_reference(&state).await {
-        Ok(reference) => reference,
-        Err(response) => return Ok(*response),
-    };
+    let supervisor = or_respond!(canonical_reference(&state).await);
     let (session, observed) = match state
         .storage
         .load_supervisor_current_user_observed_session(&supervisor, &query.session_id)
@@ -156,9 +154,7 @@ pub async fn read_approval_receipt(
     };
     receipt.continuation_confirmed |= continuation_confirmed;
 
-    Ok(HttpResponse::Ok()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .json(receipt))
+    Ok(crate::handlers::no_store_json(receipt))
 }
 
 #[cfg(test)]

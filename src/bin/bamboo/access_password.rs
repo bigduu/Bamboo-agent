@@ -1,3 +1,4 @@
+use bamboo_domain::ResultContext;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
@@ -18,13 +19,12 @@ pub(super) fn read_initial_password(path: Option<&Path>) -> Result<String, Strin
     }
     // Disable echo before either prompt. Read Ctrl+C as a key so cancellation
     // always returns through the guard that owns the original terminal mode.
-    crossterm::terminal::enable_raw_mode()
-        .map_err(|error| format!("Cannot disable terminal input echo: {error}"))?;
+    crossterm::terminal::enable_raw_mode().error_context("Cannot disable terminal input echo")?;
     let _terminal = RestoreTerminal;
     let password = read_hidden_line("Set Bamboo access password: ")
-        .map_err(|error| format!("Cannot read the access password: {error}"))?;
+        .error_context("Cannot read the access password")?;
     let confirmation = read_hidden_line("Confirm Bamboo access password: ")
-        .map_err(|error| format!("Cannot read the password confirmation: {error}"))?;
+        .error_context("Cannot read the password confirmation")?;
     if password.trim() != confirmation.trim() {
         return Err("Bamboo access passwords do not match.".into());
     }

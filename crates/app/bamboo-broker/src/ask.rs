@@ -3,6 +3,8 @@
 //! action (and tests) build on — `me` asks `target` a question and judges the
 //! answer, regardless of where `target` physically runs.
 
+use bamboo_domain::ResultContext;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
@@ -14,7 +16,7 @@ use tokio::time::Instant;
 
 use crate::client::BrokerClient;
 use crate::error::{BrokerError, BrokerResult};
-use crate::mux::MultiplexedClient;
+use crate::mux::{MultiplexedClient, CANCEL_SEND_TIMEOUT};
 use crate::BrokerTarget;
 
 const MAX_ACTIVE_CALLER_ROUTES: usize = 4096;
@@ -53,17 +55,15 @@ fn caller_route(endpoint: &str, me: &AgentRef) -> BrokerResult<Arc<CallerRoute>>
         endpoint: endpoint.to_owned(),
         session_id: me.session_id.clone(),
     };
-    let mut routes = ROUTES
-        .get_or_init(|| StdMutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let mut routes = bamboo_domain::poison::recover_silently(
+        ROUTES.get_or_init(|| StdMutex::new(HashMap::new())).lock(),
+    );
     routes.retain(|_, route| {
         Arc::strong_count(route) > 1
             || route
                 .current
                 .try_lock()
-                .map(|current| current.upgrade().is_some())
-                .unwrap_or(true)
+                .map_or(true, |current| current.upgrade().is_some())
     });
     if let Some(route) = routes.get(&key) {
         return Ok(Arc::clone(route));
@@ -142,14 +142,10 @@ impl BrokerTarget<'_> {
         let deadline = Instant::now() + timeout;
         let caller = tokio::time::timeout_at(deadline, shared_caller_mux(self, &me, token))
             .await
-            .map_err(|_| {
-                BrokerError::Transport(format!("ask to '{target}' timed out after {timeout:?}"))
-            })??;
+            .map_err(|_| timed_out("ask", target, timeout))??;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(BrokerError::Transport(format!(
-                "ask to '{target}' timed out after {timeout:?}"
-            )));
+            return Err(timed_out("ask", target, timeout));
         }
         caller.mux.ask(target, question, mode, remaining).await
     }
@@ -171,103 +167,88 @@ pub async fn ask_over(
         MsgId::new(),
         me.clone(),
         InboxKind::Ask,
-        serde_json::to_value(AskBody {
-            question: question.to_string(),
-            mode,
-        })
-        .expect("AskBody serializes"),
+        ask_body(question, mode),
     );
-    let qid = msg.id.clone();
-    // One deadline covers the delivery receipt, unrelated traffic, the reply,
-    // and its durable ACK. Repeated unrelated messages cannot renew the ask.
-    let result = tokio::time::timeout(timeout, async {
-        client.deliver(target, msg).await?;
-        loop {
-            match client.next_message().await {
-                Some(reply)
-                    if reply.correlation_id.as_ref() == Some(&qid)
-                        && reply.kind == InboxKind::Reply
-                        && reply.from.session_id == target =>
-                {
-                    let body: ReplyBody = serde_json::from_value(reply.body.clone())
-                        .map_err(|e| BrokerError::Protocol(format!("bad reply body: {e}")))?;
-                    client.ack_confirmed(reply.id).await?;
-                    return Ok(body.answer);
-                }
-                // Leave unrelated durable messages unacknowledged. A later
-                // owner can recover them after this connection closes.
-                Some(_) => continue,
-                None => {
-                    return Err(BrokerError::Transport(
-                        "connection closed before reply".into(),
-                    ))
-                }
-            }
-        }
+    exchange(client, target, msg, timeout, "ask", parse_answer).await
+}
+
+pub(crate) fn ask_body(question: &str, mode: AskMode) -> Value {
+    serde_json::to_value(AskBody {
+        question: question.to_owned(),
+        mode,
     })
-    .await;
-    match result {
-        Ok(result) => result,
-        Err(_) => {
-            // The worker may still be running after an uncertain delivery.
-            // Cancellation is best effort and must not make timeout unbounded.
-            let _ = tokio::time::timeout(Duration::from_secs(1), client.cancel(target, &qid)).await;
-            Err(BrokerError::Transport(format!(
-                "ask to '{target}' timed out after {timeout:?}"
-            )))
-        }
-    }
+    .expect("AskBody serializes")
+}
+
+pub(crate) fn parse_answer(body: Value) -> BrokerResult<String> {
+    let reply: ReplyBody =
+        serde_json::from_value(body).map_err_context("bad reply body", BrokerError::Protocol)?;
+    Ok(reply.answer)
+}
+
+pub(crate) fn timed_out(operation: &str, target: &str, timeout: Duration) -> BrokerError {
+    BrokerError::Transport(format!(
+        "{operation} to '{target}' timed out after {timeout:?}"
+    ))
 }
 
 /// Generic correlated request/reply over an existing connected + subscribed
 /// client: deliver a message of `kind` carrying `body` to `target`, then wait
 /// for the reply whose `correlation_id` matches and return its body. Up to
-/// `timeout`. (The MCP proxy and `ask` both build on this.)
+/// `timeout`.
 pub async fn request_over(
     client: &mut BrokerClient,
     me: &AgentRef,
     target: &str,
     kind: InboxKind,
-    body: serde_json::Value,
+    body: Value,
     timeout: Duration,
-) -> BrokerResult<serde_json::Value> {
+) -> BrokerResult<Value> {
     let msg = InboxMessage::new(MsgId::new(), me.clone(), kind, body);
+    exchange(client, target, msg, timeout, "request", Ok).await
+}
+
+async fn exchange<T>(
+    client: &mut BrokerClient,
+    target: &str,
+    msg: InboxMessage,
+    timeout: Duration,
+    operation: &str,
+    parse: impl FnOnce(Value) -> BrokerResult<T>,
+) -> BrokerResult<T> {
     let qid = msg.id.clone();
-    let expected_reply = if kind == InboxKind::McpRequest {
+    let expected_reply = if msg.kind == InboxKind::McpRequest {
         InboxKind::McpReply
     } else {
         InboxKind::Reply
     };
+    // One deadline covers delivery, unrelated traffic, the reply and its durable ACK.
     let result = tokio::time::timeout(timeout, async {
         client.deliver(target, msg).await?;
-        loop {
-            match client.next_message().await {
-                Some(reply)
-                    if reply.correlation_id.as_ref() == Some(&qid)
-                        && reply.kind == expected_reply
-                        && reply.from.session_id == target =>
-                {
-                    let body = reply.body.clone();
-                    client.ack_confirmed(reply.id).await?;
-                    return Ok(body);
-                }
-                Some(_) => continue,
-                None => {
-                    return Err(BrokerError::Transport(
-                        "connection closed before reply".into(),
-                    ))
-                }
+        while let Some(reply) = client.next_message().await {
+            if reply.correlation_id.as_ref() != Some(&qid)
+                || reply.kind != expected_reply
+                || reply.from.session_id != target
+            {
+                // Leave unrelated messages unacknowledged for a later owner.
+                continue;
             }
+            // A malformed typed reply must remain recoverable too.
+            let body = parse(reply.body)?;
+            client.ack_confirmed(reply.id).await?;
+            return Ok(body);
         }
+        Err(BrokerError::Transport(
+            "connection closed before reply".into(),
+        ))
     })
     .await;
     match result {
         Ok(result) => result,
         Err(_) => {
-            let _ = tokio::time::timeout(Duration::from_secs(1), client.cancel(target, &qid)).await;
-            Err(BrokerError::Transport(format!(
-                "request to '{target}' timed out after {timeout:?}"
-            )))
+            // The worker may still be running after uncertain delivery.
+            let _ = tokio::time::timeout(CANCEL_SEND_TIMEOUT, client.cancel(target, &qid)).await;
+            Err(timed_out(operation, target, timeout))
         }
     }
 }
@@ -310,6 +291,53 @@ mod tests {
             let _ = server.serve(listener).await;
         });
         (format!("ws://{addr}"), dir)
+    }
+
+    #[tokio::test]
+    async fn direct_ask_validates_before_ack_but_generic_request_returns_json() {
+        let (endpoint, dir) = start_test_broker().await;
+        let me = agent("orch");
+        let mut client = BrokerClient::connect(&endpoint, me.clone(), "t")
+            .await
+            .unwrap();
+        let mut worker = BrokerClient::connect(&endpoint, agent("worker"), "t")
+            .await
+            .unwrap();
+        client.subscribe().await.unwrap();
+        worker.subscribe().await.unwrap();
+        let mailbox = bamboo_subagent::mailbox::Mailbox::at(dir.path().join("mailboxes/orch"));
+        let raw = serde_json::json!({"answer":42});
+        let timeout = Duration::from_secs(10);
+        let caller = async {
+            let error = ask_over(&mut client, &me, "worker", "typed", AskMode::Query, timeout)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, BrokerError::Protocol(s) if s.starts_with("bad reply body: ")));
+            assert_eq!(mailbox.pending_count().await.unwrap(), 1);
+            let body = request_over(
+                &mut client,
+                &me,
+                "worker",
+                InboxKind::Ask,
+                ask_body("generic", AskMode::Query),
+                timeout,
+            )
+            .await
+            .unwrap();
+            assert_eq!(body, raw);
+            assert_eq!(mailbox.pending_count().await.unwrap(), 1);
+        };
+        let responder = async {
+            for _ in 0..2 {
+                let request = worker.next_message().await.unwrap();
+                let mut reply = answer("worker", &request, "");
+                reply.body = raw.clone();
+                worker.deliver("orch", reply).await.unwrap();
+            }
+        };
+        tokio::time::timeout(timeout, async { tokio::join!(caller, responder) })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

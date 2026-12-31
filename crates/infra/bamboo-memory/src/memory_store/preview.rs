@@ -151,7 +151,7 @@ impl MemoryStore {
             .as_deref()
             .ok_or(io::ErrorKind::Unsupported)?;
         if self
-            .pending_withdrawal(lesson.scope, &lesson.id, Some(generation))
+            .pending_withdrawal(lesson.scope, &lesson.id, generation)
             .await?
         {
             return Err(io::ErrorKind::PermissionDenied.into());

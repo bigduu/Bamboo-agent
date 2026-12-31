@@ -224,11 +224,7 @@ fn actor_in_scope(
     visible_roots: &HashSet<&str>,
     project_id: Option<&str>,
 ) -> bool {
-    session
-        .metadata
-        .get("session.origin.v1")
-        .map(String::as_str)
-        != Some(DELEGATION_LINEAGE_ORIGIN)
+    session.raw_metadata("session.origin.v1") != Some(DELEGATION_LINEAGE_ORIGIN)
         && (session.kind == SessionKind::Root
             || visible_roots.contains(session.root_session_id.as_str()))
         && project_id.is_none_or(|id| current_project == Some(id))

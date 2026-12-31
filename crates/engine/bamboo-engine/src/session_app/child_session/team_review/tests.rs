@@ -4,6 +4,7 @@ use bamboo_domain::{
     SessionMessageKind, SessionMessageSource, SessionProviderMessage, ToolCall,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 fn root() -> Session {
     let mut root = Session::new("root", "model");

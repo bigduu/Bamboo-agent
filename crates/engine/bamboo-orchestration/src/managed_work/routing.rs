@@ -69,27 +69,24 @@ pub fn select(
         .get(work_id)
         .filter(|w| w.kind == TicketKind::Work)
         .ok_or_else(|| Error::invalid("expected an existing Work"))?;
-    if work.state != WorkState::Ready
-        || work.active_assignment.is_some()
-        || !snapshot.objective_open(work)
-        || work.blocked.is_some()
-        || work.current_submission.is_some()
-    {
-        return Err(Error::blocked(
-            "Inspect the current Work and assignment before starting",
-        ));
-    }
+    Error::block_if(
+        work.state != WorkState::Ready
+            || work.active_assignment.is_some()
+            || !snapshot.objective_open(work)
+            || work.blocked.is_some()
+            || work.current_submission.is_some(),
+        "Inspect the current Work and assignment before starting",
+    )?;
     let route = match_tools(work, has_workspace, needs)?;
     if let Some(budget) = snapshot
         .execution_budget
         .as_ref()
         .filter(|b| b.limits.is_some())
     {
-        if !snapshot.project.links.contains_key(work_id) {
-            return Err(Error::denied(
-                "Token limits require an attributable Work Project",
-            ));
-        }
+        Error::deny_if(
+            !snapshot.project.links.contains_key(work_id),
+            "Token limits require an attributable Work Project",
+        )?;
         let floor = needs.map_or(1, |n| u64::from(n.minimum_tokens.get()));
         if let Some(reason) = budget.check_capacity(work_id, floor, now_ms)? {
             return Err(Error::ResourceBlocked(format!(
@@ -103,44 +100,41 @@ pub fn select(
 fn match_tools(work: &Ticket, has_workspace: bool, needs: Option<&Requirements>) -> Result<Route> {
     let tools = &work.contract.allowed_tools;
     bamboo_tickets::validate_native_tool_ceiling(tools.iter().map(String::as_str))?;
-    if !file_scope_matches(work) {
-        return Err(Error::denied("Required inputs need Read and Managed Write needs explicit required_new_files on this Ticket"));
-    }
+    Error::deny_if(
+        !file_scope_matches(work),
+        "Required inputs need Read and Managed Write needs explicit required_new_files on this Ticket",
+    )?;
     let mut reads = work
         .draft_brief
         .as_ref()
         .is_some_and(|brief| !brief.required_files.is_empty());
     let artifact = work.expected_artifact_sha256.is_some() || !work.required_new_files.is_empty();
     if let Some(needs) = needs {
-        if needs.execute.is_empty() || needs.verify.is_empty() {
-            return Err(Error::invalid(
-                "Specify both execution and verification requirements",
-            ));
-        }
+        Error::invalid_if(
+            needs.execute.is_empty() || needs.verify.is_empty(),
+            "Specify both execution and verification requirements",
+        )?;
         if needs.execute.contains(&Execution::EditExisting)
             || needs.execute.contains(&Execution::RunCommand)
         {
             return Err(Error::ScopeDenied("Standard Ticket execution cannot edit existing files or run commands. Ask the owner to authorize a coding Run on the exact Project checkout.".into()));
         }
-        if needs.execute.contains(&Execution::CreateFiles) && !tools.contains("Write") {
-            return Err(Error::denied(
-                "Creation requires owner-declared new files and Write",
-            ));
-        }
+        Error::deny_if(
+            needs.execute.contains(&Execution::CreateFiles) && !tools.contains("Write"),
+            "Creation requires owner-declared new files and Write",
+        )?;
         if needs.verify.contains(&Verification::RunTests) {
             return Err(Error::ScopeDenied("Standard Ticket verification cannot run tests. Ask the owner to authorize a coding Run and check the exact revision before accepting.".into()));
         }
-        if needs.verify.contains(&Verification::Artifact) && !artifact {
-            return Err(Error::denied(
-                "Artifact verification requires a declared file or expected digest",
-            ));
-        }
+        Error::deny_if(
+            needs.verify.contains(&Verification::Artifact) && !artifact,
+            "Artifact verification requires a declared file or expected digest",
+        )?;
         reads |= needs.verify.contains(&Verification::ReadSources);
-        if (reads || needs.execute.contains(&Execution::ReadFiles)) && !tools.contains("Read") {
-            return Err(Error::denied(
-                "Reading sources requires Read in the current Ticket contract",
-            ));
-        }
+        Error::deny_if(
+            (reads || needs.execute.contains(&Execution::ReadFiles)) && !tools.contains("Read"),
+            "Reading sources requires Read in the current Ticket contract",
+        )?;
     }
     let executor = if has_workspace {
         Executor::ManagedWorktree

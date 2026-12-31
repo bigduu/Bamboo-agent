@@ -5,6 +5,8 @@
 //! never exported, retained, or logged.
 
 use crate::config_store::invalid_config;
+use bamboo_domain::JsonFields;
+use serde_json::Value;
 use std::path::Path;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -356,22 +358,9 @@ fn prepare_import(
         if old.is_some_and(|old| old.provider_type != provider.provider_type.as_str()) {
             return Err(ShareApiError::Invalid);
         }
-        let mut instance = old.cloned().unwrap_or_else(|| ProviderInstanceConfig {
-            provider_type: provider.provider_type.as_str().into(),
-            label: None,
-            api_key: String::new(),
-            api_key_encrypted: None,
-            credential_ref: None,
-            base_url: None,
-            model: None,
-            fast_model: None,
-            vision_model: None,
-            reasoning_effort: None,
-            responses_only_models: Vec::new(),
-            request_overrides: None,
-            enabled: true,
-            extra: Default::default(),
-        });
+        let mut instance = old
+            .cloned()
+            .unwrap_or_else(|| ProviderInstanceConfig::empty(provider.provider_type.as_str()));
         // Only present values are edits. In particular, key and base URL
         // omission preserve the selected destination's existing authority.
         if provider.label.is_some() {
@@ -516,7 +505,7 @@ fn encode_changed_section<T: Serialize + DeserializeOwned + Default>(
             .checked_add(1)
             .ok_or(ShareApiError::Invalid)?;
         if let Some(original) = original {
-            let mut raw: Stored<serde_json::Value> =
+            let mut raw: Stored<Value> =
                 serde_json::from_slice(original).map_err(|_| ShareApiError::Invalid)?;
             // Serialize projections omit modeled read-only fields as well as
             // unknown fields. Exclude only the exact schema-owned locations;
@@ -534,24 +523,18 @@ fn encode_changed_section<T: Serialize + DeserializeOwned + Default>(
     .map_err(|_| ShareApiError::Invalid)
 }
 
-fn discard_read_only_fields(kind: ShareStoredSection, data: &mut serde_json::Value) {
+fn discard_read_only_fields(kind: ShareStoredSection, data: &mut Value) {
     match kind {
         ShareStoredSection::Providers => {
-            if let Some(instances) = data
-                .get_mut("provider_instances")
-                .and_then(serde_json::Value::as_object_mut)
-            {
+            if let Some(instances) = data.object_field_mut("provider_instances") {
                 for instance in instances.values_mut() {
                     if let Some(instance) = instance.as_object_mut() {
                         instance.remove("api_key");
                     }
                 }
             }
-            for name in ["openai", "anthropic", "gemini", "bodhi"] {
-                if let Some(provider) = data
-                    .get_mut(name)
-                    .and_then(serde_json::Value::as_object_mut)
-                {
+            for name in crate::provider_instance::PROVIDER_ALIASES {
+                if let Some(provider) = data.object_field_mut(name) {
                     provider.remove("api_key");
                     if name != "bodhi" {
                         // Legacy runtime-only flag. The instance extra field
@@ -577,20 +560,16 @@ fn discard_read_only_fields(kind: ShareStoredSection, data: &mut serde_json::Val
 /// fields removed by an edit (for example plaintext on a secret env upgrade).
 /// Unchanged subtrees retain sparse/default/null spellings from the raw JSON.
 fn preserve_unmodeled_fields(
-    raw: &serde_json::Value,
-    old: &serde_json::Value,
-    candidate: &mut serde_json::Value,
+    raw: &Value,
+    old: &Value,
+    candidate: &mut Value,
 ) -> Result<(), ShareApiError> {
     if old == &*candidate {
         *candidate = raw.clone();
         return Ok(());
     }
     match (raw, old, candidate) {
-        (
-            serde_json::Value::Object(raw),
-            serde_json::Value::Object(old),
-            serde_json::Value::Object(candidate),
-        ) => {
+        (Value::Object(raw), Value::Object(old), Value::Object(candidate)) => {
             for (name, value) in raw {
                 // DefaultsConfig accepts this existing alias. When a role is
                 // edited, do not restore it beside the canonical field and
@@ -618,12 +597,8 @@ fn preserve_unmodeled_fields(
                 }
             }
         }
-        (
-            serde_json::Value::Array(raw),
-            serde_json::Value::Array(old),
-            serde_json::Value::Array(candidate),
-        ) if old.iter().any(serde_json::Value::is_object)
-            || candidate.iter().any(serde_json::Value::is_object) =>
+        (Value::Array(raw), Value::Array(old), Value::Array(candidate))
+            if old.iter().any(Value::is_object) || candidate.iter().any(Value::is_object) =>
         {
             // Sharing only changes an object array for env entries: existing
             // entries retain their exact names/order and new entries append.
@@ -632,10 +607,10 @@ fn preserve_unmodeled_fields(
                 return Err(ShareApiError::Invalid);
             }
             for ((raw, old), candidate) in raw.iter().zip(old).zip(candidate) {
-                let name = old.get("name").and_then(serde_json::Value::as_str);
+                let name = old.str_field("name");
                 if name.is_none()
-                    || raw.get("name").and_then(serde_json::Value::as_str) != name
-                    || candidate.get("name").and_then(serde_json::Value::as_str) != name
+                    || raw.str_field("name") != name
+                    || candidate.str_field("name") != name
                 {
                     return Err(ShareApiError::Invalid);
                 }

@@ -1,3 +1,5 @@
+use bamboo_domain::io_error::{invalid_input, would_block};
+use bamboo_domain::json_size;
 use std::{collections::HashMap, io, sync::Mutex, time::Duration};
 
 use actix_web::{http::StatusCode, web, HttpResponse, Result};
@@ -20,7 +22,6 @@ use bamboo_llm::{
 use bamboo_storage::v2::{SideChatRunLease, SIDE_CHAT_CLEAR_EPOCH_KEY, SIDE_CHAT_MAX_RECORD_BYTES};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -257,7 +258,7 @@ fn source_generation(source: &Session) -> String {
         source.project_id_meta(),
     );
     let bytes = serde_json::to_vec(&scope).expect("source lifetime fields serialize");
-    hex::encode(Sha256::digest(bytes))
+    bamboo_domain::sha256_hex(&bytes)
 }
 
 pub(crate) fn source_changed(event: &AgentEvent) -> bool {
@@ -347,14 +348,11 @@ fn response(
 }
 
 fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
+    invalid_input(message)
 }
 
 fn conflict() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::WouldBlock,
-        "Side chat changed. Refresh and try again.",
-    )
+    would_block("Side chat changed. Refresh and try again.")
 }
 
 fn request_body<T>(body: Result<web::Json<T>>) -> Result<T> {
@@ -529,7 +527,7 @@ async fn start_owned_turn(
             }
             // JSON may encode each control byte as a six-byte escape. Reserve
             // space before the model call so a successful answer still fits.
-            if serde_json::to_vec(&chat)?.len() + 6 * ANSWER_BYTES > SIDE_CHAT_MAX_RECORD_BYTES {
+            if json_size::measure(&chat)? + 6 * ANSWER_BYTES > SIDE_CHAT_MAX_RECORD_BYTES {
                 return Err(invalid("The side chat transcript is full"));
             }
             let model = try_resolve_primary_model(&config, &state.provider_registry, &chat.model)
@@ -807,10 +805,7 @@ fn visible_dialogue(message: &Message) -> bool {
         && !message.content.trim().is_empty()
         && !is_hidden_from_ui(message)
         && !is_system_resume_message(message)
-        && !message
-            .metadata
-            .as_ref()
-            .is_some_and(|metadata| metadata.get("bamboo_context_block").is_some())
+        && !message.metadata_value("bamboo_context_block").is_some()
 }
 
 fn checked_quote(source: &Session, quote: Quote) -> io::Result<Quote> {

@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use rand::RngExt;
-use sha2::{Digest, Sha256};
 
 use bamboo_engine::external_agents::actor_adapter::{CodexRunTokenAuthority, IssuedCodexRunToken};
 
@@ -46,7 +45,7 @@ impl CodexRunTokenRegistry {
     }
 
     fn token_id(token: &str) -> String {
-        hex::encode(Sha256::digest(token.as_bytes()))
+        bamboo_domain::sha256_hex(token.as_bytes())
     }
 
     pub(crate) fn verify(&self, token: &str) -> Option<CodexRunAuthContext> {

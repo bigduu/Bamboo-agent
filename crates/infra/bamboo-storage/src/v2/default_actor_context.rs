@@ -1,8 +1,12 @@
 //! Default writers observe Actor authority; they never initialize or repair it.
 //! This fence does not cover the independent Task/management/startup writers.
 
+use super::actor_directory::matching_actor_record;
 use super::*;
-use bamboo_domain::{ActorDirectoryEntry, ActorLogicalState, SessionAuthorityConflict};
+use crate::session_inbox::{FileSessionInbox, InboxAuthority, OwnedFilesystem};
+use bamboo_domain::{
+    ActorDirectoryEntry, ActorLogicalState, ResultContext, SessionAuthorityConflict,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum StageMode {
@@ -57,7 +61,7 @@ pub(super) struct DefaultWriterGuards {
     pub(super) input: Option<super::root_actor_input::RootActorInputProof>,
     pub(super) root_outcome_finalized: bool,
     pub(super) once_response_handoff: Option<bamboo_domain::ResponseOccurrence>,
-    pub(super) _input_filesystem: Option<crate::session_inbox::OwnedFilesystem>,
+    pub(super) _input_filesystem: Option<OwnedFilesystem>,
     pub(super) scoped_loop: Option<super::scoped_loop_control::ScopedLoopWriteProof>,
     pub(super) scoped_input: Option<super::scoped_loop_control::ScopedLoopInputProof>,
     pub(crate) physical: Arc<DefaultWriterPhysicalGuards>,
@@ -112,6 +116,22 @@ impl LifecycleGuard {
 }
 
 impl DefaultWriterGuards {
+    /// Retain the physical writer locks for the lifetime of the inbox I/O.
+    pub(super) async fn inbox_filesystem(
+        &self,
+        inbox: &FileSessionInbox,
+        target: &str,
+    ) -> Result<(PathBuf, OwnedFilesystem), bamboo_domain::SessionInboxError> {
+        inbox
+            .filesystem_with_authority(
+                target,
+                InboxAuthority::Root {
+                    _guard: self.physical.clone(),
+                },
+            )
+            .await
+    }
+
     pub(super) fn shared(
         lifecycle: SessionLifecycleReadGuard,
         task: RuntimeTaskTransactionReadGuard,
@@ -277,14 +297,6 @@ impl DefaultWriterGuards {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct InitializedMarker {
-    schema_version: u32,
-    actor_id: String,
-    session_created_at: DateTime<Utc>,
-}
-
 // Invalid includes nonregular files, read errors and malformed bytes. Two
 // absent files alone retain the legacy boundary; arbitrary external deletion
 // of both files is indistinguishable from legacy with the existing schema.
@@ -297,7 +309,7 @@ enum ObservedFile {
 fn permits_unfenced_context(
     record: &ObservedFile,
     marker: &ObservedFile,
-    durable: Option<&Session>,
+    durable: &Session,
 ) -> bool {
     if matches!(
         (record, marker),
@@ -305,23 +317,13 @@ fn permits_unfenced_context(
     ) {
         return true;
     }
-    let (ObservedFile::Bytes(record), ObservedFile::Bytes(marker), Some(durable)) =
-        (record, marker, durable)
-    else {
+    let (ObservedFile::Bytes(record), ObservedFile::Bytes(marker)) = (record, marker) else {
         return false;
     };
-    let Ok(record) = serde_json::from_slice::<ActorDirectoryEntry>(record) else {
+    let Ok(Some(record)) = matching_actor_record(record, marker, durable) else {
         return false;
     };
-    let Ok(marker) = serde_json::from_slice::<InitializedMarker>(marker) else {
-        return false;
-    };
-    record.validate().is_ok()
-        && record.actor.matches_session(durable)
-        && marker.schema_version == bamboo_domain::ACTOR_DIRECTORY_SCHEMA_VERSION
-        && marker.actor_id == durable.id
-        && marker.session_created_at == durable.created_at
-        && record.actor.current_attempt == 0
+    record.actor.current_attempt == 0
         && record.actor.state == ActorLogicalState::Cold
         && record.activation.is_none()
 }
@@ -366,19 +368,16 @@ fn runtime_context(session: &Session) -> io::Result<serde_json::Value> {
         &session.compression_events,
         &session.model_context_state,
     ))
-    .map_err(|error| other_io_error(error.to_string()))
+    .map_err_text(Error::other)
 }
 
 fn main_context(session: &Session, messages: &[Message]) -> io::Result<serde_json::Value> {
     serde_json::to_value((
         messages,
         &session.provider_transcript,
-        session
-            .runtime_metadata
-            .as_ref()
-            .and_then(|meta| meta.session_inbox_admission.as_ref()),
+        session.session_inbox_admission(),
     ))
-    .map_err(|error| other_io_error(error.to_string()))
+    .map_err_text(Error::other)
 }
 
 impl SessionStoreV2 {
@@ -388,25 +387,21 @@ impl SessionStoreV2 {
     /// publishes its dispatch intent only after these checks have passed.
     pub async fn bind_idle_work_root<T, E>(
         &self,
-        inbox: &crate::session_inbox::FileSessionInbox,
+        inbox: &FileSessionInbox,
         session_id: &str,
         prepare: impl FnOnce(&Session, Option<String>) -> Result<(String, T), E>,
     ) -> Result<T, E>
     where
         E: From<io::Error>,
     {
-        use crate::session_inbox::{empty_live_bootstrap_generation_locked, InboxAuthority};
+        use crate::session_inbox::empty_live_bootstrap_generation_locked;
         use bamboo_domain::AgentStatusState;
 
         const DISPATCH: &str = "ticket.runtime.dispatch.v1";
         let conflict = |reason| io::Error::new(io::ErrorKind::WouldBlock, reason);
-        let lifecycle = self.lock_session_lifecycle_shared().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
-        let writer = self.acquire_session_maintenance_lock(session_id).await?;
-        let mut guards = DefaultWriterGuards::shared(lifecycle, task, writer);
+        let mut guards = self.lock_shared_maintenance(session_id).await?;
         let mut root = self.peer_delivery_session(session_id, session_id).await?;
-        if root.kind != SessionKind::Root
-            || !root.authority_identity.is_ordinary()
+        if !root.has_ordinary_root_authority()
             || root.root_session_id != root.id
             || root.parent_session_id.is_some()
             || root.metadata.contains_key(DISPATCH)
@@ -434,38 +429,27 @@ impl SessionStoreV2 {
         let prior_activation = match (record, marker) {
             (ObservedFile::Absent, ObservedFile::Absent) => None,
             (ObservedFile::Bytes(record), ObservedFile::Bytes(marker)) => {
-                let entry: ActorDirectoryEntry =
-                    serde_json::from_slice(&record).map_err(io::Error::other)?;
-                let marker: InitializedMarker =
-                    serde_json::from_slice(&marker).map_err(io::Error::other)?;
-                if entry.validate().is_err()
-                    || !entry.actor.matches_session(&root)
-                    || marker.actor_id != root.id
-                    || marker.session_created_at != root.created_at
-                    || marker.schema_version != bamboo_domain::ACTOR_DIRECTORY_SCHEMA_VERSION
-                    || matches!(
-                        entry.actor.state,
-                        ActorLogicalState::Active | ActorLogicalState::Retired
-                    )
-                    || entry
-                        .activation
-                        .as_ref()
-                        .is_some_and(|activation| activation.status.is_live())
+                let invalid = || conflict("Work target Actor is busy or changed");
+                let entry = matching_actor_record(&record, &marker, &root)
+                    .map_err(io::Error::other)?
+                    .ok_or_else(invalid)?;
+                if matches!(
+                    entry.actor.state,
+                    ActorLogicalState::Active | ActorLogicalState::Retired
+                ) || entry
+                    .activation
+                    .as_ref()
+                    .is_some_and(|activation| activation.status.is_live())
                 {
-                    return Err(conflict("Work target Actor is busy or changed").into());
+                    return Err(invalid().into());
                 }
                 entry.activation.map(|activation| activation.activation_id)
             }
             _ => return Err(conflict("Work target Actor authority is unavailable").into()),
         };
 
-        let (directory, filesystem) = inbox
-            .filesystem_with_authority(
-                session_id,
-                InboxAuthority::Root {
-                    _guard: guards.physical.clone(),
-                },
-            )
+        let (directory, filesystem) = guards
+            .inbox_filesystem(inbox, session_id)
             .await
             .map_err(io::Error::other)?;
         if directory != root_dir.join("inbox") {
@@ -484,7 +468,7 @@ impl SessionStoreV2 {
             .await?;
         reject_incompatible_session_write(&root)?;
         let (dispatch, result) = prepare(&root, prior_activation)?;
-        root.metadata.insert(DISPATCH.into(), dispatch);
+        root.set_raw_metadata(DISPATCH, dispatch);
         root.metadata_version = root
             .metadata_version
             .checked_add(1)
@@ -498,12 +482,12 @@ impl SessionStoreV2 {
     /// requires queued input. This never initializes authority or permits a
     /// default write; that writer rechecks its physical authority at commit.
     pub async fn root_actor_input_required(&self, session: &Session) -> io::Result<bool> {
-        if session.kind != SessionKind::Root || !session.authority_identity.is_ordinary() {
+        if !session.has_ordinary_root_authority() {
             return Ok(false);
         }
         let directory = self.abs_path_from_rel(&Self::default_writer_rel_path(session)?);
         let (record, marker) = self.default_actor_observation(&directory).await;
-        Ok(!permits_unfenced_context(&record, &marker, Some(session)))
+        Ok(!permits_unfenced_context(&record, &marker, session))
     }
 
     /// Find the successful Actor that owns the saved wait. A read outside the
@@ -519,16 +503,9 @@ impl SessionStoreV2 {
         else {
             return Ok(None);
         };
-        let record = serde_json::from_slice::<ActorDirectoryEntry>(&record)?;
-        let marker = serde_json::from_slice::<InitializedMarker>(&marker)?;
-        if record.validate().is_err()
-            || !record.actor.matches_session(session)
-            || marker.schema_version != bamboo_domain::ACTOR_DIRECTORY_SCHEMA_VERSION
-            || marker.actor_id != session.id
-            || marker.session_created_at != session.created_at
-        {
+        let Some(record) = matching_actor_record(&record, &marker, session)? else {
             return Ok(None);
-        }
+        };
         let Some(activation) = record.activation.filter(|activation| {
             activation.status == bamboo_domain::ActorActivationStatus::Succeeded
         }) else {
@@ -556,7 +533,7 @@ impl SessionStoreV2 {
             match fs::symlink_metadata(directory.join(name)).await {
                 Ok(meta) if meta.file_type().is_file() => return Ok(true),
                 Ok(_) => {
-                    return Err(other_io_error("Root birth source is not a regular file"));
+                    return Err(Error::other("Root birth source is not a regular file"));
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
@@ -596,9 +573,7 @@ impl SessionStoreV2 {
                 let home = self.bamboo_home_dir.clone();
                 tokio::task::spawn_blocking(move || std::fs::create_dir_all(home))
                     .await
-                    .map_err(|error| {
-                        other_io_error(format!("join default lock-parent creation: {error}"))
-                    })??;
+                    .map_err_context("join default lock-parent creation", Error::other)??;
                 self.lock_session_lifecycle_shared().await
             }
             result => result,
@@ -614,7 +589,7 @@ impl SessionStoreV2 {
                 let root = session.root_session_id.trim();
                 let parent = session.parent_session_id.as_deref().unwrap_or("").trim();
                 if root.is_empty() || parent.is_empty() {
-                    return Err(other_io_error(
+                    return Err(Error::other(
                         "child session missing root_session_id/parent_session_id",
                     ));
                 }
@@ -642,32 +617,20 @@ impl SessionStoreV2 {
         if !full || incoming.kind != SessionKind::Child {
             return Err(context_conflict());
         }
-        let (record, marker) = self.default_actor_observation(directory).await;
-        if permits_unfenced_context(&record, &marker, None) {
+        let Some((main, record, marker)) = self.protected_main(directory).await? else {
             return Ok(());
-        }
-        let main = parse_session(&observe_file(&directory.join("session.json")).await, true)
-            .ok_or_else(context_conflict)?;
-        if permits_unfenced_context(&record, &marker, Some(&main)) {
-            return Ok(());
-        }
+        };
         let (ObservedFile::Bytes(record), ObservedFile::Bytes(marker)) = (record, marker) else {
             return Err(context_conflict());
         };
-        let project = main
-            .project_id_meta()
-            .map(|raw| raw.parse())
-            .transpose()
-            .map_err(|_| context_conflict())?;
-        super::actor_directory::validate_census_witnesses(
+        let project = actor_directory::actor_project(&main).map_err(|_| context_conflict())?;
+        let entry = super::actor_directory::read_initialized_actor_record(
             &record,
             &marker,
             &main,
             project.as_ref(),
         )
         .map_err(|_| context_conflict())?;
-        let entry: ActorDirectoryEntry =
-            serde_json::from_slice(&record).map_err(|_| context_conflict())?;
         let activation = entry.activation.as_ref().ok_or_else(context_conflict)?;
         let side = Self::read_runtime_sidecar_at(&directory.join(RUNTIME_SIDECAR_FILE), &main.id)
             .await?
@@ -699,24 +662,15 @@ impl SessionStoreV2 {
         full: bool,
         child_steering_draft: Option<&Message>,
     ) -> io::Result<()> {
-        let (record, marker) = self.default_actor_observation(directory).await;
-        if permits_unfenced_context(&record, &marker, None) {
+        let Some((main, record, _)) = self.protected_main(directory).await? else {
             return Ok(());
-        }
-        // Main is the durable birth and history authority; runtime is the
-        // actual published summary/compression/model context. No fallback to
-        // embedded main context may authorize a protected reconstruction.
-        let main = parse_session(&observe_file(&directory.join("session.json")).await, true);
-        if permits_unfenced_context(&record, &marker, main.as_ref()) {
-            return Ok(());
-        }
-        let side = parse_session(
+        };
+        // Only the published sidecar may authorize a protected reconstruction.
+        let mut side = parse_session(
             &observe_file(&directory.join(RUNTIME_SIDECAR_FILE)).await,
             false,
-        );
-        let (Some(main), Some(mut side)) = (main, side) else {
-            return Err(context_conflict());
-        };
+        )
+        .ok_or_else(context_conflict)?;
         if super::resident_idle_assignment::prepared_assignment_committed(&main, &mut side) {
             side = super::runtime_sidecar_snapshot(&main);
         }
@@ -752,14 +706,7 @@ impl SessionStoreV2 {
         // Incoming birth/Project/tool authority still pass the original final
         // guards below this classifier. Here compare the actual canonical pair.
         if main.id != incoming.id
-            || side.id != main.id
-            || side.created_at != main.created_at
-            || side.kind != main.kind
-            || side.root_session_id != main.root_session_id
-            || side.parent_session_id != main.parent_session_id
-            || side.parent_created_at != main.parent_created_at
-            || side.spawn_depth != main.spawn_depth
-            || side.authority_identity != main.authority_identity
+            || !super::same_runtime_identity(&main, &side)
             || runtime_context(incoming)? != runtime_context(&side)?
             || (full
                 && main_context(incoming, original_messages)?
@@ -778,7 +725,7 @@ impl SessionStoreV2 {
         directory: &Path,
     ) -> io::Result<()> {
         let (record, marker) = self.default_actor_observation(directory).await;
-        if permits_unfenced_context(&record, &marker, Some(main)) {
+        if permits_unfenced_context(&record, &marker, main) {
             Ok(())
         } else {
             Err(context_conflict())
@@ -786,16 +733,28 @@ impl SessionStoreV2 {
     }
 
     pub(super) async fn check_default_actor_clear(&self, directory: &Path) -> io::Result<()> {
+        if self.protected_main(directory).await?.is_some() {
+            return Err(context_conflict());
+        }
+        Ok(())
+    }
+
+    /// No authority files or a proven cold Actor permit an unfenced write.
+    /// Otherwise return the durable Main and the exact observations just checked.
+    async fn protected_main(
+        &self,
+        directory: &Path,
+    ) -> io::Result<Option<(Session, ObservedFile, ObservedFile)>> {
         let (record, marker) = self.default_actor_observation(directory).await;
-        if permits_unfenced_context(&record, &marker, None) {
-            return Ok(());
+        if matches!(
+            (&record, &marker),
+            (ObservedFile::Absent, ObservedFile::Absent)
+        ) {
+            return Ok(None);
         }
-        let main = parse_session(&observe_file(&directory.join("session.json")).await, true);
-        if permits_unfenced_context(&record, &marker, main.as_ref()) {
-            Ok(())
-        } else {
-            Err(context_conflict())
-        }
+        let main = parse_session(&observe_file(&directory.join("session.json")).await, true)
+            .ok_or_else(context_conflict)?;
+        Ok((!permits_unfenced_context(&record, &marker, &main)).then_some((main, record, marker)))
     }
 
     pub(super) async fn default_writer_job<T: Send + 'static>(
@@ -828,7 +787,7 @@ impl SessionStoreV2 {
             job(&guards, runtime)
         })
         .await
-        .map_err(|error| other_io_error(format!("join default Session filesystem job: {error}")))?
+        .map_err_context("join default Session filesystem job", Error::other)?
     }
 
     pub(super) async fn write_default_bytes(
@@ -1063,7 +1022,7 @@ impl SessionStoreV2 {
         reject_incompatible_session_write(session)?;
         let directory = directory.to_path_buf();
         let runtime = serde_json::to_vec_pretty(&runtime_sidecar_snapshot(session))
-            .map_err(|error| other_io_error(error.to_string()))?;
+            .map_err_text(Error::other)?;
         let main = compact_main::serialize_main(session)?;
         self.notify_runtime_availability_change(session, &directory, runtime.len(), guards)
             .await?;
@@ -1079,11 +1038,7 @@ impl SessionStoreV2 {
             if let Some(hook) = &hook {
                 hook.visit(&attachments, DurableWritePhase::BeforeReplace)?;
             }
-            match std::fs::remove_dir_all(&attachments) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
+            bamboo_domain::io_error::optional_io(std::fs::remove_dir_all(&attachments))?;
             #[cfg(unix)]
             std::fs::File::open(&directory)?.sync_all()?;
             std::fs::create_dir_all(&attachments)?;

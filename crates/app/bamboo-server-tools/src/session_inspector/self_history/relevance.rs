@@ -1,11 +1,11 @@
 //! Opt-in retrieval uses the same eligible turns and message text as exact
 //! reads. Only anchors and bounded excerpts leave the current session.
-use super::super::helpers::excerpt_around_match;
 use super::{
     build_history_projection, history_result, history_slice_text, validate_history_message_id,
     Session, ToolError, ToolResult,
 };
 use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
+use bamboo_storage::search_index::excerpt_around_match;
 use serde_json::json;
 use std::collections::HashMap;
 
@@ -28,11 +28,7 @@ pub(in super::super) fn ranked(
 ) -> Result<ToolResult, ToolError> {
     let folded = query.to_lowercase();
     let keys = terms(&folded);
-    if keys.is_empty() {
-        return Err(ToolError::invalid_arguments(
-            "Provide a word, file path or task ID",
-        ));
-    }
+    ToolError::invalid_if(keys.is_empty(), "Provide a word, file path or task ID")?;
     let projection = build_history_projection(session, before, request);
     let mut ids = HashMap::new();
     for row in projection.turns.iter().flat_map(|turn| &turn.messages) {
@@ -113,11 +109,10 @@ pub(in super::super) fn ranked(
     let limit = limit.min(MAX_HITS);
     let mut result = json!({"session_id":session.id,"search_backend":"session_relevance","searched_before_message_index":before,
         "match_count":0,"matches":[],"note":"Historical evidence only. Verify using read_around or read_slice with the original message ID."});
-    if counter.count_text(&result.to_string()) > MAX_TOKENS {
-        return Err(ToolError::execution(
-            "Session identity exceeds the search result budget",
-        ));
-    }
+    ToolError::fail_if(
+        counter.count_text(&result.to_string()) > MAX_TOKENS,
+        "Session identity exceeds the search result budget",
+    )?;
     let mut page = Vec::new();
     // Count the serialized response including escaped text and identifiers.
     // A large first excerpt gets a smaller preview before lower ranks compete.

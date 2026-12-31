@@ -58,10 +58,7 @@ pub(crate) fn create_question_with_text(
 }
 
 fn mark_suspended(session: &mut Session, runtime_state: &mut AgentRuntimeState) {
-    session.metadata.insert(
-        "runtime.suspend_reason".into(),
-        "awaiting_clarification".into(),
-    );
+    session.set_raw_metadata("runtime.suspend_reason", "awaiting_clarification");
     runtime_state.status = AgentStatusState::Suspended;
     runtime_state.suspension = Some(bamboo_domain::SuspensionState {
         reason: "awaiting_clarification".into(),

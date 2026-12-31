@@ -31,6 +31,7 @@
 //! ```
 
 use async_trait::async_trait;
+use bamboo_domain::JsonFields;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -900,7 +901,7 @@ impl AgenticTool for SmartCodeReviewTool {
             format!("Start smart review for intent: {}", goal.intent),
         );
 
-        let content = goal.params.get("content").and_then(Value::as_str);
+        let content = goal.params.str_field("content");
         if content.is_none() {
             return Ok(ToolResult::need_clarification_with_options(
                 "I need the source code content to run a review. Please provide `content`."
@@ -928,7 +929,7 @@ impl AgenticTool for SmartCodeReviewTool {
             )));
         }
 
-        let file_path = goal.params.get("file_path").and_then(Value::as_str);
+        let file_path = goal.params.str_field("file_path");
         let (findings, has_critical) = self.collect_findings(content);
         let strategy = self.choose_strategy(content, &findings).to_string();
 
@@ -955,8 +956,7 @@ impl AgenticTool for SmartCodeReviewTool {
             let actions = self.build_actions(file_path);
             let auto_execute = goal
                 .params
-                .get("auto_execute_actions")
-                .and_then(Value::as_bool)
+                .bool_field("auto_execute_actions")
                 .unwrap_or(false);
 
             if auto_execute {

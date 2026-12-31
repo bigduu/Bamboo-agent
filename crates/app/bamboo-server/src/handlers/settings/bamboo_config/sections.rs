@@ -5,13 +5,18 @@ use bamboo_config::{
     ProviderConfigs, ProviderInstanceConfig, RequestOverridesConfig, SectionEnvelope, SectionId,
     SubagentsSection, ToolsSkillsSection,
 };
+use bamboo_domain::poison::recover_silently;
+use bamboo_domain::JsonFields;
+use bamboo_domain::ResultContext;
 use bamboo_mcp::{McpConfig, McpServerConfig, TransportConfig};
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::{
-    app_state::{AppState, ConfigSectionMutationError, CredentialBackedResetCommit},
+    app_state::{
+        mcp_credential_refs, AppState, ConfigSectionMutationError, CredentialBackedResetCommit,
+    },
     error::AppError,
 };
 
@@ -204,8 +209,7 @@ impl ProviderInstanceSettingsData {
                 .then(|| {
                     instance
                         .extra
-                        .get(bamboo_config::OPENAI_EXPLICIT_PROMPT_CACHE_CONFIG_KEY)
-                        .and_then(Value::as_bool)
+                        .bool_field(bamboo_config::OPENAI_EXPLICIT_PROMPT_CACHE_CONFIG_KEY)
                 })
                 .flatten(),
             enabled: instance.enabled,
@@ -213,22 +217,16 @@ impl ProviderInstanceSettingsData {
                 .then(|| {
                     instance
                         .extra
-                        .get("target_provider")
-                        .and_then(Value::as_str)
+                        .str_field("target_provider")
                         .filter(|target| matches!(*target, "openai" | "anthropic" | "gemini"))
                         .map(str::to_string)
                 })
                 .flatten(),
             thinking_replay_always: (instance.provider_type == "anthropic")
-                .then(|| {
-                    instance
-                        .extra
-                        .get("thinking_replay_always")
-                        .and_then(Value::as_bool)
-                })
+                .then(|| instance.extra.bool_field("thinking_replay_always"))
                 .flatten(),
             max_tokens: (instance.provider_type == "anthropic")
-                .then(|| instance.extra.get("max_tokens").and_then(Value::as_u64))
+                .then(|| instance.extra.u64_field("max_tokens"))
                 .flatten()
                 .and_then(|value| u32::try_from(value).ok()),
         }
@@ -325,11 +323,7 @@ pub async fn get_provider_section(
         "defaults": config.defaults,
         "features": config.features,
     });
-    let health = app_state
-        .config_live_health
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
+    let health = recover_silently(app_state.config_live_health.read()).clone();
     Ok(HttpResponse::Ok().json(section_envelope(data, health)))
 }
 
@@ -394,11 +388,7 @@ pub async fn get_provider_settings_section(
             "provider_instances": instance_status,
         },
     });
-    let health = app_state
-        .config_live_health
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
+    let health = recover_silently(app_state.config_live_health.read()).clone();
     Ok(HttpResponse::Ok().json(section_envelope(data, health)))
 }
 
@@ -423,7 +413,7 @@ pub async fn put_provider_settings_section(
         changes.retain(|_, action| !action.is_keep());
     }
     app_state
-        .put_provider_settings(expected_revision, move |current, candidate| {
+        .put_provider_settings_with_unbound(expected_revision,false, move |current, candidate| {
             let mut provider_intents = credential_changes
                 .providers
                 .keys()
@@ -476,8 +466,8 @@ pub async fn put_provider_settings_section(
                 providers.clear_legacy_builtin_aliases();
             }
 
-            for name in ["openai", "anthropic", "gemini", "bodhi"] {
-                if provider_exists(current.providers(), name) && !provider_exists(&providers, name)
+            for name in bamboo_config::provider_instance::PROVIDER_ALIASES {
+                if current.providers().builtin(name).is_some() && providers.builtin(name).is_none()
                 {
                     provider_intents.insert(name.to_string());
                 }
@@ -507,9 +497,7 @@ pub async fn put_provider_settings_section(
                 &credential_changes.provider_instances,
             )?;
             validate_provider_settings_default(candidate)?;
-            crate::config_manager::validate_provider_settings(candidate).map_err(|error| {
-                ConfigSectionMutationError::Invalid(format!("invalid provider settings: {error}"))
-            })?;
+            crate::config_manager::validate_provider_settings(candidate).map_err_context("invalid provider settings", ConfigSectionMutationError::Invalid)?;
             Ok((provider_intents, provider_instance_intents))
         })
         .await
@@ -537,11 +525,7 @@ pub async fn get_mcp_section(app_state: web::Data<AppState>) -> Result<HttpRespo
         credential_status: mcp_credential_status(&snapshot.data.0, &statuses),
         servers: config.servers,
     };
-    let health = app_state
-        .mcp_config_live_health
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
+    let health = recover_silently(app_state.mcp_config_live_health.read()).clone();
     Ok(HttpResponse::Ok().json(section_envelope(data, health)))
 }
 
@@ -618,9 +602,7 @@ pub async fn get_typed_section(
                 .registry()
                 .envelope_value(id)
                 .map_err(|error| map_mutation_error(ConfigSectionMutationError::Store(error)))?;
-            Ok(HttpResponse::Ok()
-                .insert_header(("Cache-Control", "no-store"))
-                .json(envelope))
+            Ok(crate::handlers::no_store_json(envelope))
         }
     }
 }
@@ -673,11 +655,10 @@ pub async fn put_typed_section(
     payload: web::Json<PutTypedSectionRequest>,
 ) -> Result<HttpResponse, AppError> {
     let id = section_id(&path.into_inner())?;
-    if !id.allows_generic_edit() {
-        return Err(AppError::bad_request(
-            "this section requires its dedicated endpoint",
-        ));
-    }
+    AppError::bad_request_if(
+        !id.allows_generic_edit(),
+        "this section requires its dedicated endpoint",
+    )?;
     let payload = payload.into_inner();
     let committed = commit_ordinary_section(
         &app_state,
@@ -863,7 +844,7 @@ fn sanitized_provider_instance_metadata(
 pub(crate) fn scrub_unsafe_request_override_literals(value: &mut Value) {
     match value {
         Value::Object(object) => {
-            if let Some(headers) = object.get_mut("headers").and_then(Value::as_object_mut) {
+            if let Some(headers) = object.object_field_mut("headers") {
                 headers.retain(|name, expression| {
                     !bamboo_config::request_override_header_is_credential(name)
                         || bamboo_config::request_override_value_is_nonliteral_runtime_template(
@@ -871,14 +852,13 @@ pub(crate) fn scrub_unsafe_request_override_literals(value: &mut Value) {
                         )
                 });
             }
-            if let Some(patches) = object.get_mut("body_patch").and_then(Value::as_array_mut) {
+            if let Some(patches) = object.array_field_mut("body_patch") {
                 patches.retain(|patch| {
                     let Some(patch) = patch.as_object() else {
                         return false;
                     };
                     !patch
-                        .get("path")
-                        .and_then(Value::as_str)
+                        .str_field("path")
                         .is_some_and(bamboo_config::request_override_body_patch_targets_credential)
                         || patch.get("value").is_none_or(
                             bamboo_config::request_override_value_is_nonliteral_runtime_template,
@@ -948,23 +928,13 @@ fn provider_credential_status(
     })
 }
 
-fn provider_exists(providers: &ProviderConfigs, name: &str) -> bool {
-    match name {
-        "openai" => providers.openai.is_some(),
-        "anthropic" => providers.anthropic.is_some(),
-        "gemini" => providers.gemini.is_some(),
-        "bodhi" => providers.bodhi.is_some(),
-        _ => false,
-    }
-}
-
 fn validate_provider_settings_default(
     candidate: &bamboo_config::Config,
 ) -> Result<(), ConfigSectionMutationError> {
     let Some(default_id) = candidate.default_provider_instance.as_deref() else {
         if candidate.has_retired_provider_default()
             || candidate.provider_instances.is_empty()
-            || provider_exists(candidate.providers(), &candidate.provider)
+            || candidate.providers().builtin(&candidate.provider).is_some()
         {
             return Ok(());
         }
@@ -979,7 +949,7 @@ fn validate_provider_settings_default(
         )));
     }
     if candidate.provider_instances.contains_key(default_id)
-        || provider_exists(candidate.providers(), default_id)
+        || candidate.providers().builtin(default_id).is_some()
     {
         return Ok(());
     }
@@ -1284,8 +1254,7 @@ fn reject_sensitive_body_patch_literals(value: &Value) -> Result<(), String> {
     };
     for patch in patches.iter().filter_map(Value::as_object) {
         let sensitive_path = patch
-            .get("path")
-            .and_then(Value::as_str)
+            .str_field("path")
             .is_some_and(bamboo_config::request_override_body_patch_targets_credential);
         if sensitive_path
             && patch.get("value").is_some_and(|value| {
@@ -1479,66 +1448,33 @@ fn provider_diagnostics(config: &bamboo_llm::Config) -> Value {
     let providers = config.providers();
     let mut result = Map::new();
 
-    if let Some(provider) = &providers.openai {
-        result.insert(
-            "openai".to_string(),
-            json!({
-                "api_key_configured": provider_key_configured(&provider.api_key, &provider.api_key_encrypted, provider.credential_ref.is_some()),
-                "base_url": safe_url_diagnostic(provider.base_url.as_deref()),
-                "model": provider.model,
-                "fast_model": provider.fast_model,
-                "vision_model": provider.vision_model,
-                "reasoning_effort": provider.reasoning_effort,
-                "responses_only_models": provider.responses_only_models,
-                "explicit_prompt_cache": provider.explicit_prompt_cache_enabled(),
-            }),
-        );
+    for (name, provider) in providers.builtins() {
+        let mut entry = json!({
+            "api_key_configured": !provider.api_key.trim().is_empty()
+                || provider.api_key_encrypted.is_some() || provider.credential_ref.is_some(),
+            "base_url": safe_url_diagnostic(provider.base_url),
+        });
+        if let ("bodhi", Some(bodhi)) = (name, &providers.bodhi) {
+            entry["target_provider"] = json!(bodhi.target_provider);
+        } else {
+            entry["model"] = json!(provider.model);
+            entry["fast_model"] = json!(provider.fast_model);
+            entry["vision_model"] = json!(provider.vision_model);
+        }
+        if let ("anthropic", Some(anthropic)) = (name, &providers.anthropic) {
+            entry["max_tokens"] = json!(anthropic.max_tokens);
+            entry["reasoning_effort"] = json!(provider.reasoning_effort);
+            entry["thinking_replay_always"] = json!(anthropic.thinking_replay_always);
+        } else {
+            entry["reasoning_effort"] = json!(provider.reasoning_effort);
+        }
+        if let ("openai", Some(openai)) = (name, &providers.openai) {
+            entry["responses_only_models"] = json!(openai.responses_only_models);
+            entry["explicit_prompt_cache"] = json!(openai.explicit_prompt_cache_enabled());
+        }
+        result.insert(name.to_owned(), entry);
     }
-    if let Some(provider) = &providers.anthropic {
-        result.insert(
-            "anthropic".to_string(),
-            json!({
-                "api_key_configured": provider_key_configured(&provider.api_key, &provider.api_key_encrypted, provider.credential_ref.is_some()),
-                "base_url": safe_url_diagnostic(provider.base_url.as_deref()),
-                "model": provider.model,
-                "fast_model": provider.fast_model,
-                "vision_model": provider.vision_model,
-                "max_tokens": provider.max_tokens,
-                "reasoning_effort": provider.reasoning_effort,
-                "thinking_replay_always": provider.thinking_replay_always,
-            }),
-        );
-    }
-    if let Some(provider) = &providers.gemini {
-        result.insert(
-            "gemini".to_string(),
-            json!({
-                "api_key_configured": provider_key_configured(&provider.api_key, &provider.api_key_encrypted, provider.credential_ref.is_some()),
-                "base_url": safe_url_diagnostic(provider.base_url.as_deref()),
-                "model": provider.model,
-                "fast_model": provider.fast_model,
-                "vision_model": provider.vision_model,
-                "reasoning_effort": provider.reasoning_effort,
-            }),
-        );
-    }
-    if let Some(provider) = &providers.bodhi {
-        result.insert(
-            "bodhi".to_string(),
-            json!({
-                "api_key_configured": provider_key_configured(&provider.api_key, &provider.api_key_encrypted, provider.credential_ref.is_some()),
-                "base_url": safe_url_diagnostic(provider.base_url.as_deref()),
-                "target_provider": provider.target_provider,
-                "reasoning_effort": provider.reasoning_effort,
-            }),
-        );
-    }
-
     Value::Object(result)
-}
-
-fn provider_key_configured(plaintext: &str, ciphertext: &Option<String>, referenced: bool) -> bool {
-    !plaintext.trim().is_empty() || ciphertext.is_some() || referenced
 }
 
 fn safe_url_diagnostic(raw: Option<&str>) -> Option<String> {
@@ -1702,38 +1638,31 @@ fn apply_mcp_credential_changes(
 ) -> Result<BTreeSet<CredentialRef>, ConfigSectionMutationError> {
     let current_refs = mcp_credential_refs(current)?;
     let mut intents = BTreeSet::new();
-    for (server_id, server_changes) in changes.servers {
-        for (name, action) in server_changes.env {
-            let value = match action {
-                CredentialAction::Keep => continue,
-                CredentialAction::Clear => None,
-                CredentialAction::Replace { value } => Some(value),
-            };
-            let reference = current_mcp_env_ref(current, &server_id, &name)?.map_or_else(
-                || {
-                    credential_ref("mcp", &server_id, &format!("env_{name}"))
-                        .map_err(ConfigSectionMutationError::Store)
-                },
-                Ok,
-            )?;
-            apply_mcp_env_change(candidate, &server_id, &name, value, &reference)?;
-            intents.insert(reference);
-        }
-        for (name, action) in server_changes.headers {
-            let value = match action {
-                CredentialAction::Keep => continue,
-                CredentialAction::Clear => None,
-                CredentialAction::Replace { value } => Some(value),
-            };
-            let reference = current_mcp_header_ref(current, &server_id, &name)?.map_or_else(
-                || {
-                    credential_ref("mcp", &server_id, &format!("header_{name}"))
-                        .map_err(ConfigSectionMutationError::Store)
-                },
-                Ok,
-            )?;
-            apply_mcp_header_change(candidate, &server_id, &name, value, &reference)?;
-            intents.insert(reference);
+    for (server_id, changes) in changes.servers {
+        let before = current
+            .servers
+            .iter()
+            .find(|s| s.id == server_id)
+            .map(|s| &s.transport);
+        let mut after = candidate
+            .servers
+            .iter_mut()
+            .find(|s| s.id == server_id)
+            .map(|s| &mut s.transport);
+        for (field, edits) in [
+            (McpField::Env, changes.env),
+            (McpField::Header, changes.headers),
+        ] {
+            for (name, action) in edits {
+                let value = match action {
+                    CredentialAction::Keep => continue,
+                    CredentialAction::Clear => None,
+                    CredentialAction::Replace { value } => Some(value),
+                };
+                let reference = field.reference(before, &server_id, &name)?;
+                field.apply(after.as_deref_mut(), name, value, &reference)?;
+                intents.insert(reference);
+            }
         }
     }
     let candidate_refs = mcp_credential_refs(candidate)?;
@@ -1748,196 +1677,103 @@ fn apply_mcp_credential_changes(
     Ok(intents)
 }
 
-fn mcp_credential_refs(
-    config: &McpConfig,
-) -> Result<BTreeSet<CredentialRef>, ConfigSectionMutationError> {
-    let mut references = BTreeSet::new();
-    for server in &config.servers {
-        match &server.transport {
-            TransportConfig::Stdio(stdio) => {
-                for raw in stdio.env_credential_refs.values() {
-                    references.insert(CredentialRef::parse(raw.clone()).map_err(|_| {
-                        ConfigSectionMutationError::Invalid(
-                            "MCP credential reference is invalid".to_string(),
-                        )
-                    })?);
-                }
-            }
-            TransportConfig::StreamableHttp(http) => {
-                collect_mcp_header_refs(&http.headers, &mut references)?
-            }
-        }
-    }
-    Ok(references)
+#[derive(Clone, Copy)]
+enum McpField {
+    Env,
+    Header,
 }
 
-fn collect_mcp_header_refs(
-    headers: &[bamboo_mcp::HeaderConfig],
-    output: &mut BTreeSet<CredentialRef>,
-) -> Result<(), ConfigSectionMutationError> {
-    for raw in headers
-        .iter()
-        .filter_map(|header| header.credential_ref.as_ref())
-    {
-        output.insert(CredentialRef::parse(raw.clone()).map_err(|_| {
-            ConfigSectionMutationError::Invalid("MCP credential reference is invalid".to_string())
-        })?);
-    }
-    Ok(())
-}
-
-fn current_mcp_env_ref(
-    config: &McpConfig,
-    server_id: &str,
-    name: &str,
-) -> Result<Option<CredentialRef>, ConfigSectionMutationError> {
-    let Some(server) = config.servers.iter().find(|server| server.id == server_id) else {
-        return Ok(None);
-    };
-    let TransportConfig::Stdio(stdio) = &server.transport else {
-        return Ok(None);
-    };
-    stdio
-        .env_credential_refs
-        .get(name)
-        .map(|raw| {
-            CredentialRef::parse(raw.clone()).map_err(|_| {
-                ConfigSectionMutationError::Invalid(
-                    "MCP credential reference is invalid".to_string(),
-                )
-            })
-        })
-        .transpose()
-}
-
-fn current_mcp_header_ref(
-    config: &McpConfig,
-    server_id: &str,
-    name: &str,
-) -> Result<Option<CredentialRef>, ConfigSectionMutationError> {
-    let Some(server) = config.servers.iter().find(|server| server.id == server_id) else {
-        return Ok(None);
-    };
-    let headers = match &server.transport {
-        TransportConfig::StreamableHttp(http) => &http.headers,
-        TransportConfig::Stdio(_) => return Ok(None),
-    };
-    headers
-        .iter()
-        .find(|header| header.name == name)
-        .and_then(|header| header.credential_ref.as_ref())
-        .map(|raw| {
-            CredentialRef::parse(raw.clone()).map_err(|_| {
-                ConfigSectionMutationError::Invalid(
-                    "MCP credential reference is invalid".to_string(),
-                )
-            })
-        })
-        .transpose()
-}
-
-fn apply_mcp_env_change(
-    candidate: &mut McpConfig,
-    server_id: &str,
-    name: &str,
-    value: Option<String>,
-    reference: &CredentialRef,
-) -> Result<(), ConfigSectionMutationError> {
-    if value.as_deref().is_some_and(is_masked_api_key) {
-        return Err(ConfigSectionMutationError::Invalid(
-            "masked MCP credential placeholders are not accepted".to_string(),
-        ));
-    }
-    let server = candidate
-        .servers
-        .iter_mut()
-        .find(|server| server.id == server_id);
-    match (server, value) {
-        (Some(server), Some(value)) if !value.is_empty() => {
-            let TransportConfig::Stdio(stdio) = &mut server.transport else {
-                return Err(ConfigSectionMutationError::Invalid(
-                    "MCP environment credentials require a stdio server".to_string(),
-                ));
-            };
-            stdio.env.insert(name.to_string(), value);
-            stdio
-                .env_credential_refs
-                .insert(name.to_string(), reference.as_str().to_string());
-        }
-        (_, Some(_)) => {
-            return Err(ConfigSectionMutationError::Invalid(
-                "MCP credential replacement cannot be empty".to_string(),
-            ))
-        }
-        (Some(server), None) => {
-            if let TransportConfig::Stdio(stdio) = &mut server.transport {
-                stdio.env.remove(name);
-                stdio.env_credential_refs.remove(name);
-            }
-        }
-        (None, None) => {}
-    }
-    Ok(())
-}
-
-fn apply_mcp_header_change(
-    candidate: &mut McpConfig,
-    server_id: &str,
-    name: &str,
-    value: Option<String>,
-    reference: &CredentialRef,
-) -> Result<(), ConfigSectionMutationError> {
-    if value.as_deref().is_some_and(is_masked_api_key) {
-        return Err(ConfigSectionMutationError::Invalid(
-            "masked MCP credential placeholders are not accepted".to_string(),
-        ));
-    }
-    let server = candidate
-        .servers
-        .iter_mut()
-        .find(|server| server.id == server_id);
-    match (server, value) {
-        (Some(server), Some(value)) if !value.is_empty() => {
-            let headers = match &mut server.transport {
-                TransportConfig::StreamableHttp(http) => &mut http.headers,
-                TransportConfig::Stdio(_) => {
-                    return Err(ConfigSectionMutationError::Invalid(
-                        "MCP header credentials require an HTTP server".to_string(),
-                    ))
-                }
-            };
-            let header = headers
-                .iter_mut()
+impl McpField {
+    fn reference(
+        self,
+        current: Option<&TransportConfig>,
+        server_id: &str,
+        name: &str,
+    ) -> Result<CredentialRef, ConfigSectionMutationError> {
+        let raw = match (self, current) {
+            (Self::Env, Some(TransportConfig::Stdio(stdio))) => stdio.env_credential_refs.get(name),
+            (Self::Header, Some(TransportConfig::StreamableHttp(http))) => http
+                .headers
+                .iter()
                 .find(|header| header.name == name)
-                .ok_or_else(|| {
-                    ConfigSectionMutationError::Invalid(
-                        "MCP header credential target is missing from the server config"
-                            .to_string(),
-                    )
-                })?;
-            header.value = value;
-            header.credential_ref = Some(reference.as_str().to_string());
+                .and_then(|header| header.credential_ref.as_ref()),
+            _ => None,
+        };
+        if let Some(raw) = raw {
+            return CredentialRef::parse(raw.clone()).map_err(|_| {
+                ConfigSectionMutationError::Invalid(
+                    "MCP credential reference is invalid".to_string(),
+                )
+            });
         }
-        (_, Some(_)) => {
-            return Err(ConfigSectionMutationError::Invalid(
-                "MCP credential replacement cannot be empty".to_string(),
-            ))
+        let kind = match self {
+            Self::Env => "env",
+            Self::Header => "header",
+        };
+        credential_ref("mcp", server_id, &format!("{kind}_{name}"))
+            .map_err(ConfigSectionMutationError::Store)
+    }
+
+    fn apply(
+        self,
+        target: Option<&mut TransportConfig>,
+        name: String,
+        value: Option<String>,
+        reference: &CredentialRef,
+    ) -> Result<(), ConfigSectionMutationError> {
+        let invalid = |reason: &str| ConfigSectionMutationError::Invalid(reason.to_owned());
+        if value.as_deref().is_some_and(is_masked_api_key) {
+            return Err(invalid(
+                "masked MCP credential placeholders are not accepted",
+            ));
         }
-        (Some(server), None) => {
-            let headers = match &mut server.transport {
-                TransportConfig::StreamableHttp(http) => Some(&mut http.headers),
-                TransportConfig::Stdio(_) => None,
-            };
-            if let Some(headers) = headers {
-                if let Some(header) = headers.iter_mut().find(|header| header.name == name) {
+        if value
+            .as_ref()
+            .is_some_and(|v| v.is_empty() || target.is_none())
+        {
+            return Err(invalid("MCP credential replacement cannot be empty"));
+        }
+        match (self, target, value) {
+            (Self::Env, Some(TransportConfig::Stdio(stdio)), Some(value)) => {
+                stdio.env.insert(name.clone(), value);
+                stdio
+                    .env_credential_refs
+                    .insert(name, reference.as_str().to_owned());
+            }
+            (Self::Header, Some(TransportConfig::StreamableHttp(http)), Some(value)) => {
+                let header = http
+                    .headers
+                    .iter_mut()
+                    .find(|header| header.name == name)
+                    .ok_or_else(|| {
+                        invalid("MCP header credential target is missing from the server config")
+                    })?;
+                header.value = value;
+                header.credential_ref = Some(reference.as_str().to_owned());
+            }
+            (Self::Env, _, Some(_)) => {
+                return Err(invalid(
+                    "MCP environment credentials require a stdio server",
+                ))
+            }
+            (Self::Header, _, Some(_)) => {
+                return Err(invalid("MCP header credentials require an HTTP server"))
+            }
+            (Self::Env, Some(TransportConfig::Stdio(stdio)), None) => {
+                stdio.env.remove(&name);
+                stdio.env_credential_refs.remove(&name);
+            }
+            (Self::Header, Some(TransportConfig::StreamableHttp(http)), None) => {
+                if let Some(header) = http.headers.iter_mut().find(|header| header.name == name) {
                     header.value.clear();
                     header.credential_ref = None;
                 }
             }
+            // Clearing a removed server or an already absent field is idempotent.
+            (_, _, None) => {}
         }
-        (None, None) => {}
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(test)]

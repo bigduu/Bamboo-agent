@@ -223,10 +223,9 @@ impl App {
         let displayed_run = watch.displayed_run.clone();
         let attached_run = watch.attached_run.clone();
         let draining = watch.draining;
-        let client = self.client.clone();
         let stream_epoch = self.sse_epoch;
         let context_id = self.chat.context_id;
-        tokio::spawn(async move {
+        self.spawn_request(tx, async move |client| {
             let result = match tokio::time::timeout(
                 BACKGROUND_STATUS_POLL_TIMEOUT,
                 observe_loop(
@@ -240,16 +239,16 @@ impl App {
             )
             .await
             {
-                Ok(result) => result.map_err(|error| error.to_string()),
+                Ok(result) => loaded(result),
                 Err(_) => Err("Session loop status timed out".to_string()),
             };
-            let _ = tx.send(AppEvent::SessionLoopObserved {
+            AppEvent::SessionLoopObserved {
                 context_id,
                 session_id,
                 watch_token,
                 stream_epoch,
                 result,
-            });
+            }
         });
     }
 

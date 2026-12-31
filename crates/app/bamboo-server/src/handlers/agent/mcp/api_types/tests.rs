@@ -175,3 +175,27 @@ fn api_rejects_retired_sse_without_mainstream_fallback() {
     let request: MainstreamServerRequest = serde_json::from_value(serde_json::json!({"id": "remote", "url": "https://example.test/sse", "transport_kind": "sse"})).unwrap();
     assert!(request.into_internal(None).is_err());
 }
+
+#[test]
+fn flat_request_keeps_the_wire_boundary_and_path_id() {
+    use serde_json::json;
+    for field in [
+        "env_credential_refs",
+        "headers_encrypted",
+        "header_credential_refs",
+        "headers",
+    ] {
+        let body = json!({"id": "body", "url": "https://example.test", (field): {}});
+        assert!(
+            serde_json::from_value::<MainstreamServerRequest>(body).is_err(),
+            "{field}"
+        );
+    }
+    let request: MainstreamServerRequest = serde_json::from_value(
+        json!({"id": "body", "command": "x", "disabled": true, "enabled": true}),
+    )
+    .unwrap();
+    let config = request.into_internal(Some("path".into())).unwrap();
+    assert_eq!(config.id, "path");
+    assert!(config.enabled);
+}

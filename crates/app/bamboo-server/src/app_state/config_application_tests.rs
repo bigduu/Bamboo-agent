@@ -471,7 +471,7 @@ fn actual_provider_and_mcp_publications_preserve_unrelated_receipts() {
         }
         let rev = application_section(&state, SectionId::Providers).revision;
         state
-            .put_provider_settings(rev, |_old, candidate| {
+            .put_provider_settings_with_unbound(rev, false, |_old, candidate| {
                 candidate
                     .provider_instances
                     .values_mut()
@@ -814,7 +814,7 @@ fn actual_typed_provider_failure_keeps_receipt_and_repair_converges() {
         let before = application_report(&state).await;
         let rev = application_section(&state, SectionId::Providers).revision;
         assert!(state
-            .put_provider_settings(rev, |_old, candidate| {
+            .put_provider_settings_with_unbound(rev, false, |_old, candidate| {
                 candidate.provider = "unavailable-provider".into();
                 candidate.default_provider_instance = Some("unavailable-instance".into());
                 Ok((BTreeSet::new(), BTreeSet::new()))
@@ -845,7 +845,7 @@ fn actual_typed_provider_failure_keeps_receipt_and_repair_converges() {
             "provider_initialization_failed"
         );
         let revision = state
-            .put_provider_settings(rev, |_old, candidate| {
+            .put_provider_settings_with_unbound(rev, false, |_old, candidate| {
                 candidate
                     .provider_instances
                     .values_mut()
@@ -913,8 +913,9 @@ fn provider_owned_publication_cannot_attribute_old_core_proxy_to_new_credentials
         // Provider owns only its metadata/keys. Adopting the rotated credential
         // document cannot update or prove the running sibling Core proxy.
         let revision = state
-            .put_provider_settings(
+            .put_provider_settings_with_unbound(
                 application_section(&state, SectionId::Providers).revision,
+                false,
                 |_old, candidate| {
                     candidate
                         .provider_instances
@@ -1281,7 +1282,7 @@ fn next_round_waits_for_the_committed_provider_model_list_to_reach_live_config()
         let revision = application_section(&state, SectionId::Providers).revision;
         let route = provider.clone();
         state
-            .put_provider_settings(revision, move |_, config| {
+            .put_provider_settings_with_unbound(revision, false, move |_, config| {
                 config.features.provider_model_ref = true;
                 config.defaults = Some(
                     serde_json::from_value(json!({
@@ -1378,7 +1379,7 @@ fn next_round_requires_publication_of_the_account_local_vision_model() {
         let revision = application_section(&state, SectionId::Providers).revision;
         let id = provider.clone();
         state
-            .put_provider_settings(revision, move |_, config| {
+            .put_provider_settings_with_unbound(revision, false, move |_, config| {
                 config.defaults = Some(
                     serde_json::from_value(json!({
                         "chat":{"provider":id, "model":"chat-model"}

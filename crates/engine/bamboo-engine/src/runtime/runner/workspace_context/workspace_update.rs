@@ -1,5 +1,6 @@
 use crate::project_context::WorkspaceBindingStatus;
 use bamboo_agent_core::tools::{ToolCall, ToolResult};
+use bamboo_domain::JsonFields;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::runtime::runner) struct WorkspaceUpdate {
@@ -24,13 +25,9 @@ pub(in crate::runtime::runner) fn extract_workspace_path_from_tool_result(
 
     let payload: serde_json::Value = serde_json::from_str(&result.result).ok()?;
     let path = payload
-        .get("workspace")
-        .and_then(|value| value.as_str())
+        .str_field("workspace")
         .and_then(bamboo_domain::trim_nonempty_owned)?;
-    let binding_status = match payload
-        .get("binding_status")
-        .and_then(|value| value.as_str())
-    {
+    let binding_status = match payload.str_field("binding_status") {
         Some("registered") => WorkspaceBindingStatus::Registered,
         _ => WorkspaceBindingStatus::Unregistered,
     };

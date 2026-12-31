@@ -3,7 +3,6 @@
 
 use super::NotificationRelayDeps;
 use bamboo_storage::v2::TerminalRecoveryVersion;
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     hash::{DefaultHasher, Hash, Hasher},
@@ -27,7 +26,7 @@ pub(super) async fn report_block(
     let path = home
         .join("diagnostics")
         .join("terminal-recovery-v1")
-        .join(hex::encode(Sha256::digest(target.as_bytes())));
+        .join(bamboo_domain::sha256_hex(target.as_bytes()));
     let recorded = tokio::task::spawn_blocking(move || record(&path, &stamp)).await;
     let fresh = match recorded {
         Ok(Ok(false)) => return,

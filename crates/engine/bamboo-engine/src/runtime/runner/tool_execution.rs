@@ -1,5 +1,8 @@
 //! Tool execution helpers for the agent loop runner.
 
+use self::per_call::ToolExecutionOutcome;
+use crate::runtime::loop_control::suspension;
+use bamboo_agent_core::tools::observe_tool_suspension;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -11,7 +14,7 @@ use tokio::sync::mpsc;
 use crate::runtime::config::AgentLoopConfig;
 use crate::runtime::task_context::TaskLoopContext;
 use bamboo_agent_core::tools::{
-    ExecutingSupervisorObservation, ToolCall, ToolExecutor, ToolSchema,
+    ExecutingSupervisorObservation, ToolCall, ToolExecutionSessionFlags, ToolExecutor, ToolSchema,
 };
 use bamboo_agent_core::{AgentError, AgentEvent, Role, Session};
 use bamboo_domain::future::boxed_for_debug;
@@ -20,7 +23,7 @@ use bamboo_domain::{
 };
 use bamboo_llm::LLMProvider;
 use bamboo_metrics::types::ToolDecision;
-use bamboo_metrics::{MetricsCollector, RoundStatus as MetricsRoundStatus};
+use bamboo_metrics::MetricsCollector;
 
 pub(super) use learning::relevance::LessonQuery;
 #[cfg(test)]
@@ -93,7 +96,6 @@ mod condition_wait;
 mod events;
 mod execution_paths;
 mod learning;
-mod loop_state;
 pub(crate) mod mcp_projection;
 pub(super) mod mcp_tasks;
 #[cfg(test)]
@@ -117,12 +119,10 @@ pub(super) use task::apply_status_updates;
 pub(super) use task::maybe_handle_taskwrite;
 pub(crate) mod tool_error_collector;
 
-use loop_state::RoundExecutionState;
-
 // Bound live processes only. Reads and queued dependencies use no slots.
 const MAX_RUNNING_COMMANDS: usize = 4;
 
-fn noninteractive_admission(flags: bamboo_agent_core::tools::ToolExecutionSessionFlags) -> bool {
+fn noninteractive_admission(flags: ToolExecutionSessionFlags) -> bool {
     !flags.plan_read_only && (flags.auto_approve_permissions || flags.bypass_permissions)
 }
 
@@ -178,7 +178,7 @@ async fn concurrent_access(
     call: &ToolCall,
     tools: &Arc<dyn ToolExecutor>,
     admitted: Option<&str>,
-    flags: bamboo_agent_core::tools::ToolExecutionSessionFlags,
+    flags: ToolExecutionSessionFlags,
     may_write: bool,
 ) -> Option<Access> {
     let name = call.function.name.as_str();
@@ -230,13 +230,57 @@ pub(crate) fn legacy_effective_callable_set(
     )
 }
 
+#[derive(Debug, Default)]
+struct RoundExecutionState {
+    /// These exact inputs already have a failure record in the assistant
+    /// checkpoint. Their positions still participate in normal dispatch policy.
+    checkpointed_failed_arguments: HashSet<String>,
+    single_tool_call: bool,
+    /// Finish pairing a multi-call turn before checkpointing and publishing its question.
+    defer_question: bool,
+    result: RoundToolExecutionResult,
+}
+
+#[derive(Debug, Default)]
 pub(crate) struct RoundToolExecutionResult {
     pub condition_wait: Option<bamboo_domain::ConditionWait>,
     pub awaiting_clarification: bool,
     pub waiting_for_children: bool,
     pub yield_supervisor_wait: bool,
-    pub round_status: MetricsRoundStatus,
     pub round_error: Option<String>,
+}
+
+enum TimeoutCause {
+    Tool,
+    Batch,
+    RunningRefusal,
+}
+
+fn tool_timeout(
+    call: &ToolCall,
+    admitted: Option<&str>,
+    timeout: std::time::Duration,
+    cause: TimeoutCause,
+) -> ToolExecutionOutcome {
+    let violation = matches!(cause, TimeoutCause::RunningRefusal);
+    let message = match cause {
+        TimeoutCause::Tool => format!("Tool '{}' timed out after {timeout:?}", call.function.name),
+        TimeoutCause::Batch => format!(
+            "Parallel batch timed out after {timeout:?} (call {})",
+            call.id
+        ),
+        TimeoutCause::RunningRefusal => {
+            record_running_refusal();
+            suspension::RUNNING_REFUSAL.into()
+        }
+    };
+    ToolExecutionOutcome {
+        portable_tool: per_call::portable_tool_for_admitted_call(admitted, call),
+        post_tool_hook_eligible: !violation,
+        managed_running_violation: violation,
+        tool_duration: timeout,
+        ..ToolExecutionOutcome::without_post_hook(Err(message))
+    }
 }
 
 struct SingleToolExecutionControl {
@@ -247,11 +291,11 @@ struct SingleToolExecutionControl {
 fn checkpointed_argument_failure(
     failed_arguments: &HashSet<String>,
     tool_call: &ToolCall,
-) -> Option<per_call::ToolExecutionOutcome> {
+) -> Option<ToolExecutionOutcome> {
     failed_arguments
         .contains(&tool_call.function.arguments)
         .then(|| {
-            per_call::ToolExecutionOutcome::rejected_before_dispatch(invalid_arguments_message(
+            ToolExecutionOutcome::rejected_before_dispatch(invalid_arguments_message(
                 &tool_call.function.name,
             ))
         })
@@ -278,11 +322,10 @@ async fn execute_and_apply_single_tool_call(
     state: &mut RoundExecutionState,
     policy_guard: &mut policy::ToolPolicyGuard,
 ) -> Result<SingleToolExecutionControl, AgentError> {
-    let session_flags =
-        bamboo_agent_core::tools::ToolExecutionSessionFlags::from_session_and_configured_mode(
-            session,
-            config.permission_mode.unwrap_or_default(),
-        );
+    let session_flags = ToolExecutionSessionFlags::from_session_and_configured_mode(
+        session,
+        config.permission_mode.unwrap_or_default(),
+    );
     let executing_caller = bamboo_domain::SessionCallerReference::from(&*session);
     let root_session_id = session.root_session_id.clone();
     let executing_supervisor =
@@ -293,283 +336,203 @@ async fn execute_and_apply_single_tool_call(
         effective_callable_set,
         &tool_call.function.name,
     );
-    // Plan mode gate: block mutating tools (except pause/clarification tools)
-    if session_flags.plan_read_only {
-        let tool_name = tool_call.function.name.trim();
-        // An unavailable legacy shell call will be rejected by admission with
-        // recovery guidance that respects the same read-only flag.
-        let retired_shell = admitted_execution_name.is_none()
-            && bamboo_domain::tool_names::retired_shell_tool_replacement(tool_name).is_some();
-        if !retired_shell && !bamboo_tools::orchestrator::plan_mode_allows_tool(tool_name) {
-            tracing::warn!(
-                "[{}][round:{}] Plan mode blocked mutating tool: tool_call_id={}, tool_name={}",
-                session_id,
-                round,
-                tool_call.id,
-                tool_name
-            );
-            let error = if admitted_execution_name.is_none()
-                && effective_callable_set.is_malformed_model_reference(tool_name)
-            {
-                INVALID_TOOL_NAME_MESSAGE.to_owned()
-            } else {
-                format!("Plan mode: {tool_name} operation blocked")
-            };
-            let outcome = per_call::ToolExecutionOutcome::rejected_before_dispatch(error);
-            let task_hint = build_task_compression_hint(task_context);
-            let outcome = output_compressor::maybe_compress(
-                &tool_call.function.name,
-                &tool_call.function.arguments,
-                session_id,
-                outcome,
-                session
-                    .effective_token_budget()
-                    .map(|b| b.max_tool_output_tokens)
-                    .unwrap_or(0),
-                build_context_pressure(session),
-                task_hint.as_ref(),
-            )
-            .await;
-            let should_break = per_call::apply_tool_execution_outcome(
-                per_call::ToolExecutionApplyContext {
-                    policy_guard,
-                    admitted_execution_name: admitted_execution_name.as_deref(),
-                    empty_running_poll: None,
-                    tool_call,
-                    event_tx,
-                    metrics_collector: completion_metrics(
-                        metrics_collector,
-                        round_id,
-                        &tool_call.id,
-                        false,
-                        &outcome,
-                    ),
-                    session_id,
-                    round_id,
-                    round,
-                    session,
-                    tools,
-                    session_flags,
-                    config,
-                    runtime_state,
-                    task_context,
-                    state,
-                },
-                outcome,
-                None,
-            )
-            .await?;
-            return Ok(SingleToolExecutionControl {
-                should_break,
-                stop_round: false,
-            });
-        }
-    }
-
-    let quiet_tracking_active =
-        no_progress::quiet_poll_guard_active(session, runtime_state, config);
-    if quiet_tracking_active && policy_guard.quiet_polls.pending() {
-        policy_guard.quiet_polls.retain_owned_handles(
-            &bamboo_tools::tools::bash_runtime::uncollected_polled_shells_for_session(session_id),
-        );
-    }
-    let checkpointed_failure =
-        checkpointed_argument_failure(&state.checkpointed_failed_arguments, tool_call).or_else(
-            || {
-                crate::session_app::child_session::team_review::rejection(
-                    session,
-                    admitted_execution_name.as_deref(),
-                    &tool_call.function.arguments,
-                )
-                .map(per_call::ToolExecutionOutcome::rejected_before_dispatch)
-            },
-        );
-    let suppressed = (checkpointed_failure.is_none() && quiet_tracking_active)
-        .then(|| {
-            policy_guard
-                .quiet_polls
-                .suppress(tool_call, admitted_execution_name.as_deref())
-        })
-        .flatten();
+    let admitted = admitted_execution_name.as_deref();
     let mut stop_round = false;
     let tool_start_emitted = AtomicBool::new(false);
-    let mut repair_attempt = None;
-    let outcome = match policy_guard.check_before_execution_for_name(
-        tool_call,
-        0,
-        admitted_execution_name.as_deref(),
-    ) {
-        Ok(()) if checkpointed_failure.is_some() => {
-            checkpointed_failure.expect("checked argument failure")
+    let tool_name = tool_call.function.name.trim();
+    let plan_blocked = session_flags.plan_read_only
+        && !(admitted.is_none()
+            && bamboo_domain::tool_names::retired_shell_tool_replacement(tool_name).is_some())
+        && !bamboo_tools::orchestrator::plan_mode_allows_tool(tool_name);
+    // Plan refusals bypass policy checks, dispatch and learning. They still
+    // need the same application, including history and tool result events.
+    let (outcome, raw_fingerprint) = if plan_blocked {
+        tracing::warn!(
+            "[{}][round:{}] Plan mode blocked mutating tool: tool_call_id={}, tool_name={}",
+            session_id,
+            round,
+            tool_call.id,
+            tool_name
+        );
+        let error = if admitted.is_none()
+            && effective_callable_set.is_malformed_model_reference(tool_name)
+        {
+            INVALID_TOOL_NAME_MESSAGE.to_owned()
+        } else {
+            format!("Plan mode: {tool_name} operation blocked")
+        };
+        (ToolExecutionOutcome::rejected_before_dispatch(error), None)
+    } else {
+        let quiet_tracking_active =
+            no_progress::quiet_poll_guard_active(session, runtime_state, config);
+        let owned_shells =
+            || bamboo_tools::tools::bash_runtime::uncollected_polled_shells_for_session(session_id);
+        if quiet_tracking_active && policy_guard.quiet_polls.pending() {
+            policy_guard
+                .quiet_polls
+                .retain_owned_handles(&owned_shells());
         }
-        Ok(()) if suppressed.is_some() => {
-            if let Some(metrics) = metrics_collector {
-                metrics.record_tool_decision(round_id, &tool_call.id, ToolDecision::Skipped);
-            }
-            per_call::ToolExecutionOutcome {
-                output_cap: None,
-                permission_replay_origin: None,
-                needs_human: None,
-                portable_tool: per_call::portable_tool_for_admitted_call(
-                    session_behavior_version,
-                    effective_callable_set,
-                    tool_call,
-                ),
-                post_tool_hook_eligible: false,
-                managed_running_violation: false,
-                rejected_before_dispatch: false,
-                result: Ok(suppressed.expect("checked suppression")),
-                tool_duration: std::time::Duration::ZERO,
-            }
-        }
-        Ok(()) => {
-            if admitted_execution_name.as_deref() == Some("exec_command")
-                && !session_flags.plan_read_only
-            {
-                repair_attempt = boxed_for_debug(|| {
-                    learning::Learning::begin_repair(session, config, tools.as_ref(), tool_call)
-                })
-                .await;
-            }
-            let managed_parallel_call = crate::runtime::loop_control::suspension::active(config)
-                && is_shared_read(tool_call, tools);
-            let dispatch = per_call::execute_model_requested_tool_call_only(
-                effective_callable_set,
-                per_call::ToolExecutionOnlyContext {
-                    session_behavior_version,
-                    vision_support,
-                    output_cap: None,
-                    tool_call,
-                    event_tx,
-                    metrics_collector,
-                    tool_start_emitted: Some(&tool_start_emitted),
-                    session_id,
-                    root_session_id: &root_session_id,
-                    executing_supervisor,
-                    executing_caller: Some(&executing_caller),
-                    round_id,
-                    round,
-                    tools,
-                    config,
-                    // Portable hooks can be enabled while ToolStart is awaiting
-                    // delivery. Sequential calls always carry the state needed
-                    // by the execution-time hook check.
-                    hook_session: Some(&mut *session),
-                    hook_runtime_state: Some(&mut *runtime_state),
-                    session_flags,
-                    available_tool_schemas,
+        let checkpointed_failure =
+            checkpointed_argument_failure(&state.checkpointed_failed_arguments, tool_call).or_else(
+                || {
+                    crate::session_app::child_session::team_review::rejection(
+                        session,
+                        admitted,
+                        &tool_call.function.arguments,
+                    )
+                    .map(ToolExecutionOutcome::rejected_before_dispatch)
                 },
             );
-            let dispatch = bamboo_tools::tools::exec_command::with_start_observer(
-                repair_attempt.as_ref().map(|attempt| {
-                    attempt.clone()
-                        as std::sync::Arc<dyn bamboo_tools::tools::exec_command::StartObserver>
-                }),
-                dispatch,
-            );
-            if managed_parallel_call {
-                // Routing an active managed call through the sequential apply
-                // boundary must retain the old parallel path's finite limits.
-                let timeout = std::time::Duration::from_secs(
-                    config
-                        .per_tool_timeout_secs
-                        .min(config.parallel_batch_timeout_secs),
+        let suppressed = (checkpointed_failure.is_none() && quiet_tracking_active)
+            .then(|| policy_guard.quiet_polls.suppress(tool_call, admitted))
+            .flatten();
+        let mut repair_attempt = None;
+        let policy = policy_guard.check_before_execution_for_name(tool_call, 0, admitted);
+        let outcome = match (policy, checkpointed_failure, suppressed) {
+            (Ok(()), Some(failure), _) => failure,
+            (Ok(()), None, Some(result)) => {
+                if let Some(metrics) = metrics_collector {
+                    metrics.record_tool_decision(round_id, &tool_call.id, ToolDecision::Skipped);
+                }
+                ToolExecutionOutcome {
+                    portable_tool: per_call::portable_tool_for_admitted_call(admitted, tool_call),
+                    ..ToolExecutionOutcome::without_post_hook(Ok(result))
+                }
+            }
+            (Ok(()), None, None) => {
+                if admitted == Some("exec_command") && !session_flags.plan_read_only {
+                    repair_attempt = boxed_for_debug(|| {
+                        learning::Learning::begin_repair(session, config, tools.as_ref(), tool_call)
+                    })
+                    .await;
+                }
+                let managed_parallel_call =
+                    suspension::active(config) && is_shared_read(tool_call, tools);
+                let dispatch = per_call::execute_model_requested_tool_call_only(
+                    effective_callable_set,
+                    per_call::ToolExecutionOnlyContext {
+                        session_behavior_version,
+                        vision_support,
+                        output_cap: None,
+                        tool_call,
+                        event_tx,
+                        metrics_collector,
+                        tool_start_emitted: Some(&tool_start_emitted),
+                        session_id,
+                        root_session_id: &root_session_id,
+                        executing_supervisor,
+                        executing_caller: Some(&executing_caller),
+                        round_id,
+                        round,
+                        tools,
+                        config,
+                        // Portable hooks can be enabled while ToolStart is awaiting
+                        // delivery. Sequential calls always carry the state needed
+                        // by the execution-time hook check.
+                        hook_session: Some(&mut *session),
+                        hook_runtime_state: Some(&mut *runtime_state),
+                        session_flags,
+                        available_tool_schemas,
+                    },
                 );
-                match bamboo_infrastructure::telemetry::with_timeout(timeout, dispatch).await {
-                    Ok(result) => result?,
-                    Err(_) => {
-                        let violation = bamboo_agent_core::tools::suspension_running_violated();
-                        if violation {
-                            if let Some(resources) = bamboo_tools::LocalTaskResources::current() {
-                                resources.record_unconfirmed(
-                                    crate::runtime::loop_control::suspension::RUNNING_REFUSAL,
-                                );
-                            }
-                        }
-                        per_call::ToolExecutionOutcome {
-                            output_cap: None,
-                            permission_replay_origin: None,
-                            needs_human: None,
-                            portable_tool: per_call::portable_tool_for_admitted_call(
-                                session_behavior_version,
-                                effective_callable_set,
+                let dispatch = bamboo_tools::tools::exec_command::with_start_observer(
+                    repair_attempt.as_ref().map(|attempt| {
+                        attempt.clone()
+                            as std::sync::Arc<dyn bamboo_tools::tools::exec_command::StartObserver>
+                    }),
+                    dispatch,
+                );
+                if managed_parallel_call {
+                    // Routing an active managed call through the sequential apply
+                    // boundary must retain the old parallel path's finite limits.
+                    let timeout = std::time::Duration::from_secs(
+                        config
+                            .per_tool_timeout_secs
+                            .min(config.parallel_batch_timeout_secs),
+                    );
+                    match bamboo_infrastructure::telemetry::with_timeout(timeout, dispatch).await {
+                        Ok(result) => result?,
+                        Err(_) => {
+                            let violation = bamboo_agent_core::tools::suspension_running_violated();
+                            tool_timeout(
                                 tool_call,
-                            ),
-                            post_tool_hook_eligible: !violation,
-                            managed_running_violation: violation,
-                            rejected_before_dispatch: false,
-                            result: Err(if violation {
-                                crate::runtime::loop_control::suspension::RUNNING_REFUSAL.into()
-                            } else {
-                                format!(
-                                    "Tool '{}' timed out after {:?}",
-                                    tool_call.function.name, timeout
-                                )
-                            }),
-                            tool_duration: timeout,
+                                admitted,
+                                timeout,
+                                if violation {
+                                    TimeoutCause::RunningRefusal
+                                } else {
+                                    TimeoutCause::Tool
+                                },
+                            )
                         }
                     }
+                } else {
+                    dispatch.await?
                 }
-            } else {
-                dispatch.await?
             }
-        }
-        Err(violation) => {
-            stop_round = violation.should_stop_round();
-            let message = violation.into_message();
-            tracing::warn!(
-                "[{}][round:{}] Tool call blocked by policy before execution: tool_call_id={}, tool_name={}, error={}",
-                session_id,
-                round,
-                tool_call.id,
-                tool_call.function.name,
-                message
-            );
-            per_call::ToolExecutionOutcome::rejected_before_dispatch(message)
-        }
-    };
+            (Err(violation), _, _) => {
+                stop_round = violation.should_stop_round();
+                let message = violation.into_message();
+                tracing::warn!(
+                    "[{}][round:{}] Tool call blocked by policy before execution: tool_call_id={}, tool_name={}, error={}",
+                    session_id,
+                    round,
+                    tool_call.id,
+                    tool_call.function.name,
+                    message
+                );
+                ToolExecutionOutcome::rejected_before_dispatch(message)
+            }
+        };
 
-    // Compare raw output: changing evidence hidden by compression is still progress.
-    let raw_fingerprint = policy::dispatched_tool_fingerprint(tool_call, &outcome);
-    if let Some(attempt) = repair_attempt {
+        // Compare raw output: changing evidence hidden by compression is still progress.
+        let raw_fingerprint = policy::dispatched_tool_fingerprint(tool_call, &outcome);
+        if let Some(attempt) = repair_attempt {
+            boxed_for_debug(|| {
+                policy_guard.learning.finish_repair(
+                    session,
+                    config,
+                    tools.as_ref(),
+                    attempt,
+                    &outcome,
+                )
+            })
+            .await;
+        }
         boxed_for_debug(|| {
-            policy_guard
-                .learning
-                .finish_repair(session, config, tools.as_ref(), attempt, &outcome)
+            policy_guard.learning.observe(
+                session,
+                config,
+                tools.as_ref(),
+                session_flags.plan_read_only,
+                &outcome,
+            )
         })
         .await;
-    }
-    boxed_for_debug(|| {
-        policy_guard.learning.observe(
-            session,
-            config,
-            tools.as_ref(),
-            session_flags.plan_read_only,
-            &outcome,
-        )
-    })
-    .await;
-    policy_guard.observe_raw_observation(tool_call, &outcome.result);
-    policy_guard.child_inspections.observe(
-        tool_call,
-        &outcome.result,
-        outcome
-            .portable_tool
-            .as_ref()
-            .map(|tool| tool.execution_name())
-            .or(admitted_execution_name.as_deref()),
-    );
-    if quiet_tracking_active {
-        policy_guard
-            .quiet_polls
-            .observe(tool_call, &outcome, admitted_execution_name.as_deref());
-        // Foreign implementations under the reserved spelling cannot retain
-        // evidence for an absent handle or another owner's command. Expired
-        // handles must not permanently occupy the bounded policy capacity.
-        policy_guard.quiet_polls.retain_owned_handles(
-            &bamboo_tools::tools::bash_runtime::uncollected_polled_shells_for_session(session_id),
+        policy_guard.observe_raw_observation(tool_call, &outcome.result);
+        policy_guard.child_inspections.observe(
+            tool_call,
+            &outcome.result,
+            outcome
+                .portable_tool
+                .as_ref()
+                .map(|tool| tool.execution_name())
+                .or(admitted),
         );
-    }
+        if quiet_tracking_active {
+            policy_guard
+                .quiet_polls
+                .observe(tool_call, &outcome, admitted);
+            // Foreign implementations under the reserved spelling cannot retain
+            // evidence for an absent handle or another owner's command. Expired
+            // handles must not permanently occupy the bounded policy capacity.
+            policy_guard
+                .quiet_polls
+                .retain_owned_handles(&owned_shells());
+        }
+        (outcome, raw_fingerprint)
+    };
+
     // Use exactly the scalar observed by this dispatch, including unknown/zero.
     // Pre-dispatch failures retain the original local projection.
     let max_tool_tokens = outcome
@@ -580,9 +543,8 @@ async fn execute_and_apply_single_tool_call(
                 .map(|budget| budget.max_tool_output_tokens)
         })
         .unwrap_or(0);
-    let empty_running_poll = metrics_collector.and_then(|_| {
-        quiet_poll::measure_poll(tool_call, &outcome, admitted_execution_name.as_deref())
-    });
+    let empty_running_poll =
+        metrics_collector.and_then(|_| quiet_poll::measure_poll(tool_call, &outcome, admitted));
     // Compress tool output before applying
     let task_hint = build_task_compression_hint(task_context);
     let outcome = if outcome
@@ -606,7 +568,7 @@ async fn execute_and_apply_single_tool_call(
     let should_break = per_call::apply_tool_execution_outcome(
         per_call::ToolExecutionApplyContext {
             policy_guard,
-            admitted_execution_name: admitted_execution_name.as_deref(),
+            admitted_execution_name: admitted,
             empty_running_poll,
             tool_call,
             event_tx,
@@ -902,26 +864,38 @@ pub(super) async fn execute_admitted_tool_calls(
     );
     let dispatch =
         bamboo_tools::tools::exec_command::ShellWorkspace::scope(shell_workspace, dispatch);
-    if let Some(control) = control {
-        let (result, observation) =
-            bamboo_agent_core::tools::observe_tool_suspension(false, dispatch).await;
-        if observation.running_seen {
-            control.record_running_observed();
-        }
-        if observation.forbidden_running_seen {
-            if let Some(resources) = bamboo_tools::LocalTaskResources::current() {
-                resources
-                    .record_unconfirmed(crate::runtime::loop_control::suspension::RUNNING_REFUSAL);
-            }
-            result?;
-            return Err(AgentError::Tool(
-                crate::runtime::loop_control::suspension::RUNNING_REFUSAL.into(),
-            ));
-        }
-        result
+    if control.is_some() {
+        check_observed_result(control, observe_tool_suspension(false, dispatch).await)
     } else {
         dispatch.await
     }
+}
+
+fn record_running_refusal() {
+    if let Some(resources) = bamboo_tools::LocalTaskResources::current() {
+        resources.record_unconfirmed(suspension::RUNNING_REFUSAL);
+    }
+}
+
+// Account for detached work even on error, but keep the original failure.
+fn check_observed_result<T>(
+    control: Option<&crate::runtime::loop_control::LoopControlConfig>,
+    (result, observation): (
+        Result<T, AgentError>,
+        bamboo_agent_core::tools::ToolSuspensionObservation,
+    ),
+) -> Result<T, AgentError> {
+    if observation.running_seen {
+        if let Some(control) = control {
+            control.record_running_observed();
+        }
+    }
+    if observation.forbidden_running_seen {
+        record_running_refusal();
+        result?;
+        return Err(AgentError::Tool(suspension::RUNNING_REFUSAL.into()));
+    }
+    result
 }
 
 // Resolve the same exact registration or legacy alias as dispatch. A text-only
@@ -1010,12 +984,11 @@ async fn execute_round_tool_calls_inner(
             ToolBoundary::refresh(config, session, runtime_state).await?;
         }
         let tool_call = &tool_calls[next_index];
-        if !before_hook
-            && !crate::runtime::loop_control::suspension::active(config)
-            && next_index + 1 < tool_calls.len()
-        {
-            let session_flags = bamboo_agent_core::tools::ToolExecutionSessionFlags::from_session_and_configured_mode(
-                session, config.permission_mode.unwrap_or_default());
+        if !before_hook && !suspension::active(config) && next_index + 1 < tool_calls.len() {
+            let session_flags = ToolExecutionSessionFlags::from_session_and_configured_mode(
+                session,
+                config.permission_mode.unwrap_or_default(),
+            );
             let per_tool_timeout = std::time::Duration::from_secs(config.per_tool_timeout_secs);
             let parallel_timeout =
                 std::time::Duration::from_secs(config.parallel_batch_timeout_secs);
@@ -1119,31 +1092,16 @@ async fn execute_round_tool_calls_inner(
                         )
                         .await
                         .unwrap_or_else(|_| {
-                            Ok(per_call::ToolExecutionOutcome {
-                                output_cap: None,
-                                permission_replay_origin: None,
-                                needs_human: None,
-                                portable_tool: per_call::portable_tool_for_admitted_call(
-                                    session_behavior_version,
-                                    effective_callable_set,
-                                    tool_call,
-                                ),
-                                post_tool_hook_eligible: true,
-                                managed_running_violation: false,
-                                rejected_before_dispatch: false,
-                                result: Err(if parallel_timeout < per_tool_timeout {
-                                    format!(
-                                        "Parallel batch timed out after {timeout:?} (call {})",
-                                        tool_call.id
-                                    )
+                            Ok(tool_timeout(
+                                tool_call,
+                                admitted.as_deref(),
+                                timeout,
+                                if parallel_timeout < per_tool_timeout {
+                                    TimeoutCause::Batch
                                 } else {
-                                    format!(
-                                        "Tool '{}' timed out after {:?}",
-                                        tool_call.function.name, timeout
-                                    )
-                                }),
-                                tool_duration: timeout,
-                            })
+                                    TimeoutCause::Tool
+                                },
+                            ))
                         })?
                     };
                     drop(slot);
@@ -1322,7 +1280,7 @@ async fn execute_round_tool_calls_inner(
         {
             continue;
         }
-        let reason = if state.awaiting_clarification {
+        let reason = if state.result.awaiting_clarification {
             "the batch paused for a decision"
         } else {
             "the round stopped before dispatch"
@@ -1344,10 +1302,10 @@ async fn execute_round_tool_calls_inner(
             })
             .await;
     }
-    if state.awaiting_clarification && state.defer_question {
+    if state.result.awaiting_clarification && state.defer_question {
         clarification::publish_question(config, session, event_tx, session_id).await;
     }
-    Ok(state.into_result())
+    Ok(state.result)
 }
 
 #[cfg(test)]
@@ -1545,7 +1503,7 @@ mod tests {
         let config = crate::runtime::config::AgentLoopConfig::default();
         let (event_tx, _event_rx) = mpsc::channel(256);
         let mut runtime = AgentRuntimeState::new("shell-policy");
-        let mut state = super::loop_state::RoundExecutionState::default();
+        let mut state = super::RoundExecutionState::default();
         let mut policy = super::ToolPolicyGuard::new(80, 3);
         for (index, (name, case)) in cases.iter().enumerate() {
             let mut call = tool_call_with_args(name, json!({"test_case":case}));
@@ -2466,12 +2424,13 @@ mod tests {
             ..Default::default()
         };
         let cancel = tokio_util::sync::CancellationToken::new();
-        crate::runtime::runner::round_prelude::refresh_round_boundary_and_prompt_context(
+        crate::runtime::runner::round_prelude::refresh_round_boundary(
             &mut running,
             &mut runtime_state,
             &config,
             None,
             &cancel,
+            None,
             None,
         )
         .await
@@ -2969,7 +2928,7 @@ mod tests {
             ..Default::default()
         };
         let callable = legacy_effective_callable_set(&[]);
-        let mut state = super::loop_state::RoundExecutionState::default();
+        let mut state = super::RoundExecutionState::default();
         let mut policy = super::policy::ToolPolicyGuard::default();
         for call in [
             named_call("markup", "report</arg_value>"),
@@ -3025,7 +2984,7 @@ mod tests {
 
     #[tokio::test]
     async fn plan_mode_gate_remains_authoritative_under_auto() {
-        use super::{execute_and_apply_single_tool_call, loop_state::RoundExecutionState, policy};
+        use super::{execute_and_apply_single_tool_call, policy, RoundExecutionState};
         use bamboo_agent_core::Session;
         use bamboo_config::PermissionMode;
         use tokio::sync::mpsc;
@@ -3086,7 +3045,7 @@ mod tests {
 
     #[tokio::test]
     async fn plan_mode_gate_allows_read_in_pipeline() {
-        use super::{execute_and_apply_single_tool_call, loop_state::RoundExecutionState, policy};
+        use super::{execute_and_apply_single_tool_call, policy, RoundExecutionState};
         use bamboo_agent_core::Session;
         use bamboo_config::PermissionMode;
         use tokio::sync::mpsc;
@@ -3149,7 +3108,7 @@ mod tests {
 
     #[tokio::test]
     async fn host_only_request_permissions_is_rejected_before_tool_start_under_auto() {
-        use super::{execute_and_apply_single_tool_call, loop_state::RoundExecutionState, policy};
+        use super::{execute_and_apply_single_tool_call, policy, RoundExecutionState};
         use bamboo_agent_core::Session;
         use bamboo_config::PermissionMode;
         use tokio::sync::mpsc;
@@ -3205,7 +3164,7 @@ mod tests {
 
     #[tokio::test]
     async fn host_only_request_permissions_is_rejected_before_tool_start_by_default() {
-        use super::{execute_and_apply_single_tool_call, loop_state::RoundExecutionState, policy};
+        use super::{execute_and_apply_single_tool_call, policy, RoundExecutionState};
         use bamboo_agent_core::Session;
         use tokio::sync::mpsc;
 
@@ -3265,7 +3224,7 @@ mod tests {
 
     #[tokio::test]
     async fn plan_mode_gate_allows_exit_plan_mode_tool() {
-        use super::{execute_and_apply_single_tool_call, loop_state::RoundExecutionState, policy};
+        use super::{execute_and_apply_single_tool_call, policy, RoundExecutionState};
         use bamboo_agent_core::Session;
         use bamboo_config::PermissionMode;
         use tokio::sync::mpsc;
@@ -3320,7 +3279,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_mode_does_not_block_write() {
-        use super::{execute_and_apply_single_tool_call, loop_state::RoundExecutionState, policy};
+        use super::{execute_and_apply_single_tool_call, policy, RoundExecutionState};
         use bamboo_agent_core::Session;
         use tokio::sync::mpsc;
 
@@ -3865,7 +3824,7 @@ mod tests {
         let config = crate::runtime::config::AgentLoopConfig::default();
         let (event_tx, _event_rx) = mpsc::channel(128);
         let mut runtime = AgentRuntimeState::new(&sid);
-        let mut state = super::loop_state::RoundExecutionState::default();
+        let mut state = super::RoundExecutionState::default();
         let mut policy = super::policy::ToolPolicyGuard::default();
         let cases = [
             (Some(64), Some(512), Some(64)),

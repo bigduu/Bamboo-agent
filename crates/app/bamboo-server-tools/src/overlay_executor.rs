@@ -1,5 +1,7 @@
 use async_trait::async_trait;
 use bamboo_agent_core::tools::input_guard::{check_parsed_tool_input, check_raw_tool_input};
+use serde_json::Value;
+use std::sync::Arc;
 
 use bamboo_agent_core::tools::{
     parse_tool_args_best_effort, Tool, ToolCall, ToolError, ToolExecutionContext, ToolExecutor,
@@ -19,15 +21,15 @@ enum OverlayRoute {
 /// This is used to add server-only tools (like `SubAgent`) without mutating the
 /// underlying built-in/MCP executor.
 pub struct OverlayToolExecutor {
-    base: std::sync::Arc<dyn ToolExecutor>,
-    overlay: std::sync::Arc<dyn Tool>,
+    base: Arc<dyn ToolExecutor>,
+    overlay: Arc<dyn Tool>,
     native_subagent: bool,
-    additional_permission_gate: Option<std::sync::Arc<dyn ToolExecutor>>,
+    additional_permission_gate: Option<Arc<dyn ToolExecutor>>,
     session_behavior_version: Option<Option<u32>>,
 }
 
 impl OverlayToolExecutor {
-    pub fn new(base: std::sync::Arc<dyn ToolExecutor>, overlay: std::sync::Arc<dyn Tool>) -> Self {
+    pub fn new(base: Arc<dyn ToolExecutor>, overlay: Arc<dyn Tool>) -> Self {
         Self {
             base,
             overlay,
@@ -39,10 +41,7 @@ impl OverlayToolExecutor {
 
     /// Only the host's concrete SubAgent can accept a deterministic review
     /// continuation. An overlay with the same name and schema is not proof.
-    pub fn native_subagent(
-        base: std::sync::Arc<dyn ToolExecutor>,
-        tool: std::sync::Arc<crate::SubAgentTool>,
-    ) -> Self {
+    pub fn native_subagent(base: Arc<dyn ToolExecutor>, tool: Arc<crate::SubAgentTool>) -> Self {
         Self {
             native_subagent: true,
             ..Self::new(base, tool)
@@ -50,10 +49,7 @@ impl OverlayToolExecutor {
     }
 
     /// Add an owner-specific operation gate while retaining every base gate.
-    pub fn with_additional_permission_gate(
-        mut self,
-        gate: std::sync::Arc<dyn ToolExecutor>,
-    ) -> Self {
+    pub fn with_additional_permission_gate(mut self, gate: Arc<dyn ToolExecutor>) -> Self {
         self.additional_permission_gate = Some(gate);
         self
     }
@@ -61,7 +57,7 @@ impl OverlayToolExecutor {
     async fn check_overlay_permissions(
         &self,
         call: &ToolCall,
-        args: &serde_json::Value,
+        args: &Value,
         ctx: &ToolExecutionContext<'_>,
     ) -> Result<Option<ToolOutcome>, ToolError> {
         let base_check =
@@ -118,7 +114,7 @@ impl OverlayToolExecutor {
     /// `warn!` was already emitted (or not) at the dispatch site, so it is never
     /// re-emitted here. Otherwise parse leniently, warning once on fallback,
     /// preserving the original single-parse-per-consumer behavior.
-    fn resolve_args(&self, call: &ToolCall, ctx: &ToolExecutionContext<'_>) -> serde_json::Value {
+    fn resolve_args(&self, call: &ToolCall, ctx: &ToolExecutionContext<'_>) -> Value {
         if let Some(pre_parsed) = ctx.pre_parsed_args {
             return pre_parsed.clone();
         }
@@ -201,18 +197,15 @@ impl OverlayToolExecutor {
 
 #[async_trait]
 impl ToolExecutor for OverlayToolExecutor {
-    fn for_session(
-        &self,
-        session: &bamboo_domain::Session,
-    ) -> Option<std::sync::Arc<dyn ToolExecutor>> {
+    fn for_session(&self, session: &bamboo_domain::Session) -> Option<Arc<dyn ToolExecutor>> {
         self.base.for_session(session).map(|base| {
-            std::sync::Arc::new(Self {
+            Arc::new(Self {
                 base,
                 overlay: self.overlay.clone(),
                 native_subagent: self.native_subagent,
                 additional_permission_gate: self.additional_permission_gate.clone(),
                 session_behavior_version: Some(session.session_version),
-            }) as std::sync::Arc<dyn ToolExecutor>
+            }) as Arc<dyn ToolExecutor>
         })
     }
 
@@ -314,7 +307,7 @@ impl ToolExecutor for OverlayToolExecutor {
         &self,
         call: &ToolCall,
         execution_name: &str,
-        args: &serde_json::Value,
+        args: &Value,
         ctx: &ToolExecutionContext<'_>,
     ) -> Result<Option<ToolOutcome>, ToolError> {
         if execution_name == self.overlay.name() {
@@ -344,10 +337,7 @@ impl ToolExecutor for OverlayToolExecutor {
             .flatten()
     }
 
-    fn local_tool_instance(
-        &self,
-        name: &str,
-    ) -> Option<std::sync::Arc<dyn bamboo_agent_core::tools::Tool>> {
+    fn local_tool_instance(&self, name: &str) -> Option<Arc<dyn bamboo_agent_core::tools::Tool>> {
         (name == self.overlay.name()).then(|| self.overlay.clone())
     }
 
@@ -384,7 +374,7 @@ impl ToolExecutor for OverlayToolExecutor {
 
     fn tool_mutability(&self, tool_name: &str) -> bamboo_agent_core::ToolMutability {
         match self.route(tool_name) {
-            OverlayRoute::Overlay => self.overlay.classify(&serde_json::Value::Null).mutability,
+            OverlayRoute::Overlay => self.overlay.classify(&Value::Null).mutability,
             OverlayRoute::BaseExact(execution_name) => self.base.tool_mutability(&execution_name),
             OverlayRoute::BaseFallback => self.base.tool_mutability(tool_name),
         }
@@ -396,11 +386,7 @@ impl ToolExecutor for OverlayToolExecutor {
 
     fn tool_concurrency_safe(&self, tool_name: &str) -> bool {
         match self.route(tool_name) {
-            OverlayRoute::Overlay => {
-                self.overlay
-                    .classify(&serde_json::Value::Null)
-                    .parallel_safe
-            }
+            OverlayRoute::Overlay => self.overlay.classify(&Value::Null).parallel_safe,
             OverlayRoute::BaseExact(execution_name) => {
                 self.base.tool_concurrency_safe(&execution_name)
             }

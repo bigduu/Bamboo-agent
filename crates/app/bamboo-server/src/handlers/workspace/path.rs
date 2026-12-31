@@ -26,14 +26,10 @@ const IGNORED_DIRS: [&str; 10] = [
 pub(super) fn validate_workspace_path(input_path: &str) -> Result<PathBuf, AppError> {
     let trimmed = input_path.trim();
 
-    if trimmed.is_empty() {
-        return Err(AppError::bad_request("Path cannot be empty"));
-    }
+    AppError::bad_request_if(trimmed.is_empty(), "Path cannot be empty")?;
 
     // Basic path traversal check before canonicalization.
-    if trimmed.contains("..") {
-        return Err(AppError::bad_request("Path cannot contain '..' sequences"));
-    }
+    AppError::bad_request_if(trimmed.contains(".."), "Path cannot contain '..' sequences")?;
 
     let path = PathBuf::from(trimmed);
     let canonical = path.canonicalize().map_err(|error| {
@@ -61,11 +57,7 @@ pub(super) fn resolve_workspace_folder(
     path: &Path,
     root: Option<&Path>,
 ) -> Result<PathBuf, AppError> {
-    if !path.is_absolute() {
-        return Err(AppError::bad_request(
-            "Select an existing absolute directory",
-        ));
-    }
+    AppError::bad_request_if(!path.is_absolute(), "Select an existing absolute directory")?;
     let path = path.canonicalize().map_err(scoped_folder_error)?;
     if root.is_some_and(|root| !path.starts_with(root)) {
         return Err(AppError::Forbidden(

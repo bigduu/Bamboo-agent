@@ -73,13 +73,9 @@ impl App {
         self.permission_policy_epoch = self.permission_policy_epoch.wrapping_add(1);
         let epoch = self.permission_policy_epoch;
         self.config.permissions.loading = true;
-        let client = self.client.clone();
-        tokio::spawn(async move {
-            let result = client
-                .get_permission_policy()
-                .await
-                .map_err(|error| error.to_string());
-            let _ = tx.send(AppEvent::PermissionPolicyLoaded { epoch, result });
+        self.spawn_request(tx, async move |client| {
+            let result = loaded(client.get_permission_policy().await);
+            AppEvent::PermissionPolicyLoaded { epoch, result }
         });
     }
 
@@ -219,7 +215,7 @@ impl App {
             return;
         }
         if action == Some(ActionId::SavePermissionForm) {
-            let Some(editor) = self.permission_editor.as_ref() else {
+            let Some(editor) = self.permission_editor.as_mut() else {
                 return;
             };
             let text = editor.textarea.lines().join("\n");
@@ -231,28 +227,21 @@ impl App {
                     let rule = match serde_json::from_str::<DurablePermissionRule>(&text) {
                         Ok(rule) => rule,
                         Err(error) => {
-                            if let Some(editor) = self.permission_editor.as_mut() {
-                                editor.error =
-                                    Some(format!("Invalid permission rule JSON: {error}"));
-                            }
+                            editor.error = Some(format!("Invalid permission rule JSON: {error}"));
                             return;
                         }
                     };
                     if let PermissionEditorMode::Edit { rule_id } = &mode {
                         if &rule.id != rule_id {
-                            if let Some(editor) = self.permission_editor.as_mut() {
-                                editor.error =
-                                    Some(format!("Rule id must remain '{rule_id}' while editing"));
-                            }
+                            editor.error =
+                                Some(format!("Rule id must remain '{rule_id}' while editing"));
                             return;
                         }
                     }
                     if rule.effect == PermissionRuleEffect::Allow
                         && rule.scope == PermissionRuleScope::Global
                     {
-                        if let Some(editor) = self.permission_editor.as_mut() {
-                            editor.error = None;
-                        }
+                        editor.error = None;
                         self.permission_rule_confirm = Some(PermissionRuleConfirm {
                             epoch,
                             mode,
@@ -276,30 +265,16 @@ impl App {
                     let request = match serde_json::from_str::<DiagnosePermissionRequest>(&text) {
                         Ok(request) => request,
                         Err(error) => {
-                            if let Some(editor) = self.permission_editor.as_mut() {
-                                editor.error =
-                                    Some(format!("Invalid diagnosis request JSON: {error}"));
-                            }
+                            editor.error = Some(format!("Invalid diagnosis request JSON: {error}"));
                             return;
                         }
                     };
-                    let Some(tx) = self.event_tx.clone() else {
-                        if let Some(editor) = self.permission_editor.as_mut() {
-                            editor.error = Some("TUI event loop is unavailable".to_string());
-                        }
+                    let Some(tx) = self.begin_permission_submission(epoch) else {
                         return;
                     };
-                    let client = self.client.clone();
-                    if let Some(editor) = self.permission_editor.as_mut() {
-                        editor.submitting = true;
-                        editor.error = None;
-                    }
-                    tokio::spawn(async move {
-                        let result = client
-                            .diagnose_permission(&request)
-                            .await
-                            .map_err(|error| error.to_string());
-                        let _ = tx.send(AppEvent::PermissionDiagnosed { epoch, result });
+                    self.spawn_request(tx, async move |client| {
+                        let result = loaded(client.diagnose_permission(&request).await);
+                        AppEvent::PermissionDiagnosed { epoch, result }
                     });
                 }
             }
@@ -315,6 +290,23 @@ impl App {
         }
     }
 
+    fn begin_permission_submission(
+        &mut self,
+        epoch: u64,
+    ) -> Option<mpsc::UnboundedSender<AppEvent>> {
+        let editor = self.permission_editor.as_mut()?;
+        let Some(tx) = self.event_tx.clone() else {
+            editor.error = Some("TUI event loop is unavailable".to_string());
+            return None;
+        };
+        if editor.epoch != epoch {
+            return None;
+        }
+        editor.submitting = true;
+        editor.error = None;
+        Some(tx)
+    }
+
     fn submit_permission_rule_request(
         &mut self,
         epoch: u64,
@@ -322,24 +314,10 @@ impl App {
         expected_revision: u64,
         rule: DurablePermissionRule,
     ) -> bool {
-        let Some(tx) = self.event_tx.clone() else {
-            if let Some(editor) = self.permission_editor.as_mut() {
-                editor.error = Some("TUI event loop is unavailable".to_string());
-            }
+        let Some(tx) = self.begin_permission_submission(epoch) else {
             return false;
         };
-        let client = self.client.clone();
-        if let Some(editor) = self
-            .permission_editor
-            .as_mut()
-            .filter(|editor| editor.epoch == epoch)
-        {
-            editor.submitting = true;
-            editor.error = None;
-        } else {
-            return false;
-        }
-        tokio::spawn(async move {
+        self.spawn_request(tx, async move |client| {
             let result = match mode {
                 PermissionEditorMode::Create => {
                     client
@@ -353,7 +331,7 @@ impl App {
                 }
                 PermissionEditorMode::Diagnose => unreachable!(),
             };
-            let _ = tx.send(AppEvent::PermissionRuleSaved { epoch, result });
+            AppEvent::PermissionRuleSaved { epoch, result }
         });
         true
     }
@@ -372,42 +350,6 @@ impl App {
                 self.permission_rule_confirm = None;
                 self.status_message =
                     "Global allow confirmation cancelled; draft preserved".to_string();
-            }
-            Some(ActionId::NavigateUp) => {
-                if let Some(confirm) = self.permission_rule_confirm.as_mut() {
-                    confirm.scroll = confirm.scroll.saturating_sub(1);
-                }
-            }
-            Some(ActionId::NavigateDown) => {
-                if let Some(confirm) = self.permission_rule_confirm.as_mut() {
-                    confirm.scroll = confirm
-                        .scroll
-                        .saturating_add(1)
-                        .min(confirm.max_scroll.get());
-                }
-            }
-            Some(ActionId::PageUp) => {
-                if let Some(confirm) = self.permission_rule_confirm.as_mut() {
-                    confirm.scroll = confirm.scroll.saturating_sub(8);
-                }
-            }
-            Some(ActionId::PageDown) => {
-                if let Some(confirm) = self.permission_rule_confirm.as_mut() {
-                    confirm.scroll = confirm
-                        .scroll
-                        .saturating_add(8)
-                        .min(confirm.max_scroll.get());
-                }
-            }
-            Some(ActionId::JumpFirst) => {
-                if let Some(confirm) = self.permission_rule_confirm.as_mut() {
-                    confirm.scroll = 0;
-                }
-            }
-            Some(ActionId::JumpLast) => {
-                if let Some(confirm) = self.permission_rule_confirm.as_mut() {
-                    confirm.scroll = confirm.max_scroll.get();
-                }
             }
             Some(ActionId::Confirm) => {
                 let Some(confirm) = self.permission_rule_confirm.as_ref() else {
@@ -448,7 +390,17 @@ impl App {
                         .then(|| "TUI event loop is unavailable; nothing was sent".to_string());
                 }
             }
-            _ => {}
+            Some(action) => {
+                if let Some(confirm) = self.permission_rule_confirm.as_mut() {
+                    super::actions::scroll_panel(
+                        &mut confirm.scroll,
+                        confirm.max_scroll.get(),
+                        action,
+                        8,
+                    );
+                }
+            }
+            None => {}
         }
     }
 
@@ -466,16 +418,15 @@ impl App {
                 let Some(tx) = self.event_tx.clone() else {
                     return;
                 };
-                let client = self.client.clone();
                 let rule_id = confirm.rule_id.clone();
                 let expected_revision = confirm.expected_revision;
                 confirm.submitting = true;
                 confirm.error = None;
-                tokio::spawn(async move {
+                self.spawn_request(tx, async move |client| {
                     let result = client
                         .delete_permission_rule(&rule_id, expected_revision)
                         .await;
-                    let _ = tx.send(AppEvent::PermissionRuleDeleted { rule_id, result });
+                    AppEvent::PermissionRuleDeleted { rule_id, result }
                 });
             }
             _ => {}
@@ -504,18 +455,14 @@ impl App {
             return;
         };
         let epoch = self.permission_mode_epoch;
-        let client = self.client.clone();
         self.status_message = "Loading current session permission mode...".to_string();
-        tokio::spawn(async move {
-            let result = client
-                .get_session_versioned(&session_id)
-                .await
-                .map_err(|error| error.to_string());
-            let _ = tx.send(AppEvent::PermissionModeLoaded {
+        self.spawn_request(tx, async move |client| {
+            let result = loaded(client.get_session_versioned(&session_id).await);
+            AppEvent::PermissionModeLoaded {
                 epoch,
                 session_id,
                 result,
-            });
+            }
         });
     }
 
@@ -554,22 +501,21 @@ impl App {
                 let Some(tx) = self.event_tx.clone() else {
                     return;
                 };
-                let client = self.client.clone();
                 let epoch = confirm.epoch;
                 let session_id = confirm.session_id.clone();
                 let expected_version = confirm.metadata_version;
                 let target = confirm.to;
                 confirm.submitting = true;
                 confirm.error = None;
-                tokio::spawn(async move {
+                self.spawn_request(tx, async move |client| {
                     let result = client
                         .patch_session_permission_mode(&session_id, expected_version, target)
                         .await;
-                    let _ = tx.send(AppEvent::PermissionModePatched {
+                    AppEvent::PermissionModePatched {
                         epoch,
                         session_id,
                         result,
-                    });
+                    }
                 });
             }
             _ => {}

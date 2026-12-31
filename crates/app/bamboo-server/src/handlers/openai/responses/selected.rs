@@ -1,26 +1,20 @@
 //! Project the visible output of one Native run into the Responses protocol.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::collections::BTreeMap;
 
-use actix_web::{
-    http::{header, StatusCode},
-    web, Error, HttpRequest, HttpResponse,
-};
+use actix_web::{http::StatusCode, web, Error, HttpRequest, HttpResponse};
 use bamboo_engine::runtime::execution::visible_messages::SelectedRunOutputSnapshot;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::time::{Instant, MissedTickBehavior};
+use tokio::time::MissedTickBehavior;
 
 use crate::{
     app_state::AppState,
     handlers::llm_compat::{
         activation,
-        selected_output::{
-            check_finish, response, visible_text, Observation, OutputError, MODEL, REVISED,
-            UNAVAILABLE,
-        },
+        selected_output::{response, visible_text, Observation, OutputError, OutputEvent, MODEL},
     },
 };
 
@@ -41,13 +35,7 @@ pub(crate) fn error_body(status: StatusCode, code: Option<&str>, message: &str) 
 }
 
 pub(super) fn invalid_body() -> HttpResponse {
-    HttpResponse::BadRequest()
-        .insert_header((header::CACHE_CONTROL, "no-store"))
-        .json(error_body(
-            StatusCode::BAD_REQUEST,
-            Some("unsupported_bamboo_activation_body"),
-            "Selected Responses completion requires model=bamboo-agent, empty input and optional empty tools and stream",
-        ))
+    activation::invalid_completion(error_body, "Selected Responses completion requires model=bamboo-agent, empty input and optional empty tools and stream")
 }
 
 #[derive(Serialize)]
@@ -197,57 +185,30 @@ fn stream(
             let started = projection.body("in_progress", Vec::new());
             yield Ok(frame(ResponsesStreamEvent::lifecycle(kind, started), &mut sequence));
         }
-        let mut updates = Box::pin(observation.updates(true));
-        let mut sent = String::new();
-        let interval = Duration::from_secs(15);
-        let mut heartbeat = tokio::time::interval_at(Instant::now() + interval, interval);
-        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            let update = tokio::select! {
-                update = updates.next() => update.unwrap_or(Err(UNAVAILABLE)),
-                _ = heartbeat.tick() => {
-                    yield Ok(Bytes::from_static(b": keep-alive\n\n"));
-                    continue;
-                }
-            };
-            let snapshot = match update {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    yield Ok(projection.failure(error, sent, &mut sequence));
-                    return;
-                }
-            };
-            let finish = snapshot.final_status.map(|_| check_finish(&snapshot));
-            let text = visible_text(&snapshot);
-            let Some(delta) = text.strip_prefix(sent.as_str()) else {
-                let error = finish.and_then(Result::err).unwrap_or(REVISED);
-                yield Ok(projection.failure(error, sent, &mut sequence));
-                return;
-            };
-            if !delta.is_empty() {
-                let (response_id, message_id) = (&projection.response_id, &projection.message_id);
-                if sent.is_empty() {
-                    yield Ok(frame(events::message_item_added_event(response_id, message_id), &mut sequence));
-                    yield Ok(frame(events::message_content_part_added_event(response_id, message_id), &mut sequence));
-                }
-                yield Ok(frame(events::output_text_delta_event(response_id, message_id, delta.into()), &mut sequence));
-                sent = text;
-            }
-            if let Some(finish) = finish {
-                if let Err(error) = finish {
-                    yield Ok(projection.failure(error, sent, &mut sequence));
-                    return;
-                }
-                let output = projection.output(sent);
-                if let [ResponsesOutputItem::Message(message)] = output.as_slice() {
-                    for event in events::message_item_done_events(&projection.response_id, message) {
-                        yield Ok(frame(event, &mut sequence));
+        let mut events = Box::pin(observation.events(MissedTickBehavior::Skip));
+        while let Some(event) = events.next().await {
+            match event {
+                OutputEvent::Heartbeat => yield Ok(Bytes::from_static(b": keep-alive\n\n")),
+                OutputEvent::Delta { first, delta } => {
+                    let (response_id, message_id) = (&projection.response_id, &projection.message_id);
+                    if first {
+                        yield Ok(frame(events::message_item_added_event(response_id, message_id), &mut sequence));
+                        yield Ok(frame(events::message_content_part_added_event(response_id, message_id), &mut sequence));
                     }
+                    yield Ok(frame(events::output_text_delta_event(response_id, message_id, delta), &mut sequence));
                 }
-                let completed = projection.completed(output, &snapshot);
-                yield Ok(frame(ResponsesStreamEvent::lifecycle("response.completed", completed), &mut sequence));
-                yield Ok(events::done_sse_bytes());
-                return;
+                OutputEvent::Completed { sent, snapshot } => {
+                    let output = projection.output(sent);
+                    if let [ResponsesOutputItem::Message(message)] = output.as_slice() {
+                        for event in events::message_item_done_events(&projection.response_id, message) {
+                            yield Ok(frame(event, &mut sequence));
+                        }
+                    }
+                    let completed = projection.completed(output, &snapshot);
+                    yield Ok(frame(ResponsesStreamEvent::lifecycle("response.completed", completed), &mut sequence));
+                    yield Ok(events::done_sse_bytes());
+                }
+                OutputEvent::Failed { sent, error } => yield Ok(projection.failure(error, sent, &mut sequence)),
             }
         }
     }

@@ -224,7 +224,8 @@ pub(super) fn find_unique(
             window,
             include_ending,
             block_number,
-        )?,
+        )?
+        .into(),
         start_line,
         end_line: start_line + window.len() - 1,
     }))

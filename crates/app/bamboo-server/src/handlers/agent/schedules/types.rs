@@ -6,24 +6,27 @@ use crate::schedule_app::{
     ScheduleRunStatus, ScheduleSpec, ScheduleState, ScheduleTrigger,
 };
 
-#[derive(Debug, Clone, Serialize)]
-pub struct ScheduleView {
-    pub id: String,
-    pub name: String,
-    pub enabled: bool,
-    pub trigger: ScheduleTrigger,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timezone: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub start_at: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub end_at: Option<DateTime<Utc>>,
-    pub misfire_policy: MisFirePolicy,
-    pub overlap_policy: OverlapPolicy,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub state: ScheduleState,
-    pub run_config: ScheduleRunConfig,
+snapshot_view! {
+    ScheduleEntry =>
+    #[derive(Debug, Clone, Serialize)]
+    pub struct ScheduleView {
+        pub id: String,
+        pub name: String,
+        pub enabled: bool,
+        pub trigger: ScheduleTrigger,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub timezone: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub start_at: Option<DateTime<Utc>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub end_at: Option<DateTime<Utc>>,
+        pub misfire_policy: MisFirePolicy,
+        pub overlap_policy: OverlapPolicy,
+        pub created_at: DateTime<Utc>,
+        pub updated_at: DateTime<Utc>,
+        pub state: ScheduleState,
+        pub run_config: ScheduleRunConfig,
+    }
 }
 
 impl ScheduleView {
@@ -43,12 +46,6 @@ impl ScheduleView {
             state,
             run_config: spec.run_config,
         }
-    }
-}
-
-impl From<ScheduleEntry> for ScheduleView {
-    fn from(value: ScheduleEntry) -> Self {
-        ScheduleView::from_spec_and_state(value.to_schedule_spec(), value.to_schedule_state())
     }
 }
 
@@ -157,50 +154,32 @@ pub enum SetSchedulePromptRequest {
     Prompt { task_message: String },
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct ScheduleRunRecordView {
-    pub run_id: String,
-    pub schedule_id: String,
-    pub scheduled_for: DateTime<Utc>,
-    pub claimed_at: DateTime<Utc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub completed_at: Option<DateTime<Utc>>,
-    pub status: ScheduleRunStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outcome_reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_message_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workflow_run_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dispatch_lag_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution_duration_ms: Option<u64>,
-    pub was_catch_up: bool,
-}
-
-impl From<ScheduleRunRecord> for ScheduleRunRecordView {
-    fn from(value: ScheduleRunRecord) -> Self {
-        Self {
-            run_id: value.run_id,
-            schedule_id: value.schedule_id,
-            scheduled_for: value.scheduled_for,
-            claimed_at: value.claimed_at,
-            started_at: value.started_at,
-            completed_at: value.completed_at,
-            status: value.status,
-            outcome_reason: value.outcome_reason,
-            session_id: value.session_id,
-            task_message_id: value.task_message_id,
-            workflow_run_id: value.workflow_run_id,
-            dispatch_lag_ms: value.dispatch_lag_ms,
-            execution_duration_ms: value.execution_duration_ms,
-            was_catch_up: value.was_catch_up,
-        }
+snapshot_view! {
+    ScheduleRunRecord =>
+    #[derive(Debug, Clone, Serialize)]
+    pub struct ScheduleRunRecordView {
+        pub run_id: String,
+        pub schedule_id: String,
+        pub scheduled_for: DateTime<Utc>,
+        pub claimed_at: DateTime<Utc>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub started_at: Option<DateTime<Utc>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub completed_at: Option<DateTime<Utc>>,
+        pub status: ScheduleRunStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub outcome_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub task_message_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub workflow_run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub dispatch_lag_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub execution_duration_ms: Option<u64>,
+        pub was_catch_up: bool,
     }
 }
 
@@ -245,12 +224,33 @@ mod tests {
             run_config: ScheduleRunConfig::default(),
             log_monitor: None,
         };
+        let from_parts =
+            ScheduleView::from_spec_and_state(entry.to_schedule_spec(), entry.to_schedule_state());
         let view = ScheduleView::from(entry);
 
         let json = serde_json::to_string(&view).unwrap();
+        assert_eq!(json, serde_json::to_string(&from_parts).unwrap());
         assert!(json.contains("\"id\":\"sched-1\""));
         assert!(json.contains("\"state\""));
         assert!(json.contains("\"running_run_count\":1"));
+    }
+
+    #[test]
+    fn run_view_keeps_the_internal_marker_and_session_clock_private() {
+        let now = Utc::now();
+        let public = serde_json::json!({
+            "run_id":"r", "schedule_id":"s", "scheduled_for": now, "claimed_at": now,
+            "status":"running", "session_id":"session", "was_catch_up":true
+        });
+        let mut stored = public.clone();
+        stored["terminal_marker"] = "private".into();
+        stored["session_created_at"] = now.to_rfc3339().into();
+        let record: ScheduleRunRecord = serde_json::from_value(stored).unwrap();
+        assert!(record.terminal_marker.is_some() && record.session_created_at.is_some());
+        assert_eq!(
+            serde_json::to_value(ScheduleRunRecordView::from(record)).unwrap(),
+            public
+        );
     }
 
     #[test]

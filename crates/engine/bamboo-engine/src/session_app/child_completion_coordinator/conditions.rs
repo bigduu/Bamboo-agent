@@ -454,11 +454,11 @@ pub(super) fn record(session: &mut Session, plan: &ConditionWait, notice: &Messa
     {
         watch::acknowledge(session, &observed);
     }
-    session.metadata.insert(LAST_WAIT.into(), value.to_string());
+    session.set_raw_metadata(LAST_WAIT, value.to_string());
     if plan.delivery_task.is_some() {
         let _ = bamboo_orchestration::delivery_targets::record(session, receipt);
     } else if plan.delivery {
-        session.metadata.insert(DELIVERY.into(), value.to_string());
+        session.set_raw_metadata(DELIVERY, value.to_string());
     }
 }
 

@@ -1,4 +1,5 @@
 use actix_web::{web, HttpResponse, Result};
+use bamboo_domain::ResultContext;
 
 use crate::app_state::AppState;
 use crate::handlers::agent::sessions::session_not_found;
@@ -18,31 +19,25 @@ fn clear_authority_conflict(error: &std::io::Error) -> bool {
 }
 
 fn clear_blocked_response(session_id: &str, error: &std::io::Error) -> HttpResponse {
-    HttpResponse::Conflict().json(serde_json::json!({
-        "error": {
-            "type": "api_error",
-            "code": "session_clear_authority_conflict",
-            "message": format!("Session history clear is blocked by its current authority: {error}. Reload the session before deciding what to do next."),
-        },
+    HttpResponse::Conflict().json(crate::error::api_error_body!(
+        "session_clear_authority_conflict",
+        format!("Session history clear is blocked by its current authority: {error}. Reload the session before deciding what to do next."),
         "session_id": session_id,
         "status": "blocked",
         "refresh_required": true,
         "retryable": false,
-    }))
+    ))
 }
 
 fn clear_unknown_response(session_id: &str, message: impl std::fmt::Display) -> HttpResponse {
-    HttpResponse::InternalServerError().json(serde_json::json!({
-        "error": {
-            "type": "api_error",
-            "code": "session_clear_outcome_unknown",
-            "message": format!("Session history clear outcome could not be confirmed: {message}. Reload the session before any further action; do not automatically retry clear."),
-        },
+    HttpResponse::InternalServerError().json(crate::error::api_error_body!(
+        "session_clear_outcome_unknown",
+        format!("Session history clear outcome could not be confirmed: {message}. Reload the session before any further action; do not automatically retry clear."),
         "session_id": session_id,
         "status": "outcome_unknown",
         "refresh_required": true,
         "retryable": false,
-    }))
+    ))
 }
 
 /// `POST /api/v1/sessions/{session_id}/clear`
@@ -61,11 +56,10 @@ pub async fn clear_session(
         .storage
         .load_session(&session_id)
         .await
-        .map_err(|error| {
-            crate::error::json_internal_server_error(format!(
-                "Failed to load session before clear: {error}"
-            ))
-        })?
+        .map_err_context(
+            "Failed to load session before clear",
+            crate::error::json_internal_server_error,
+        )?
     {
         if let Some(conflict) = SessionSummary::execution_conflict(&canonical) {
             return Ok(conflict);
@@ -159,9 +153,10 @@ async fn load_session_from_state_or_storage(
         .storage
         .load_session(session_id)
         .await
-        .map_err(|error| {
-            crate::error::json_internal_server_error(format!("Failed to load session: {error}"))
-        })
+        .map_err_context(
+            "Failed to load session",
+            crate::error::json_internal_server_error,
+        )
 }
 
 fn dream_memory_store(state: &AppState) -> MemoryStore {
@@ -184,20 +179,20 @@ pub async fn run_project_dream(
     let project_id = match ProjectContextResolver::session_project_identity(&session) {
         bamboo_engine::project_context::SessionProjectIdentity::Assigned(project_id) => project_id,
         bamboo_engine::project_context::SessionProjectIdentity::Unassigned => {
-            return Ok(HttpResponse::BadRequest().json(serde_json::json!({
-                "error": crate::error::error_value(
-                    "Project Dream writes require an assigned Project"
-                ),
-                "session_id": session_id
-            })));
+            return Ok(
+                HttpResponse::BadRequest().json(crate::error::session_error_body(
+                    "Project Dream writes require an assigned Project",
+                    &session_id,
+                )),
+            );
         }
         bamboo_engine::project_context::SessionProjectIdentity::Invalid { raw, message } => {
-            return Ok(HttpResponse::BadRequest().json(serde_json::json!({
-                "error": crate::error::error_value(format!(
-                    "Session carries an invalid Project identity '{raw}': {message}"
+            return Ok(
+                HttpResponse::BadRequest().json(crate::error::session_error_body(
+                    format!("Session carries an invalid Project identity '{raw}': {message}"),
+                    &session_id,
                 )),
-                "session_id": session_id
-            })));
+            );
         }
     };
 
@@ -212,11 +207,10 @@ pub async fn run_project_dream(
     let ledger = state.account_sink.ledger_store(state.app_data_dir.clone());
     let result = run_project_auto_dream_once_for_project_with_ledger(&ctx, &project_id, &ledger)
         .await
-        .map_err(|error| {
-            crate::error::json_internal_server_error(format!(
-                "Failed to run project Dream generation: {error}"
-            ))
-        })?;
+        .map_err_context(
+            "Failed to run project Dream generation",
+            crate::error::json_internal_server_error,
+        )?;
 
     let response = match result {
         Some(result) => serde_json::json!({

@@ -16,6 +16,25 @@ pub type Result<T, E = AppError> = std::result::Result<T, E>;
 /// to the handler without rebuilding its body, headers, or extensions.
 pub(crate) type ResponseResult<T> = std::result::Result<T, Box<HttpResponse>>;
 
+/// Evaluate once and return the original validation response with its status,
+/// body and headers. Use the direct form when the handler returns HttpResponse
+/// itself. Actix result handlers wrap the same response in Ok.
+macro_rules! or_respond {
+    (direct: $result:expr $(,)?) => {
+        $crate::error::or_respond!(@unwrap $result, ::std::convert::identity)
+    };
+    ($result:expr $(,)?) => {
+        $crate::error::or_respond!(@unwrap $result, Ok)
+    };
+    (@unwrap $result:expr, $wrap:path) => {
+        match $result {
+            Ok(value) => value,
+            Err(response) => return $wrap(*response),
+        }
+    };
+}
+pub(crate) use or_respond;
+
 /// Application error enum with HTTP status code mapping
 #[derive(Debug, Error)]
 pub enum AppError {
@@ -119,6 +138,26 @@ impl<'a> JsonError<'a> {
     }
 }
 
+/// Legacy coded responses serialize type, code and message in that order.
+/// Keep endpoint-specific fields as siblings of the error, preserving their
+/// names, types and order without rebuilding the response or its headers.
+macro_rules! api_error_body {
+    ($code:expr, $message:expr $(, $key:literal : $value:expr)* $(,)?) => {
+        serde_json::json!({
+            "error": {"type": "api_error", "code": $code, "message": $message},
+            $($key: $value),*
+        })
+    };
+}
+pub(crate) use api_error_body;
+
+pub(crate) fn session_error_body(
+    message: impl Into<String>,
+    session_id: &str,
+) -> serde_json::Value {
+    serde_json::json!({"error":error_value(message),"session_id":session_id})
+}
+
 /// Build the nested `error` value for responses with sibling fields such as `session_id`.
 pub fn error_value(message: impl Into<String>) -> serde_json::Value {
     serde_json::json!(JsonError::new(&message.into(), None))
@@ -130,14 +169,7 @@ pub fn json_error(status: StatusCode, message: impl Into<String>) -> HttpRespons
 }
 
 pub(crate) fn no_store_error(status: StatusCode, message: &str) -> HttpResponse {
-    use actix_web::http::header;
-
-    let mut response = JsonError::new(message, None).response(status);
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    response
+    crate::handlers::no_store(JsonError::new(message, None).response(status))
 }
 
 /// Preserve the message as the Actix error cause and return a JSON 500 response.
@@ -156,6 +188,15 @@ pub(crate) fn json_error_with_code(status: StatusCode, code: &str, message: &str
 }
 
 impl AppError {
+    /// Validate a request without constructing an HTTP error on success.
+    pub(crate) fn bad_request_if(condition: bool, message: &'static str) -> Result<()> {
+        if condition {
+            Err(Self::bad_request(message))
+        } else {
+            Ok(())
+        }
+    }
+
     pub(crate) fn bad_request(message: impl Into<String>) -> Self {
         Self::BadRequest(message.into())
     }
@@ -223,6 +264,28 @@ impl ResponseError for AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coded_response_body_preserves_order_and_typed_details() {
+        let id = String::from("s");
+        let value = api_error_body!(
+            "changed",
+            format!("{id} moved"),
+            "session_id": id,
+            "retryable": false,
+            "revision": 3,
+        );
+        let legacy = serde_json::json!({
+            "error":{"type":"api_error","code":"changed","message":"s moved"},
+            "session_id":"s","retryable":false,"revision":3
+        });
+        assert_eq!(value.to_string(), legacy.to_string());
+        let simple = serde_json::json!({"error":error_value("missing"),"session_id":"s"});
+        assert_eq!(
+            session_error_body("missing", &id).to_string(),
+            simple.to_string()
+        );
+    }
 
     #[actix_web::test]
     async fn prepared_response_error_preserves_original_http_contract() {

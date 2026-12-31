@@ -3,6 +3,7 @@
 //! The completion task remains the reaper. Delivery only borrows its retained
 //! Child synchronously, so a terminal handoff cannot reap and then suspend
 //! while cancellation still has process-group authority.
+use bamboo_domain::poison::recover_silently;
 use std::{
     future::{poll_fn, Future},
     io,
@@ -45,10 +46,7 @@ pub(crate) struct InitialHandoff {
 impl std::fmt::Debug for InitialHandoff {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InitialHandoff")
-            .field(
-                "phase",
-                &self.state.lock().unwrap_or_else(|e| e.into_inner()).phase,
-            )
+            .field("phase", &recover_silently(self.state.lock()).phase)
             .finish_non_exhaustive()
     }
 }
@@ -76,7 +74,7 @@ impl InitialHandoff {
     }
 
     pub(crate) fn cancel(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = recover_silently(self.state.lock());
         if state.phase == Phase::Pending {
             state.phase = Phase::Cancelled;
             drop(state);
@@ -86,7 +84,7 @@ impl InitialHandoff {
 
     pub(super) fn retain_cancelled_cleanup(self: &Arc<Self>) {
         let unfinished = {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let state = recover_silently(self.state.lock());
             state.phase == Phase::Cancelled && state.outcome.is_none()
         };
         if unfinished {
@@ -102,7 +100,7 @@ impl InitialHandoff {
     }
 
     pub(crate) fn start_kill(&self) -> io::Result<()> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = recover_silently(self.state.lock());
         if state.phase == Phase::Pending {
             state.phase = Phase::Cancelled;
             drop(state);
@@ -131,7 +129,7 @@ impl InitialHandoff {
     }
 
     fn request_stop(&self, include_initial: bool) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = recover_silently(self.state.lock());
         if include_initial && matches!(state.phase, Phase::Pending | Phase::Cancelled) {
             state.phase = Phase::Cancelled;
             drop(state);
@@ -162,7 +160,7 @@ impl InitialHandoff {
     }
 
     pub(crate) fn delivered_stop_confirmed(&self) -> bool {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = recover_silently(self.state.lock());
         if !matches!(state.outcome, Some(Ok(_))) {
             return false;
         }
@@ -177,9 +175,7 @@ impl InitialHandoff {
     }
 
     pub(super) fn take_stdout(&self) -> Option<ChildStdout> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        recover_silently(self.state.lock())
             .process
             .as_mut()?
             .child_mut()
@@ -188,9 +184,7 @@ impl InitialHandoff {
     }
 
     pub(super) fn take_stderr(&self) -> Option<ChildStderr> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        recover_silently(self.state.lock())
             .process
             .as_mut()?
             .child_mut()
@@ -199,9 +193,7 @@ impl InitialHandoff {
     }
 
     pub(super) fn take_stdin(&self) -> Option<ChildStdin> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        recover_silently(self.state.lock())
             .process
             .as_mut()?
             .child_mut()
@@ -215,7 +207,7 @@ impl InitialHandoff {
         let mut changed = self.changed.subscribe();
         loop {
             {
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = recover_silently(self.state.lock());
                 if state.phase != Phase::Pending {
                     return Ok(false);
                 }
@@ -236,10 +228,7 @@ impl InitialHandoff {
     }
 
     pub(super) fn mark_capture_ready(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .capture_ready = true;
+        recover_silently(self.state.lock()).capture_ready = true;
         self.changed();
     }
 
@@ -247,7 +236,7 @@ impl InitialHandoff {
         let mut changed = self.changed.subscribe();
         loop {
             {
-                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let state = recover_silently(self.state.lock());
                 if state.capture_ready || state.outcome.is_some() {
                     return;
                 }
@@ -261,7 +250,7 @@ impl InitialHandoff {
     pub(crate) async fn resolved(&self) {
         let mut changed = self.changed.subscribe();
         loop {
-            if self.state.lock().unwrap_or_else(|e| e.into_inner()).phase != Phase::Pending {
+            if recover_silently(self.state.lock()).phase != Phase::Pending {
                 return;
             }
             if changed.changed().await.is_err() {
@@ -272,7 +261,7 @@ impl InitialHandoff {
 
     #[cfg(all(test, unix))]
     pub(crate) fn retained_leader_has_exited(&self) -> io::Result<bool> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = recover_silently(self.state.lock());
         if state.phase != Phase::Pending {
             return Err(io::Error::other("test requires an undelivered owner"));
         }
@@ -286,7 +275,7 @@ impl InitialHandoff {
     /// Last synchronous step of the invoking Future, after its final await.
     /// A natural terminal proposal is returned only after an actual wait.
     pub(crate) fn deliver(&self) -> io::Result<Option<ExitStatus>> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = recover_silently(self.state.lock());
         if state.phase != Phase::Pending {
             return Err(io::Error::other(
                 "initial exec ownership was cancelled before delivery",
@@ -315,7 +304,7 @@ impl InitialHandoff {
         let mut changed = self.changed.subscribe();
         loop {
             let phase = {
-                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let state = recover_silently(self.state.lock());
                 if let Some(outcome) = &state.outcome {
                     return outcome.clone().map_err(io::Error::other);
                 }
@@ -330,10 +319,7 @@ impl InitialHandoff {
                     continue;
                 }
                 Phase::Cancelled | Phase::StoppingDelivered => {
-                    let process = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                    let process = recover_silently(self.state.lock())
                         .process
                         .take()
                         .ok_or_else(|| io::Error::other("initial process owner disappeared"))?;
@@ -343,7 +329,7 @@ impl InitialHandoff {
                     // Child::wait is cancellation safe. Only poll it while the
                     // short synchronous lock is held, never across an await.
                     let wait = poll_fn(|cx| {
-                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut state = recover_silently(self.state.lock());
                         if state.phase != Phase::Delivered {
                             return std::task::Poll::Ready(None);
                         }
@@ -369,10 +355,7 @@ impl InitialHandoff {
                     continue;
                 }
             };
-            self.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .finish(&outcome);
+            recover_silently(self.state.lock()).finish(&outcome);
             self.changed();
             return outcome;
         }
@@ -485,8 +468,7 @@ struct Process;
 #[cfg(not(any(unix, windows)))]
 impl Process {
     fn spawn(_: &mut Command) -> io::Result<(Self, io::Result<()>)> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
+        Err(bamboo_domain::io_error::unsupported(
             "initial exec ownership requires Unix process groups or Windows Job Objects",
         ))
     }

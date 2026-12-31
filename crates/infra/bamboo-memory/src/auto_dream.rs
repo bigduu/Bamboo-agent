@@ -5,6 +5,7 @@
 //! orchestration in `bamboo_engine::auto_dream`. The orchestration itself
 //! (LLM provider / session-store driven runs) lives in the engine, not here.
 
+use bamboo_domain::ResultContext;
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -87,9 +88,9 @@ pub fn strip_json_fence(raw: &str) -> &str {
 pub fn parse_extraction_candidates(raw: &str) -> Result<Vec<DurableExtractionCandidate>, String> {
     let payload = strip_json_fence(raw);
     let parsed: RawDurableExtractionEnvelope = serde_json::from_str(payload)
-        .map_err(|error| format!("failed to parse durable extraction candidates: {error}"))?;
+        .error_context("failed to parse durable extraction candidates")?;
     serde_json::from_value(serde_json::Value::Array(parsed.candidates))
-        .map_err(|error| format!("failed to parse durable extraction candidates: {error}"))
+        .error_context("failed to parse durable extraction candidates")
 }
 
 /// Parse the ledger-candidate array out of the extraction response.
@@ -141,15 +142,13 @@ struct SplitEnvelope {
     pieces: Vec<SplitPieceRaw>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
 struct SplitPieceRaw {
-    #[serde(default)]
     title: String,
-    #[serde(default, rename = "type")]
+    #[serde(rename = "type")]
     kind: Option<String>,
-    #[serde(default)]
     content: String,
-    #[serde(default)]
     tags: Vec<String>,
 }
 
@@ -157,8 +156,8 @@ struct SplitPieceRaw {
 /// Pure; skips pieces missing a title or content.
 pub fn parse_split_pieces(raw: &str) -> Result<Vec<crate::memory_store::MemorySplitPiece>, String> {
     let payload = strip_json_fence(raw);
-    let parsed: SplitEnvelope = serde_json::from_str(payload)
-        .map_err(|error| format!("failed to parse split pieces: {error}"))?;
+    let parsed: SplitEnvelope =
+        serde_json::from_str(payload).error_context("failed to parse split pieces")?;
     let pieces = parsed
         .pieces
         .into_iter()
@@ -217,8 +216,8 @@ pub fn parse_dedup_decision(
     raw: &str,
 ) -> Result<Option<crate::memory_store::MemorySplitPiece>, String> {
     let payload = strip_json_fence(raw);
-    let parsed: DedupDecisionRaw = serde_json::from_str(payload)
-        .map_err(|error| format!("failed to parse dedup decision: {error}"))?;
+    let parsed: DedupDecisionRaw =
+        serde_json::from_str(payload).error_context("failed to parse dedup decision")?;
     if !parsed.same_fact {
         return Ok(None);
     }
@@ -643,15 +642,16 @@ pub fn should_force_full_rebuild(
 }
 
 pub fn parse_last_full_rebuild_at(note: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    note.lines()
-        .find_map(|line| line.trim().strip_prefix("Last full rebuild at: "))
-        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw.trim()).ok())
-        .map(|dt| dt.with_timezone(&chrono::Utc))
+    parse_note_timestamp(note, "Last full rebuild at: ")
 }
 
 pub fn parse_last_consolidated_at(note: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    parse_note_timestamp(note, "Last consolidated at: ")
+}
+
+fn parse_note_timestamp(note: &str, prefix: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     note.lines()
-        .find_map(|line| line.trim().strip_prefix("Last consolidated at: "))
+        .find_map(|line| line.trim().strip_prefix(prefix))
         .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw.trim()).ok())
         .map(|dt| dt.with_timezone(&chrono::Utc))
 }

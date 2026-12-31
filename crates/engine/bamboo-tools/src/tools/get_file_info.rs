@@ -1,5 +1,6 @@
 use async_trait::async_trait;
-use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome};
+use bamboo_domain::JsonFields;
 use serde_json::json;
 use tokio::fs;
 
@@ -20,17 +21,11 @@ impl Default for GetFileInfoTool {
 
 #[async_trait]
 impl Tool for GetFileInfoTool {
-    fn name(&self) -> &str {
-        "GetFileInfo"
-    }
-
-    fn description(&self) -> &str {
-        "Get file metadata such as type, size, modification time, and existence without loading file contents."
-    }
-
-    fn classify(&self, _args: &serde_json::Value) -> ToolClass {
-        ToolClass::READONLY_PARALLEL
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "GetFileInfo",
+        "Get file metadata such as type, size, modification time, and existence without loading file contents.",
+        ToolClass::READONLY_PARALLEL,
+    );
 
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -52,15 +47,10 @@ impl Tool for GetFileInfoTool {
         _ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
         let path = args
-            .get("path")
-            .and_then(|v| v.as_str())
+            .str_field("path")
             .ok_or_else(|| ToolError::invalid_arguments("Missing 'path' parameter"))?;
 
-        if path.trim().is_empty() {
-            return Err(ToolError::invalid_arguments(
-                "path must be a non-empty string",
-            ));
-        }
+        ToolError::invalid_if(path.trim().is_empty(), "path must be a non-empty string")?;
 
         let metadata = match fs::metadata(path).await {
             Ok(metadata) => metadata,
@@ -68,24 +58,20 @@ impl Tool for GetFileInfoTool {
                 // When the path simply does not exist, return a structured
                 // `exists: false` response so this tool subsumes FileExists.
                 if error.kind() == std::io::ErrorKind::NotFound {
-                    return Ok(ToolOutcome::Completed(
-                        ToolResult::text(
-                            true,
-                            json!({
-                                "path": path,
-                                "exists": false
-                            })
-                            .to_string(),
-                        )
-                        .with_display_preference("json"),
+                    return Ok(ToolOutcome::text_with_display(
+                        true,
+                        json!({
+                            "path": path,
+                            "exists": false
+                        })
+                        .to_string(),
+                        "json",
                     ));
                 }
-                return Ok(ToolOutcome::Completed(
-                    ToolResult::text(
-                        false,
-                        format!("Failed to read metadata for '{path}': {error}"),
-                    )
-                    .with_display_preference("error"),
+                return Ok(ToolOutcome::text_with_display(
+                    false,
+                    format!("Failed to read metadata for '{path}': {error}"),
+                    "error",
                 ));
             }
         };
@@ -96,20 +82,18 @@ impl Tool for GetFileInfoTool {
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|duration| duration.as_secs());
 
-        Ok(ToolOutcome::Completed(
-            ToolResult::text(
-                true,
-                json!({
-                    "path": path,
-                    "exists": true,
-                    "is_file": metadata.is_file(),
-                    "is_dir": metadata.is_dir(),
-                    "size_bytes": metadata.len(),
-                    "modified_unix": modified_unix
-                })
-                .to_string(),
-            )
-            .with_display_preference("json"),
+        Ok(ToolOutcome::text_with_display(
+            true,
+            json!({
+                "path": path,
+                "exists": true,
+                "is_file": metadata.is_file(),
+                "is_dir": metadata.is_dir(),
+                "size_bytes": metadata.len(),
+                "modified_unix": modified_unix
+            })
+            .to_string(),
+            "json",
         ))
     }
 }

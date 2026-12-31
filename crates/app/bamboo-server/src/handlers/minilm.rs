@@ -115,9 +115,7 @@ async fn encode(req: HttpRequest, body: web::Bytes) -> HttpResponse {
         return HttpResponse::ServiceUnavailable().finish();
     };
     let rows: Vec<_> = vectors.iter().map(|v| v.as_slice()).collect();
-    HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(serde_json::json!({"model": ID, "vectors":rows}))
+    crate::handlers::no_store_json(serde_json::json!({"model": ID, "vectors":rows}))
 }
 
 #[cfg(test)]

@@ -699,8 +699,7 @@ async fn execute_observed_round(
             && config.context_management.retrieval_window.fallback_strategy
                 == bamboo_config::ContextManagementFallbackStrategy::None
             && config.model_name.as_deref() == Some(model_name)
-            && session.kind == SessionKind::Root
-            && session.authority_identity.is_ordinary()
+            && session.has_ordinary_root_authority()
             && session.force_manual_compression.is_none()
             && observation_progress_hint.is_none()
             && output_limit_recovery.is_none_or(|p| {
@@ -713,33 +712,18 @@ async fn execute_observed_round(
             }),
     );
     let is_recovery = output_limit_recovery.is_some_and(|policy| policy.retry.is_some());
-    let prepared = if is_recovery {
-        boxed_for_debug(|| {
-            context_preparation::prepare_output_limit_recovery_context(
-                session,
-                config,
-                model_name,
-                session_id,
-                tool_schemas,
-                llm,
-            )
-        })
-        .await?
-    } else {
-        boxed_for_debug(|| {
-            context_preparation::prepare_round_context_with_summary_deadline(
-                session,
-                config,
-                model_name,
-                session_id,
-                tool_schemas,
-                llm,
-                Some((event_tx, cancel_token)),
-                &preparation,
-            )
-        })
-        .await?
-    };
+    let projection =
+        stream_execution::RequestProjection::new(config, model_name, tool_schemas, llm);
+    let prepared = boxed_for_debug(|| {
+        context_preparation::prepare_dispatch_context(
+            session,
+            projection,
+            session_id,
+            Some((event_tx, cancel_token)),
+            (!is_recovery).then_some(&preparation),
+        )
+    })
+    .await?;
 
     // Use model from config (provided by execute request), not from session.
     let model = config

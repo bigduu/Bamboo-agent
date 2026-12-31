@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use bamboo_agent_core::{
     Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult, ToolResultImage,
 };
+use bamboo_domain::ResultContext;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
 use serde_json::json;
@@ -105,17 +106,11 @@ impl Default for ViewImageTool {
 
 #[async_trait]
 impl Tool for ViewImageTool {
-    fn name(&self) -> &str {
-        "ViewImage"
-    }
-
-    fn description(&self) -> &str {
-        "View a local PNG, JPEG, GIF, or WebP image, or the exact image reference supplied in this conversation. Optionally provide a prompt describing the question or details to focus on. Vision-capable main models receive image content directly. For a main without Vision, an explicitly configured Vision model returns a labeled, untrusted description. Uploaded images remain preserved; only this requested tool call sends them to the configured Vision model. Missing or unsupported Vision configuration returns actionable feedback. Never claim to have inspected an image before receiving a successful result."
-    }
-
-    fn classify(&self, _args: &serde_json::Value) -> ToolClass {
-        ToolClass::READONLY_PARALLEL
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "ViewImage",
+        "View a local PNG, JPEG, GIF, or WebP image, or the exact image reference supplied in this conversation. Optionally provide a prompt describing the question or details to focus on. Vision-capable main models receive image content directly. For a main without Vision, an explicitly configured Vision model returns a labeled, untrusted description. Uploaded images remain preserved; only this requested tool call sends them to the configured Vision model. Missing or unsupported Vision configuration returns actionable feedback. Never claim to have inspected an image before receiving a successful result.",
+        ToolClass::READONLY_PARALLEL,
+    );
 
     fn parameters_schema(&self) -> serde_json::Value {
         parameter_schema::for_arguments::<ViewImageArgs>()
@@ -126,30 +121,27 @@ impl Tool for ViewImageTool {
         args: serde_json::Value,
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
-        let parsed: ViewImageArgs = serde_json::from_value(args).map_err(|error| {
-            ToolError::InvalidArguments(format!("Invalid ViewImage args: {error}"))
-        })?;
+        let parsed: ViewImageArgs = serde_json::from_value(args)
+            .map_err_context("Invalid ViewImage args", ToolError::InvalidArguments)?;
         let raw_path = parsed.path.trim();
-        if raw_path.is_empty() {
-            return Err(ToolError::invalid_arguments(
-                "path must be a non-empty absolute path",
-            ));
-        }
+        ToolError::invalid_if(
+            raw_path.is_empty(),
+            "path must be a non-empty absolute path",
+        )?;
 
         let (reference_bytes, stable) = if is_image_reference(raw_path) {
             // Never pass an unavailable/forged reference to the ordinary file branch.
             (Some(read_image_reference(&ctx, raw_path).await?), None)
         } else {
             let path = Path::new(raw_path);
-            if !path.is_absolute() {
-                return Err(ToolError::invalid_arguments(
-                    "path must be an absolute local path or a current conversation image reference",
-                ));
-            }
+            ToolError::invalid_if(
+                !path.is_absolute(),
+                "path must be an absolute local path or a current conversation image reference",
+            )?;
 
-            let metadata = tokio::fs::metadata(path).await.map_err(|error| {
-                ToolError::Execution(format!("Failed to inspect image: {error}"))
-            })?;
+            let metadata = tokio::fs::metadata(path)
+                .await
+                .map_err_context("Failed to inspect image", ToolError::Execution)?;
             if !metadata.is_file() {
                 return Err(ToolError::InvalidArguments(format!(
                     "Image path must point to a regular file: {}",
@@ -165,9 +157,9 @@ impl Tool for ViewImageTool {
                 )));
             }
 
-            let stable = read_tracker::stable_read(raw_path).await.map_err(|error| {
-                ToolError::Execution(format!("Failed to read stable image: {error}"))
-            })?;
+            let stable = read_tracker::stable_read(raw_path)
+                .await
+                .map_err_context("Failed to read stable image", ToolError::Execution)?;
             (None, Some(stable))
         };
         let bytes = match (&reference_bytes, &stable) {

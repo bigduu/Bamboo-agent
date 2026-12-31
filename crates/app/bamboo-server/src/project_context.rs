@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use bamboo_agent_core::storage::Storage;
-use bamboo_domain::{ProjectId, Session, SessionKind};
+use bamboo_domain::{ProjectId, ResultContext, Session, SessionKind};
 use bamboo_engine::project_context::{
     ProjectContextError, ProjectContextSource, ProjectDescriptor, ProjectPromptDescriptions,
 };
@@ -78,16 +78,13 @@ fn workspace_conflict_response(
     owner_project_id: &ProjectId,
     session_project_id: &str,
 ) -> actix_web::HttpResponse {
-    actix_web::HttpResponse::Conflict().json(serde_json::json!({
-        "error": {
-            "type": "api_error",
-            "code": "project_workspace_conflict",
-            "message": "Workspace belongs to another Project"
-        },
+    actix_web::HttpResponse::Conflict().json(crate::error::api_error_body!(
+        "project_workspace_conflict",
+        "Workspace belongs to another Project",
         "workspace": workspace,
         "owner_project_id": owner_project_id,
         "session_project_id": session_project_id,
-    }))
+    ))
 }
 
 impl ProjectWorkspaceValidationError {
@@ -118,10 +115,7 @@ pub(crate) fn project_workspace_error_response(
             } else {
                 actix_web::HttpResponse::BadRequest()
             };
-            Ok(response.json(serde_json::json!({
-                "error": { "type": "api_error", "code": code, "message": message },
-                "workspace": workspace,
-            })))
+            Ok(response.json(crate::error::api_error_body!(code, message, "workspace": workspace)))
         }
         ProjectWorkspaceValidationError::Conflict {
             workspace,
@@ -157,24 +151,18 @@ pub(crate) fn session_workspace_error_response(
         SessionWorkspaceValidationError::Unbound {
             workspace,
             session_project_id,
-        } => actix_web::HttpResponse::Conflict().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "project_workspace_unbound",
-                "message": "Workspace must be bound to the session Project before switching"
-            },
+        } => actix_web::HttpResponse::Conflict().json(crate::error::api_error_body!(
+            "project_workspace_unbound",
+            "Workspace must be bound to the session Project before switching",
             "workspace": workspace,
             "session_project_id": session_project_id,
-        })),
+        )),
         SessionWorkspaceValidationError::ProjectArchived { project_id } => {
-            actix_web::HttpResponse::Conflict().json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "project_archived",
-                    "message": "Archived Projects cannot switch session workspaces"
-                },
+            actix_web::HttpResponse::Conflict().json(crate::error::api_error_body!(
+                "project_archived",
+                "Archived Projects cannot switch session workspaces",
                 "project_id": project_id,
-            }))
+            ))
         }
         SessionWorkspaceValidationError::ProjectUnavailable { project_id } => {
             project_context_error_response(ProjectContextError::ProjectUnavailable { project_id })
@@ -218,59 +206,42 @@ pub(crate) fn render_project_context_error(
             owner_project_id,
         } => workspace_conflict_response(&workspace, &owner_project_id, "unassigned"),
         ProjectContextError::WorkspaceInvalid { workspace, message } => {
-            actix_web::HttpResponse::BadRequest().json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "workspace_invalid",
-                    "message": message
-                },
+            actix_web::HttpResponse::BadRequest().json(crate::error::api_error_body!(
+                "workspace_invalid",
+                message,
                 "workspace": workspace,
-            }))
+            ))
         }
         ProjectContextError::InvalidProjectIdentity { raw, message } => {
-            actix_web::HttpResponse::BadRequest().json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "invalid_project_identity",
-                    "message": format!(
-                        "Session carries an invalid Project identity '{raw}': {message}"
-                    )
-                }
-            }))
+            actix_web::HttpResponse::BadRequest().json(crate::error::api_error_body!(
+                "invalid_project_identity",
+                format!("Session carries an invalid Project identity '{raw}': {message}"),
+            ))
         }
         ProjectContextError::ProjectUnavailable { project_id } => {
-            actix_web::HttpResponse::Conflict().json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "project_unavailable",
-                    "message": "Assigned Project is unavailable"
-                },
+            actix_web::HttpResponse::Conflict().json(crate::error::api_error_body!(
+                "project_unavailable",
+                "Assigned Project is unavailable",
                 "project_id": project_id,
-            }))
+            ))
         }
         ProjectContextError::ProjectPathMissing { project_id } => {
-            actix_web::HttpResponse::Conflict().json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "project_path_missing",
-                    "message": "Assigned Project has no configured project_path"
-                },
+            actix_web::HttpResponse::Conflict().json(crate::error::api_error_body!(
+                "project_path_missing",
+                "Assigned Project has no configured project_path",
                 "project_id": project_id,
-            }))
+            ))
         }
         ProjectContextError::ProjectPathUnavailable {
             project_id,
             project_path,
             message,
-        } => actix_web::HttpResponse::Conflict().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "project_path_unavailable",
-                "message": message
-            },
+        } => actix_web::HttpResponse::Conflict().json(crate::error::api_error_body!(
+            "project_path_unavailable",
+            message,
             "project_id": project_id,
             "project_path": project_path,
-        })),
+        )),
         error @ (ProjectContextError::Source(_) | ProjectContextError::IdentityMismatch { .. }) => {
             log_failure(&error);
             crate::error::json_error(
@@ -286,24 +257,17 @@ pub(crate) fn render_project_context_error(
 pub(crate) fn resource_project_id(
     session: &Session,
 ) -> Result<Option<ProjectId>, crate::error::AppError> {
-    use bamboo_engine::project_context::{ProjectContextResolver, SessionProjectIdentity};
-    match ProjectContextResolver::session_project_identity(session) {
-        SessionProjectIdentity::Assigned(id) => Ok(Some(id)),
-        SessionProjectIdentity::Unassigned => Ok(None),
-        SessionProjectIdentity::Invalid { raw, message } => {
-            Err(crate::error::AppError::BadRequest(format!(
-                "Session carries an invalid Project identity '{raw}': {message}"
-            )))
-        }
-    }
+    use bamboo_engine::project_context::ProjectContextResolver;
+    ProjectContextResolver::checked_project_id(session, |raw, message| {
+        crate::error::AppError::BadRequest(format!(
+            "Session carries an invalid Project identity '{raw}': {message}"
+        ))
+    })
 }
 
 pub(crate) fn inherits_project_workspace(session: &Session) -> bool {
     use bamboo_engine::project_context::{WorkspaceSource, WORKSPACE_SOURCE_METADATA_KEY};
-    session
-        .metadata
-        .get(WORKSPACE_SOURCE_METADATA_KEY)
-        .map(String::as_str)
+    session.raw_metadata(WORKSPACE_SOURCE_METADATA_KEY)
         == Some(WorkspaceSource::ProjectDefault.as_str())
 }
 
@@ -381,6 +345,26 @@ pub(crate) fn execution_workspace<'a>(
     }))
 }
 
+impl From<ProjectWorkspaceValidationError> for SessionWorkspaceValidationError {
+    fn from(error: ProjectWorkspaceValidationError) -> Self {
+        match error {
+            ProjectWorkspaceValidationError::Invalid {
+                workspace, message, ..
+            } => Self::Invalid { workspace, message },
+            ProjectWorkspaceValidationError::Conflict {
+                workspace,
+                owner_project_id,
+                session_project_id,
+            } => Self::Conflict {
+                workspace,
+                owner_project_id,
+                session_project_id,
+            },
+            ProjectWorkspaceValidationError::Store(error) => Self::Store(error),
+        }
+    }
+}
+
 /// Validate an explicit session Workspace switch.
 ///
 /// This is stricter than the generic creation/runtime resolver: an assigned
@@ -394,11 +378,12 @@ pub(crate) fn validate_explicit_session_workspace_with_resolver(
     workspace_resolver: &bamboo_agent_core::workspace_state::WorkspaceResolver,
 ) -> Result<std::path::PathBuf, SessionWorkspaceValidationError> {
     let requested_workspace = requested_workspace.trim();
+    let missing = || SessionWorkspaceValidationError::Invalid {
+        workspace: requested_workspace.to_string(),
+        message: "Workspace path must be a non-empty existing directory".to_string(),
+    };
     if requested_workspace.is_empty() {
-        return Err(SessionWorkspaceValidationError::Invalid {
-            workspace: String::new(),
-            message: "Workspace path must be a non-empty existing directory".to_string(),
-        });
+        return Err(missing());
     }
 
     if let Some(project_id) = session_project_id {
@@ -423,61 +408,22 @@ pub(crate) fn validate_explicit_session_workspace_with_resolver(
         session_project_id,
         Some(requested_workspace),
         workspace_resolver,
-    )
-    .map_err(|error| match error {
-        ProjectWorkspaceValidationError::Invalid {
-            workspace, message, ..
-        } => SessionWorkspaceValidationError::Invalid { workspace, message },
-        ProjectWorkspaceValidationError::Conflict {
-            workspace,
-            owner_project_id,
-            session_project_id,
-        } => SessionWorkspaceValidationError::Conflict {
-            workspace,
-            owner_project_id,
-            session_project_id,
-        },
-        ProjectWorkspaceValidationError::Store(error) => {
-            SessionWorkspaceValidationError::Store(error)
-        }
-    })?
-    .ok_or_else(|| SessionWorkspaceValidationError::Invalid {
-        workspace: requested_workspace.to_string(),
-        message: "Workspace path must be a non-empty existing directory".to_string(),
-    })?;
+    )?
+    .ok_or_else(missing)?;
 
+    // Recheck ownership after resolution. An assigned Session cannot switch to
+    // an unregistered directory even when generic path validation would pass.
     let display = bamboo_config::paths::path_to_display_string(&final_workspace);
-    let owner = match store.workspace_owner_for_project(&display, session_project_id) {
-        Ok(owner) => owner,
-        Err(ProjectStoreError::Validation(message))
-        | Err(ProjectStoreError::InvalidPathComponent(message)) => {
-            return Err(SessionWorkspaceValidationError::Invalid {
-                workspace: display,
-                message,
-            });
-        }
-        Err(error) => return Err(SessionWorkspaceValidationError::Store(error)),
-    };
-    match (session_project_id, owner) {
-        (Some(session_project_id), Some(owner)) if owner.id == *session_project_id => {
-            Ok(final_workspace)
-        }
-        (Some(session_project_id), Some(owner)) => Err(SessionWorkspaceValidationError::Conflict {
+    let owner = store.workspace_owner_for_project(&display, session_project_id);
+    let registered =
+        check_workspace_owner(owner, &display, session_project_id, "workspace_invalid")?;
+    if let (Some(project_id), false) = (session_project_id, registered) {
+        return Err(SessionWorkspaceValidationError::Unbound {
             workspace: display,
-            owner_project_id: owner.id,
-            session_project_id: session_project_id.to_string(),
-        }),
-        (Some(session_project_id), None) => Err(SessionWorkspaceValidationError::Unbound {
-            workspace: display,
-            session_project_id: session_project_id.clone(),
-        }),
-        (None, Some(owner)) => Err(SessionWorkspaceValidationError::Conflict {
-            workspace: display,
-            owner_project_id: owner.id,
-            session_project_id: "unassigned".to_string(),
-        }),
-        (None, None) => Ok(final_workspace),
+            session_project_id: project_id.clone(),
+        });
     }
+    Ok(final_workspace)
 }
 
 /// Validate a proposed authoritative Project path with the same
@@ -497,11 +443,15 @@ pub fn validate_project_path_candidate_with_resolver(
         |workspace| workspace_resolver.preview_workspace_path(workspace),
         true,
     )?
-    .ok_or_else(|| ProjectWorkspaceValidationError::Invalid {
+    .ok_or_else(|| missing_project_path(project_path))
+}
+
+fn missing_project_path(path: &str) -> ProjectWorkspaceValidationError {
+    ProjectWorkspaceValidationError::Invalid {
         code: "project_path_missing",
-        workspace: project_path.to_string(),
-        message: "Project path must be a non-empty existing directory".to_string(),
-    })
+        workspace: path.to_owned(),
+        message: "Project path must be a non-empty existing directory".to_owned(),
+    }
 }
 
 fn validate_workspace_assignment_with(
@@ -513,11 +463,9 @@ fn validate_workspace_assignment_with(
 ) -> Result<Option<std::path::PathBuf>, ProjectWorkspaceValidationError> {
     let explicit_workspace = requested_workspace.and_then(bamboo_domain::trim_nonempty);
     if explicit_is_project_path && explicit_workspace.is_none() {
-        return Err(ProjectWorkspaceValidationError::Invalid {
-            code: "project_path_missing",
-            workspace: requested_workspace.unwrap_or_default().to_string(),
-            message: "Project path must be a non-empty existing directory".to_string(),
-        });
+        return Err(missing_project_path(
+            requested_workspace.unwrap_or_default(),
+        ));
     }
     let (requested_workspace, is_project_default, is_persisted_project_default) =
         if let Some(workspace) = explicit_workspace {
@@ -535,36 +483,32 @@ fn validate_workspace_assignment_with(
         } else {
             return Ok(None);
         };
+
     let requested_path = std::path::Path::new(&requested_workspace);
+    let path_code = |code| {
+        if is_project_default {
+            "project_path_unavailable"
+        } else {
+            code
+        }
+    };
+    let path_error = |code, detail: &str| {
+        let kind = if is_project_default {
+            "Project"
+        } else {
+            "Workspace"
+        };
+        ProjectWorkspaceValidationError::Invalid {
+            code: path_code(code),
+            workspace: requested_workspace.clone(),
+            message: format!("{kind} path {detail}"),
+        }
+    };
     if !requested_path.exists() {
-        return Err(ProjectWorkspaceValidationError::Invalid {
-            code: if is_project_default {
-                "project_path_unavailable"
-            } else {
-                "workspace_not_found"
-            },
-            workspace: requested_workspace,
-            message: if is_project_default {
-                "Project path does not exist".to_string()
-            } else {
-                "Workspace path does not exist".to_string()
-            },
-        });
+        return Err(path_error("workspace_not_found", "does not exist"));
     }
     if !requested_path.is_dir() {
-        return Err(ProjectWorkspaceValidationError::Invalid {
-            code: if is_project_default {
-                "project_path_unavailable"
-            } else {
-                "workspace_not_directory"
-            },
-            workspace: requested_workspace,
-            message: if is_project_default {
-                "Project path is not a directory".to_string()
-            } else {
-                "Workspace path is not a directory".to_string()
-            },
-        });
+        return Err(path_error("workspace_not_directory", "is not a directory"));
     }
     if is_persisted_project_default {
         let metadata = std::fs::symlink_metadata(requested_path).map_err(|error| {
@@ -582,22 +526,9 @@ fn validate_workspace_assignment_with(
             });
         }
     }
-    let canonical =
-        requested_path
-            .canonicalize()
-            .map_err(|_| ProjectWorkspaceValidationError::Invalid {
-                code: if is_project_default {
-                    "project_path_unavailable"
-                } else {
-                    "workspace_invalid"
-                },
-                workspace: requested_workspace.clone(),
-                message: if is_project_default {
-                    "Project path could not be canonicalized".to_string()
-                } else {
-                    "Workspace path could not be canonicalized".to_string()
-                },
-            })?;
+    let canonical = requested_path
+        .canonicalize()
+        .map_err(|_| path_error("workspace_invalid", "could not be canonicalized"))?;
     if is_persisted_project_default && canonical != requested_path {
         return Err(ProjectWorkspaceValidationError::Invalid {
             code: "project_path_unavailable",
@@ -643,35 +574,41 @@ fn validate_workspace_assignment_with(
     } else {
         store.workspace_owner_for_project(&display, session_project_id)
     };
-    let owner = match ownership {
-        Ok(owner) => owner,
-        Err(ProjectStoreError::Validation(message))
-        | Err(ProjectStoreError::InvalidPathComponent(message)) => {
-            return Err(ProjectWorkspaceValidationError::Invalid {
-                code: if is_project_default {
-                    "project_path_unavailable"
-                } else {
-                    "workspace_invalid"
-                },
-                workspace: display,
-                message,
-            });
-        }
-        Err(error) => return Err(ProjectWorkspaceValidationError::Store(error)),
-    };
-    let Some(owner) = owner else {
-        return Ok(Some(final_workspace));
-    };
-    if session_project_id == Some(&owner.id) {
-        return Ok(Some(final_workspace));
+    check_workspace_owner(
+        ownership,
+        &display,
+        session_project_id,
+        path_code("workspace_invalid"),
+    )?;
+    Ok(Some(final_workspace))
+}
+
+// False is an unregistered path, never an ownership conflict.
+fn check_workspace_owner(
+    ownership: Result<Option<bamboo_domain::ProjectManifest>, ProjectStoreError>,
+    workspace: &str,
+    session_project_id: Option<&ProjectId>,
+    invalid_code: &'static str,
+) -> Result<bool, ProjectWorkspaceValidationError> {
+    match ownership {
+        Ok(None) => Ok(false),
+        Ok(Some(owner)) if session_project_id == Some(&owner.id) => Ok(true),
+        Ok(Some(owner)) => Err(ProjectWorkspaceValidationError::Conflict {
+            workspace: workspace.to_owned(),
+            owner_project_id: owner.id,
+            session_project_id: session_project_id
+                .map_or_else(|| "unassigned".to_string(), ToString::to_string),
+        }),
+        Err(
+            ProjectStoreError::Validation(message)
+            | ProjectStoreError::InvalidPathComponent(message),
+        ) => Err(ProjectWorkspaceValidationError::Invalid {
+            code: invalid_code,
+            workspace: workspace.to_owned(),
+            message,
+        }),
+        Err(error) => Err(error.into()),
     }
-    Err(ProjectWorkspaceValidationError::Conflict {
-        workspace: display,
-        owner_project_id: owner.id,
-        session_project_id: session_project_id
-            .map(ToString::to_string)
-            .unwrap_or_else(|| "unassigned".to_string()),
-    })
 }
 
 pub struct ProjectStoreContextSource {
@@ -814,7 +751,7 @@ impl ProjectStoreContextSource {
         let resources = self
             .store
             .resource_summary(project_id)
-            .map_err(|error| ProjectContextError::Source(error.to_string()))?;
+            .map_err_text(ProjectContextError::Source)?;
         let descriptions = if let Some(root) = session.filter(|root| root.kind == SessionKind::Root)
         {
             let section = match self.storage.as_deref() {
@@ -850,14 +787,14 @@ impl ProjectStoreContextSource {
             Err(ProjectStoreError::NotFound(_)) => return Ok(None),
             Err(error) => return Err(ProjectContextError::Source(error.to_string())),
         };
-        let owner = owner().map_err(|error| ProjectContextError::Source(error.to_string()))?;
+        let owner = owner().map_err_text(ProjectContextError::Source)?;
         // Owner lookup reads the registry independently. Do not combine its
         // result with a manifest that changed during that read. Project CAS
         // revisions also make an archive/restore or resource-change ABA fail.
         let current = self
             .store
             .get(project_id)
-            .map_err(|error| ProjectContextError::Source(error.to_string()))?;
+            .map_err_text(ProjectContextError::Source)?;
         if current != manifest {
             return Err(ProjectContextError::Source(
                 "Project changed while resolving Work workspace ownership".into(),
@@ -930,7 +867,7 @@ impl ProjectContextSource for ProjectStoreContextSource {
         let project_ids = self
             .store
             .list()
-            .map_err(|error| ProjectContextError::Source(error.to_string()))?
+            .map_err_text(ProjectContextError::Source)?
             .into_iter()
             .map(|project| project.id)
             .collect::<Vec<_>>();

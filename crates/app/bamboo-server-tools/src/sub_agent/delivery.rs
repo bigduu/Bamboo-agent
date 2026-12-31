@@ -7,7 +7,7 @@ impl<'a> ParsedSubAgentInvocation<'a> {
         message: MemberMessage,
         ctx: &'a ToolCtx,
     ) -> Result<Self, ToolError> {
-        let parent_session_id = invocation_session_id(ctx)?;
+        let parent_session_id = ctx.require_session_id("SubAgent")?;
         // A first delivery is the assignment itself. Opening an empty session
         // and sending a second message would allow an unassigned run or a
         // durable orphan if the caller cancelled between the two operations.

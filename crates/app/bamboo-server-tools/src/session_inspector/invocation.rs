@@ -3,7 +3,7 @@
 //! No external identity, private metadata, ranking, path or tool-call ID is a selector.
 use super::{SessionInspectorTool, SESSION_HISTORY_CURRENT_TOOL_NAME};
 use bamboo_agent_core::tools::{
-    context::assistant_tool_call_for_dispatch, ToolCtx, ToolError, ToolOutcome, ToolResult,
+    context::assistant_tool_call_for_dispatch, ToolCtx, ToolError, ToolOutcome,
 };
 use bamboo_agent_core::{Message, Role, Session};
 use bamboo_tools::tools::exec_command::evaluation;
@@ -90,10 +90,7 @@ pub(super) async fn read(
     }
     let entries = index(&session, &boundary)?;
     let output = respond(request, &entries)?;
-    Ok(ToolOutcome::Completed(ToolResult::text(
-        true,
-        output.to_string(),
-    )))
+    Ok(ToolOutcome::text(true, output.to_string()))
 }
 
 struct Entry<'a> {

@@ -1,6 +1,7 @@
 use crate::provider::{LLMError, Result};
 use crate::providers::common::sse::sse_error_is_present;
 use crate::types::LLMChunk;
+use bamboo_domain::JsonFields;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -157,10 +158,8 @@ pub fn parse_openai_compat_chunk(chunk: OpenAICompatStreamChunk) -> Result<LLMCh
 /// parsers.
 fn openai_compat_error_to_llm_error(error: &Value) -> LLMError {
     let message = error
-        .get("message")
-        .and_then(|m| m.as_str())
-        .map(str::to_string)
-        .unwrap_or_else(|| error.to_string());
+        .str_field("message")
+        .map_or_else(|| error.to_string(), str::to_string);
     LLMError::Api(message)
 }
 

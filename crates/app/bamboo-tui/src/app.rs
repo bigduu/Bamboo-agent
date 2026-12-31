@@ -29,7 +29,7 @@ use crate::api::{BambooClient, LoopChatRecord, RespondFailure, SessionLoopPrevie
 use crate::clipboard::{self, ClipboardContents, ClipboardImage};
 use crate::components::markdown::{copyable_fences, MermaidGlyphs};
 use crate::components::session_rows::SessionRows;
-use crate::event::{AnswerSubmissionOutcome, AppEvent};
+use crate::event::{loaded, AnswerSubmissionOutcome, AppEvent, ScheduleTextField};
 use crate::file_reference::{pasted_files, FileReference};
 use crate::history::map_history;
 use crate::keymap::{
@@ -59,6 +59,7 @@ mod local_server;
 mod loop_monitor;
 mod model_picker;
 mod mouse;
+pub(crate) use mouse::RowHitbox;
 mod notifications;
 mod permission_editor;
 mod permission_results;
@@ -107,7 +108,7 @@ pub(crate) use local_server::{is_loopback_url, ServeOffer};
 pub(crate) use loop_monitor::LoopObservation;
 use loop_monitor::{LoopQuestionRecovery, LoopWatch};
 use model_picker::{current_model_key, model_key, sort_catalog_models};
-pub(crate) use model_picker::{ModelPicker, ModelPickerHitbox, ModelPickerHitboxKind};
+pub(crate) use model_picker::{ModelPicker, ModelPickerHitboxKind};
 pub(crate) use notifications::{ActivityKind, NoticeLevel, Notification};
 pub(crate) use permission_editor::{
     PermissionDeleteConfirm, PermissionEditor, PermissionEditorMode, PermissionModeConfirm,
@@ -120,7 +121,7 @@ use questions::{
 };
 pub(crate) use questions::{
     ActiveQuestion, ActiveQuestionKind, PermissionInspectTarget, PermissionQuestion,
-    PermissionStage, QuestionIdentity, QuestionOptionHitbox,
+    PermissionStage, QuestionIdentity,
 };
 pub(crate) use run_status::{ConnectionStatus, PlanRunStatus, RunPhase};
 use run_status::{RunStatusState, RunToolStatus, ToolRunPhase};
@@ -140,8 +141,10 @@ use schedule_state::{
 pub(crate) use schedule_state::{ScheduleCadenceEdit, ScheduleCadenceKind, ScheduleRename};
 use session_cache::same_history_snapshot;
 pub(crate) use session_cache::OpenedSession;
+pub(crate) use session_picker::{
+    SessionChange, SessionEdit, SessionEditState, SessionPickerIntent,
+};
 use session_picker::{SessionPicker, MAX_SESSION_PICKER_SESSIONS};
-pub(crate) use session_picker::{SessionPickerIntent, SessionPickerMode};
 pub(crate) use tabs::{ConfigEditor, ConfigView, SessionListLoopStatus};
 use tabs::{ConfigState, McpState, SessionLoopLookup, SessionsState, SkillsState};
 pub(crate) use tool_display::{
@@ -318,6 +321,14 @@ pub(crate) struct SessionActivity {
     pub(crate) active: bool,
 }
 
+// A cancelled request may already have queued an event. Callers still own
+// their generation checks and advance them at the original transition.
+fn abort_task(slot: &mut Option<tokio::task::JoinHandle<()>>) {
+    if let Some(task) = slot.take() {
+        task.abort();
+    }
+}
+
 impl SessionUiContext {
     fn blank(context_id: u64) -> Self {
         Self {
@@ -349,12 +360,8 @@ impl SessionUiContext {
     }
 
     fn abort_background_work(&mut self) {
-        if let Some(task) = self.sse_task.take() {
-            task.abort();
-        }
-        if let Some(task) = self.answer_task.take() {
-            task.abort();
-        }
+        abort_task(&mut self.sse_task);
+        abort_task(&mut self.answer_task);
         self.sse_tx = None;
         self.sse_rx = None;
         self.sse_ready = None;
@@ -587,31 +594,19 @@ pub struct App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        if let Some(task) = self.sse_task.take() {
-            task.abort();
-        }
-        if let Some(task) = self.answer_task.take() {
-            task.abort();
-        }
-        if let Some(task) = self.background_status_poll_task.take() {
-            task.abort();
-        }
-        if let Some(task) = self.opening_session_task.take() {
-            task.abort();
-        }
-        if let Some(task) = self.subagent_tree_task.take() {
-            task.abort();
-        }
-        if let Some(task) = self.task_plan_task.take() {
-            task.abort();
-        }
+        abort_task(&mut self.sse_task);
+        abort_task(&mut self.answer_task);
+        abort_task(&mut self.background_status_poll_task);
+        abort_task(&mut self.opening_session_task);
+        abort_task(&mut self.subagent_tree_task);
+        abort_task(&mut self.task_plan_task);
         for context in self.session_views.values_mut() {
             context.abort_background_work();
         }
     }
 }
 
-fn short_session_id(session_id: &str) -> String {
+pub(crate) fn short_session_id(session_id: &str) -> String {
     session_id
         .strip_prefix("@local:")
         .map(|id| format!("draft:{id}"))
@@ -629,6 +624,21 @@ fn copy_via_osc52(value: &str) -> std::io::Result<()> {
 }
 
 impl App {
+    /// Run a single-reply Host request off the UI thread. Callers choose the event
+    /// and capture its session or generation before dispatch.
+    fn spawn_request<F>(
+        &self,
+        tx: mpsc::UnboundedSender<AppEvent>,
+        request: impl FnOnce(BambooClient) -> F,
+    ) where
+        F: std::future::Future<Output = AppEvent> + Send + 'static,
+    {
+        let reply = request(self.client.clone());
+        tokio::spawn(async move {
+            let _ = tx.send(reply.await);
+        });
+    }
+
     pub fn new(client: BambooClient) -> Self {
         Self {
             running: true,
@@ -652,11 +662,11 @@ impl App {
             background_status_poll_epoch: 0,
             background_status_poll_task: None,
             summary_observation_epoch: 0,
-            sessions: SessionsState::new(),
-            mcp: McpState::new(),
-            schedules: SchedulesState::new(),
-            skills: SkillsState::new(),
-            config: ConfigState::new(),
+            sessions: SessionsState::default(),
+            mcp: McpState::default(),
+            schedules: SchedulesState::default(),
+            skills: SkillsState::default(),
+            config: ConfigState::default(),
             status_message: String::new(),
             status_message_observed: String::new(),
             status_message_expires_at: None,
@@ -672,11 +682,11 @@ impl App {
             dismissed_question: None,
             schedule_form: None,
             schedule_rename: None,
-            rename_update: ScheduleUpdate::new(),
+            rename_update: ScheduleUpdate::default(),
             schedule_cadence: None,
-            cadence_update: ScheduleUpdate::new(),
+            cadence_update: ScheduleUpdate::default(),
             schedule_prompt: None,
-            prompt_update: ScheduleUpdate::new(),
+            prompt_update: ScheduleUpdate::default(),
             schedule_runs: None,
             schedule_runs_request_id: 0,
             schedule_sessions: None,

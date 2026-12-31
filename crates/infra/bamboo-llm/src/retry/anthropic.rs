@@ -80,10 +80,7 @@ impl InitialRequestBudget {
     where
         F: Fn() -> RequestBuilder,
     {
-        let mut observation = self
-            .latest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let mut observation = bamboo_domain::poison::recover_silently(self.latest.lock())
             .clone()
             .ok_or_else(|| {
                 LLMError::RequestFailed("Missing Anthropic request observation".into())

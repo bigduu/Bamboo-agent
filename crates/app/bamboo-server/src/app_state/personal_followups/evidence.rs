@@ -172,11 +172,11 @@ fn ticket(board: &Snapshot, id: &str) -> Result<Value, ()> {
     let mut open_questions = 0;
     let mut open_approvals = 0;
     let mut last_approval: Option<(u64, RequestStatus)> = None;
-    for request in board.requests.values().filter(|r| {
-        r.work_id == id
-            && r.generation == work.generation
-            && r.contract_revision == work.contract_revision
-    }) {
+    for request in board
+        .requests
+        .values()
+        .filter(|r| r.work_id == id && r.matches_work_revision(work))
+    {
         match request.kind {
             RequestKind::Question => {
                 open_questions += usize::from(request.status == RequestStatus::Open)

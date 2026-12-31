@@ -5,14 +5,12 @@ use super::{
 };
 use crate::session_app::child_session::opening;
 use bamboo_domain::{Role, Session, SessionCallerReference, ToolCall};
-use regex::Regex;
-use std::{path::Path, sync::LazyLock};
+use std::path::Path;
 
-static PATH_TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9_./-]+").unwrap());
-static FILE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,95}\.[A-Za-z0-9]{1,12}$").unwrap());
-static UNCERTAIN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
+regex_patterns! {
+    PATH_TOKEN = r"[A-Za-z0-9_./-]+";
+    FILE = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,95}\.[A-Za-z0-9]{1,12}$";
+    UNCERTAIN = concat!(
         r"(?i)(?:禁止|不要|不许|不得|不能|不准|请勿|不可|勿让|不允许|不需要|别让|不让|无需)",
         r"[^。；，、,\n]{0,18}(?:访问|读取|只读|查阅|打开|查看)|",
         r"(?:不应|不得|不能|不要|不许|拒绝|无需|不必|别|不用|暂勿|不)(?:再|去|直接|实际)?(?:访问|读|看|打开)|",
@@ -21,8 +19,8 @@ static UNCERTAIN: LazyLock<Regex> = LazyLock::new(|| {
         r"(?:前|后|末|头|第)\s*[0-9一二两三四五六七八九十百千几]+\s*(?:个)?(?:字节|字符|行|页|段)|",
         r"(?-u:\b(?:except|unless|if|example|instead|optional|skip|avoid|never|without|or|forbid|",
         r"don't|not|ignore|bytes|characters|lines|cannot|can't|approval|denied|pending|forbidden)\b)"
-    )).unwrap()
-});
+    );
+}
 
 fn uncertain(text: &str) -> bool {
     text.len() > 8192

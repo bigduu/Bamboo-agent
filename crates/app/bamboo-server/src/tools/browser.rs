@@ -1,5 +1,7 @@
 //! Root-agent browser tool. The target chat session comes only from ToolCtx.
 
+use bamboo_domain::browser_input::{PointerTarget, SemanticTarget};
+use bamboo_domain::JsonFields;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -21,8 +23,7 @@ impl BrowserTool {
 }
 
 fn text_arg<'a>(args: &'a Value, name: &str) -> Result<&'a str, ToolError> {
-    args.get(name)
-        .and_then(Value::as_str)
+    args.str_field(name)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| ToolError::InvalidArguments(format!("browser requires nonempty {name}")))
 }
@@ -31,48 +32,28 @@ fn profile_mode_arg(args: &Value) -> Result<Option<BrowserProfileMode>, ToolErro
     let Some(value) = args.get("profile_mode") else {
         return Ok(None);
     };
-    if args.get("action").and_then(Value::as_str) != Some("tabs") {
-        return Err(ToolError::invalid_arguments(
-            "browser profile_mode is only accepted with tabs",
-        ));
-    }
+    ToolError::invalid_if(
+        args.str_field("action") != Some("tabs"),
+        "browser profile_mode is only accepted with tabs",
+    )?;
     serde_json::from_value(value.clone())
         .map(Some)
         .map_err(|_| ToolError::invalid_arguments("profile_mode must be shared or clean"))
 }
 
-fn tab_id_arg(args: &Value) -> Result<&str, ToolError> {
-    let tab_id = text_arg(args, "tab_id")?;
-    if tab_id.len() != 24
-        || !tab_id
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err(ToolError::invalid_arguments(
-            "browser tab_id must be a 24-character lowercase hex ID",
-        ));
+fn browser_id_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
+    let id = text_arg(args, key)?;
+    if !crate::browser::valid_handle(id) {
+        return Err(ToolError::invalid_arguments(format!(
+            "browser {key} must be a 24-character lowercase hex ID"
+        )));
     }
-    Ok(tab_id)
-}
-
-fn dialog_id_arg(args: &Value) -> Result<&str, ToolError> {
-    let dialog_id = text_arg(args, "dialog_id")?;
-    if dialog_id.len() != 24
-        || !dialog_id
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err(ToolError::invalid_arguments(
-            "browser dialog_id must be a 24-character lowercase hex ID",
-        ));
-    }
-    Ok(dialog_id)
+    Ok(id)
 }
 
 fn dialog_response_args(args: &Value, epoch: u64) -> Result<Value, ToolError> {
     let accept = args
-        .get("accept")
-        .and_then(Value::as_bool)
+        .bool_field("accept")
         .ok_or_else(|| ToolError::invalid_arguments("browser dialog requires accept"))?;
     let text = match args.get("text") {
         None | Some(Value::Null) => None,
@@ -83,13 +64,12 @@ fn dialog_response_args(args: &Value, epoch: u64) -> Result<Value, ToolError> {
                 .ok_or_else(|| ToolError::invalid_arguments("invalid browser dialog text"))?,
         ),
     };
-    if !accept && text.is_some() {
-        return Err(ToolError::invalid_arguments(
-            "dismissed browser dialog cannot include text",
-        ));
-    }
+    ToolError::invalid_if(
+        !accept && text.is_some(),
+        "dismissed browser dialog cannot include text",
+    )?;
     Ok(json!({
-        "dialog_id":dialog_id_arg(args)?,"accept":accept,"text":text,"expected_epoch":epoch
+        "dialog_id":browser_id_arg(args, "dialog_id")?,"accept":accept,"text":text,"expected_epoch":epoch
     }))
 }
 
@@ -118,154 +98,62 @@ fn pointer_selector<'a>(args: &'a Value, name: &str) -> Result<&'a str, ToolErro
     Ok(selector)
 }
 
-fn pointer_button(args: &Value) -> Result<&str, ToolError> {
-    let button = match args.get("button") {
-        None => "left",
-        Some(value) => value.as_str().ok_or_else(|| {
-            ToolError::invalid_arguments("browser button must be left, right, or middle")
-        })?,
-    };
-    if !matches!(button, "left" | "right" | "middle") {
-        return Err(ToolError::invalid_arguments(
-            "browser button must be left, right, or middle",
-        ));
-    }
-    Ok(button)
-}
-
 fn pointer_request(
     action: &str,
     args: &Value,
     epoch: u64,
 ) -> Result<(&'static str, Value), ToolError> {
-    let invalid =
-        || ToolError::invalid_arguments("browser pointer target is ambiguous or incomplete");
-    match action {
-        "hover" => {
-            if args.get("target").is_some_and(|value| !value.is_null())
-                || args.get("button").is_some()
-                || args.get("source_selector").is_some()
-                || args.get("target_selector").is_some()
-                || args.get("to_x").is_some()
-                || args.get("to_y").is_some()
-            {
-                return Err(invalid());
-            }
-            if args.get("selector").is_some_and(|value| !value.is_null()) {
-                if args.get("x").is_some() || args.get("y").is_some() {
-                    return Err(invalid());
-                }
-                Ok((
-                    "hover_selector",
-                    json!({"selector":pointer_selector(args,"selector")?,"expected_epoch":epoch}),
-                ))
-            } else {
-                Ok((
-                    "hover_at",
-                    json!({
-                        "x":pointer_coordinate(args,"x",f64::from(MAX_VIEWPORT_AXIS))?,
-                        "y":pointer_coordinate(args,"y",f64::from(MAX_VIEWPORT_AXIS))?,
-                        "expected_epoch":epoch,
-                    }),
-                ))
-            }
-        }
-        "drag" => {
-            if args.get("target").is_some_and(|value| !value.is_null())
-                || args.get("selector").is_some()
-            {
-                return Err(invalid());
-            }
-            let button = pointer_button(args)?;
-            if args.get("source_selector").is_some() || args.get("target_selector").is_some() {
-                if args.get("x").is_some()
-                    || args.get("y").is_some()
-                    || args.get("to_x").is_some()
-                    || args.get("to_y").is_some()
-                    || button != "left"
-                {
-                    return Err(invalid());
-                }
-                Ok((
-                    "drag_selector",
-                    json!({
-                        "source_selector":pointer_selector(args,"source_selector")?,
-                        "target_selector":pointer_selector(args,"target_selector")?,
-                        "expected_epoch":epoch,
-                    }),
-                ))
-            } else {
-                Ok((
-                    "drag_at",
-                    json!({
-                        "x":pointer_coordinate(args,"x",f64::from(MAX_VIEWPORT_AXIS))?,
-                        "y":pointer_coordinate(args,"y",f64::from(MAX_VIEWPORT_AXIS))?,
-                        "to_x":pointer_coordinate(args,"to_x",f64::from(MAX_VIEWPORT_AXIS))?,
-                        "to_y":pointer_coordinate(args,"to_y",f64::from(MAX_VIEWPORT_AXIS))?,
-                        "button":button,
-                        "expected_epoch":epoch,
-                    }),
-                ))
-            }
-        }
-        _ => Err(ToolError::invalid_arguments(
-            "unknown browser pointer action",
+    ToolError::invalid_if(
+        !matches!(action, "hover" | "drag"),
+        "unknown browser pointer action",
+    )?;
+    match PointerTarget::classify(
+        action,
+        args,
+        "browser button must be left, right, or middle",
+    )
+    .map_err(ToolError::invalid_arguments)?
+    {
+        PointerTarget::HoverSelector => Ok((
+            "hover_selector",
+            json!({"selector":pointer_selector(args,"selector")?,"expected_epoch":epoch}),
+        )),
+        PointerTarget::HoverPoint => Ok((
+            "hover_at",
+            json!({
+                "x":pointer_coordinate(args,"x",f64::from(MAX_VIEWPORT_AXIS))?,
+                "y":pointer_coordinate(args,"y",f64::from(MAX_VIEWPORT_AXIS))?,
+                "expected_epoch":epoch,
+            }),
+        )),
+        PointerTarget::DragSelectors => Ok((
+            "drag_selector",
+            json!({
+                "source_selector":pointer_selector(args,"source_selector")?,
+                "target_selector":pointer_selector(args,"target_selector")?,
+                "expected_epoch":epoch,
+            }),
+        )),
+        PointerTarget::DragPoints(button) => Ok((
+            "drag_at",
+            json!({
+                "x":pointer_coordinate(args,"x",f64::from(MAX_VIEWPORT_AXIS))?,
+                "y":pointer_coordinate(args,"y",f64::from(MAX_VIEWPORT_AXIS))?,
+                "to_x":pointer_coordinate(args,"to_x",f64::from(MAX_VIEWPORT_AXIS))?,
+                "to_y":pointer_coordinate(args,"to_y",f64::from(MAX_VIEWPORT_AXIS))?,
+                "button":button,
+                "expected_epoch":epoch,
+            }),
         )),
     }
 }
 
 fn viewport_arg(args: &Value, name: &str, min: u64, max: u64) -> Result<u64, ToolError> {
-    args.get(name)
-        .and_then(Value::as_u64)
+    args.u64_field(name)
         .filter(|value| (*value >= min) && (*value <= max))
         .ok_or_else(|| {
             ToolError::InvalidArguments(format!("browser {name} must be within {min}..{max}"))
         })
-}
-
-fn semantic_target(target: &Value) -> Result<(), ToolError> {
-    let invalid = || ToolError::invalid_arguments("invalid browser semantic target");
-    let object = target.as_object().ok_or_else(invalid)?;
-    let kind = object
-        .get("kind")
-        .and_then(Value::as_str)
-        .ok_or_else(invalid)?;
-    let string = |name: &str, maximum: usize| -> Result<Option<&str>, ToolError> {
-        match object.get(name) {
-            None => Ok(None),
-            Some(value) => value
-                .as_str()
-                .filter(|value| !value.trim().is_empty() && value.encode_utf16().count() <= maximum)
-                .map(Some)
-                .ok_or_else(invalid),
-        }
-    };
-    let _ = string("frame_selector", 512)?;
-    if object.get("exact").is_some_and(|value| !value.is_boolean()) {
-        return Err(invalid());
-    }
-    let allowed: &[&str] = match kind {
-        "role" => {
-            let role = string("role", 64)?.ok_or_else(invalid)?;
-            if !role
-                .chars()
-                .all(|character| character.is_ascii_lowercase() || character == '-')
-            {
-                return Err(invalid());
-            }
-            let _ = string("name", 256)?;
-            &["kind", "role", "name", "exact", "frame_selector"]
-        }
-        "label" | "text" => {
-            string("value", 256)?.ok_or_else(invalid)?;
-            &["kind", "value", "exact", "frame_selector"]
-        }
-        _ => return Err(invalid()),
-    };
-    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return Err(invalid());
-    }
-    Ok(())
 }
 
 fn locator_request(args: &Value, epoch: u64, allow_focused: bool) -> Result<Value, ToolError> {
@@ -280,7 +168,8 @@ fn locator_request(args: &Value, epoch: u64, allow_focused: bool) -> Result<Valu
             "expected_epoch":epoch,
         })),
         (None, Some(target)) => {
-            semantic_target(target)?;
+            SemanticTarget::parse(target)
+                .ok_or_else(|| ToolError::invalid_arguments("invalid browser semantic target"))?;
             Ok(json!({"target":target,"expected_epoch":epoch}))
         }
         (None, None) if allow_focused => Ok(json!({"expected_epoch":epoch})),
@@ -291,32 +180,27 @@ fn locator_request(args: &Value, epoch: u64, allow_focused: bool) -> Result<Valu
 }
 
 fn select_option_request(args: &Value, epoch: u64) -> Result<Value, ToolError> {
-    if args.get("target").is_some_and(|value| !value.is_null()) {
-        return Err(ToolError::invalid_arguments(
-            "browser select_option accepts only a CSS selector",
-        ));
-    }
+    ToolError::invalid_if(
+        args.get("target").is_some_and(|value| !value.is_null()),
+        "browser select_option accepts only a CSS selector",
+    )?;
     let selector = text_arg(args, "selector")?;
-    if selector.trim().is_empty() || selector.encode_utf16().count() > 512 {
-        return Err(ToolError::invalid_arguments(
-            "browser select requires a bounded CSS selector",
-        ));
-    }
+    ToolError::invalid_if(
+        selector.trim().is_empty() || selector.encode_utf16().count() > 512,
+        "browser select requires a bounded CSS selector",
+    )?;
     let values = args
-        .get("values")
-        .and_then(Value::as_array)
+        .array_field("values")
         .filter(|values| (1..=16).contains(&values.len()))
         .ok_or_else(|| {
             ToolError::invalid_arguments("browser select requires 1..16 option values")
         })?;
-    if values
-        .iter()
-        .any(|value| value.as_str().is_none_or(|value| value.len() > 512))
-    {
-        return Err(ToolError::invalid_arguments(
-            "browser select option values must be strings of at most 512 bytes",
-        ));
-    }
+    ToolError::invalid_if(
+        values
+            .iter()
+            .any(|value| value.as_str().is_none_or(|value| value.len() > 512)),
+        "browser select option values must be strings of at most 512 bytes",
+    )?;
     Ok(json!({"selector":selector,"values":values,"expected_epoch":epoch}))
 }
 
@@ -326,16 +210,15 @@ fn download_request(args: &Value, epoch: u64) -> Result<Value, ToolError> {
             "browser download accepts only a CSS selector and expected_epoch",
         )
     })?;
-    if fields.keys().any(|key| {
-        !matches!(
-            key.as_str(),
-            "action" | "instance" | "selector" | "expected_epoch"
-        )
-    }) {
-        return Err(ToolError::invalid_arguments(
-            "browser download accepts only a CSS selector and expected_epoch",
-        ));
-    }
+    ToolError::invalid_if(
+        fields.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "action" | "instance" | "selector" | "expected_epoch"
+            )
+        }),
+        "browser download accepts only a CSS selector and expected_epoch",
+    )?;
     Ok(json!({"selector":pointer_selector(args,"selector")?,"expected_epoch":epoch}))
 }
 
@@ -350,11 +233,10 @@ fn input_request(action: &str, args: &Value, epoch: u64) -> Result<Value, ToolEr
                     ToolError::invalid_arguments("browser button must be left, right, or middle")
                 })?,
             };
-            if !matches!(button, "left" | "right" | "middle") {
-                return Err(ToolError::invalid_arguments(
-                    "browser button must be left, right, or middle",
-                ));
-            }
+            ToolError::invalid_if(
+                !matches!(button, "left" | "right" | "middle"),
+                "browser button must be left, right, or middle",
+            )?;
             Ok(json!({"kind":"click","x":x,"y":y,"button":button,"expected_epoch":epoch}))
         }
         "type" => Ok(json!({
@@ -373,13 +255,10 @@ fn browser_error(error: BrowserError) -> ToolError {
 
 #[async_trait]
 impl Tool for BrowserTool {
-    fn name(&self) -> &str {
-        "browser"
-    }
-
-    fn description(&self) -> &str {
-        "Operate this chat's workbench by default. For a separate temporary Chromium process, pass instance=isolated on EVERY call, including tabs and close_isolated. One active isolated browser per account. It never shares workbench tabs or logins. Omit profile_mode for isolated calls. Use its own page_epoch. Start with tabs to check the current page and page_epoch. Chats normally reuse one account browser and persistent site storage, with separate owned tabs; this is shared login state, not security isolation. A clean mode selected for this chat uses a fresh temporary context. Native desktop views follow the window size and support verified downloads up to 256 KiB. Automatic tool open preserves the chat's active mode. List, create, activate or close tabs; read the active tab's DOM snapshot or screenshot; navigate, use history, resize the viewport, click, hover, drag, fill or press a target, select native HTML options, set one in-memory file input, type into the focused element, scroll, or download one file through a CSS selector. set_file_input requires a CSS selector, basename filename, MIME type and strict base64 bytes of at most 1 MiB; it never reads a local path. Download resolves an actionable main-frame CSS <a href> in the shared page, then follows its direct HTTP(S) link from a script-free private page in the same BrowserContext; it does not run the source page's onclick/JavaScript or change shared tabs. It returns at most 256 KiB as Base64 with filename, byte_count and SHA-256. It accepts up to five verifiable HTTP(S) redirects (301, 302, 303, 307, 308) in the same private main frame; URL credentials and HTTPS-to-HTTP downgrade are rejected. A selected element without a direct href may return one Blob created and activated inside its direct synchronous click handler; delegated, delayed/async, or ambiguous script downloads fail closed. Unverifiable redirect chains, final HTML/Refresh responses, sites requiring Referer or enforcing CSP sandbox, and pages with unverified response provenance (including some popups) return download_unverifiable. It cannot fetch an arbitrary URL or save to a chosen path. Hover accepts a CSS selector or viewport x/y; drag accepts source_selector/target_selector or x/y/to_x/to_y. A page handler may navigate during hover or drag and advance page_epoch; use the returned state before the next action. A page JavaScript dialog appears as pending_dialog in the action result or tabs state; answer its exact dialog_id and page_epoch with dialog_respond before another mutation. Snapshot [ref=e...] markers are not stable locators; use a target or CSS selector. The tabs belong to the current chat session; no session ID argument is accepted. Take a snapshot and pass its page_epoch before interacting with a previously seen view."
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "browser",
+        "Operate this chat's workbench by default. For a separate temporary Chromium process, pass instance=isolated on EVERY call, including tabs and close_isolated. One active isolated browser per account. It never shares workbench tabs or logins. Omit profile_mode for isolated calls. Use its own page_epoch. Start with tabs to check the current page and page_epoch. Chats normally reuse one account browser and persistent site storage, with separate owned tabs; this is shared login state, not security isolation. A clean mode selected for this chat uses a fresh temporary context. Native desktop views follow the window size and support verified downloads up to 256 KiB. Automatic tool open preserves the chat's active mode. List, create, activate or close tabs; read the active tab's DOM snapshot or screenshot; navigate, use history, resize the viewport, click, hover, drag, fill or press a target, select native HTML options, set one in-memory file input, type into the focused element, scroll, or download one file through a CSS selector. set_file_input requires a CSS selector, basename filename, MIME type and strict base64 bytes of at most 1 MiB; it never reads a local path. Download resolves an actionable main-frame CSS <a href> in the shared page, then follows its direct HTTP(S) link from a script-free private page in the same BrowserContext; it does not run the source page's onclick/JavaScript or change shared tabs. It returns at most 256 KiB as Base64 with filename, byte_count and SHA-256. It accepts up to five verifiable HTTP(S) redirects (301, 302, 303, 307, 308) in the same private main frame; URL credentials and HTTPS-to-HTTP downgrade are rejected. A selected element without a direct href may return one Blob created and activated inside its direct synchronous click handler; delegated, delayed/async, or ambiguous script downloads fail closed. Unverifiable redirect chains, final HTML/Refresh responses, sites requiring Referer or enforcing CSP sandbox, and pages with unverified response provenance (including some popups) return download_unverifiable. It cannot fetch an arbitrary URL or save to a chosen path. Hover accepts a CSS selector or viewport x/y; drag accepts source_selector/target_selector or x/y/to_x/to_y. A page handler may navigate during hover or drag and advance page_epoch; use the returned state before the next action. A page JavaScript dialog appears as pending_dialog in the action result or tabs state; answer its exact dialog_id and page_epoch with dialog_respond before another mutation. Snapshot [ref=e...] markers are not stable locators; use a target or CSS selector. The tabs belong to the current chat session; no session ID argument is accepted. Take a snapshot and pass its page_epoch before interacting with a previously seen view.",
+    );
 
     fn parameters_schema(&self) -> Value {
         json!({
@@ -422,7 +301,7 @@ impl Tool for BrowserTool {
 
     fn classify(&self, args: &Value) -> ToolClass {
         if matches!(
-            args.get("action").and_then(Value::as_str),
+            args.str_field("action"),
             Some("tabs" | "snapshot" | "screenshot")
         ) {
             ToolClass::READONLY_PARALLEL
@@ -432,53 +311,49 @@ impl Tool for BrowserTool {
     }
 
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
-        if args.get("session_id").is_some() {
-            return Err(ToolError::invalid_arguments(
-                "browser session is bound to the current chat",
-            ));
-        }
+        ToolError::invalid_if(
+            args.get("session_id").is_some(),
+            "browser session is bound to the current chat",
+        )?;
         let session_id = ctx
             .session_id()
             .ok_or_else(|| ToolError::execution("browser requires a chat session"))?;
         let isolated = bamboo_tools::permission::tool_permissions::isolated_browser_request(&args)
             .map_err(|_| ToolError::invalid_arguments("invalid browser instance or page epoch"))?;
         let action = text_arg(&args, "action")?;
-        if action != "set_file_input" && args.get("data_base64").is_some() {
-            return Err(ToolError::invalid_arguments(
-                "browser file bytes require set_file_input",
-            ));
-        }
-        if matches!(
-            action,
-            "new_tab"
-                | "activate_tab"
-                | "close_tab"
-                | "history"
-                | "viewport"
-                | "click"
-                | "click_at"
-                | "hover"
-                | "drag"
-                | "fill"
-                | "select_option"
-                | "set_file_input"
-                | "type"
-                | "press"
-                | "key"
-                | "scroll"
-                | "dialog_respond"
-                | "download"
-        ) && args.get("expected_epoch").and_then(Value::as_u64).is_none()
-        {
-            return Err(ToolError::invalid_arguments(
-                "browser interaction requires expected_epoch from a snapshot",
-            ));
-        }
+        ToolError::invalid_if(
+            action != "set_file_input" && args.get("data_base64").is_some(),
+            "browser file bytes require set_file_input",
+        )?;
+        ToolError::invalid_if(
+            matches!(
+                action,
+                "new_tab"
+                    | "activate_tab"
+                    | "close_tab"
+                    | "history"
+                    | "viewport"
+                    | "click"
+                    | "click_at"
+                    | "hover"
+                    | "drag"
+                    | "fill"
+                    | "select_option"
+                    | "set_file_input"
+                    | "type"
+                    | "press"
+                    | "key"
+                    | "scroll"
+                    | "dialog_respond"
+                    | "download"
+            ) && args.u64_field("expected_epoch").is_none(),
+            "browser interaction requires expected_epoch from a snapshot",
+        )?;
         if matches!(action, "activate_tab" | "close_tab") {
-            tab_id_arg(&args)?;
+            browser_id_arg(&args, "tab_id")?;
         }
         if action == "dialog_respond" {
-            dialog_id_arg(&args)?;
+            browser_id_arg(&args, "dialog_id")?;
         }
         if action == "set_file_input" {
             // The model's bytes and path-shaped extras must be rejected before
@@ -489,8 +364,7 @@ impl Tool for BrowserTool {
         }
         if action == "close_isolated" {
             let epoch = args
-                .get("expected_epoch")
-                .and_then(Value::as_u64)
+                .u64_field("expected_epoch")
                 .filter(|_| isolated)
                 .ok_or_else(|| {
                     ToolError::invalid_arguments(
@@ -501,10 +375,7 @@ impl Tool for BrowserTool {
                 .close_isolated(session_id, epoch)
                 .await
                 .map_err(browser_error)?;
-            return Ok(ToolOutcome::Completed(ToolResult::text(
-                true,
-                "Isolated browser closed",
-            )));
+            return Ok(ToolOutcome::text(true, "Isolated browser closed"));
         }
         let (target, state) = self
             .browser
@@ -512,28 +383,23 @@ impl Tool for BrowserTool {
             .await
             .map_err(browser_error)?;
         let epoch = args
-            .get("expected_epoch")
-            .and_then(Value::as_u64)
-            .or_else(|| state.get("page_epoch").and_then(Value::as_u64))
+            .u64_field("expected_epoch")
+            .or_else(|| state.u64_field("page_epoch"))
             .ok_or_else(|| ToolError::execution("browser page epoch missing"))?;
         let mut result = match action {
             "tabs" => state,
             "new_tab" => target.command("tab_create", json!({"expected_epoch":epoch})).await.map_err(browser_error)?,
-            "activate_tab" => target.command("tab_activate", json!({"tab_id":tab_id_arg(&args)?,"expected_epoch":epoch})).await.map_err(browser_error)?,
-            "close_tab" => target.command("tab_close", json!({"tab_id":tab_id_arg(&args)?,"expected_epoch":epoch})).await.map_err(browser_error)?,
+            "activate_tab" => target.command("tab_activate", json!({"tab_id":browser_id_arg(&args, "tab_id")?,"expected_epoch":epoch})).await.map_err(browser_error)?,
+            "close_tab" => target.command("tab_close", json!({"tab_id":browser_id_arg(&args, "tab_id")?,"expected_epoch":epoch})).await.map_err(browser_error)?,
             "navigate" => {
                 let url = text_arg(&args, "url")?;
                 let parsed = url::Url::parse(url).map_err(ToolError::invalid_arguments)?;
-                if !matches!(parsed.scheme(), "http" | "https") || !parsed.username().is_empty() || parsed.password().is_some() {
-                    return Err(ToolError::invalid_arguments("browser requires an http(s) URL without credentials"));
-                }
+                ToolError::invalid_if(!matches!(parsed.scheme(), "http" | "https") || !parsed.username().is_empty() || parsed.password().is_some(), "browser requires an http(s) URL without credentials")?;
                 target.command("navigate", json!({"url":parsed.as_str(),"expected_epoch":epoch})).await.map_err(browser_error)?
             }
             "history" => {
                 let direction = text_arg(&args, "direction")?;
-                if !matches!(direction, "back" | "forward" | "reload") {
-                    return Err(ToolError::invalid_arguments("browser history direction must be back, forward, or reload"));
-                }
+                ToolError::invalid_if(!matches!(direction, "back" | "forward" | "reload"), "browser history direction must be back, forward, or reload")?;
                 target.command("history", json!({"direction":direction,"expected_epoch":epoch})).await.map_err(browser_error)?
             }
             "viewport" => target.command("viewport", json!({
@@ -549,7 +415,7 @@ impl Tool for BrowserTool {
             },
             "fill" => {
                 let mut request = locator_request(&args, epoch, false)?;
-                request["text"] = json!(args.get("text").and_then(Value::as_str).ok_or_else(|| ToolError::invalid_arguments("browser requires text for fill"))?);
+                request["text"] = json!(args.str_field("text").ok_or_else(|| ToolError::invalid_arguments("browser requires text for fill"))?);
                 target.command("fill_selector", request).await.map_err(browser_error)?
             },
             "select_option" => target.command("select_option", select_option_request(&args, epoch)?).await.map_err(browser_error)?,
@@ -574,15 +440,15 @@ impl Tool for BrowserTool {
                 if isolated {
                     text.insert_str(0, "instance: isolated\n");
                 }
-                if args.get("include_html").and_then(Value::as_bool) == Some(true) {
+                if args.bool_field("include_html") == Some(true) {
                     text.push_str("\n\nHTML:\n");
                     text.push_str(dom["html"].as_str().unwrap_or(""));
                 }
-                return Ok(ToolOutcome::Completed(ToolResult::text(true, text)));
+                return Ok(ToolOutcome::text(true, text));
             }
             "screenshot" => {
                 let image = target.command("screenshot", json!({})).await.map_err(browser_error)?;
-                let data = image.get("data").and_then(Value::as_str).ok_or_else(|| ToolError::execution("browser screenshot missing data"))?;
+                let data = image.str_field("data").ok_or_else(|| ToolError::execution("browser screenshot missing data"))?;
                 return Ok(ToolOutcome::Completed(ToolResult {
                     success: true,
                     result: format!("{}Screenshot of {} (tab {}, page_epoch {})", if isolated { "Isolated browser · " } else { "" }, image["url"].as_str().unwrap_or(""), image["active_tab_id"].as_str().unwrap_or(""), image["page_epoch"]),
@@ -599,10 +465,7 @@ impl Tool for BrowserTool {
                 state.insert("instance".to_string(), json!("isolated"));
             }
         }
-        Ok(ToolOutcome::Completed(ToolResult::text(
-            true,
-            result.to_string(),
-        )))
+        Ok(ToolOutcome::text(true, result.to_string()))
     }
 }
 
@@ -811,6 +674,10 @@ mod tests {
 
     #[test]
     fn hover_and_drag_requests_are_bounded_and_unambiguous() {
+        assert!(matches!(
+            pointer_request("unknown", &json!({"target":true}), 17),
+            Err(ToolError::InvalidArguments(message)) if message=="unknown browser pointer action"
+        ));
         assert_eq!(
             pointer_request("hover", &json!({"selector":"#tip"}), 17).unwrap(),
             (

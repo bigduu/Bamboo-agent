@@ -147,8 +147,7 @@ impl StreamTimeoutDiagnostic {
     fn error_message(&self) -> String {
         let last_semantic = self
             .last_semantic_ms_ago
-            .map(|elapsed| format!("{elapsed}ms"))
-            .unwrap_or_else(|| "never".into());
+            .map_or_else(|| "never".into(), |elapsed| format!("{elapsed}ms"));
         let mut message = format!(
             "Stream timed out: phase={}, deadline_ms={}, provider={}, model={}, last_transport_ms_ago={}, \
              last_semantic_ms_ago={}, semantic_output_started={}, retry_safe={}",
@@ -347,8 +346,7 @@ impl LlmRequestDiagnostic {
         };
         let status = f
             .status
-            .map(|s| format!("HTTP {s}"))
-            .unwrap_or_else(|| "no HTTP response".into());
+            .map_or_else(|| "no HTTP response".into(), |s| format!("HTTP {s}"));
         let limit = f
             .attempt_limit
             .map(|n| format!(" (limit {n})"))
@@ -414,12 +412,10 @@ impl Session {
         if raw.len() > MAX_DIAGNOSTIC_BYTES {
             return false;
         }
-        self.metadata
-            .insert(LAST_RUN_LLM_DIAGNOSTIC_KEY.into(), raw);
+        self.set_raw_metadata(LAST_RUN_LLM_DIAGNOSTIC_KEY, raw);
         match self.llm_diagnostic_run_fingerprint() {
             Some(fingerprint) => {
-                self.metadata
-                    .insert(DIAGNOSTIC_RUN_FINGERPRINT_KEY.into(), fingerprint);
+                self.set_raw_metadata(DIAGNOSTIC_RUN_FINGERPRINT_KEY, fingerprint);
             }
             None => {
                 self.metadata.remove(DIAGNOSTIC_RUN_FINGERPRINT_KEY);

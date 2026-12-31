@@ -4,8 +4,7 @@ use async_trait::async_trait;
 use bamboo_agent_core::tools::{ToolCtx, ToolError};
 use bamboo_domain::{
     session::TaskItemStatus, HostSessionRight, Session, SessionActivationPort,
-    SessionCallerReference, SessionKind, Storage, CONNECT_SESSION_ORIGIN_KEY,
-    DEFAULT_SUPERVISOR_SESSION_ID,
+    SessionCallerReference, Storage, CONNECT_SESSION_ORIGIN_KEY, DEFAULT_SUPERVISOR_SESSION_ID,
 };
 use bamboo_engine::{SessionActivationRouter, SessionMessenger};
 use bamboo_server_tools::session_coordination::{RunningSessionDirectory, RunningSessionTarget};
@@ -206,8 +205,7 @@ fn authority_unavailable() -> ToolError {
 }
 
 fn project_root(session: &Session) -> bool {
-    session.kind == SessionKind::Root
-        && session.authority_identity.is_ordinary()
+    session.has_ordinary_root_authority()
         && session.id != DEFAULT_SUPERVISOR_SESSION_ID
         && !session.metadata.contains_key(CONNECT_SESSION_ORIGIN_KEY)
 }
@@ -223,10 +221,7 @@ fn bounded_label(value: &str, max_chars: usize) -> String {
 }
 
 fn task_brief(session: &Session) -> Option<String> {
-    let tasks = session
-        .task_list
-        .as_ref()
-        .filter(|tasks| tasks.session_id == session.id)?;
+    let tasks = session.own_task_list()?;
     let task = tasks
         .items
         .iter()
@@ -243,7 +238,7 @@ mod tests {
     use bamboo_domain::{
         session::{TaskItem, TaskList},
         HostScopeSessionObservation, HostSessionScopeBinding, HostSessionTargetScope, Message,
-        HOST_SESSION_SCOPE_VERSION,
+        SessionKind, HOST_SESSION_SCOPE_VERSION,
     };
     use serde_json::{json, Value};
 

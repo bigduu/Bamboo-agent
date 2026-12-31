@@ -2,8 +2,6 @@
 
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
-
 use super::BrowserError;
 
 const CLEAN_RECOVERY: &str = "browser-clean-recovery-v1";
@@ -144,16 +142,8 @@ impl Lease {
             return Err(unavailable());
         }
         let generation = uuid::Uuid::new_v4().to_string();
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut marker = options
-            .open(self.path.join(LAUNCH_ACTIVE))
-            .map_err(|_| unavailable())?;
+        let mut marker =
+            create_marker(&self.path.join(LAUNCH_ACTIVE)).map_err(|_| unavailable())?;
         marker
             .write_all(format!("{LAUNCH_MAGIC}{generation}\n").as_bytes())
             .and_then(|()| marker.sync_all())
@@ -167,53 +157,27 @@ impl Lease {
     /// writer exit cannot be inferred from the Node process's wait status.
     pub(super) fn quarantine_writers(&self) -> Result<(), BrowserError> {
         self.begin_close()?;
-        let marker = self.path.join(WRITER_EXIT_UNCONFIRMED);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        match options.open(&marker) {
-            Ok(file) => file.sync_all().map_err(|_| unavailable())?,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let metadata = std::fs::symlink_metadata(&marker).map_err(|_| unavailable())?;
-                if !metadata.is_file() || metadata.file_type().is_symlink() {
-                    return Err(unavailable());
-                }
-                let mut options = std::fs::OpenOptions::new();
-                options.read(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.custom_flags(libc::O_NOFOLLOW);
-                }
-                options
-                    .open(&marker)
-                    .and_then(|file| file.sync_all())
-                    .map_err(|_| unavailable())?;
-            }
-            Err(_) => return Err(unavailable()),
-        }
-        sync_directory(&self.path)
+        self.sync_marker(WRITER_EXIT_UNCONFIRMED)
     }
 
     // A forced fallback must never replay the checkpoint from before logout.
-    // Keep the marker on any unconfirmed close; do not delete site data.
+    // Keep the marker on any unconfirmed close. Never delete site data here.
     pub(super) fn begin_close(&self) -> Result<(), BrowserError> {
-        let marker = self.path.join(CLOSE_PENDING);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        match options.open(&marker) {
-            Ok(file) => file.sync_all().map_err(|_| unavailable()),
+        self.sync_marker(CLOSE_PENDING)
+    }
+
+    fn sync_marker(&self, name: &str) -> Result<(), BrowserError> {
+        let marker = self.path.join(name);
+        let file = match create_marker(&marker) {
+            Ok(file) => file,
             // The same leased host may resume closing after caller cancellation.
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if name == WRITER_EXIT_UNCONFIRMED {
+                    let metadata = std::fs::symlink_metadata(&marker).map_err(|_| unavailable())?;
+                    if !metadata.is_file() || metadata.file_type().is_symlink() {
+                        return Err(unavailable());
+                    }
+                }
                 let mut options = std::fs::OpenOptions::new();
                 options.read(true);
                 #[cfg(unix)]
@@ -221,13 +185,12 @@ impl Lease {
                     use std::os::unix::fs::OpenOptionsExt;
                     options.custom_flags(libc::O_NOFOLLOW);
                 }
-                options
-                    .open(marker)
-                    .and_then(|file| file.sync_all())
-                    .map_err(|_| unavailable())
+                options.open(marker).map_err(|_| unavailable())?
             }
-            Err(_) => Err(unavailable()),
-        }?;
+            Err(_) => return Err(unavailable()),
+        };
+        file.sync_all().map_err(|_| unavailable())?;
+        drop(file);
         sync_directory(&self.path)
     }
 
@@ -244,6 +207,17 @@ impl Lease {
         }
         clear_confirmed_close(&self.path, marker.is_some())
     }
+}
+
+fn create_marker(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
 }
 
 fn read_launch_marker(path: &Path) -> Result<Option<String>, BrowserError> {
@@ -434,10 +408,7 @@ fn root_directory(root: &Path, create: bool) -> Result<Option<PathBuf>, BrowserE
 }
 
 fn key(session_id: &str) -> String {
-    Sha256::digest(session_id.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    bamboo_domain::sha256_hex(session_id.as_bytes())
 }
 
 #[cfg(test)]

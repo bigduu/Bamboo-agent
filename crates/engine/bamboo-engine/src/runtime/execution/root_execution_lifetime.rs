@@ -4,6 +4,8 @@
 //! only issues an outer join. The managed update router must also prove the
 //! exact ordinary Root resource domain before using the join for replacement.
 //! A reset admission reservation is therefore not a reset write grant.
+use bamboo_domain::io_error;
+use bamboo_domain::io_error::would_block;
 use std::{
     collections::HashMap,
     fmt, io,
@@ -708,10 +710,10 @@ impl Drop for RootResetAdmission {
     }
 }
 fn busy(reason: impl fmt::Display) -> io::Error {
-    io::Error::new(io::ErrorKind::WouldBlock, reason.to_string())
+    would_block(reason.to_string())
 }
 fn unsupported(reason: impl fmt::Display) -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, reason.to_string())
+    io_error::unsupported(reason.to_string())
 }
 
 #[cfg(test)]

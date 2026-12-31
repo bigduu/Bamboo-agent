@@ -11,6 +11,7 @@ use crate::tool_event_router::{CombinedToolEventPublisher, ToolEventRouter};
 use crate::tools::OptionalSubagentModelResolver;
 use bamboo_agent_core::storage::Storage;
 use bamboo_agent_core::workspace_state;
+use bamboo_domain::poison::recover_silently;
 use bamboo_llm::ProviderRegistry;
 #[cfg(not(test))]
 use bamboo_memory::memory_store::{resolve_jiandu_data_root, BAMBOO_JIANDU_DATA_DIR_ENV};
@@ -793,13 +794,10 @@ impl AppState {
                 &provider_registry,
             )
         {
-            config_application
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .record_applied(
-                    super::config_application::ConfigConsumer::ProviderRuntime,
-                    &boot_application_inputs,
-                );
+            recover_silently(config_application.write()).record_applied(
+                super::config_application::ConfigConsumer::ProviderRuntime,
+                &boot_application_inputs,
+            );
         }
         drop(config_snapshot);
 
@@ -1674,13 +1672,10 @@ impl AppState {
             .map_err(|error| anyhow::anyhow!(error))?,
         );
         // Connect starts from the boot platform snapshot before config watching begins.
-        config_application
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .record_applied(
-                super::config_application::ConfigConsumer::ConnectManager,
-                &boot_application_inputs,
-            );
+        recover_silently(config_application.write()).record_applied(
+            super::config_application::ConfigConsumer::ConnectManager,
+            &boot_application_inputs,
+        );
         // Dedicated adapter shared by Guardian, Workflow and native Work.
         // Guardian passes an explicit model and registers its own terminal wait;
         // native Work uses the same saved role resolver as the Root tools.

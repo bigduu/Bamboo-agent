@@ -6,6 +6,7 @@
 //! snapshot, is the small authority checked under the per-Session write lock.
 
 use super::*;
+use bamboo_domain::ResultContext;
 use bamboo_domain::SessionAuthorityConflict;
 
 fn conflict(message: impl Into<String>) -> io::Error {
@@ -63,16 +64,8 @@ impl SessionStoreV2 {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(conflict(error.to_string())),
         };
-        while let Some(root) = roots
-            .next_entry()
-            .await
-            .map_err(|error| conflict(error.to_string()))?
-        {
-            if !root
-                .file_type()
-                .await
-                .map_err(|error| conflict(error.to_string()))?
-                .is_dir()
+        while let Some(root) = roots.next_entry().await.map_err_text(conflict)? {
+            if !root.file_type().await.map_err_text(conflict)?.is_dir()
                 || root.file_name().to_str() == Some(incoming.root_session_id.as_str())
             {
                 continue;
@@ -140,18 +133,12 @@ impl SessionStoreV2 {
             }
             return Err(conflict("canonical Child runtime sidecar is missing"));
         }
-        let runtime_bytes = fs::read(&runtime)
-            .await
-            .map_err(|error| conflict(error.to_string()))?;
+        let runtime_bytes = fs::read(&runtime).await.map_err_text(conflict)?;
         let current: Session = serde_json::from_slice(&runtime_bytes)
             .map_err(|error| conflict(format!("invalid canonical Child runtime: {error}")))?;
-        if current.id != incoming.id
+        if !current.same_birth_and_position(incoming)
             || current.kind != SessionKind::Child
-            || current.root_session_id != incoming.root_session_id
-            || current.parent_session_id != incoming.parent_session_id
             || current.parent_created_at != incoming.parent_created_at
-            || current.spawn_depth != incoming.spawn_depth
-            || current.created_at != incoming.created_at
         {
             return Err(conflict(
                 "writer does not match durable Child creation identity",
@@ -169,11 +156,9 @@ impl SessionStoreV2 {
             }
             let bytes = super::cold_main::read(directory.join("session.json"))
                 .await
-                .map_err(|error| conflict(error.to_string()))?;
-            compact_main::validate_full_main(&bytes)
-                .map_err(|error| conflict(error.to_string()))?;
-            let birth: MainBirth =
-                serde_json::from_slice(&bytes).map_err(|error| conflict(error.to_string()))?;
+                .map_err_text(conflict)?;
+            compact_main::validate_full_main(&bytes).map_err_text(conflict)?;
+            let birth: MainBirth = serde_json::from_slice(&bytes).map_err_text(conflict)?;
             if birth.id != current.id
                 || birth.created_at != current.created_at
                 || birth.parent_created_at != current.parent_created_at
@@ -181,7 +166,7 @@ impl SessionStoreV2 {
                 return Err(conflict("canonical Child Main/runtime birth proof differs"));
             }
             Some(ChildWriteBase {
-                main: String::from_utf8(bytes).map_err(|error| conflict(error.to_string()))?,
+                main: String::from_utf8(bytes).map_err_text(conflict)?,
                 runtime: runtime_bytes,
             })
         } else {

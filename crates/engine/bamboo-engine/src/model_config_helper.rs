@@ -74,10 +74,7 @@ pub fn resolve_provider_type(
     provider_name: &str,
     provider_registry: &Arc<ProviderRegistry>,
 ) -> Option<String> {
-    let trimmed = provider_name.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
+    let trimmed = bamboo_domain::trim_nonempty(provider_name)?;
 
     config
         .provider_instances
@@ -147,40 +144,19 @@ pub fn resolve_provider_routing_key(
         )));
     }
 
-    if let Some(default_id) = config.default_provider_instance.as_deref() {
-        if let Some(instance) = config.provider_instances.get(default_id) {
-            if instance.provider_type == requested {
-                if !instance.enabled {
-                    return Err(LLMError::Auth(format!(
-                        "Default provider instance '{default_id}' is disabled"
-                    )));
-                }
-                return require_live(default_id);
-            }
-        }
+    match config.preferred_instance_for_type(requested) {
+        Some((id, entry)) if entry.enabled => require_live(id),
+        Some((id, _)) => Err(LLMError::Auth(format!(
+            "Default provider instance '{id}' is disabled"
+        ))),
+        None => Err(LLMError::Auth(format!(
+            "No enabled provider instance is available for type '{requested}'"
+        ))),
     }
-
-    let mut matching_ids = config
-        .provider_instances
-        .iter()
-        .filter(|(_, instance)| instance.enabled && instance.provider_type == requested)
-        .map(|(id, _)| id.as_str())
-        .collect::<Vec<_>>();
-    matching_ids.sort_unstable();
-    if let Some(instance_id) = matching_ids.first() {
-        return require_live(instance_id);
-    }
-
-    Err(LLMError::Auth(format!(
-        "No enabled provider instance is available for type '{requested}'"
-    )))
 }
 
 pub fn parse_session_gold_config(session_gold_config_json: Option<&str>) -> Option<GoldConfig> {
-    let raw = session_gold_config_json?.trim();
-    if raw.is_empty() {
-        return None;
-    }
+    let raw = bamboo_domain::trim_nonempty(session_gold_config_json?)?;
     serde_json::from_str::<GoldConfig>(raw).ok()
 }
 
@@ -231,41 +207,19 @@ pub fn get_default_model_for_provider(
         )));
     }
 
-    match provider_name {
-        "openai" => {
-            let openai_config = config
-                .providers()
-                .openai
-                .as_ref()
-                .ok_or_else(|| LLMError::Auth("OpenAI configuration required".to_string()))?;
-
-            openai_config.model.clone().ok_or_else(|| {
-                LLMError::Auth("OpenAI model must be specified in config".to_string())
-            })
-        }
-        "anthropic" => {
-            let anthropic_config =
-                config.providers().anthropic.as_ref().ok_or_else(|| {
-                    LLMError::Auth("Anthropic configuration required".to_string())
-                })?;
-
-            anthropic_config.model.clone().ok_or_else(|| {
-                LLMError::Auth("Anthropic model must be specified in config".to_string())
-            })
-        }
-        "gemini" => {
-            let gemini_config = config
-                .providers()
-                .gemini
-                .as_ref()
-                .ok_or_else(|| LLMError::Auth("Gemini configuration required".to_string()))?;
-
-            gemini_config.model.clone().ok_or_else(|| {
-                LLMError::Auth("Gemini model must be specified in config".to_string())
-            })
-        }
-        other => Err(LLMError::Auth(format!("Unknown provider: {}", other))),
+    // Bodhi has no legacy model slot; named instances were handled above.
+    if !matches!(provider_name, "openai" | "anthropic" | "gemini") {
+        return Err(LLMError::Auth(format!("Unknown provider: {provider_name}")));
     }
+    let label = bamboo_config::provider_instance::provider_display_label(provider_name);
+    let provider = config
+        .providers()
+        .builtin(provider_name)
+        .ok_or_else(|| LLMError::Auth(format!("{label} configuration required")))?;
+    provider
+        .model
+        .map(str::to_owned)
+        .ok_or_else(|| LLMError::Auth(format!("{label} model must be specified in config")))
 }
 
 /// Get the default model for the current provider from config.
@@ -304,16 +258,12 @@ pub fn get_default_model_from_config(config: &Config) -> Result<String, LLMError
 /// Falls back from the provider fast model to the default chat model when no
 /// dedicated fast model is configured.
 pub fn get_schedule_model_from_config(config: &Config) -> Result<String, LLMError> {
-    config
-        .get_fast_model()
-        .map(|model| model.trim().to_string())
-        .filter(|model| !model.is_empty())
-        .ok_or_else(|| {
-            LLMError::Auth(format!(
-                "No fast/default model configured for provider '{}'",
-                config.effective_default_provider()
-            ))
-        })
+    bamboo_domain::trim_optional_string(config.get_fast_model()).ok_or_else(|| {
+        LLMError::Auth(format!(
+            "No fast/default model configured for provider '{}'",
+            config.effective_default_provider()
+        ))
+    })
 }
 
 /// Get the fast/cheap model for a specific provider from config.
@@ -329,25 +279,11 @@ pub fn get_fast_model_for_provider(config: &Config, provider_name: &str) -> Opti
             .or_else(|| get_default_model_for_provider(config, provider_name).ok());
     }
 
-    let fast = match provider_name.trim() {
-        "openai" => config
-            .providers()
-            .openai
-            .as_ref()
-            .and_then(|c| c.fast_model.clone()),
-        "anthropic" => config
-            .providers()
-            .anthropic
-            .as_ref()
-            .and_then(|c| c.fast_model.clone()),
-        "gemini" => config
-            .providers()
-            .gemini
-            .as_ref()
-            .and_then(|c| c.fast_model.clone()),
-        _ => None,
-    };
-
+    let fast = config
+        .providers()
+        .builtin(provider_name.trim())
+        .and_then(|p| p.fast_model)
+        .map(str::to_owned);
     fast.or_else(|| get_default_model_for_provider(config, provider_name).ok())
 }
 
@@ -362,9 +298,8 @@ pub fn get_memory_background_model_for_provider(
     let configured = config
         .memory()
         .as_ref()
-        .and_then(|memory| memory.background_model.as_ref())
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
+        .and_then(|memory| memory.background_model.as_deref())
+        .and_then(bamboo_domain::trim_nonempty)
         .map(ToString::to_string);
 
     configured.or_else(|| get_fast_model_for_provider(config, provider_name))
@@ -422,11 +357,16 @@ pub fn get_vision_model_from_config(config: &Config) -> Result<String, LLMError>
     })
 }
 
-fn resolve_role_ref_chain<'a>(
+fn resolve_auxiliary_model(
     config: &Config,
     provider_registry: &Arc<ProviderRegistry>,
-    candidates: impl IntoIterator<Item = Option<&'a bamboo_domain::ProviderModelRef>>,
+    role: fn(&bamboo_config::DefaultsConfig) -> Option<&bamboo_domain::ProviderModelRef>,
+    legacy: impl FnOnce() -> Option<ResolvedModel>,
 ) -> Option<ResolvedModel> {
+    let Some(defaults) = config.defaults.as_ref() else {
+        return legacy();
+    };
+    let candidates = [role(defaults), defaults.fast.as_ref(), Some(&defaults.chat)];
     match try_resolve_role_ref_chain(config, provider_registry, candidates) {
         Ok(model) => model,
         Err(error) => {
@@ -457,11 +397,7 @@ fn try_resolve_role_ref_chain_with_origin<'a>(
     let Some(model_ref) = candidates.into_iter().flatten().next() else {
         return Ok(None);
     };
-    if model_ref.provider.trim().is_empty()
-        || model_ref.model.trim().is_empty()
-        || model_ref.provider.trim() != model_ref.provider
-        || model_ref.model.trim() != model_ref.model
-    {
+    if !model_ref.has_canonical_names() {
         return Err(LLMError::Api(
             "Configured provider/model reference is invalid".into(),
         ));
@@ -513,11 +449,7 @@ pub fn try_resolve_primary_model(
     registry: &Arc<ProviderRegistry>,
     requested: &bamboo_domain::ProviderModelRef,
 ) -> Result<ResolvedPrimaryModel, LLMError> {
-    if requested.provider.trim().is_empty()
-        || requested.model.trim().is_empty()
-        || requested.provider.trim() != requested.provider
-        || requested.model.trim() != requested.model
-    {
+    if !requested.has_canonical_names() {
         return Err(LLMError::Api(
             "Configured provider/model reference is invalid".into(),
         ));
@@ -850,31 +782,27 @@ pub fn resolve_vision_model(
     provider_name: &str,
     provider_registry: &Arc<ProviderRegistry>,
 ) -> Option<ResolvedModel> {
-    if let Some(defaults) = config.defaults.as_ref() {
-        return resolve_role_ref_chain(
-            config,
-            provider_registry,
-            [
-                defaults.vision.as_ref(),
-                defaults.fast.as_ref(),
-                Some(&defaults.chat),
-            ],
-        );
-    }
-    let model_name = if let Some(instance) = config.provider_instances.get(provider_name) {
-        if !instance.enabled {
-            return None;
-        }
-        instance
-            .vision_model
-            .as_deref()
-            .and_then(bamboo_domain::trim_nonempty_owned)
-            .or_else(|| get_fast_model_for_provider(config, provider_name))?
-    } else {
-        config.get_vision_model()?
-    };
-    let provider = provider_registry.get(provider_name)?;
-    Some(ResolvedModel::new(provider, model_name))
+    resolve_auxiliary_model(
+        config,
+        provider_registry,
+        |d| d.vision.as_ref(),
+        || {
+            let model_name = if let Some(instance) = config.provider_instances.get(provider_name) {
+                if !instance.enabled {
+                    return None;
+                }
+                instance
+                    .vision_model
+                    .as_deref()
+                    .and_then(bamboo_domain::trim_nonempty_owned)
+                    .or_else(|| get_fast_model_for_provider(config, provider_name))?
+            } else {
+                config.get_vision_model()?
+            };
+            let provider = provider_registry.get(provider_name)?;
+            Some(ResolvedModel::new(provider, model_name))
+        },
+    )
 }
 
 /// Resolve the planning/coordination model for architecture and task decomposition.
@@ -885,18 +813,12 @@ pub fn resolve_planning_model(
     provider_name: &str,
     provider_registry: &Arc<ProviderRegistry>,
 ) -> Option<ResolvedModel> {
-    if let Some(defaults) = config.defaults.as_ref() {
-        return resolve_role_ref_chain(
-            config,
-            provider_registry,
-            [
-                defaults.planning.as_ref(),
-                defaults.fast.as_ref(),
-                Some(&defaults.chat),
-            ],
-        );
-    }
-    resolve_fast_model(config, provider_name, provider_registry)
+    resolve_auxiliary_model(
+        config,
+        provider_registry,
+        |d| d.planning.as_ref(),
+        || resolve_fast_model(config, provider_name, provider_registry),
+    )
 }
 
 /// Resolve the search/navigation model for grep, file listing, and symbol resolution.
@@ -907,18 +829,12 @@ pub fn resolve_search_model(
     provider_name: &str,
     provider_registry: &Arc<ProviderRegistry>,
 ) -> Option<ResolvedModel> {
-    if let Some(defaults) = config.defaults.as_ref() {
-        return resolve_role_ref_chain(
-            config,
-            provider_registry,
-            [
-                defaults.search.as_ref(),
-                defaults.fast.as_ref(),
-                Some(&defaults.chat),
-            ],
-        );
-    }
-    resolve_fast_model(config, provider_name, provider_registry)
+    resolve_auxiliary_model(
+        config,
+        provider_registry,
+        |d| d.search.as_ref(),
+        || resolve_fast_model(config, provider_name, provider_registry),
+    )
 }
 
 /// Resolve the code review model for PR and code analysis tasks.
@@ -929,18 +845,12 @@ pub fn resolve_code_review_model(
     provider_name: &str,
     provider_registry: &Arc<ProviderRegistry>,
 ) -> Option<ResolvedModel> {
-    if let Some(defaults) = config.defaults.as_ref() {
-        return resolve_role_ref_chain(
-            config,
-            provider_registry,
-            [
-                defaults.code_review.as_ref(),
-                defaults.fast.as_ref(),
-                Some(&defaults.chat),
-            ],
-        );
-    }
-    resolve_fast_model(config, provider_name, provider_registry)
+    resolve_auxiliary_model(
+        config,
+        provider_registry,
+        |d| d.code_review.as_ref(),
+        || resolve_fast_model(config, provider_name, provider_registry),
+    )
 }
 
 /// Select Work review from its saved role or the explicitly configured Fast

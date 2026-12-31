@@ -1,3 +1,4 @@
+use crate::handlers::llm_compat::output_limit;
 use actix_web::web;
 
 use crate::{app_state::AppState, error::AppError};
@@ -18,19 +19,17 @@ pub(super) async fn prepare_request(
 
     let instructions = request
         .instructions
-        .as_ref()
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
+        .as_deref()
+        .and_then(bamboo_domain::trim_nonempty)
         .map(ToString::to_string);
     let raw_input_with_cache_breakpoints =
         has_responses_prompt_cache_breakpoint(&request.input).then(|| request.input.clone());
     let input_messages = responses_input_to_chat_messages(request.input)?;
 
-    if input_messages.is_empty() && instructions.is_none() {
-        return Err(AppError::bad_request(
-            "Missing `input`: at least one message is required",
-        ));
-    }
+    AppError::bad_request_if(
+        input_messages.is_empty() && instructions.is_none(),
+        "Missing `input`: at least one message is required",
+    )?;
 
     // Convert to internal messages (preserving multimodal parts), then apply preflight hooks.
     let mut internal_messages = convert_messages(input_messages)?;
@@ -57,23 +56,15 @@ pub(super) async fn prepare_request(
 
     let internal_tools = convert_responses_tools(request.tools)?;
 
-    let max_tokens = request.max_output_tokens.or_else(|| {
-        request
-            .parameters
-            .get("max_output_tokens")
-            .and_then(|value| value.as_u64())
-            .map(|value| value as u32)
-    });
+    let max_tokens = request
+        .max_output_tokens
+        .or_else(|| output_limit(&request.parameters, "max_output_tokens"));
     let mut options = forward::request_options(&request.parameters);
     let mut responses_options = parse_responses_request_options(&request.parameters);
     responses_options.raw_input_with_cache_breakpoints = raw_input_with_cache_breakpoints;
 
-    let estimated_prompt_tokens = estimate_prompt_tokens(&internal_messages).saturating_add(
-        instructions
-            .as_deref()
-            .map(estimate_text_tokens)
-            .unwrap_or(0),
-    );
+    let estimated_prompt_tokens = estimate_prompt_tokens(&internal_messages)
+        .saturating_add(instructions.as_deref().map_or(0, estimate_text_tokens));
 
     responses_options.instructions = instructions;
     options.responses = Some(responses_options);

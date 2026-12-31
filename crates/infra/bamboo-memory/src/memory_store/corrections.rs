@@ -1,9 +1,9 @@
 //! Only an accepted host exposure or a previously journaled decision can
 //! identify a correction. No transcript, title or model output is journaled.
 use super::{DurableMemoryStatus, Feedback, Lesson, MemoryScope, MemoryStore};
+use bamboo_domain::io_error::optional_io;
 use bamboo_domain::{Role, Session};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
     fs, io,
@@ -51,10 +51,7 @@ struct Decision {
 }
 
 fn digest(value: impl Serialize) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&value).expect("scalar bindings"))
-    )
+    bamboo_domain::sha256_hex(&serde_json::to_vec(&value).expect("scalar bindings"))
 }
 
 impl Decision {
@@ -108,6 +105,12 @@ struct Local {
 #[derive(Clone, Default)]
 pub(super) struct Corrections(Arc<Mutex<Local>>);
 
+impl Corrections {
+    fn lock(&self) -> io::Result<std::sync::MutexGuard<'_, Local>> {
+        self.0.lock().map_err(|_| io::ErrorKind::Other.into())
+    }
+}
+
 impl std::fmt::Debug for Corrections {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Corrections(..)")
@@ -133,10 +136,8 @@ fn read_outbox(dir: PathBuf) -> io::Result<Vec<Decision>> {
         if path.extension().is_none_or(|ext| ext != "json") {
             continue;
         }
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
+        let Some(meta) = optional_io(fs::symlink_metadata(&path))? else {
+            continue;
         };
         if !super::receipt::plain(&meta)
             || !meta.is_file()
@@ -145,10 +146,8 @@ fn read_outbox(dir: PathBuf) -> io::Result<Vec<Decision>> {
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
+        let Some(bytes) = optional_io(fs::read(&path))? else {
+            continue;
         };
         let decision: Decision = serde_json::from_slice(&bytes)?;
         if path.file_stem().and_then(|s| s.to_str()) != Some(&digest(&decision))
@@ -184,11 +183,7 @@ impl MemoryStore {
         let mut pending = tokio::task::spawn_blocking(move || read_outbox(dir))
             .await
             .map_err(io::Error::other)??;
-        let local = self
-            .corrections
-            .0
-            .lock()
-            .map_err(|_| io::ErrorKind::Other)?;
+        let local = self.corrections.lock()?;
         pending.extend_from_slice(&local.unsaved);
         Ok(pending)
     }
@@ -197,14 +192,14 @@ impl MemoryStore {
         &self,
         scope: MemoryScope,
         id: &str,
-        generation: Option<&str>,
+        generation: &str,
     ) -> io::Result<bool> {
         let locator = self.locator(scope);
         Ok(self
             .pending()
             .await?
             .iter()
-            .any(|d| d.matches(&locator, id, generation)))
+            .any(|d| d.matches(&locator, id, Some(generation))))
     }
 
     pub(super) async fn filter_pending(
@@ -234,11 +229,7 @@ impl MemoryStore {
     /// share one override. No next input means it hasn't started yet.
     fn once_overrides(&self, session: &Session) -> io::Result<Vec<Decision>> {
         let mut decisions = Vec::new();
-        let mut local = self
-            .corrections
-            .0
-            .lock()
-            .map_err(|_| io::ErrorKind::Other)?;
+        let mut local = self.corrections.lock()?;
         if local.overrides.is_empty() {
             return Ok(decisions);
         }
@@ -427,11 +418,7 @@ impl MemoryStore {
                         return Err(stale());
                     }
                 }
-                let mut local = self
-                    .corrections
-                    .0
-                    .lock()
-                    .map_err(|_| io::ErrorKind::Other)?;
+                let mut local = self.corrections.lock()?;
                 if !local.overrides.iter().any(|o| o.decision == item.decision) {
                     if local.overrides.len() == 1024 {
                         local.overrides.pop_front();
@@ -451,20 +438,16 @@ impl MemoryStore {
 
     async fn stage(&self, item: &CorrectionItem) -> io::Result<()> {
         let decision = &item.decision;
-        let path = self.outbox().join(format!("{}.json", item.target));
+        let dir = self.outbox();
+        let path = dir.join(format!("{}.json", item.target));
         {
-            let mut local = self
-                .corrections
-                .0
-                .lock()
-                .map_err(|_| io::ErrorKind::Other)?;
+            let mut local = self.corrections.lock()?;
             if !local.unsaved.contains(decision) {
                 local.unsaved.push(decision.clone());
             }
         }
         let bytes = serde_json::to_vec(decision)?;
-        let dir = self.outbox();
-        tokio::task::spawn_blocking(move || {
+        let existing = tokio::task::spawn_blocking(move || {
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -475,21 +458,13 @@ impl MemoryStore {
             read_outbox(dir)
         })
         .await
-        .map_err(io::Error::other)?
-        .and_then(|existing| {
-            if bytes.len() > 4096 || (existing.len() >= MAX_PENDING && !existing.contains(decision))
-            {
-                return Err(io::ErrorKind::StorageFull.into());
-            }
-            Ok(())
-        })?;
+        .map_err(io::Error::other)??;
+        if bytes.len() > 4096 || (existing.len() >= MAX_PENDING && !existing.contains(decision)) {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        drop(existing);
         crate::atomic_fs::atomic_write(&path, &bytes).await?;
-        self.corrections
-            .0
-            .lock()
-            .map_err(|_| io::ErrorKind::Other)?
-            .unsaved
-            .retain(|d| d != decision);
+        self.corrections.lock()?.unsaved.retain(|d| d != decision);
 
         Ok(())
     }
@@ -499,11 +474,7 @@ impl MemoryStore {
     // event stays alive, and only a caller reauthorized for the original
     // target can collect its receipt. Restart recovers from the journal.
     fn delivery(&self, item: &CorrectionItem) -> io::Result<Option<Receipt>> {
-        let mut local = self
-            .corrections
-            .0
-            .lock()
-            .map_err(|_| io::ErrorKind::Other)?;
+        let mut local = self.corrections.lock()?;
         local.deliveries.retain(|_, rx| match *rx.borrow() {
             Some(Delivery::Pending) => false,
             None => rx.has_changed().is_ok(),
@@ -576,16 +547,10 @@ impl MemoryStore {
             _ => return Ok(CorrectionStatus::Pending),
         };
         let path = self.outbox().join(format!("{}.json", item.target));
-        if let Err(error) = tokio::fs::remove_file(path).await {
-            if error.kind() != io::ErrorKind::NotFound {
-                return Ok(CorrectionStatus::Pending);
-            }
+        if optional_io(tokio::fs::remove_file(path).await).is_err() {
+            return Ok(CorrectionStatus::Pending);
         }
-        let mut local = self
-            .corrections
-            .0
-            .lock()
-            .map_err(|_| io::ErrorKind::Other)?;
+        let mut local = self.corrections.lock()?;
         if local
             .deliveries
             .get(&item.target)

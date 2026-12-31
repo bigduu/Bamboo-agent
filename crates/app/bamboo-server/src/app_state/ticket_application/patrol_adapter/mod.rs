@@ -13,20 +13,26 @@ mod status;
 mod work_review;
 pub use checkpoint_store::PatrolCheckpointStore;
 
-use bamboo_orchestration::patrol::{host, Scope};
+use bamboo_orchestration::patrol::{host, PortError, Scope};
+use std::sync::Arc;
 
 use super::{Error, Principal, Result, TicketApplication};
+
+fn require_commit(service: &bamboo_tickets::TicketService, expected: &str) -> Result<()> {
+    if service.published_commit()? != expected {
+        return Err(Error::RevisionConflict);
+    }
+    Ok(())
+}
 
 impl TicketApplication {
     pub(in crate::app_state) fn bind_patrol_sources(
         &self,
         memory: bamboo_memory::memory_store::MemoryStore,
-        projects: std::sync::Arc<bamboo_projects::ProjectStore>,
-        providers: std::sync::Arc<bamboo_llm::ProviderRegistry>,
-        config_io_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
-        model_limits: Option<
-            std::sync::Arc<bamboo_config::LiveSection<bamboo_config::ModelLimitsSection>>,
-        >,
+        projects: Arc<bamboo_projects::ProjectStore>,
+        providers: Arc<bamboo_llm::ProviderRegistry>,
+        config_io_lock: Arc<tokio::sync::Mutex<()>>,
+        model_limits: Option<Arc<bamboo_config::LiveSection<bamboo_config::ModelLimitsSection>>>,
     ) {
         let _ = self.patrol_sources.set(EvidenceSources {
             memory,
@@ -76,9 +82,7 @@ impl TicketApplication {
         let (commit, snapshot) = service.published()?;
         let _authorized =
             host::read_observation(&service, &authority, scope).map_err(patrol_error)?;
-        if service.published()?.0 != commit {
-            return Err(Error::RevisionConflict);
-        }
+        require_commit(&service, &commit)?;
         let binding =
             bamboo_tickets::content_hash(&bamboo_tickets::canonical_bytes(&snapshot.binding)?);
         // Resolve the already configured Host root, not a client-selected path.
@@ -96,15 +100,13 @@ impl TicketApplication {
     }
 }
 
-fn patrol_error(error: bamboo_orchestration::patrol::PortError) -> Error {
+fn patrol_error(error: PortError) -> Error {
     match error {
-        bamboo_orchestration::patrol::PortError::Denied => Error::denied("patrol scope denied"),
-        bamboo_orchestration::patrol::PortError::Conflict => Error::RevisionConflict,
-        bamboo_orchestration::patrol::PortError::OutcomeUnknown => {
+        PortError::Denied => Error::denied("patrol scope denied"),
+        PortError::Conflict => Error::RevisionConflict,
+        PortError::OutcomeUnknown => {
             Error::unavailable("patrol checkpoint outcome requires reopen/reconciliation")
         }
-        bamboo_orchestration::patrol::PortError::Unavailable => {
-            Error::unavailable("patrol source/checkpoint unavailable")
-        }
+        PortError::Unavailable => Error::unavailable("patrol source/checkpoint unavailable"),
     }
 }

@@ -1,14 +1,14 @@
 //! Immutable request and terminal proofs in the canonical Parent transcript.
 //! Neither record is a grant. The caller must still hold a current live scope.
+use bamboo_domain::json_size;
 use bamboo_domain::{
     ParentRequest, ParentRequestActivation, ParentRequestActor, ParentRequestDelegation,
     ParentRequestKind, ParentRequestOption, ParentResolution, Session, SessionMessageBody,
-    SessionMessageContent, SessionMessageEnvelope, SessionMessageId, SessionProviderMessage,
-    PARENT_REQUEST_VERSION,
+    SessionMessageContent, SessionMessageEnvelope, SessionProviderMessage, PARENT_REQUEST_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
-use super::persistence::{is_canonical_session_message, mutate_existing_session};
+use super::persistence::mutate_existing_session;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum State {
@@ -35,9 +35,9 @@ struct Terminal {
 
 fn bounded(envelope: &SessionMessageEnvelope) -> Option<()> {
     let message = envelope.to_provider_message().ok()?;
-    (serde_json::to_vec(envelope).ok()?.len() <= 8192
-        && serde_json::to_vec(&message).ok()?.len() <= 8192)
-        .then_some(())
+    (json_size::fits(envelope, bamboo_domain::PARENT_REQUEST_MAX_BYTES)
+        && json_size::fits(&message, bamboo_domain::PARENT_REQUEST_MAX_BYTES))
+    .then_some(())
 }
 
 pub(super) fn bind(
@@ -89,13 +89,6 @@ pub(super) fn bind(
     bounded(envelope)
 }
 
-fn terminal_id(request: &SessionMessageEnvelope) -> SessionMessageId {
-    SessionMessageId::stable(
-        "direct-parent-forced-terminal-v1",
-        &serde_json::json!(request.id),
-    )
-}
-
 fn terminal(
     request: &SessionMessageEnvelope,
     approved: bool,
@@ -105,19 +98,10 @@ fn terminal(
     let SessionMessageBody::RuntimeInstruction(original) = &request.body else {
         return None;
     };
-    let deadline: chrono::DateTime<chrono::Utc> = serde_json::from_value(
-        original
-            .data
-            .as_ref()?
-            .get("live")?
-            .get("deadline")?
-            .clone(),
-    )
-    .ok()?;
-    let approved = approved && resolved_at < deadline;
+    let approved = approved && resolved_at < typed.deadline;
     let resolution = ParentResolution::for_forced_permission(&typed, resolved_at, approved);
     let mut result = request.clone();
-    result.id = terminal_id(request);
+    result.id = resolution.id.clone();
     result.created_at = resolved_at;
     result.in_reply_to = Some(request.id.clone());
     let SessionMessageBody::RuntimeInstruction(body) = &mut result.body else {
@@ -161,54 +145,33 @@ pub(super) fn state(session: &Session, request: &SessionMessageEnvelope) -> Resu
     {
         return Err(());
     }
-    let end = terminal_id(request).to_string();
-    let mut found = State::Missing;
-    for message in &session.messages {
-        let marker = message.metadata_value("session_message");
-        if let Some(marker) = marker {
-            let same_request = marker.pointer("/body/data/request_generation")
-                == data.get("request_generation")
-                || marker
-                    .pointer("/body/data/request")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(request.id.as_str());
-            if same_request && message.id != request.id.as_str() && message.id != end {
-                return Err(());
-            }
-        }
-        if message.id == request.id.as_str() {
-            if found != State::Missing || !is_canonical_session_message(message, request) {
-                return Err(());
-            }
-            found = State::Pending;
-        } else if message.id == end {
-            if found != State::Pending {
-                return Err(());
-            }
-            let marker = marker.ok_or(())?;
-            let envelope: SessionMessageEnvelope =
-                serde_json::from_value(marker.clone()).map_err(|_| ())?;
-            let resolved_at = envelope.created_at;
-            let SessionMessageBody::RuntimeInstruction(body) = &envelope.body else {
-                return Err(());
-            };
-            let value: Terminal =
-                serde_json::from_value(body.data.clone().ok_or(())?).map_err(|_| ())?;
-            let deadline: chrono::DateTime<chrono::Utc> =
-                serde_json::from_value(value.live["deadline"].clone()).map_err(|_| ())?;
-            if resolved_at < request.created_at || (value.approved && resolved_at >= deadline) {
-                return Err(());
-            }
-            let expected = terminal(request, value.approved, resolved_at).ok_or(())?;
-            if !is_canonical_session_message(message, &expected)
-                || ParentResolution::from_forced_permission_terminal(request, &envelope).is_none()
-            {
-                return Err(());
-            }
-            found = State::Terminal(value.approved);
-        }
+    let messages = typed.forced_permission_messages(session).ok_or(())?;
+    let Some(recorded) = messages.request else {
+        return Ok(State::Missing);
+    };
+    if !request.matches_exact_provider_message(recorded) {
+        return Err(());
     }
-    Ok(found)
+    let Some(message) = messages.terminal else {
+        return Ok(State::Pending);
+    };
+    let marker = message.metadata_value("session_message").ok_or(())?;
+    let envelope: SessionMessageEnvelope =
+        serde_json::from_value(marker.clone()).map_err(|_| ())?;
+    let resolved_at = envelope.created_at;
+    let SessionMessageBody::RuntimeInstruction(body) = &envelope.body else {
+        return Err(());
+    };
+    let value: Terminal = serde_json::from_value(body.data.clone().ok_or(())?).map_err(|_| ())?;
+    // The domain parser below verifies the complete live stamp, including
+    // the deadline, and rejects backdated or late approvals.
+    let expected = terminal(request, value.approved, resolved_at).ok_or(())?;
+    if !expected.matches_exact_provider_message(message)
+        || ParentResolution::from_forced_permission_terminal(request, &envelope).is_none()
+    {
+        return Err(());
+    }
+    Ok(State::Terminal(value.approved))
 }
 
 /// Only this new port may initialize, after a first physical Inbox delivery.

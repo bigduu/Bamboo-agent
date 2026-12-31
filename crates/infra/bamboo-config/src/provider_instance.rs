@@ -17,8 +17,7 @@ pub(crate) fn provider_origin(url: Option<&str>) -> String {
     url::Url::parse(url)
         .ok()
         .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
-        .map(|u| u.origin().ascii_serialization())
-        .unwrap_or_else(|| url.to_owned())
+        .map_or_else(|| url.to_owned(), |u| u.origin().ascii_serialization())
 }
 
 pub fn same_provider_origin(left: Option<&str>, right: Option<&str>) -> bool {
@@ -108,8 +107,7 @@ fn insert_optional_extra(
 /// without requiring user migration.
 pub fn synthesize_legacy_instances(config: &Config) -> Vec<(String, ProviderInstanceConfig)> {
     PROVIDER_ALIASES
-        .iter()
-        .copied()
+        .into_iter()
         .filter(|id| !config.provider_instances.contains_key(*id))
         .filter_map(|id| Some((id.to_owned(), config.providers().legacy_instance(id)?)))
         .collect()
@@ -121,71 +119,53 @@ impl super::config::ProviderConfigs {
         if self.retired_provider_aliases.contains(provider_type) {
             return None;
         }
+        // These three legacy types predate named instances. Keep their common
+        // credential and model mapping together, including the transient env flag.
+        macro_rules! standard {
+            ($config:ident) => {{
+                let mut extra = $config.extra.clone();
+                copy_runtime_env_marker(&mut extra, $config.api_key_from_env);
+                ProviderInstanceConfig {
+                    api_key: $config.api_key.clone(),
+                    api_key_encrypted: $config.api_key_encrypted.clone(),
+                    credential_ref: $config.credential_ref.clone(),
+                    base_url: $config.base_url.clone(),
+                    model: $config.model.clone(),
+                    fast_model: $config.fast_model.clone(),
+                    vision_model: $config.vision_model.clone(),
+                    reasoning_effort: $config.reasoning_effort,
+                    request_overrides: $config.request_overrides.clone(),
+                    extra,
+                    ..ProviderInstanceConfig::empty(provider_type)
+                }
+            }};
+        }
         let mut instance = match provider_type {
             "openai" => {
                 let openai = self.openai.as_ref()?;
-                let mut extra = openai.extra.clone();
-                copy_runtime_env_marker(&mut extra, openai.api_key_from_env);
                 ProviderInstanceConfig {
-                    api_key: openai.api_key.clone(),
-                    api_key_encrypted: openai.api_key_encrypted.clone(),
-                    credential_ref: openai.credential_ref.clone(),
-                    base_url: openai.base_url.clone(),
-                    model: openai.model.clone(),
-                    fast_model: openai.fast_model.clone(),
-                    vision_model: openai.vision_model.clone(),
-                    reasoning_effort: openai.reasoning_effort,
                     responses_only_models: openai.responses_only_models.clone(),
-                    request_overrides: openai.request_overrides.clone(),
-                    extra,
-                    ..empty_provider_instance(provider_type)
+                    ..standard!(openai)
                 }
             }
             "anthropic" => {
                 let anthropic = self.anthropic.as_ref()?;
-                let mut extra = anthropic.extra.clone();
-                copy_runtime_env_marker(&mut extra, anthropic.api_key_from_env);
+                let mut instance = standard!(anthropic);
                 insert_optional_extra(
-                    &mut extra,
+                    &mut instance.extra,
                     "max_tokens",
                     anthropic.max_tokens.map(Value::from),
                 );
                 insert_optional_extra(
-                    &mut extra,
+                    &mut instance.extra,
                     "thinking_replay_always",
                     anthropic.thinking_replay_always.map(Value::Bool),
                 );
-                ProviderInstanceConfig {
-                    api_key: anthropic.api_key.clone(),
-                    api_key_encrypted: anthropic.api_key_encrypted.clone(),
-                    credential_ref: anthropic.credential_ref.clone(),
-                    base_url: anthropic.base_url.clone(),
-                    model: anthropic.model.clone(),
-                    fast_model: anthropic.fast_model.clone(),
-                    vision_model: anthropic.vision_model.clone(),
-                    reasoning_effort: anthropic.reasoning_effort,
-                    request_overrides: anthropic.request_overrides.clone(),
-                    extra,
-                    ..empty_provider_instance(provider_type)
-                }
+                instance
             }
             "gemini" => {
                 let gemini = self.gemini.as_ref()?;
-                let mut extra = gemini.extra.clone();
-                copy_runtime_env_marker(&mut extra, gemini.api_key_from_env);
-                ProviderInstanceConfig {
-                    api_key: gemini.api_key.clone(),
-                    api_key_encrypted: gemini.api_key_encrypted.clone(),
-                    credential_ref: gemini.credential_ref.clone(),
-                    base_url: gemini.base_url.clone(),
-                    model: gemini.model.clone(),
-                    fast_model: gemini.fast_model.clone(),
-                    vision_model: gemini.vision_model.clone(),
-                    reasoning_effort: gemini.reasoning_effort,
-                    request_overrides: gemini.request_overrides.clone(),
-                    extra,
-                    ..empty_provider_instance(provider_type)
-                }
+                standard!(gemini)
             }
             "bodhi" => {
                 let bodhi = self.bodhi.as_ref()?;
@@ -202,7 +182,7 @@ impl super::config::ProviderConfigs {
                     base_url: bodhi.base_url.clone(),
                     reasoning_effort: bodhi.reasoning_effort,
                     extra,
-                    ..empty_provider_instance(provider_type)
+                    ..ProviderInstanceConfig::empty(provider_type)
                 }
             }
             _ => return None,
@@ -246,7 +226,8 @@ pub(crate) fn retire_copilot(config: &mut Config) -> bool {
         || before != config.provider_instances.len()
 }
 
-const PROVIDER_ALIASES: &[&str] = &["openai", "anthropic", "gemini", "bodhi"];
+/// Legacy provider keys in the order used by config projections and credential digests.
+pub const PROVIDER_ALIASES: [&str; 4] = ["openai", "anthropic", "gemini", "bodhi"];
 
 pub fn is_provider_alias(id: &str) -> bool {
     PROVIDER_ALIASES.contains(&id)
@@ -285,7 +266,7 @@ pub fn materialize_legacy_provider_instances(config: &mut Config) -> bool {
             && !config.is_retired_provider_alias(provider_type)
             && !candidates.iter().any(|(id, _)| id == provider_type)
         {
-            let mut instance = empty_provider_instance(provider_type);
+            let mut instance = ProviderInstanceConfig::empty(provider_type);
             instance.label = Some(provider_display_label(provider_type).to_string());
             copy_runtime_env_marker(&mut instance.extra, true);
             candidates.push((provider_type.to_string(), instance));
@@ -546,25 +527,6 @@ pub fn provider_display_label(provider_type: &str) -> &str {
     }
 }
 
-fn empty_provider_instance(provider_type: &str) -> ProviderInstanceConfig {
-    ProviderInstanceConfig {
-        provider_type: provider_type.to_string(),
-        label: None,
-        api_key: String::new(),
-        api_key_encrypted: None,
-        credential_ref: None,
-        base_url: None,
-        model: None,
-        fast_model: None,
-        vision_model: None,
-        reasoning_effort: None,
-        responses_only_models: Vec::new(),
-        request_overrides: None,
-        enabled: true,
-        extra: Default::default(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -759,7 +721,7 @@ mod tests {
             credential_ref: Some(crate::CredentialRef::parse("provider.openai.api_key").unwrap()),
             ..OpenAIConfig::default()
         });
-        let mut explicit = empty_provider_instance("openai");
+        let mut explicit = ProviderInstanceConfig::empty("openai");
         explicit.enabled = false;
         config
             .provider_instances
@@ -775,7 +737,7 @@ mod tests {
         let mut config = clean_test_config();
         config
             .provider_instances
-            .insert("work".to_string(), empty_provider_instance("openai"));
+            .insert("work".to_string(), ProviderInstanceConfig::empty("openai"));
         config.providers.openai = Some(OpenAIConfig {
             credential_ref: Some(crate::CredentialRef::parse("provider.openai.api_key").unwrap()),
             ..OpenAIConfig::default()
@@ -801,7 +763,7 @@ mod tests {
         config.provider = "work".to_string();
         config
             .provider_instances
-            .insert("work".to_string(), empty_provider_instance("openai"));
+            .insert("work".to_string(), ProviderInstanceConfig::empty("openai"));
         config.default_provider_instance = Some("work".to_string());
         config.providers.openai = Some(OpenAIConfig {
             credential_ref: Some(crate::CredentialRef::parse("provider.openai.api_key").unwrap()),

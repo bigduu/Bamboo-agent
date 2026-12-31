@@ -5,6 +5,7 @@ use crate::api::models::{
     ChatCompletionRequest, ChatCompletionResponse, ChatMessage, Content, ContentPart, FunctionCall,
     ImageUrl, Role, Tool, ToolCall, ToolChoice, Usage,
 };
+use bamboo_domain::JsonFields;
 use serde_json::{json, Value};
 
 /// HTTP status code type (avoiding actix-web dependency)
@@ -54,13 +55,7 @@ pub fn convert_messages_request(
         };
 
         if !system_text.is_empty() {
-            out_messages.push(ChatMessage {
-                role: Role::System,
-                content: Content::Text(system_text),
-                phase: None,
-                tool_calls: None,
-                tool_call_id: None,
-            });
+            out_messages.push(ChatMessage::new(Role::System, Content::Text(system_text)));
         }
     }
 
@@ -73,13 +68,7 @@ pub fn convert_messages_request(
 
         match message.content {
             AnthropicContent::Text(text) => {
-                out_messages.push(ChatMessage {
-                    role,
-                    content: Content::Text(text),
-                    phase: None,
-                    tool_calls: None,
-                    tool_call_id: None,
-                });
+                out_messages.push(ChatMessage::new(role, Content::Text(text)));
             }
             AnthropicContent::Blocks(blocks) => match role {
                 Role::User => {
@@ -101,13 +90,7 @@ pub fn convert_messages_request(
                         })
                         .collect::<Result<Vec<_>, _>>()?
                         .join("\n");
-                    out_messages.push(ChatMessage {
-                        role: Role::System,
-                        content: Content::Text(system_text),
-                        phase: None,
-                        tool_calls: None,
-                        tool_call_id: None,
-                    });
+                    out_messages.push(ChatMessage::new(Role::System, Content::Text(system_text)));
                 }
                 Role::Tool => {}
             },
@@ -146,10 +129,7 @@ pub fn convert_messages_request(
             .collect()
     });
 
-    let tool_choice = match request.tool_choice {
-        Some(choice) => Some(map_tool_choice(choice)?),
-        None => None,
-    };
+    let tool_choice = request.tool_choice.map(map_tool_choice).transpose()?;
 
     Ok(ChatCompletionRequest {
         model: request.model,
@@ -183,23 +163,18 @@ fn append_user_blocks(
                 content,
             } => {
                 if !text_parts.is_empty() {
-                    out_messages.push(ChatMessage {
-                        role: Role::User,
-                        content: Content::Parts(text_parts),
-                        phase: None,
-                        tool_calls: None,
-                        tool_call_id: None,
-                    });
-                    text_parts = Vec::new();
+                    out_messages.push(ChatMessage::new(
+                        Role::User,
+                        Content::Parts(std::mem::take(&mut text_parts)),
+                    ));
                 }
 
-                let result_text = extract_tool_result_text(content)?;
                 out_messages.push(ChatMessage {
-                    role: Role::Tool,
-                    content: Content::Text(result_text),
-                    phase: None,
-                    tool_calls: None,
                     tool_call_id: Some(tool_use_id),
+                    ..ChatMessage::new(
+                        Role::Tool,
+                        Content::Text(extract_tool_result_text(content)?),
+                    )
                 });
             }
             AnthropicContentBlock::ToolUse { .. } => {
@@ -212,28 +187,20 @@ fn append_user_blocks(
     }
 
     if !text_parts.is_empty() {
-        let content = if text_parts.len() == 1 {
-            match text_parts.pop() {
-                Some(ContentPart::Text { text }) => Content::Text(text),
-                Some(ContentPart::ImageUrl { image_url }) => {
-                    Content::Parts(vec![ContentPart::ImageUrl { image_url }])
-                }
-                None => Content::Text(String::new()),
-            }
-        } else {
-            Content::Parts(text_parts)
-        };
-
-        out_messages.push(ChatMessage {
-            role: Role::User,
-            content,
-            phase: None,
-            tool_calls: None,
-            tool_call_id: None,
-        });
+        out_messages.push(ChatMessage::new(Role::User, block_content(text_parts)));
     }
 
     Ok(())
+}
+
+// Only a lone text block at the end of a turn is sent as a scalar.
+// In particular, the user prefix before a tool result stays an array.
+fn block_content(mut parts: Vec<ContentPart>) -> Content {
+    if let [ContentPart::Text { text }] = parts.as_mut_slice() {
+        Content::Text(std::mem::take(text))
+    } else {
+        Content::Parts(parts)
+    }
 }
 
 fn convert_assistant_blocks(
@@ -274,28 +241,13 @@ fn convert_assistant_blocks(
 
     let content = if content_parts.is_empty() && !tool_calls.is_empty() {
         Content::Text(String::new())
-    } else if content_parts.len() == 1 {
-        match content_parts.into_iter().next() {
-            Some(ContentPart::Text { text }) => Content::Text(text),
-            Some(ContentPart::ImageUrl { image_url }) => {
-                Content::Parts(vec![ContentPart::ImageUrl { image_url }])
-            }
-            None => Content::Text(String::new()),
-        }
     } else {
-        Content::Parts(content_parts)
+        block_content(content_parts)
     };
 
     Ok(ChatMessage {
-        role: Role::Assistant,
-        content,
-        phase: None,
-        tool_calls: if tool_calls.is_empty() {
-            None
-        } else {
-            Some(tool_calls)
-        },
-        tool_call_id: None,
+        tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
+        ..ChatMessage::new(Role::Assistant, content)
     })
 }
 
@@ -347,16 +299,13 @@ fn extract_tool_result_text(content: Value) -> Result<String, AnthropicConversio
                     )
                 })?;
 
-                let block_type = obj
-                    .get("type")
-                    .and_then(|value| value.as_str())
-                    .ok_or_else(|| {
-                        AnthropicConversionError::new(
-                            400,
-                            "invalid_request_error",
-                            "tool_result content blocks missing type".to_string(),
-                        )
-                    })?;
+                let block_type = obj.str_field("type").ok_or_else(|| {
+                    AnthropicConversionError::new(
+                        400,
+                        "invalid_request_error",
+                        "tool_result content blocks missing type".to_string(),
+                    )
+                })?;
 
                 if block_type != "text" {
                     return Err(AnthropicConversionError::new(
@@ -366,16 +315,13 @@ fn extract_tool_result_text(content: Value) -> Result<String, AnthropicConversio
                     ));
                 }
 
-                let text = obj
-                    .get("text")
-                    .and_then(|value| value.as_str())
-                    .ok_or_else(|| {
-                        AnthropicConversionError::new(
-                            400,
-                            "invalid_request_error",
-                            "tool_result content blocks missing text".to_string(),
-                        )
-                    })?;
+                let text = obj.str_field("text").ok_or_else(|| {
+                    AnthropicConversionError::new(
+                        400,
+                        "invalid_request_error",
+                        "tool_result content blocks missing text".to_string(),
+                    )
+                })?;
 
                 texts.push(text.to_string());
             }
@@ -531,13 +477,7 @@ pub fn convert_complete_request(
 
     Ok(ChatCompletionRequest {
         model: request.model,
-        messages: vec![ChatMessage {
-            role: Role::User,
-            content: Content::Text(request.prompt),
-            phase: None,
-            tool_calls: None,
-            tool_call_id: None,
-        }],
+        messages: vec![ChatMessage::new(Role::User, Content::Text(request.prompt))],
         tools: None,
         tool_choice: None,
         stream: request.stream,
@@ -627,6 +567,29 @@ pub fn format_model_display_name(model_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_result_keeps_the_user_prefix_as_parts_and_trailing_text_as_a_scalar() {
+        let request = serde_json::from_value(json!({
+            "model":"fixture",
+            "messages":[{"role":"user","content":[
+                {"type":"text","text":"prefix"},
+                {"type":"tool_result","tool_use_id":"t","content":"result"},
+                {"type":"text","text":"tail"}
+            ]}]
+        }))
+        .unwrap();
+        let converted =
+            convert_messages_request(request).unwrap_or_else(|_| panic!("valid mixed blocks"));
+        assert_eq!(
+            json!(converted.messages),
+            json!([
+                {"role":"user","content":[{"type":"text","text":"prefix"}]},
+                {"role":"tool","tool_call_id":"t","content":"result"},
+                {"role":"user","content":"tail"}
+            ])
+        );
+    }
 
     #[test]
     fn incoming_reasoning_parameters_are_not_renamed_or_normalized() {

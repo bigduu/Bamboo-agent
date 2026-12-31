@@ -1,5 +1,6 @@
 use async_trait::async_trait;
-use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome};
+use bamboo_domain::ResultContext;
 use bamboo_infrastructure::telemetry::{
     is_current_span_recording, record_grep_performance, record_grep_resources, GrepPerformance,
 };
@@ -299,12 +300,12 @@ impl GrepTool {
         let glob = GlobBuilder::new(pattern)
             .literal_separator(false)
             .build()
-            .map_err(|e| ToolError::InvalidArguments(format!("Invalid glob pattern: {}", e)))?;
+            .map_err_context("Invalid glob pattern", ToolError::InvalidArguments)?;
         builder.add(glob);
         builder
             .build()
             .map(Some)
-            .map_err(|e| ToolError::Execution(format!("Failed to compile glob: {}", e)))
+            .map_err_context("Failed to compile glob", ToolError::Execution)
     }
 
     fn compile_regex(
@@ -318,7 +319,7 @@ impl GrepTool {
         builder.multi_line(multiline);
         builder
             .build()
-            .map_err(|e| ToolError::InvalidArguments(format!("Invalid regex pattern: {}", e)))
+            .map_err_context("Invalid regex pattern", ToolError::InvalidArguments)
     }
 
     fn byte_to_line(line_starts: &[usize], byte: usize) -> usize {
@@ -401,11 +402,10 @@ impl GrepTool {
     }
 
     fn validate_arguments(args: &GrepArgs) -> Result<(), ToolError> {
-        if args.include_ignored && args.path.is_none() {
-            return Err(ToolError::invalid_arguments(
-                "include_ignored requires an explicit path.",
-            ));
-        }
+        ToolError::invalid_if(
+            args.include_ignored && args.path.is_none(),
+            "include_ignored requires an explicit path.",
+        )?;
         if matches!(args.output_mode, Some(OutputMode::Content))
             && args.path.is_none()
             && args.glob.is_none()
@@ -447,17 +447,11 @@ impl Default for GrepTool {
 
 #[async_trait]
 impl Tool for GrepTool {
-    fn name(&self) -> &str {
-        "Grep"
-    }
-
-    fn description(&self) -> &str {
-        "Search file contents using ripgrep-style regex parameters. Directory searches respect repository .gitignore rules, including parent rules up to the Git root; non-repository searches do not apply ignore rules. Hidden files remain visible; global Git ignores, .ignore and .git/info/exclude are not applied. Directory results flag incomplete coverage from skipped files or the scan limit separately from output limits. Searching one oversized file reports the per-file limit. Start with files_with_matches or a narrowed path/glob/type before using content or multiline mode."
-    }
-
-    fn classify(&self, _args: &serde_json::Value) -> ToolClass {
-        ToolClass::READONLY_PARALLEL
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "Grep",
+        "Search file contents using ripgrep-style regex parameters. Directory searches respect repository .gitignore rules, including parent rules up to the Git root; non-repository searches do not apply ignore rules. Hidden files remain visible; global Git ignores, .ignore and .git/info/exclude are not applied. Directory results flag incomplete coverage from skipped files or the scan limit separately from output limits. Searching one oversized file reports the per-file limit. Start with files_with_matches or a narrowed path/glob/type before using content or multiline mode.",
+        ToolClass::READONLY_PARALLEL,
+    );
 
     fn parameters_schema(&self) -> serde_json::Value {
         parameter_schema::for_arguments::<GrepArgs>()
@@ -469,7 +463,7 @@ impl Tool for GrepTool {
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
         let parsed: GrepArgs = serde_json::from_value(args)
-            .map_err(|e| ToolError::InvalidArguments(format!("Invalid Grep args: {}", e)))?;
+            .map_err_context("Invalid Grep args", ToolError::InvalidArguments)?;
         Self::validate_arguments(&parsed)?;
         let session_id = ctx.session_id().map(str::to_owned);
         let queued_at = Instant::now();
@@ -481,7 +475,7 @@ impl Tool for GrepTool {
             (parsed, cwd, SearchRoot { path, single_file }, probe)
         })
         .await
-        .map_err(|error| ToolError::Execution(format!("Grep worker failed: {error}")))?;
+        .map_err_context("Grep worker failed", ToolError::Execution)?;
         let permit = probe.after_probe(root.single_file).await;
         let record_resources = is_current_span_recording();
         let cancel = CancellationToken::new();
@@ -524,7 +518,7 @@ impl Tool for GrepTool {
             Ok::<_, ToolError>((result, metrics, scan_cpu_time))
         })
         .await
-        .map_err(|error| ToolError::Execution(format!("Grep worker failed: {error}")))??;
+        .map_err_context("Grep worker failed", ToolError::Execution)??;
         record_grep_performance(&metrics.performance);
         if record_resources {
             record_grep_resources(scan_cpu_time, metrics.read_buffer_peak_capacity_bytes);
@@ -580,9 +574,7 @@ impl GrepTool {
         let mut files = files.into_iter();
 
         while let Some(file) = files.next() {
-            if cancel.is_cancelled() {
-                return Err(ToolError::execution("Grep cancelled"));
-            }
+            ToolError::fail_if(cancel.is_cancelled(), "Grep cancelled")?;
             if let Some(filter) = glob_filter {
                 let relative = file.strip_prefix(root).unwrap_or(&file);
                 if !filter.is_match(relative) && !filter.is_match(&file) {
@@ -724,9 +716,7 @@ impl GrepTool {
             return Err(ToolError::Execution(RESULT_TOO_LARGE_ERROR.to_string()));
         }
 
-        Ok(ToolOutcome::Completed(
-            ToolResult::text(true, result).with_display_preference("Collapsible"),
-        ))
+        Ok(ToolOutcome::text_with_display(true, result, "Collapsible"))
     }
 }
 
@@ -734,6 +724,7 @@ impl GrepTool {
 mod tests {
     use super::search_traversal::discovery_test::pause_next_discovery;
     use super::*;
+    use bamboo_agent_core::ToolResult;
     use serde_json::json;
     use std::time::Duration;
 

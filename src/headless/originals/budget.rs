@@ -1,5 +1,7 @@
 //! A progressing copy may outlive the idle window. The elapsed time of
 //! blocked syscalls still counts against both the idle and absolute limits.
+use bamboo_domain::io_error::timed_out;
+use bamboo_domain::poison::recover_silently;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,17 +33,9 @@ impl Outcome {
             Self::Cancelled => {
                 io::Error::new(io::ErrorKind::Interrupted, "input capture cancelled")
             }
-            Self::RunDeadline => io::Error::new(
-                io::ErrorKind::TimedOut,
-                "run deadline reached during input capture",
-            ),
-            Self::BudgetExceeded => {
-                io::Error::new(io::ErrorKind::TimedOut, "input capture budget exhausted")
-            }
-            Self::Stalled => io::Error::new(
-                io::ErrorKind::TimedOut,
-                "input capture made no progress for 15 seconds",
-            ),
+            Self::RunDeadline => timed_out("run deadline reached during input capture"),
+            Self::BudgetExceeded => timed_out("input capture budget exhausted"),
+            Self::Stalled => timed_out("input capture made no progress for 15 seconds"),
             _ => io::Error::other("input capture failed"),
         }
     }
@@ -152,7 +146,7 @@ impl Budget {
         &self,
         operation: impl FnOnce(&mut Staging) -> io::Result<T>,
     ) -> io::Result<T> {
-        let mut staging = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+        let mut staging = recover_silently(self.staging.lock());
         self.check()?;
         let roots = staging
             .as_mut()
@@ -161,15 +155,13 @@ impl Budget {
     }
 
     pub(super) fn take_staging(&self) -> Staging {
-        self.staging
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        recover_silently(self.staging.lock())
             .take()
             .unwrap_or_default()
     }
 
     fn progress(&self) -> std::sync::MutexGuard<'_, Progress> {
-        self.progress.lock().unwrap_or_else(|e| e.into_inner())
+        recover_silently(self.progress.lock())
     }
 
     fn remaining(&self, progress: &Progress, elapsed: Duration) -> Result<Duration, Outcome> {

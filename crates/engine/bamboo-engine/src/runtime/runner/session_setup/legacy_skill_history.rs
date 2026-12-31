@@ -1,6 +1,7 @@
 //! Pure loaded-only conversion plan, applied by defaults SDK runner setup.
 
 use bamboo_agent_core::{Message, Role};
+use bamboo_domain::ResultContext;
 use bamboo_skills::capability_discovery::MAX_AUTOMATIC_SKILL_CANDIDATES;
 use bamboo_skills::runtime_metadata::*;
 use bamboo_skills::{
@@ -272,8 +273,7 @@ pub fn plan_legacy_skill_history(
             if call.function.arguments.len() > MAX_DURABLE_WORKFLOW_ACTIVATION_BYTES {
                 return Err("legacy load arguments exceed bounds".into());
             }
-            let args: Value = serde_json::from_str(&call.function.arguments)
-                .map_err(|error| error.to_string())?;
+            let args: Value = serde_json::from_str(&call.function.arguments).stringify_err()?;
             if args["skill_id"].as_str() != Some(&active.id) {
                 continue;
             }
@@ -305,8 +305,7 @@ pub fn plan_legacy_skill_history(
             if receipt.content.len() > MAX_DURABLE_WORKFLOW_ACTIVATION_BYTES {
                 return Err("legacy load receipt exceeds bounds".into());
             }
-            let receipt_value: Value =
-                serde_json::from_str(&receipt.content).map_err(|error| error.to_string())?;
+            let receipt_value: Value = serde_json::from_str(&receipt.content).stringify_err()?;
             if receipt_value["activation_status"] != "active" {
                 continue;
             }
@@ -397,7 +396,7 @@ pub fn plan_legacy_skill_history(
     let content = format!("workflow_id: {}\nsource: {:?}\nrevision: {}\nargs: {}\ncontext_fingerprint: {}\n\n### Instructions\n{}\n\n### Dynamic Context\n{}",
         active.id, active.source, active.revision, active.args,
         active.context_fingerprint.as_deref().unwrap_or("unavailable"), entry.definition.prompt,
-        serde_json::to_string(&dynamic).map_err(|error| error.to_string())?);
+        serde_json::to_string(&dynamic).stringify_err()?);
     if content.len() > MAX_DURABLE_WORKFLOW_ACTIVATION_BYTES {
         return Err("historical projection exceeds 512 KiB".into());
     }
@@ -417,8 +416,8 @@ pub fn plan_legacy_skill_history(
     if !existing.is_empty()
         && (existing.len() != 1
             || existing[0].0 != closed + 1
-            || serde_json::to_value(existing[0].1).map_err(|error| error.to_string())?
-                != serde_json::to_value(&message).map_err(|error| error.to_string())?)
+            || serde_json::to_value(existing[0].1).stringify_err()?
+                != serde_json::to_value(&message).stringify_err()?)
     {
         return Err("deterministic ordinary history identity collides".into());
     }

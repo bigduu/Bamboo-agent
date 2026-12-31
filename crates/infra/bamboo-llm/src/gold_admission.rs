@@ -10,7 +10,7 @@ use crate::provider::{LLMError, LLMProvider, LLMRequestOptions, ProviderModelInf
 use crate::provider_registry::ManagedProviderOrigin;
 use crate::{LLMStream, PromptIR, ProviderRegistry, ProviderVisibleToolFootprint};
 use async_trait::async_trait;
-use bamboo_domain::{CapabilityLoadingMode, Message, ProviderModelRef, ToolSchema};
+use bamboo_domain::{Message, ProviderModelRef, ToolSchema};
 use tokio::sync::RwLock;
 
 /// The caller supplies the exact execution provider and its already budgeted
@@ -126,17 +126,7 @@ impl GuardedGoldProvider {
 
 #[async_trait]
 impl LLMProvider for GuardedGoldProvider {
-    fn masking_activity(&self) -> crate::masking::Activity {
-        self.delegate.masking_activity()
-    }
-
-    fn holds_unchecked_media(&self) -> bool {
-        self.delegate.holds_unchecked_media()
-    }
-
-    fn fixed_gold_policy_delegate(&self) -> Option<Arc<dyn LLMProvider>> {
-        Some(self.delegate.clone())
-    }
+    crate::provider::forward_fixed_delegate!(delegate);
 
     fn queue_requires_current_route(&self) -> bool {
         true
@@ -163,36 +153,11 @@ impl LLMProvider for GuardedGoldProvider {
     }
 
     fn resource_allocation_identity(&self) -> Option<usize> {
-        Some(
-            self.delegate
-                .resource_allocation_identity()
-                .unwrap_or(Arc::as_ptr(&self.delegate) as *const () as usize),
-        )
+        Some(crate::provider::allocation_identity_for(&self.delegate))
     }
 
     async fn supports_vision(&self, model: &str) -> bool {
         self.delegate.supports_vision(model).await
-    }
-    async fn vision_support_override(&self, model: &str) -> Option<bool> {
-        self.delegate.vision_support_override(model).await
-    }
-    async fn uses_client_tool_search(&self) -> bool {
-        self.delegate.uses_client_tool_search().await
-    }
-
-    async fn capability_loading_mode(
-        &self,
-        model: &str,
-        required: Option<&str>,
-    ) -> CapabilityLoadingMode {
-        self.delegate.capability_loading_mode(model, required).await
-    }
-
-    async fn request_tool_selection(
-        &self,
-        model: &str,
-    ) -> crate::provider::Result<crate::provider::RequestToolSelection> {
-        self.delegate.request_tool_selection(model).await
     }
 
     async fn provider_visible_tool_footprint(

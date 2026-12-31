@@ -1,5 +1,6 @@
 //! Owner-only storage maintenance. Conversation compaction is a separate API.
 
+use bamboo_domain::io_error::invalid_input;
 use std::{io, sync::Arc, time::Duration};
 
 use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
@@ -10,7 +11,7 @@ use bamboo_storage::v2::{
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::crud::{owner_authorized, process_busy};
+use super::super::{owner_authorized, process_busy};
 use crate::app_state::AppState;
 
 const MAX_BATCH: usize = 32;
@@ -25,13 +26,10 @@ fn idle_days() -> io::Result<u16> {
             .ok()
             .filter(|days| *days > 0)
             .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "BAMBOO_SESSION_ARCHIVE_IDLE_DAYS must be a positive integer",
-                )
+                invalid_input("BAMBOO_SESSION_ARCHIVE_IDLE_DAYS must be a positive integer")
             }),
         Err(std::env::VarError::NotPresent) => Ok(DEFAULT_SESSION_ARCHIVE_IDLE_DAYS),
-        Err(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
+        Err(error) => Err(invalid_input(error)),
     }
 }
 
@@ -196,16 +194,14 @@ pub async fn preview_session_archives(
         });
     }
     let end = offset + entries.len();
-    HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(serde_json::json!({
-            "idle_days":days,
-            "cutoff":cutoff,
-            "total_index_candidates":total,
-            "projected_saved_bytes":projected_saved_bytes,
-            "next_offset":(end < total).then_some(end),
-            "sessions":entries,
-        }))
+    crate::handlers::no_store_json(serde_json::json!({
+        "idle_days":days,
+        "cutoff":cutoff,
+        "total_index_candidates":total,
+        "projected_saved_bytes":projected_saved_bytes,
+        "next_offset":(end < total).then_some(end),
+        "sessions":entries,
+    }))
 }
 
 pub async fn archive_session(

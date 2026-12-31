@@ -117,9 +117,7 @@ pub(super) fn read_blocking(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
 
 pub(super) fn read_plain(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     let stored = std::fs::read(path)?;
-    if stored.len() > limit {
-        return Err(invalid("oversized Session Main"));
-    }
+    crate::invalid_data_if(stored.len() > limit, "oversized Session Main")?;
     decode_bounded(stored, limit.min(MAX_ARCHIVE_MAIN_BYTES))
 }
 

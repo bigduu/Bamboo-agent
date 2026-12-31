@@ -1,3 +1,5 @@
+use bamboo_domain::browser_input::{PointerTarget, SemanticTarget};
+use bamboo_domain::JsonFields;
 use std::sync::OnceLock;
 use std::{fs, path::Path};
 
@@ -26,7 +28,7 @@ pub(crate) fn shell_command<'a>(tool_name: &str, args: &'a Value) -> Option<&'a 
     } else {
         return None;
     };
-    args.get(key).and_then(Value::as_str)
+    args.str_field(key)
 }
 
 pub(crate) fn extension_mutation(name: &str, args: &Value) -> bool {
@@ -139,7 +141,7 @@ fn browser_persistent_fingerprint_with_key(
 /// continues to match. Focused text uses the persistent keyed fingerprint;
 /// selector-bound fill still uses the separate process-local salt above.
 fn browser_target_fingerprint(target: &str) -> String {
-    format!("{:x}", Sha256::digest(target.as_bytes()))
+    bamboo_domain::sha256_hex(target.as_bytes())
 }
 
 fn browser_press_key(args: &Value) -> Result<&str, PermissionError> {
@@ -179,91 +181,44 @@ fn browser_pointer_selector<'a>(args: &'a Value, name: &str) -> Result<&'a str, 
     Ok(selector)
 }
 
-fn browser_pointer_button(args: &Value) -> Result<&str, PermissionError> {
-    let button = match args.get("button") {
-        None => "left",
-        Some(value) => value.as_str().ok_or_else(|| {
-            PermissionError::InvalidArguments("invalid browser pointer button".into())
-        })?,
-    };
-    if !matches!(button, "left" | "right" | "middle") {
-        return Err(PermissionError::InvalidArguments(
-            "invalid browser pointer button".into(),
-        ));
-    }
-    Ok(button)
-}
-
 fn browser_pointer_target(action: &str, args: &Value) -> Result<(String, String), PermissionError> {
-    let invalid = || {
-        PermissionError::InvalidArguments(
-            "browser pointer target is ambiguous or incomplete".into(),
-        )
-    };
-    match action {
-        "hover" => {
-            if args.get("target").is_some_and(|value| !value.is_null())
-                || args.get("button").is_some()
-                || args.get("source_selector").is_some()
-                || args.get("target_selector").is_some()
-                || args.get("to_x").is_some()
-                || args.get("to_y").is_some()
-            {
-                return Err(invalid());
-            }
-            if args.get("selector").is_some_and(|value| !value.is_null()) {
-                if args.get("x").is_some() || args.get("y").is_some() {
-                    return Err(invalid());
-                }
-                let selector = browser_pointer_selector(args, "selector")?;
-                Ok((
-                    format!("css:{}", browser_target_fingerprint(selector)),
-                    format!("Hover browser selector {selector:?}"),
-                ))
-            } else {
-                let x = browser_pointer_coordinate(args, "x", 1200.0)?;
-                let y = browser_pointer_coordinate(args, "y", 1000.0)?;
-                Ok((
-                    format!("point:{x},{y}"),
-                    format!("Hover browser at {x},{y}"),
-                ))
-            }
+    match PointerTarget::classify(action, args, "invalid browser pointer button")
+        .map_err(|reason| PermissionError::InvalidArguments(reason.into()))?
+    {
+        PointerTarget::HoverSelector => {
+            let selector = browser_pointer_selector(args, "selector")?;
+            Ok((
+                format!("css:{}", browser_target_fingerprint(selector)),
+                format!("Hover browser selector {selector:?}"),
+            ))
         }
-        "drag" => {
-            if args.get("target").is_some_and(|value| !value.is_null())
-                || args.get("selector").is_some()
-            {
-                return Err(invalid());
-            }
-            let button = browser_pointer_button(args)?;
-            if args.get("source_selector").is_some() || args.get("target_selector").is_some() {
-                if args.get("x").is_some()
-                    || args.get("y").is_some()
-                    || args.get("to_x").is_some()
-                    || args.get("to_y").is_some()
-                    || button != "left"
-                {
-                    return Err(invalid());
-                }
-                let source = browser_pointer_selector(args, "source_selector")?;
-                let target = browser_pointer_selector(args, "target_selector")?;
-                let identity = serde_json::json!([source, target]).to_string();
-                Ok((
-                    format!("css:{}", browser_target_fingerprint(&identity)),
-                    format!("Drag browser selector {source:?} to {target:?}"),
-                ))
-            } else {
-                let x = browser_pointer_coordinate(args, "x", 1200.0)?;
-                let y = browser_pointer_coordinate(args, "y", 1000.0)?;
-                let to_x = browser_pointer_coordinate(args, "to_x", 1200.0)?;
-                let to_y = browser_pointer_coordinate(args, "to_y", 1000.0)?;
-                Ok((
-                    format!("point:{x},{y}:{to_x},{to_y}:{button}"),
-                    format!("Drag browser from {x},{y} to {to_x},{to_y} with {button} button"),
-                ))
-            }
+        PointerTarget::HoverPoint => {
+            let x = browser_pointer_coordinate(args, "x", 1200.0)?;
+            let y = browser_pointer_coordinate(args, "y", 1000.0)?;
+            Ok((
+                format!("point:{x},{y}"),
+                format!("Hover browser at {x},{y}"),
+            ))
         }
-        _ => Err(invalid()),
+        PointerTarget::DragSelectors => {
+            let source = browser_pointer_selector(args, "source_selector")?;
+            let target = browser_pointer_selector(args, "target_selector")?;
+            let identity = serde_json::json!([source, target]).to_string();
+            Ok((
+                format!("css:{}", browser_target_fingerprint(&identity)),
+                format!("Drag browser selector {source:?} to {target:?}"),
+            ))
+        }
+        PointerTarget::DragPoints(button) => {
+            let x = browser_pointer_coordinate(args, "x", 1200.0)?;
+            let y = browser_pointer_coordinate(args, "y", 1000.0)?;
+            let to_x = browser_pointer_coordinate(args, "to_x", 1200.0)?;
+            let to_y = browser_pointer_coordinate(args, "to_y", 1000.0)?;
+            Ok((
+                format!("point:{x},{y}:{to_x},{to_y}:{button}"),
+                format!("Drag browser from {x},{y} to {to_x},{to_y} with {button} button"),
+            ))
+        }
     }
 }
 
@@ -273,7 +228,7 @@ pub fn is_focused_browser_input(tool_name: &str, args: &Value) -> bool {
     if !tool_name.eq_ignore_ascii_case("browser") {
         return false;
     }
-    match args.get("action").and_then(Value::as_str) {
+    match args.str_field("action") {
         Some("type" | "key") => true,
         // A dialog response targets a transient page prompt and may contain
         // private text. It uses the same one-shot approval/display boundary.
@@ -290,23 +245,18 @@ pub fn is_focused_browser_input(tool_name: &str, args: &Value) -> bool {
 /// use this classifier to project only the action while execution keeps the
 /// exact values.
 pub fn is_native_browser_select(tool_name: &str, args: &Value) -> bool {
-    tool_name
+    bamboo_domain::tool_name_suffix(tool_name)
         .trim()
-        .rsplit("::")
-        .next()
-        .is_some_and(|name| name.trim().eq_ignore_ascii_case("browser"))
-        && args.get("action").and_then(Value::as_str) == Some("select_option")
+        .eq_ignore_ascii_case("browser")
+        && args.str_field("action") == Some("select_option")
 }
 
 /// File bytes are authoritative tool arguments, never approval display data.
 pub fn is_private_browser_file_input(tool_name: &str, args: &Value) -> bool {
-    tool_name
+    bamboo_domain::tool_name_suffix(tool_name)
         .trim()
-        .rsplit("::")
-        .next()
-        .is_some_and(|name| name.trim().eq_ignore_ascii_case("browser"))
-        && (args.get("action").and_then(Value::as_str) == Some("set_file_input")
-            || args.get("data_base64").is_some())
+        .eq_ignore_ascii_case("browser")
+        && (args.str_field("action") == Some("set_file_input") || args.get("data_base64").is_some())
 }
 
 const MAX_BROWSER_FILE_BYTES: usize = 1024 * 1024;
@@ -355,25 +305,16 @@ pub fn validate_browser_file_input(args: &Value) -> Result<(), PermissionError> 
         "expected_epoch",
     ];
     if object.keys().any(|key| !allowed.contains(&key.as_str()))
-        || object.get("action").and_then(Value::as_str) != Some("set_file_input")
-        || object
-            .get("expected_epoch")
-            .and_then(Value::as_u64)
-            .is_none()
+        || object.str_field("action") != Some("set_file_input")
+        || object.u64_field("expected_epoch").is_none()
     {
         return Err(invalid());
     }
-    let selector = object
-        .get("selector")
-        .and_then(Value::as_str)
-        .ok_or_else(invalid)?;
+    let selector = object.str_field("selector").ok_or_else(invalid)?;
     if selector.trim().is_empty() || selector.encode_utf16().count() > 512 {
         return Err(invalid());
     }
-    let filename = object
-        .get("filename")
-        .and_then(Value::as_str)
-        .ok_or_else(invalid)?;
+    let filename = object.str_field("filename").ok_or_else(invalid)?;
     if filename.trim().is_empty()
         || filename == "."
         || filename == ".."
@@ -384,10 +325,7 @@ pub fn validate_browser_file_input(args: &Value) -> Result<(), PermissionError> 
     {
         return Err(invalid());
     }
-    let mime_type = object
-        .get("mime_type")
-        .and_then(Value::as_str)
-        .ok_or_else(invalid)?;
+    let mime_type = object.str_field("mime_type").ok_or_else(invalid)?;
     let mime_token = |token: &str| {
         !token.is_empty()
             && token
@@ -400,10 +338,7 @@ pub fn validate_browser_file_input(args: &Value) -> Result<(), PermissionError> 
     if mime_type.len() > 128 || !mime_token(major) || !mime_token(minor) {
         return Err(invalid());
     }
-    let data = object
-        .get("data_base64")
-        .and_then(Value::as_str)
-        .ok_or_else(invalid)?;
+    let data = object.str_field("data_base64").ok_or_else(invalid)?;
     if data.len() > MAX_BROWSER_FILE_BASE64 || data.len() % 4 != 0 {
         return Err(invalid());
     }
@@ -431,69 +366,20 @@ fn browser_semantic_target(args: &Value) -> Result<Option<(String, String)>, Per
             "browser selector and target are mutually exclusive".into(),
         ));
     }
-    let object = target.as_object().ok_or_else(invalid)?;
-    let kind = object
-        .get("kind")
-        .and_then(Value::as_str)
-        .ok_or_else(invalid)?;
-    let string = |name: &str, maximum: usize| -> Result<Option<&str>, PermissionError> {
-        match object.get(name) {
-            None => Ok(None),
-            Some(value) => value
-                .as_str()
-                .filter(|value| !value.trim().is_empty() && value.encode_utf16().count() <= maximum)
-                .map(Some)
-                .ok_or_else(invalid),
-        }
-    };
-    let frame = string("frame_selector", 512)?;
-    let exact = match object.get("exact") {
-        None => true,
-        Some(value) => value.as_bool().ok_or_else(invalid)?,
-    };
-    let (role, name, value, description, allowed): (
-        Option<&str>,
-        Option<&str>,
-        Option<&str>,
-        String,
-        &[&str],
-    ) = match kind {
-        "role" => {
-            let role = string("role", 64)?.ok_or_else(invalid)?;
-            if !role
-                .chars()
-                .all(|character| character.is_ascii_lowercase() || character == '-')
-            {
-                return Err(invalid());
-            }
-            let name = string("name", 256)?;
-            let description = match name {
-                Some(name) => format!("role {role} named {name:?}"),
-                None => format!("role {role}"),
-            };
-            (
-                Some(role),
-                name,
-                None,
-                description,
-                &["kind", "role", "name", "exact", "frame_selector"],
-            )
-        }
-        "label" | "text" => {
-            let value = string("value", 256)?.ok_or_else(invalid)?;
-            (
-                None,
-                None,
-                Some(value),
-                format!("{kind} {value:?}"),
-                &["kind", "value", "exact", "frame_selector"],
-            )
-        }
+    let SemanticTarget {
+        kind,
+        role,
+        name,
+        value,
+        frame,
+        exact,
+    } = SemanticTarget::parse(target).ok_or_else(invalid)?;
+    let description = match (role, name, value) {
+        (Some(role), Some(name), _) => format!("role {role} named {name:?}"),
+        (Some(role), None, _) => format!("role {role}"),
+        (None, _, Some(value)) => format!("{kind} {value:?}"),
         _ => return Err(invalid()),
     };
-    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return Err(invalid());
-    }
     let canonical = serde_json::json!([
         kind,
         role.unwrap_or(""),
@@ -613,14 +499,10 @@ pub fn project_worker_restrictions(
 ) -> Result<Vec<(&'static str, Value, PermissionContext)>, PermissionError> {
     use bamboo_domain::session::inbox::{ProjectWorkerInstruction, MAX_PROJECT_WORKER_FOLLOWUPS};
     let mut restrictions = Vec::new();
-    let Some(rows) = args
-        .get("instructions")
-        .and_then(Value::as_array)
-        .filter(|rows| {
-            (1..=MAX_PROJECT_WORKER_FOLLOWUPS).contains(&rows.len())
-                && args["action"] == "followup_sessions"
-        })
-    else {
+    let Some(rows) = args.array_field("instructions").filter(|rows| {
+        (1..=MAX_PROJECT_WORKER_FOLLOWUPS).contains(&rows.len())
+            && args["action"] == "followup_sessions"
+    }) else {
         return Err(PermissionError::InvalidArguments(
             "invalid Project Worker batch".into(),
         ));
@@ -667,7 +549,12 @@ pub fn check_permissions(
     tool_name: &str,
     args: &Value,
 ) -> Result<Option<Vec<PermissionContext>>, PermissionError> {
-    match tool_name {
+    use PermissionType::{
+        DeleteOperation, ExecuteCommand, HttpRequest, TerminalSession, WriteFile,
+    };
+    let normalized_action =
+        || required_string_arg(args, "action").map(|action| action.trim().to_ascii_lowercase());
+    let context = match tool_name {
         "manage_mcp" | "manage_skills" => {
             if !extension_mutation(tool_name, args) {
                 return Ok(None);
@@ -678,128 +565,99 @@ pub fn check_permissions(
             // copying instructions or credentials into permission resources.
             let digest = Sha256::digest(args.to_string().as_bytes());
             let kind = match (tool_name, action) {
-                (_, "remove") => PermissionType::DeleteOperation,
-                ("manage_mcp", _) => PermissionType::ExecuteCommand,
-                _ => PermissionType::WriteFile,
+                (_, "remove") => DeleteOperation,
+                ("manage_mcp", _) => ExecuteCommand,
+                _ => WriteFile,
             };
             let description = match (tool_name, action, id) {
                 ("manage_mcp", "connect", "nova") => "Connect to the nova MCP server. If it is missing, Bamboo may download and install the signed official Nova connector from npm.".to_owned(),
                 _ => format!("Bamboo Host {tool_name} {action} {id}"),
             };
-            Ok(Some(vec![PermissionContext::new(
+            PermissionContext::new(
                 kind,
                 format!("{tool_name}:{action}:{id}:{digest:x}"),
                 description,
-            )]))
+            )
         }
-        "request_permissions" => checks::requested_access(args),
+        "request_permissions" => return checks::requested_access(args),
         "Write" | "Edit" | "apply_patch" => {
             let path = required_string_arg(args, "file_path")?;
-            Ok(Some(vec![PermissionContext::new(
-                PermissionType::WriteFile,
-                path,
-                format!("{} file: {}", tool_name, path),
-            )]))
+            PermissionContext::new(WriteFile, path, format!("{} file: {}", tool_name, path))
         }
         "NotebookEdit" => {
             let path = required_string_arg(args, "notebook_path")?;
-            Ok(Some(vec![PermissionContext::new(
-                PermissionType::WriteFile,
-                path,
-                format!("Notebook edit: {}", path),
-            )]))
+            PermissionContext::new(WriteFile, path, format!("Notebook edit: {}", path))
         }
-        "Bash" | "bash" | "exec_command" => checks::shell(tool_name, args),
+        "Bash" | "bash" | "exec_command" => checks::shell(tool_name, args)?,
         "session_note" | "memory_note" => {
-            let action = required_string_arg(args, "action")?
-                .trim()
-                .to_ascii_lowercase();
+            let action = normalized_action()?;
             if matches!(action.as_str(), "append" | "replace" | "clear") {
                 let notes_dir = bamboo_config::paths::bamboo_dir()
                     .join("memory")
                     .join("v1")
                     .join("sessions");
                 let notes_path = bamboo_config::paths::path_to_display_string(&notes_dir);
-                Ok(Some(vec![PermissionContext::new(
-                    PermissionType::WriteFile,
+                PermissionContext::new(
+                    WriteFile,
                     notes_path.clone(),
                     format!("{} action={} in {}", tool_name, action, notes_path),
-                )]))
+                )
             } else {
-                Ok(None)
+                return Ok(None);
             }
         }
-        "memory" => checks::memory(tool_name, args),
-        "write_stdin" => {
-            let session_id = required_string_arg(args, "session_id")?;
-            Ok(Some(vec![PermissionContext::new(
-                PermissionType::TerminalSession,
-                session_id,
-                format!("Read or interact with shell session: {}", session_id),
-            )]))
-        }
-        "BashInput" => {
-            let bash_id = required_string_arg(args, "bash_id")?;
-            Ok(Some(vec![PermissionContext::new(
-                PermissionType::TerminalSession,
-                bash_id,
-                format!("Write to interactive shell stdin: {}", bash_id),
-            )]))
-        }
-        "BashOutput" => {
-            let bash_id = required_string_arg(args, "bash_id")?;
-            Ok(Some(vec![PermissionContext::new(
-                PermissionType::TerminalSession,
-                bash_id,
-                format!("Read shell output: {}", bash_id),
-            )]))
-        }
-        "KillShell" => {
-            let shell_id = first_present_string_arg(args, &["shell_id", "bash_id"])?;
-            Ok(Some(vec![PermissionContext::new(
-                PermissionType::TerminalSession,
-                shell_id,
-                format!("Kill shell: {}", shell_id),
-            )]))
+        "memory" => return checks::memory(tool_name, args),
+        "write_stdin" | "BashInput" | "BashOutput" | "KillShell" => {
+            let (id, label) = match tool_name {
+                "write_stdin" => (
+                    required_string_arg(args, "session_id")?,
+                    "Read or interact with shell session",
+                ),
+                "BashInput" => (
+                    required_string_arg(args, "bash_id")?,
+                    "Write to interactive shell stdin",
+                ),
+                "BashOutput" => (required_string_arg(args, "bash_id")?, "Read shell output"),
+                _ => (
+                    first_present_string_arg(args, &["shell_id", "bash_id"])?,
+                    "Kill shell",
+                ),
+            };
+            PermissionContext::new(TerminalSession, id, format!("{label}: {id}"))
         }
         "WebFetch" => {
             let url = required_string_arg(args, "url")?;
             let resource = extract_domain(url);
-            Ok(Some(vec![PermissionContext::new(
-                PermissionType::HttpRequest,
-                resource,
-                format!("Web fetch: {}", url),
-            )]))
+            PermissionContext::new(HttpRequest, resource, format!("Web fetch: {}", url))
         }
-        "browser_eval" => checks::browser_eval(args),
-        "browser" => checks::browser(tool_name, args),
+        "browser_eval" => checks::browser_eval(args)?,
+        "browser" => return checks::browser(tool_name, args),
         "WebSearch" => {
             let query = required_string_arg(args, "query")?;
-            Ok(Some(vec![PermissionContext::new(
-                PermissionType::HttpRequest,
+            PermissionContext::new(
+                HttpRequest,
                 "duckduckgo.com",
                 format!("Web search query: {}", query),
-            )]))
+            )
         }
         "js_repl" => {
             let code = required_string_arg(args, "code")?;
-            let preview: String = code.chars().take(80).collect();
-            let preview = if code.chars().count() > 80 {
-                format!("{}...", preview)
-            } else {
-                preview
-            };
+            let mut chars = code.chars();
+            let mut preview: String = chars.by_ref().take(80).collect();
+            if chars.next().is_some() {
+                preview.push_str("...");
+            }
             // Key the grant on the CODE, not a constant `"node"`: session grants
             // are recorded per-resource, so a constant resource means the first
             // approved js_repl call silently grants ANY future code for the
             // session-grant window (defeating the js_repl force-ask backstop).
             // Mirror Bash's `SECURITY: {command}` so a grant only ever covers a
             // re-run of the exact same code.
-            Ok(Some(vec![PermissionContext::new(
-                PermissionType::ExecuteCommand,
+            PermissionContext::new(
+                ExecuteCommand,
                 format!("SECURITY: js_repl {code}"),
                 format!("Execute JavaScript: {}", preview),
-            )]))
+            )
         }
         // ── Server/overlay tools (#395) ────────────────────────────────────
         // #393 wired these through the permission gate, but without a
@@ -808,164 +666,145 @@ pub fn check_permissions(
         // `deploy_agent(*)` ask-rules never fire). Classify the compute-spinning
         // and schedule-mutating actions so they actually reach the gate; read
         // actions stay ungated.
-        "deploy_agent" => {
-            let action = required_string_arg(args, "action")?
-                .trim()
-                .to_ascii_lowercase();
-            // deploy/stop spin up or tear down local/Docker/SSH workers.
-            if matches!(action.as_str(), "deploy" | "stop") {
-                Ok(Some(vec![PermissionContext::new(
-                    PermissionType::ExecuteCommand,
+        "deploy_agent" | "cluster" => {
+            // Only deploy and stop change local, container, SSH or managed workers.
+            let action = normalized_action()?;
+            if !matches!(action.as_str(), "deploy" | "stop") {
+                return Ok(None);
+            }
+            if tool_name == "cluster" {
+                let node = args.str_field("node").unwrap_or("");
+                PermissionContext::new(
+                    ExecuteCommand,
+                    format!("cluster {action} {node}").trim_end(),
+                    format!("cluster {action} on node '{node}'"),
+                )
+            } else {
+                PermissionContext::new(
+                    ExecuteCommand,
                     format!("deploy_agent {action}"),
                     format!("deploy_agent {action}: spin up/stop a worker process"),
-                )]))
-            } else {
-                Ok(None) // list → read-only
-            }
-        }
-        "cluster" => {
-            let action = required_string_arg(args, "action")?
-                .trim()
-                .to_ascii_lowercase();
-            // deploy/stop a worker onto a managed node; list/describe/status read.
-            if matches!(action.as_str(), "deploy" | "stop") {
-                let node = args.get("node").and_then(|v| v.as_str()).unwrap_or("");
-                Ok(Some(vec![PermissionContext::new(
-                    PermissionType::ExecuteCommand,
-                    format!("cluster {action} {node}").trim_end().to_string(),
-                    format!("cluster {action} on node '{node}'"),
-                )]))
-            } else {
-                Ok(None)
+                )
             }
         }
         "Project" => {
-            let action = required_string_arg(args, "action")?
-                .trim()
-                .to_ascii_lowercase();
+            let action = normalized_action()?;
             if matches!(action.as_str(), "bind_workspace" | "unbind_workspace") {
                 let path = required_string_arg(args, "path")?;
-                Ok(Some(vec![PermissionContext::new(
-                    PermissionType::WriteFile,
+                PermissionContext::new(
+                    WriteFile,
                     path,
                     format!("Project {action}: mutate the Project workspace binding for {path}"),
-                )]))
+                )
             } else {
                 // inspect/list_resources are strictly redacted read operations.
-                Ok(None)
+                return Ok(None);
             }
         }
-        "SubAgent" => checks::subagent(args),
+        "SubAgent" => return checks::subagent(args),
         "session_loop" => {
             let action = required_string_arg(args, "action")?;
             match action {
-                "status" => Ok(None),
-                "start" | "stop" | "resume" => Ok(Some(vec![PermissionContext::new(
-                    PermissionType::WriteFile,
+                "status" => return Ok(None),
+                "start" | "stop" | "resume" => PermissionContext::new(
+                    WriteFile,
                     format!("session_loop {action}"),
                     format!("Session loop {action}: change the current session's loop"),
-                )])),
-                _ => Err(PermissionError::InvalidArguments(
-                    "unsupported session_loop action".into(),
-                )),
+                ),
+                _ => {
+                    return Err(PermissionError::InvalidArguments(
+                        "unsupported session_loop action".into(),
+                    ))
+                }
             }
         }
         "personal_ledger" => match required_string_arg(args, "action")? {
-            "agenda" => Ok(None),
-            action @ ("create" | "reschedule" | "complete" | "cancel") => {
-                Ok(Some(vec![PermissionContext::new(
-                    PermissionType::WriteFile,
-                    format!(
-                        "personal_ledger {action} {}",
-                        args.get("id").and_then(|id| id.as_str()).unwrap_or("new")
-                    ),
-                    format!("Personal ledger {action} may update a to-do and its reminder"),
-                )]))
+            "agenda" => return Ok(None),
+            action @ ("create" | "reschedule" | "complete" | "cancel") => PermissionContext::new(
+                WriteFile,
+                format!(
+                    "personal_ledger {action} {}",
+                    args.str_field("id").unwrap_or("new")
+                ),
+                format!("Personal ledger {action} may update a to-do and its reminder"),
+            ),
+            _ => {
+                return Err(PermissionError::InvalidArguments(
+                    "unsupported personal ledger action".into(),
+                ))
             }
-            _ => Err(PermissionError::InvalidArguments(
-                "unsupported personal ledger action".into(),
-            )),
         },
         "personal_followup" => match required_string_arg(args, "action")? {
-            "list" => Ok(None),
-            "propose" => Ok(Some(vec![PermissionContext::new(
-                PermissionType::WriteFile,
-                "personal_followup propose".to_owned(),
-                "Save a follow-up proposal. Only the user can start it in the assistant panel."
-                    .to_owned(),
-            )])),
-            _ => Err(PermissionError::InvalidArguments(
-                "unsupported personal follow-up action".into(),
-            )),
+            "list" => return Ok(None),
+            "propose" => PermissionContext::new(
+                WriteFile,
+                "personal_followup propose",
+                "Save a follow-up proposal. Only the user can start it in the assistant panel.",
+            ),
+            _ => {
+                return Err(PermissionError::InvalidArguments(
+                    "unsupported personal follow-up action".into(),
+                ))
+            }
         },
         "supervisor_log_monitor" => match required_string_arg(args, "action")? {
-            "list" => Ok(None),
-            action @ ("start" | "stop" | "resume") => Ok(Some(vec![PermissionContext::new(
-                PermissionType::WriteFile,
+            "list" => return Ok(None),
+            action @ ("start" | "stop" | "resume") => PermissionContext::new(
+                WriteFile,
                 format!("supervisor_log_monitor {action}"),
-                "Change a Supervisor log monitor schedule".to_owned(),
-            )])),
-            _ => Err(PermissionError::InvalidArguments(
-                "unsupported log monitor action".into(),
-            )),
+                "Change a Supervisor log monitor schedule",
+            ),
+            _ => {
+                return Err(PermissionError::InvalidArguments(
+                    "unsupported log monitor action".into(),
+                ))
+            }
         },
         "scheduler" => {
-            let action = required_string_arg(args, "action")?
-                .trim()
-                .to_ascii_lowercase();
-            let schedule_id = args.get("schedule_id").and_then(|v| v.as_str());
-            match action.as_str() {
-                // Immediately mints + executes a fresh session → like a command.
-                "run_now" => Ok(Some(vec![PermissionContext::new(
-                    PermissionType::ExecuteCommand,
-                    format!("scheduler run_now {}", schedule_id.unwrap_or(""))
-                        .trim_end()
-                        .to_string(),
-                    "scheduler run_now: execute a schedule immediately".to_string(),
-                )])),
-                // Create/modify/remove a schedule that later auto-executes sessions.
-                "create" | "patch" | "delete" => Ok(Some(vec![PermissionContext::new(
-                    PermissionType::WriteFile,
-                    format!("scheduler {action} {}", schedule_id.unwrap_or(""))
-                        .trim_end()
-                        .to_string(),
+            let action = normalized_action()?;
+            // Running now executes a fresh session. Schedule mutations write
+            // configuration for later automatic execution.
+            let (kind, description) = match action.as_str() {
+                "run_now" => (
+                    ExecuteCommand,
+                    "scheduler run_now: execute a schedule immediately".to_owned(),
+                ),
+                "create" | "patch" | "delete" => (
+                    WriteFile,
                     format!("scheduler {action}: modify an auto-executing schedule"),
-                )])),
-                _ => Ok(None), // list / list_sessions → read-only
-            }
+                ),
+                _ => return Ok(None), // list / list_sessions → read-only
+            };
+            let id = args.str_field("schedule_id").unwrap_or("");
+            PermissionContext::new(
+                kind,
+                format!("scheduler {action} {id}").trim_end(),
+                description,
+            )
         }
-        "session_control" => checks::session_control(args),
+        "session_control" => return checks::session_control(args),
         "work_project_manager" if required_string_arg(args, "action")? == "allocate_worktree" => {
             let ticket = required_string_arg(args, "work_id")?;
             let repo = required_string_arg(args, "repo")?;
             let digest = Sha256::digest(args.to_string().as_bytes());
-            Ok(Some(vec![PermissionContext::new(
-                PermissionType::ExecuteCommand,
+            PermissionContext::new(
+                ExecuteCommand,
                 format!("work_project_manager allocate_worktree {digest:x}"),
                 format!("Create a Git branch and worktree from {repo} for Ticket {ticket} under the configured root"),
-            )]))
+            )
         }
-        "project_manager_work" if required_string_arg(args, "action")? == "manage" => {
-            let op = required_string_arg(&args["change"], "op")?;
-            Ok(Some(vec![PermissionContext::new(
-                PermissionType::ExecuteCommand,
-                format!("project_manager_work manage {op}"),
-                "Change an existing Ticket in this Project. Review the exact action, reason and revision.",
-            )]))
-        }
-        "project_manager_work" if required_string_arg(args, "action")? == "replan" => {
-            Ok(Some(vec![PermissionContext::new(
-                PermissionType::ExecuteCommand,
-                "project_manager_work replan",
-                "Add prerequisites to a Project Ticket",
-            )]))
-        }
-        "project_manager_work" if required_string_arg(args, "action")? == "followup_sessions" => {
-            Ok(Some(vec![PermissionContext::new(
-                PermissionType::ExecuteCommand,
-                "project_manager_work followup_sessions",
-                "Deliver instructions to selected Project Workers with their existing permissions",
-            )]))
+        "project_manager_work" => {
+            let action = required_string_arg(args, "action")?;
+            let (resource, description) = match action {
+                "manage" => {
+                    let op = required_string_arg(&args["change"], "op")?;
+                    (format!("project_manager_work manage {op}"), "Change an existing Ticket in this Project. Review the exact action, reason and revision.")
+                }
+                "replan" => ("project_manager_work replan".into(), "Add prerequisites to a Project Ticket"),
+                "followup_sessions" => ("project_manager_work followup_sessions".into(), "Deliver instructions to selected Project Workers with their existing permissions"),
+                _ => return Ok(None),
+            };
+            PermissionContext::new(ExecuteCommand, resource, description)
         }
         "session_message" => {
             // Match the tool's exact serde action names. Messaging can activate
@@ -988,39 +827,43 @@ pub fn check_permissions(
             };
             // A permission context describes the operation, never peer text or
             // private target, reply, or operation identifiers.
-            Ok(Some(vec![PermissionContext::new(
-                PermissionType::ExecuteCommand,
+            PermissionContext::new(
+                ExecuteCommand,
                 format!("session_message {action}"),
                 description,
-            )]))
+            )
         }
         "team_board" => match required_string_arg(args, "action")? {
-            "search" | "history" | "recruit" | "members" | "receive" => Ok(None),
+            "search" | "history" | "recruit" | "members" | "receive" => return Ok(None),
             action @ ("post" | "edit" | "withdraw" | "claim" | "split" | "release" | "wait"
-            | "wake" | "retire") => Ok(Some(vec![PermissionContext::new(
-                PermissionType::ExecuteCommand,
+            | "wake" | "retire") => PermissionContext::new(
+                ExecuteCommand,
                 format!("team_board {action}"),
                 "Update shared state in this task tree",
-            )])),
-            _ => Err(PermissionError::InvalidArguments(
-                "unsupported team_board action".into(),
-            )),
+            ),
+            _ => {
+                return Err(PermissionError::InvalidArguments(
+                    "unsupported team_board action".into(),
+                ))
+            }
         },
         "session_coordination" => match required_string_arg(args, "action")? {
-            "list_running" => Ok(None),
-            "send" => Ok(Some(vec![PermissionContext::new(
-                PermissionType::ExecuteCommand,
+            "list_running" => return Ok(None),
+            "send" => PermissionContext::new(
+                ExecuteCommand,
                 "session_coordination send",
                 "Send a peer message to an exact running Session",
-            )])),
-            _ => Err(PermissionError::InvalidArguments(
-                "unsupported session_coordination action".into(),
-            )),
+            ),
+            _ => {
+                return Err(PermissionError::InvalidArguments(
+                    "unsupported session_coordination action".into(),
+                ))
+            }
         },
         // Read-only: session_inspector (list / get_meta / read_messages), the
         // legacy session_history viewer, and exact self-only current history
         // never mutate or spin up compute. #395.
-        "session_inspector" | "session_history" | "session_history_current" => Ok(None),
+        "session_inspector" | "session_history" | "session_history_current" => return Ok(None),
         // `notify` fires an outbound OS popup / push notification but mutates
         // nothing in the session or workspace, so it is explicitly ungated
         // (auto-approved) by design: a reminder/alert tool that itself
@@ -1031,9 +874,10 @@ pub fn check_permissions(
         // (not left to the catch-all) per the #395 lesson: an unlisted tool
         // being silently ungated is a bug, an intentionally-ungated one
         // documented here is a decision.
-        "notify" => Ok(None),
-        _ => Ok(None),
-    }
+        "notify" => return Ok(None),
+        _ => return Ok(None),
+    };
+    Ok(Some(vec![context]))
 }
 
 /// Both the permission precheck and the compact facade can reject malformed
@@ -1075,8 +919,7 @@ fn subagent_permission_action(args: &Value) -> Result<Option<String>, Permission
             ));
         }
         return Ok(Some(
-            args.get("action")
-                .and_then(Value::as_str)
+            args.str_field("action")
                 .unwrap_or("create")
                 .trim()
                 .to_ascii_lowercase(),
@@ -1103,11 +946,7 @@ fn subagent_permission_action(args: &Value) -> Result<Option<String>, Permission
             }));
         }
     }
-    let present = |field| {
-        args.get(field)
-            .and_then(Value::as_str)
-            .is_some_and(|value| !value.is_empty())
-    };
+    let present = |field| args.str_field(field).is_some_and(|value| !value.is_empty());
     let has_target = present("target");
     let has_role = present("role");
     if present("reply_to") {
@@ -1143,7 +982,7 @@ fn subagent_permission_action(args: &Value) -> Result<Option<String>, Permission
                 "wait"
             }
             "control" if has_target => {
-                match args.get("message").and_then(Value::as_str).map(str::trim) {
+                match args.str_field("message").map(str::trim) {
                     Some("cancel") => "cancel",
                     Some("retry") => "run",
                     _ => return Err(reject(
@@ -1200,20 +1039,14 @@ pub fn is_delete_command(command: &str) -> bool {
 }
 
 fn required_string_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, PermissionError> {
-    args.get(key)
-        .and_then(|value| value.as_str())
-        .ok_or_else(|| {
-            PermissionError::InvalidArguments(format!("Missing or invalid '{}' parameter", key))
-        })
+    args.str_field(key).ok_or_else(|| {
+        PermissionError::InvalidArguments(format!("Missing or invalid '{}' parameter", key))
+    })
 }
 
 fn browser_tab_id_arg(args: &Value) -> Result<&str, PermissionError> {
     let tab_id = required_string_arg(args, "tab_id")?;
-    if tab_id.len() != 24
-        || !tab_id
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if !bamboo_domain::browser_input::valid_handle(tab_id) {
         return Err(PermissionError::InvalidArguments(
             "browser tab_id must be a 24-character lowercase hex ID".into(),
         ));
@@ -1226,7 +1059,7 @@ fn first_present_string_arg<'a>(
     keys: &[&str],
 ) -> Result<&'a str, PermissionError> {
     for key in keys {
-        if let Some(value) = args.get(key).and_then(|value| value.as_str()) {
+        if let Some(value) = args.str_field(key) {
             return Ok(value);
         }
     }

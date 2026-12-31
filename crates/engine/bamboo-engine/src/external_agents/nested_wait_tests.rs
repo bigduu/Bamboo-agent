@@ -136,20 +136,22 @@ mod nested_wait_tests {
             Sibling::Host => Some(host.as_ref()),
             Sibling::Peer => Some(&peer),
         };
-        let result = ensure_active_nested_wait(
+        let result = ActiveChild {
+            store: &host,
+            binding: &binding,
+            run_id: "retry",
+            child_id: &child.id,
+            parent_id: &root.id,
+            creation: &creation,
+            plain_input: None,
+        }
+        .ensure_nested_wait(
             &HostWait {
                 store: &host,
                 caller: &child,
                 sibling_store,
             },
-            &host,
-            &binding,
-            "retry",
-            &child.id,
-            &root.id,
             &child,
-            &creation,
-            None,
         )
         .await;
         if sibling_store.is_some() {

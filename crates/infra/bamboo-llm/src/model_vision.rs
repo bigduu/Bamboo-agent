@@ -1,8 +1,8 @@
 //! Provider-instance Vision policy carried by the same routed provider handle.
-use crate::provider::{ProviderModelInfo, Result};
-use crate::{LLMProvider, LLMRequestOptions, LLMStream, PromptIR, ProviderVisibleToolFootprint};
+use crate::provider::Result;
+use crate::{LLMProvider, LLMRequestOptions, LLMStream, PromptIR};
 use async_trait::async_trait;
-use bamboo_domain::{CapabilityLoadingMode, Message, ReasoningEffort, ToolSchema};
+use bamboo_domain::{Message, ReasoningEffort, ToolSchema};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub(crate) struct ModelVisionProvider {
@@ -13,31 +13,14 @@ pub(crate) struct ModelVisionProvider {
 
 #[async_trait]
 impl LLMProvider for ModelVisionProvider {
-    fn masking_activity(&self) -> crate::masking::Activity {
-        self.inner.masking_activity()
-    }
-
-    fn holds_unchecked_media(&self) -> bool {
-        self.inner.holds_unchecked_media()
-    }
+    crate::provider::forward_fixed_delegate!(inner, route_and_status);
 
     fn default_compression_reasoning_effort(&self, model: &str) -> Option<ReasoningEffort> {
         self.inner.default_compression_reasoning_effort(model)
     }
 
-    fn fixed_gold_policy_delegate(&self) -> Option<Arc<dyn LLMProvider>> {
-        Some(self.inner.clone())
-    }
-
-    fn local_dispatch_refused(&self) -> bool {
-        self.inner.local_dispatch_refused()
-    }
-
     fn queue_requires_current_route(&self) -> bool {
         self.inner.queue_requires_current_route()
-    }
-    fn queued_route_identity(&self) -> crate::provider::QueuedRouteIdentity {
-        crate::provider::queued_identity_for(&self.inner)
     }
     fn queued_provider_snapshot(&self) -> Result<Option<Arc<dyn LLMProvider>>> {
         let Some(inner) = self.inner.queued_provider_snapshot()? else {
@@ -49,42 +32,11 @@ impl LLMProvider for ModelVisionProvider {
             magpie: self.magpie.clone(),
         })))
     }
-    fn known_pre_dispatch_error(&self) -> Option<crate::provider::LLMError> {
-        self.inner.known_pre_dispatch_error()
-    }
 
     async fn vision_support_override(&self, model: &str) -> Option<bool> {
         self.overrides.get(model).copied()
     }
-    async fn uses_client_tool_search(&self) -> bool {
-        self.inner.uses_client_tool_search().await
-    }
 
-    async fn capability_loading_mode(
-        &self,
-        model: &str,
-        required: Option<&str>,
-    ) -> CapabilityLoadingMode {
-        self.inner.capability_loading_mode(model, required).await
-    }
-    async fn request_tool_selection(
-        &self,
-        model: &str,
-    ) -> crate::provider::Result<crate::provider::RequestToolSelection> {
-        self.inner.request_tool_selection(model).await
-    }
-
-    async fn provider_visible_tool_footprint(
-        &self,
-        ir: &PromptIR,
-        tools: &[ToolSchema],
-        model: &str,
-        required: Option<&str>,
-    ) -> Result<ProviderVisibleToolFootprint> {
-        self.inner
-            .provider_visible_tool_footprint(ir, tools, model, required)
-            .await
-    }
     async fn chat_stream(
         &self,
         messages: &[Message],
@@ -130,22 +82,16 @@ impl LLMProvider for ModelVisionProvider {
         )
         .await
     }
-    async fn list_models(&self) -> Result<Vec<String>> {
-        self.inner.list_models().await
-    }
-    async fn list_model_info(&self) -> Result<Vec<ProviderModelInfo>> {
-        self.inner.list_model_info().await
-    }
-    async fn model_info_for_request(&self, model: &str) -> Result<Option<ProviderModelInfo>> {
-        self.inner.model_info_for_request(model).await
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::{
+        LLMError, ProviderModelInfo, ProviderVisibleToolFootprint, RequestToolSelection,
+    };
     use crate::{ModelCatalogService, ProviderRegistry, ResolvedModel};
-    use bamboo_domain::{ProviderModelRef, ReasoningEffort};
+    use bamboo_domain::{CapabilityLoadingMode, ProviderModelRef, ReasoningEffort};
 
     struct LocalRefusal;
     #[async_trait]
@@ -192,6 +138,47 @@ mod tests {
     struct MetadataProvider;
     #[async_trait]
     impl LLMProvider for MetadataProvider {
+        async fn uses_client_tool_search(&self) -> bool {
+            true
+        }
+
+        async fn capability_loading_mode(
+            &self,
+            model: &str,
+            required: Option<&str>,
+        ) -> CapabilityLoadingMode {
+            assert_eq!((model, required), ("metadata", Some("lookup")));
+            CapabilityLoadingMode::Progressive
+        }
+
+        async fn request_tool_selection(&self, model: &str) -> Result<RequestToolSelection> {
+            assert_eq!(model, "metadata");
+            Ok(RequestToolSelection::Disabled)
+        }
+
+        async fn provider_visible_tool_footprint(
+            &self,
+            _: &PromptIR,
+            _: &[ToolSchema],
+            model: &str,
+            required: Option<&str>,
+        ) -> Result<ProviderVisibleToolFootprint> {
+            assert_eq!((model, required), ("metadata", Some("lookup")));
+            Err(LLMError::Auth("footprint refused".into()))
+        }
+
+        async fn list_models(&self) -> Result<Vec<String>> {
+            Ok(vec!["catalog".into()])
+        }
+
+        async fn list_model_info(&self) -> Result<Vec<ProviderModelInfo>> {
+            Ok(vec![ProviderModelInfo::from_id("detailed")])
+        }
+
+        async fn model_info_for_request(&self, model: &str) -> Result<Option<ProviderModelInfo>> {
+            Ok(Some(ProviderModelInfo::from_id(model)))
+        }
+
         async fn vision_support_override(&self, model: &str) -> Option<bool> {
             (model == "metadata").then_some(true)
         }
@@ -212,6 +199,36 @@ mod tests {
             overrides,
         })
     }
+    #[tokio::test]
+    async fn nested_decorators_inherit_the_exact_lookup_and_preserve_local_vision_policy() {
+        let vision = provider(BTreeMap::from([("metadata".into(), false)]));
+        let mut reference = ProviderModelRef::new("fixture", "metadata");
+        reference.reasoning_effort = Some(ReasoningEffort::Low);
+        let p = ResolvedModel::from_ref(vision, &reference).provider;
+        let model = "metadata";
+        let required = Some("lookup");
+        assert_eq!(p.vision_support_override(model).await, Some(false));
+        assert!(p.uses_client_tool_search().await);
+        assert_eq!(
+            p.capability_loading_mode(model, required).await,
+            CapabilityLoadingMode::Progressive
+        );
+        assert_eq!(
+            p.request_tool_selection(model).await.unwrap(),
+            RequestToolSelection::Disabled
+        );
+        assert!(
+            matches!(p.provider_visible_tool_footprint(&PromptIR::default(), &[], model, required).await,
+            Err(LLMError::Auth(error)) if error=="footprint refused")
+        );
+        assert_eq!(p.list_models().await.unwrap(), ["catalog"]);
+        assert_eq!(p.list_model_info().await.unwrap()[0].id, "detailed");
+        assert_eq!(
+            p.model_info_for_request(model).await.unwrap().unwrap().id,
+            model
+        );
+    }
+
     #[tokio::test]
     async fn vision_defaults_on_and_only_manual_false_disables_the_model() {
         let p = provider(BTreeMap::from([

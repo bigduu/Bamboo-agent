@@ -8,6 +8,8 @@
 //!
 //! Only registered on the Root surface when a broker is configured.
 
+use chrono::Utc;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,7 +17,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
-use serde_json::json;
 use tokio::sync::{Mutex, RwLock};
 
 use bamboo_agent_core::storage::Storage;
@@ -144,21 +145,19 @@ async fn host_logical_deployment(
         .await
         .map_err(|_| ToolError::execution("canonical deployment parent is unavailable"))?
         .ok_or_else(|| ToolError::execution("canonical deployment parent is unavailable"))?;
-    if parent.kind != SessionKind::Root || parent.id != caller {
-        return Err(ToolError::execution(
-            "deployment caller is not a saved Root",
-        ));
-    }
+    ToolError::fail_if(
+        parent.kind != SessionKind::Root || parent.id != caller,
+        "deployment caller is not a saved Root",
+    )?;
     let parent_actor = store
         .inspect_actor(caller)
         .await
         .map_err(|_| ToolError::execution("canonical deployment parent is unavailable"))?
         .actor;
-    if !parent_actor.matches_session(&parent) || parent_actor.state == ActorLogicalState::Retired {
-        return Err(ToolError::execution(
-            "deployment parent Actor identity changed",
-        ));
-    }
+    ToolError::fail_if(
+        !parent_actor.matches_session(&parent) || parent_actor.state == ActorLogicalState::Retired,
+        "deployment parent Actor identity changed",
+    )?;
     let Some(child) = store
         .load_session(target)
         .await
@@ -166,32 +165,28 @@ async fn host_logical_deployment(
     else {
         return Ok(None);
     };
-    if child.kind != SessionKind::Child
-        || child.parent_session_id.as_deref() != Some(caller)
-        || child.root_session_id != caller
-        || child.project_id_meta() != parent.project_id_meta()
-        || child.metadata.get("deployment_kind").map(String::as_str) != Some("legacy_logical")
-    {
-        return Err(ToolError::execution(
-            "deployment target is not owned by the caller",
-        ));
-    }
+    ToolError::fail_if(
+        child.kind != SessionKind::Child
+            || child.parent_session_id.as_deref() != Some(caller)
+            || child.root_session_id != caller
+            || child.project_id_meta() != parent.project_id_meta()
+            || child.raw_metadata("deployment_kind") != Some("legacy_logical"),
+        "deployment target is not owned by the caller",
+    )?;
     let entry = store
         .inspect_actor(target)
         .await
         .map_err(|_| ToolError::execution("canonical deployment Actor is unavailable"))?;
     let ancestor = entry.actor.ancestor_observations.first();
-    if !entry.actor.matches_session(&child)
-        || entry.actor.parent_actor_id.as_deref() != Some(caller)
-        || entry.actor.root_actor_id != parent_actor.actor_id
-        || ancestor.is_none_or(|ancestor| {
-            ancestor.actor_id != caller || ancestor.session_created_at != parent.created_at
-        })
-    {
-        return Err(ToolError::execution(
-            "deployment Actor identity or caller changed",
-        ));
-    }
+    ToolError::fail_if(
+        !entry.actor.matches_session(&child)
+            || entry.actor.parent_actor_id.as_deref() != Some(caller)
+            || entry.actor.root_actor_id != parent_actor.actor_id
+            || ancestor.is_none_or(|ancestor| {
+                ancestor.actor_id != caller || ancestor.session_created_at != parent.created_at
+            }),
+        "deployment Actor identity or caller changed",
+    )?;
     let state = entry.actor.state;
     Ok(Some((child, entry.actor, state)))
 }
@@ -235,11 +230,10 @@ async fn resolve_target(
             })
     };
     let Some(resolved) = resolved else {
-        if store.is_some() || target.starts_with("actor-") {
-            return Err(ToolError::execution(
-                "target is not a live deployment owned by the caller",
-            ));
-        }
+        ToolError::fail_if(
+            store.is_some() || target.starts_with("actor-"),
+            "target is not a live deployment owned by the caller",
+        )?;
         return Ok(None);
     };
     if let Some(saved) = &resolved.actor {
@@ -290,7 +284,7 @@ async fn resolve_target(
         store
             .validate_fence(
                 resolved.activation.as_ref().ok_or_else(invalid)?,
-                chrono::Utc::now(),
+                Utc::now(),
             )
             .await
             .map_err(|_| invalid())?;
@@ -351,7 +345,7 @@ fn renew_resident_activation(
             let Some(process_exited) = process_exited else {
                 break;
             };
-            let now = chrono::Utc::now();
+            let now = Utc::now();
             if !process_exited
                 && store
                     .renew_activation(&fence, now, now + RESIDENT_LEASE)
@@ -374,9 +368,7 @@ fn renew_resident_activation(
             if let Some(deployment) = removed {
                 tracing::warn!(actor_id = %fence.actor_id, process_exited, "resident worker lost Host activation; stopping worker");
                 deployment.handle.shutdown().await;
-                let _ = store
-                    .retire_actor_if_activation(&fence, chrono::Utc::now())
-                    .await;
+                let _ = store.retire_actor_if_activation(&fence, Utc::now()).await;
             }
             break;
         }
@@ -384,29 +376,22 @@ fn renew_resident_activation(
 }
 
 /// Parameters for `action=deploy`, grouped so the deploy call stays tidy.
-#[derive(Debug, Deserialize)]
+#[derive(Default, Debug, Deserialize)]
+#[serde(default)]
 struct DeployParams {
     /// Optional live deployment alias, never the Host ActorId or physical mailbox.
-    #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
     role: Option<String>,
     /// `provider:model` for the worker's agent (ignored when `echo`).
-    #[serde(default)]
     model: Option<String>,
     /// Where to run it: `local` (default), `docker`, or `ssh`.
-    #[serde(default)]
     env: Option<String>,
     /// Docker image (required when `env=docker`).
-    #[serde(default)]
     image: Option<String>,
     /// Remote host (required when `env=ssh`).
-    #[serde(default)]
     host: Option<String>,
-    #[serde(default)]
     workspace: Option<String>,
     /// Run the dependency-free echo executor (no LLM) — smoke/testing.
-    #[serde(default)]
     echo: bool,
 }
 
@@ -435,65 +420,54 @@ impl DeployAgentTool {
             .child_port
             .as_ref()
             .ok_or_else(|| ToolError::execution("canonical Child creation is unavailable"))?;
-        if params.env.as_deref().is_some_and(|env| env != "local")
-            || params.image.is_some()
-            || params.host.is_some()
-        {
-            return Err(ToolError::invalid_arguments(
-                "Host-bound deploy currently supports local ActorSessions only",
-            ));
-        }
-        if params.echo {
-            return Err(ToolError::invalid_arguments(
-                "echo workers have no canonical Child Session executor",
-            ));
-        }
-        if params.id.is_some() {
-            return Err(ToolError::invalid_arguments("physical deployment aliases are unavailable for canonical Child creation; use the returned ActorId"));
-        }
+        ToolError::invalid_if(
+            params.env.as_deref().is_some_and(|env| env != "local")
+                || params.image.is_some()
+                || params.host.is_some(),
+            "Host-bound deploy currently supports local ActorSessions only",
+        )?;
+        ToolError::invalid_if(
+            params.echo,
+            "echo workers have no canonical Child Session executor",
+        )?;
+        ToolError::invalid_if(params.id.is_some(), "physical deployment aliases are unavailable for canonical Child creation; use the returned ActorId")?;
         let caller =
             caller.ok_or_else(|| ToolError::execution("deploy requires a saved calling Root"))?;
         let parent = port
             .load_root_session(caller)
             .await
             .map_err(|_| ToolError::execution("deployment parent could not be loaded"))?;
-        if parent.id != caller || parent.kind != SessionKind::Root {
-            return Err(ToolError::execution("deploy requires a saved calling Root"));
-        }
+        ToolError::fail_if(
+            parent.id != caller || parent.kind != SessionKind::Root,
+            "deploy requires a saved calling Root",
+        )?;
         let parent_actor = store.ensure_actor(caller).await.map_err(|_| {
             ToolError::execution("deployment parent Actor authority is unavailable")
         })?;
-        if !parent_actor.actor.matches_session(&parent)
-            || parent_actor.actor.state == ActorLogicalState::Retired
-        {
-            return Err(ToolError::execution(
-                "deployment parent Actor identity changed",
-            ));
-        }
+        ToolError::fail_if(
+            !parent_actor.actor.matches_session(&parent)
+                || parent_actor.actor.state == ActorLogicalState::Retired,
+            "deployment parent Actor identity changed",
+        )?;
         let role = params.role.unwrap_or_else(|| "worker".into());
-        if role.is_empty()
-            || role.len() > 128
-            || !role.chars().all(|character| {
-                character.is_ascii_alphanumeric() || matches!(character, '_' | '-')
-            })
-        {
-            return Err(ToolError::invalid_arguments(
-                "role must be a bounded ASCII name using letters, digits, '_' or '-'",
-            ));
-        }
+        ToolError::invalid_if(
+            role.is_empty()
+                || role.len() > 128
+                || !role.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '_' | '-')
+                }),
+            "role must be a bounded ASCII name using letters, digits, '_' or '-'",
+        )?;
         let model_ref_override = match params.model.as_deref() {
             None => None,
             Some(model) => {
                 let model = model.trim();
-                if model.is_empty() {
-                    return Err(ToolError::invalid_arguments("model must be non-empty"));
-                }
+                ToolError::invalid_if(model.is_empty(), "model must be non-empty")?;
                 let (provider, model) = if let Some((provider, model)) = model.split_once(':') {
-                    if provider.trim().is_empty() || model.trim().is_empty() {
-                        return Err(ToolError::invalid_arguments(
-                            "model must be provider:model with both parts non-empty",
-                        ));
-                    }
+                    ToolError::invalid_if(
+                        provider.trim().is_empty() || model.trim().is_empty(),
+                        "model must be provider:model with both parts non-empty",
+                    )?;
                     (provider.trim().to_owned(), model.trim().to_owned())
                 } else {
                     let provider = parent.provider_name().ok_or_else(|| {
@@ -552,14 +526,12 @@ impl DeployAgentTool {
             .await
             .map_err(|_| ToolError::execution("created Child Actor authority is unavailable"))?
             .actor;
-        if !actor.matches_session(&child)
-            || actor.parent_actor_id.as_deref() != Some(caller)
-            || child.metadata.get("deployment_kind").map(String::as_str) != Some("legacy_logical")
-        {
-            return Err(ToolError::execution(
-                "created Child Actor authority is inconsistent",
-            ));
-        }
+        ToolError::fail_if(
+            !actor.matches_session(&child)
+                || actor.parent_actor_id.as_deref() != Some(caller)
+                || child.raw_metadata("deployment_kind") != Some("legacy_logical"),
+            "created Child Actor authority is inconsistent",
+        )?;
         Ok(tool_json(json!({
             "id": actor.actor_id,
             "env": "local",
@@ -590,11 +562,10 @@ impl DeployAgentTool {
             format!("agent-{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
         });
         let alias = id;
-        if self.actor_store.is_some() && alias.starts_with("actor-") {
-            return Err(ToolError::invalid_arguments(
-                "deployment aliases cannot use the logical Actor namespace",
-            ));
-        }
+        ToolError::invalid_if(
+            self.actor_store.is_some() && alias.starts_with("actor-"),
+            "deployment aliases cannot use the logical Actor namespace",
+        )?;
         let key = crate::registry_keys::agent_key(&alias);
         if self.registry.lock().await.contains_key(&key) {
             return Err(ToolError::invalid_arguments(
@@ -709,10 +680,8 @@ impl DeployAgentTool {
                     .unwrap_or_else(|| parent.model.clone()),
                 "Deployed resident",
             );
-            child.metadata.insert("lifecycle".into(), "resident".into());
-            child
-                .metadata
-                .insert("deployment_kind".into(), "legacy_broker".into());
+            child.set_raw_metadata("lifecycle", "resident");
+            child.set_raw_metadata("deployment_kind", "legacy_broker");
             if let Some(project) = project {
                 child.set_project_id_meta(project.as_str());
             }
@@ -730,7 +699,7 @@ impl DeployAgentTool {
                     )
                 })?
                 .actor;
-            let now = chrono::Utc::now();
+            let now = Utc::now();
             let placement_class = match env.as_str() {
                 "local" => ActorPlacementClass::Local,
                 "docker" => ActorPlacementClass::Docker,
@@ -755,9 +724,7 @@ impl DeployAgentTool {
             let activation = match activation {
                 Ok(activation) => activation,
                 Err(_) => {
-                    let _ = store
-                        .retire_actor(&actor.actor_id, chrono::Utc::now())
-                        .await;
+                    let _ = store.retire_actor(&actor.actor_id, Utc::now()).await;
                     return Err(ToolError::execution(
                         "deployment Actor activation could not be reserved; no worker launched",
                     ));
@@ -771,9 +738,7 @@ impl DeployAgentTool {
             Ok(handle) => handle,
             Err(error) => {
                 if let (Some(store), Some(fence)) = (&self.actor_store, &activation) {
-                    let _ = store
-                        .retire_actor_if_activation(fence, chrono::Utc::now())
-                        .await;
+                    let _ = store.retire_actor_if_activation(fence, Utc::now()).await;
                     tracing::warn!(%error, "deployment launcher failed after logical identity persistence");
                     return Err(ToolError::execution(
                         "deployment launcher failed; logical identity was not reported as running",
@@ -786,19 +751,12 @@ impl DeployAgentTool {
         };
         let public_id = actor
             .as_ref()
-            .map(|actor| actor.actor_id.clone())
-            .unwrap_or_else(|| id.clone());
+            .map_or_else(|| id.clone(), |actor| actor.actor_id.clone());
 
         if let (Some(store), Some(fence)) = (&self.actor_store, &activation) {
-            if store
-                .start_activation(fence, chrono::Utc::now())
-                .await
-                .is_err()
-            {
+            if store.start_activation(fence, Utc::now()).await.is_err() {
                 handle.shutdown().await;
-                let _ = store
-                    .retire_actor_if_activation(fence, chrono::Utc::now())
-                    .await;
+                let _ = store.retire_actor_if_activation(fence, Utc::now()).await;
                 return Err(ToolError::execution(
                     "deployment Actor activation could not start; worker was stopped",
                 ));
@@ -827,9 +785,7 @@ impl DeployAgentTool {
         if let Some(duplicate) = duplicate {
             duplicate.handle.shutdown().await;
             if let (Some(store), Some(fence)) = (&self.actor_store, duplicate.activation) {
-                let _ = store
-                    .retire_actor_if_activation(&fence, chrono::Utc::now())
-                    .await;
+                let _ = store.retire_actor_if_activation(&fence, Utc::now()).await;
             }
             return Err(ToolError::execution(
                 "deployment alias became live during launch; the new worker was stopped",
@@ -869,7 +825,7 @@ impl DeployAgentTool {
             // Fence any new inbox activation before waiting for a running
             // worker. A retry still attempts cancellation if a prior wait failed.
             store
-                .retire_actor(&child.id, chrono::Utc::now())
+                .retire_actor(&child.id, Utc::now())
                 .await
                 .map_err(|_| ToolError::execution("Actor retirement is unconfirmed"))?;
             port.cancel_child_run_and_wait(&child.id)
@@ -911,7 +867,7 @@ impl DeployAgentTool {
                         .ok_or_else(|| {
                             ToolError::execution("deployment Host store is unavailable")
                         })?
-                        .retire_actor_if_activation(fence, chrono::Utc::now())
+                        .retire_actor_if_activation(fence, Utc::now())
                         .await
                         .map_err(|_| {
                             ToolError::execution("worker stopped; Actor retirement is unconfirmed")
@@ -944,9 +900,7 @@ impl DeployAgentTool {
                     .ok_or_else(|| {
                         ToolError::execution("canonical deployment list is inconsistent")
                     })?;
-                if child.metadata.get("deployment_kind").map(String::as_str)
-                    != Some("legacy_logical")
-                {
+                if child.raw_metadata("deployment_kind") != Some("legacy_logical") {
                     continue;
                 }
                 if let Some((_, actor, state)) =
@@ -961,11 +915,10 @@ impl DeployAgentTool {
                         }));
                     }
                 }
-                if agents.len() > 256 {
-                    return Err(ToolError::execution(
-                        "logical deployment list exceeds its bound",
-                    ));
-                }
+                ToolError::fail_if(
+                    agents.len() > 256,
+                    "logical deployment list exceeds its bound",
+                )?;
             }
             return Ok(tool_json(json!({ "agents": agents })));
         }
@@ -1011,7 +964,7 @@ impl DeployAgentTool {
     }
 }
 
-fn tool_json(value: serde_json::Value) -> ToolResult {
+fn tool_json(value: Value) -> ToolResult {
     ToolResult::text(true, value.to_string())
 }
 
@@ -1067,7 +1020,7 @@ impl Tool for DeployAgentTool {
          before committing to a real model. Returned id is what you pass as ask_agent's `target`."
     }
 
-    fn parameters_schema(&self) -> serde_json::Value {
+    fn parameters_schema(&self) -> Value {
         let actions = json!(["deploy", "stop", "list"]);
         json!({
             "type": "object",
@@ -1086,22 +1039,17 @@ impl Tool for DeployAgentTool {
         })
     }
 
-    fn classify(&self, _args: &serde_json::Value) -> ToolClass {
+    fn classify(&self, _args: &Value) -> ToolClass {
         ToolClass::MUTATING_SERIAL.promotable()
     }
 
-    async fn invoke(
-        &self,
-        args: serde_json::Value,
-        ctx: ToolCtx,
-    ) -> Result<ToolOutcome, ToolError> {
+    async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
         let parsed: DeployArgs = serde_json::from_value(args)
             .map_err(|e| ToolError::InvalidArguments(format!("Invalid deploy_agent args: {e}")))?;
-        if ctx.plan_read_only && !matches!(&parsed, DeployArgs::List) {
-            return Err(ToolError::execution(
-                "deploy_agent mutations are unavailable in Plan mode",
-            ));
-        }
+        ToolError::fail_if(
+            ctx.plan_read_only && !matches!(&parsed, DeployArgs::List),
+            "deploy_agent mutations are unavailable in Plan mode",
+        )?;
         match parsed {
             DeployArgs::Deploy(params) => self.deploy(params, ctx.session_id()).await,
             DeployArgs::Stop { id } => self.stop(id, ctx.session_id()).await,

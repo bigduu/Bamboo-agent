@@ -21,23 +21,20 @@ pub struct ReadPageInfo {
 }
 
 pub(super) fn validate(offset: u64, max_bytes: usize, expected: Option<&str>) -> Result<()> {
-    if max_bytes == 0 || max_bytes > FILE_BYTES_LIMIT || offset > READ_SOURCE_BYTES_LIMIT as u64 {
-        return Err(Error::invalid(
-            "Read requires max_bytes 1..16384 and offset_bytes within a 1 MiB source",
-        ));
-    }
-    if (offset > 0 && expected.is_none())
-        || expected.is_some_and(|hash| {
-            hash.len() != 64
-                || !hash
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
-    {
-        return Err(Error::invalid(
-            "Read continuation requires the previous page's full-file sha256 as expected_sha256",
-        ));
-    }
+    Error::invalid_if(
+        max_bytes == 0 || max_bytes > FILE_BYTES_LIMIT || offset > READ_SOURCE_BYTES_LIMIT as u64,
+        "Read requires max_bytes 1..16384 and offset_bytes within a 1 MiB source",
+    )?;
+    Error::invalid_if(
+        (offset > 0 && expected.is_none())
+            || expected.is_some_and(|hash| {
+                hash.len() != 64
+                    || !hash
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            }),
+        "Read continuation requires the previous page's full-file sha256 as expected_sha256",
+    )?;
     Ok(())
 }
 
@@ -65,11 +62,10 @@ pub(super) fn reply(
     }
     let source = String::from_utf8(bytes).map_err(|_| Error::invalid("file is not UTF-8"))?;
     let start = offset as usize;
-    if start > source.len() || !source.is_char_boundary(start) {
-        return Err(Error::invalid(
-            "offset_bytes must be a UTF-8 boundary at or before EOF",
-        ));
-    }
+    Error::invalid_if(
+        start > source.len() || !source.is_char_boundary(start),
+        "offset_bytes must be a UTF-8 boundary at or before EOF",
+    )?;
     let mut end = start;
     let mut encoded = 0;
     for (i, c) in source[start..].char_indices() {
@@ -81,11 +77,10 @@ pub(super) fn reply(
         encoded += cost;
         end = start + next;
     }
-    if end == start && start < source.len() {
-        return Err(Error::invalid(
-            "max_bytes is too small for the next UTF-8 character",
-        ));
-    }
+    Error::invalid_if(
+        end == start && start < source.len(),
+        "max_bytes is too small for the next UTF-8 character",
+    )?;
     let content = &source[start..end];
     let start_line = source[..start].bytes().filter(|b| *b == b'\n').count() as u64 + 1;
     let end_line = start_line + content.bytes().filter(|b| *b == b'\n').count() as u64

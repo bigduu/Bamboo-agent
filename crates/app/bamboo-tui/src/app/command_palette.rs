@@ -119,7 +119,6 @@ pub struct CommandPalette {
     pub visible: Vec<usize>,
     pub selected: usize,
     pub loading: bool,
-    pub resolving: bool,
     pub resolving_key: Option<String>,
     pub error: Option<String>,
     pub original_composer: ComposerSnapshot,
@@ -235,17 +234,18 @@ pub(super) fn merged_command_palette_entries(
     entries
 }
 
+enum PaletteAction<'a> {
+    Builtin(ActionId),
+    Resolve(&'a CommandItem),
+    Insert(&'a str, &'static str),
+}
+
 impl App {
     // ── Discoverable command palette (Ctrl+K or leading slash) ──
 
     pub(super) fn open_command_palette(&mut self, trigger: CommandPaletteTrigger) {
-        if let Some(task) = self.command_palette_task.take() {
-            task.abort();
-        }
-        self.command_palette_epoch = self.command_palette_epoch.wrapping_add(1);
-        let epoch = self.command_palette_epoch;
-        let mut palette = CommandPalette {
-            epoch,
+        self.command_palette = Some(CommandPalette {
+            epoch: self.command_palette_epoch,
             session_id: self.chat.session_id.clone(),
             trigger,
             input: String::new(),
@@ -253,52 +253,45 @@ impl App {
             visible: Vec::new(),
             selected: 0,
             loading: true,
-            resolving: false,
             resolving_key: None,
             error: None,
             original_composer: ComposerSnapshot::capture(&self.chat),
             hitboxes: RefCell::new(Vec::new()),
             mouse_pressed_item: None,
-        };
-        palette.refresh_filter(None);
+        });
         self.help_visible = false;
         self.notifications_visible = false;
-        self.command_palette = Some(palette);
-        self.load_command_catalog(epoch);
+        self.load_command_catalog(None);
     }
 
-    fn load_command_catalog(&mut self, epoch: u64) {
-        if let Some(task) = self.command_palette_task.take() {
-            task.abort();
-        }
-        let Some(session_id) = self
-            .command_palette
-            .as_ref()
-            .filter(|palette| palette.epoch == epoch)
-            .map(|palette| palette.session_id.clone())
-        else {
+    fn next_command_epoch(&mut self) -> u64 {
+        abort_task(&mut self.command_palette_task);
+        self.command_palette_epoch = self.command_palette_epoch.wrapping_add(1);
+        self.command_palette_epoch
+    }
+
+    fn load_command_catalog(&mut self, preserve_key: Option<String>) {
+        let epoch = self.next_command_epoch();
+        let Some(palette) = self.command_palette.as_mut() else {
             return;
         };
+        palette.epoch = epoch;
+        palette.resolving_key = None;
+        palette.refresh_filter(preserve_key);
         let Some(tx) = self.event_tx.clone() else {
-            if let Some(palette) = self.command_palette.as_mut() {
-                palette.loading = false;
-                palette.error = Some(
-                    "Command palette is not attached to an event loop; built-ins remain available"
-                        .to_string(),
-                );
-            }
+            palette.loading = false;
+            palette.error = Some(
+                "Command palette is not attached to an event loop; built-ins remain available"
+                    .to_string(),
+            );
             return;
         };
-        if let Some(palette) = self.command_palette.as_mut() {
-            palette.loading = true;
-            palette.error = None;
-        }
+        palette.loading = true;
+        palette.error = None;
+        let session_id = palette.session_id.clone();
         let client = self.client.clone();
         self.command_palette_task = Some(tokio::spawn(async move {
-            let result = client
-                .list_commands(session_id.as_deref())
-                .await
-                .map_err(|error| error.to_string());
+            let result = loaded(client.list_commands(session_id.as_deref()).await);
             let _ = tx.send(AppEvent::CommandCatalogLoaded {
                 epoch,
                 session_id,
@@ -307,73 +300,28 @@ impl App {
         }));
     }
 
-    fn reload_command_catalog(&mut self) {
-        if let Some(task) = self.command_palette_task.take() {
-            task.abort();
-        }
-        let preserve_key = self
-            .command_palette
-            .as_ref()
-            .and_then(CommandPalette::selected_entry)
-            .map(CommandPaletteEntry::key);
-        self.command_palette_epoch = self.command_palette_epoch.wrapping_add(1);
-        let epoch = self.command_palette_epoch;
-        let Some(palette) = self.command_palette.as_mut() else {
-            return;
-        };
-        palette.epoch = epoch;
-        palette.loading = true;
-        palette.resolving = false;
-        palette.resolving_key = None;
-        palette.error = None;
-        palette.mouse_pressed_item = None;
-        palette.refresh_filter(preserve_key);
-        self.load_command_catalog(epoch);
-    }
-
     /// A palette opened before a newly-created Session receives its id must
     /// not install the global catalog into that Session context. Keep the
     /// built-ins and query visible while starting a fresh scoped request.
     pub(super) fn rebind_command_palette_to_active_session(&mut self) {
-        let current_session = self.chat.session_id.clone();
-        let changed = self
+        let Some(palette) = self
             .command_palette
-            .as_ref()
-            .is_some_and(|palette| palette.session_id != current_session);
-        if !changed {
-            return;
-        }
-        if let Some(task) = self.command_palette_task.take() {
-            task.abort();
-        }
-        let preserve_key = self
-            .command_palette
-            .as_ref()
-            .and_then(CommandPalette::selected_entry)
-            .filter(|entry| matches!(entry, CommandPaletteEntry::Builtin(_)))
-            .map(CommandPaletteEntry::key);
-        self.command_palette_epoch = self.command_palette_epoch.wrapping_add(1);
-        let epoch = self.command_palette_epoch;
-        let Some(palette) = self.command_palette.as_mut() else {
+            .as_mut()
+            .filter(|p| p.session_id != self.chat.session_id)
+        else {
             return;
         };
-        palette.epoch = epoch;
-        palette.session_id = current_session;
+        let preserve_key = palette
+            .selected_entry()
+            .filter(|entry| matches!(entry, CommandPaletteEntry::Builtin(_)))
+            .map(CommandPaletteEntry::key);
+        palette.session_id.clone_from(&self.chat.session_id);
         palette.entries = builtin_command_palette_entries();
-        palette.loading = true;
-        palette.resolving = false;
-        palette.resolving_key = None;
-        palette.error = None;
-        palette.mouse_pressed_item = None;
-        palette.refresh_filter(preserve_key);
-        self.load_command_catalog(epoch);
+        self.load_command_catalog(preserve_key);
     }
 
     pub(super) fn close_command_palette(&mut self) {
-        if let Some(task) = self.command_palette_task.take() {
-            task.abort();
-        }
-        self.command_palette_epoch = self.command_palette_epoch.wrapping_add(1);
+        self.next_command_epoch();
         self.command_palette = None;
     }
 
@@ -383,7 +331,11 @@ impl App {
             self.close_command_palette();
             return;
         }
-        let Some(palette) = self.command_palette.as_mut().filter(|p| !p.resolving) else {
+        let Some(palette) = self
+            .command_palette
+            .as_mut()
+            .filter(|p| p.resolving_key.is_none())
+        else {
             return;
         };
         if let Some(edit) = FilterEdit::from_key(action, key) {
@@ -398,7 +350,10 @@ impl App {
             palette.error = None;
         } else {
             match action {
-                Some(ActionId::Refresh) if !palette.loading => self.reload_command_catalog(),
+                Some(ActionId::Refresh) if !palette.loading => {
+                    let key = palette.selected_entry().map(CommandPaletteEntry::key);
+                    self.load_command_catalog(key);
+                }
                 Some(ActionId::Activate) => self.activate_command_palette_selection(),
                 _ => {}
             }
@@ -409,30 +364,39 @@ impl App {
         &self,
         entry: &CommandPaletteEntry,
     ) -> Option<&'static str> {
+        self.palette_action(entry).err()
+    }
+
+    fn palette_action<'a>(
+        &self,
+        entry: &'a CommandPaletteEntry,
+    ) -> Result<PaletteAction<'a>, &'static str> {
         match entry {
-            CommandPaletteEntry::Builtin(action) => self.action_disabled_reason(*action),
+            CommandPaletteEntry::Builtin(action) => match self.action_disabled_reason(*action) {
+                Some(reason) => Err(reason),
+                None => Ok(PaletteAction::Builtin(*action)),
+            },
             CommandPaletteEntry::Server(_) if self.chat.streaming => {
-                Some("Unavailable while an agent run is active")
+                Err("Unavailable while an agent run is active")
             }
             CommandPaletteEntry::Server(_) if self.opening_session_id.is_some() => {
-                Some("Composer commands are unavailable while a session is resuming")
+                Err("Composer commands are unavailable while a session is resuming")
             }
             CommandPaletteEntry::Server(_)
                 if self.chat.session_id.as_ref().is_some_and(|session_id| {
                     self.deleting_session_id.as_deref() == Some(session_id.as_str())
                 }) =>
             {
-                Some("Composer commands are unavailable while the session is being deleted")
+                Err("Composer commands are unavailable while the session is being deleted")
             }
-            CommandPaletteEntry::Server(command)
-                if !matches!(
-                    command.command_type.to_ascii_lowercase().as_str(),
-                    "prompt" | "workflow" | "skill" | "mcp"
-                ) =>
-            {
-                Some("Unsupported server command type")
+            CommandPaletteEntry::Server(command) => {
+                match command.command_type.to_ascii_lowercase().as_str() {
+                    "prompt" | "workflow" => Ok(PaletteAction::Resolve(command)),
+                    "skill" => Ok(PaletteAction::Insert(&command.name, "Skill")),
+                    "mcp" => Ok(PaletteAction::Insert(&command.name, "MCP")),
+                    _ => Err("Unsupported server command type"),
+                }
             }
-            _ => None,
         }
     }
 
@@ -452,51 +416,47 @@ impl App {
             self.status_message = format!("Loop command inserted · {send}");
             return;
         }
-        let Some(entry) = self
-            .command_palette
-            .as_ref()
-            .and_then(CommandPalette::selected_entry)
-            .cloned()
-        else {
+        let Some(palette) = self.command_palette.as_ref() else {
+            return;
+        };
+        let Some(entry) = palette.selected_entry() else {
+            let reason = if palette.loading {
+                "Commands are still loading"
+            } else {
+                "No command matches the current query"
+            };
             if let Some(palette) = self.command_palette.as_mut() {
-                palette.error = Some(if palette.loading {
-                    "Commands are still loading".to_string()
-                } else {
-                    "No command matches the current query".to_string()
-                });
+                palette.error = Some(reason.into());
             }
             return;
         };
-
-        if let Some(reason) = self.command_palette_disabled_reason(&entry) {
-            if let Some(palette) = self.command_palette.as_mut() {
-                palette.error = Some(reason.to_string());
+        match self.palette_action(entry) {
+            Ok(PaletteAction::Builtin(action)) => {
+                self.close_command_palette();
+                self.handle_global_action(action);
             }
-            return;
-        }
-
-        match entry {
-            CommandPaletteEntry::Builtin(action) => self.run_builtin_palette_action(action),
-            CommandPaletteEntry::Server(command) => {
-                match command.command_type.to_ascii_lowercase().as_str() {
-                    "prompt" | "workflow" => self.resolve_command_into_composer(*command),
-                    "skill" | "mcp" => self.insert_slash_command(*command),
-                    _ => {
-                        if let Some(palette) = self.command_palette.as_mut() {
-                            palette.error = Some("Unsupported server command type".to_string());
-                        }
-                    }
+            Ok(PaletteAction::Resolve(command)) => self.resolve_command_into_composer(
+                command.command_type.clone(),
+                command.name.clone(),
+                entry.key(),
+            ),
+            Ok(PaletteAction::Insert(name, kind)) => {
+                self.insert_slash_command(name.to_owned(), kind)
+            }
+            Err(reason) => {
+                if let Some(palette) = self.command_palette.as_mut() {
+                    palette.error = Some(reason.into());
                 }
             }
         }
     }
 
-    fn run_builtin_palette_action(&mut self, action: ActionId) {
-        self.close_command_palette();
-        self.handle_global_action(action);
-    }
-
-    fn resolve_command_into_composer(&mut self, command: CommandItem) {
+    fn resolve_command_into_composer(
+        &mut self,
+        command_type: String,
+        command_name: String,
+        command_key: String,
+    ) {
         let Some(tx) = self.event_tx.clone() else {
             if let Some(palette) = self.command_palette.as_mut() {
                 palette.error = Some(
@@ -506,34 +466,27 @@ impl App {
             }
             return;
         };
-        if let Some(task) = self.command_palette_task.take() {
-            task.abort();
-        }
-        self.command_palette_epoch = self.command_palette_epoch.wrapping_add(1);
-        let epoch = self.command_palette_epoch;
+        let epoch = self.next_command_epoch();
         let Some(palette) = self.command_palette.as_mut() else {
             return;
         };
         let session_id = palette.session_id.clone();
         let arguments = palette.arguments().to_string();
-        let command_key = CommandPaletteEntry::Server(Box::new(command.clone())).key();
         palette.epoch = epoch;
-        palette.resolving = true;
         palette.resolving_key = Some(command_key.clone());
         palette.error = None;
-        let command_type = command.command_type.clone();
-        let command_name = command.name.clone();
         let client = self.client.clone();
         self.command_palette_task = Some(tokio::spawn(async move {
-            let result = client
-                .get_command(
-                    &command_type,
-                    &command_name,
-                    session_id.as_deref(),
-                    (!arguments.is_empty()).then_some(arguments.as_str()),
-                )
-                .await
-                .map_err(|error| error.to_string());
+            let result = loaded(
+                client
+                    .get_command(
+                        &command_type,
+                        &command_name,
+                        session_id.as_deref(),
+                        (!arguments.is_empty()).then_some(arguments.as_str()),
+                    )
+                    .await,
+            );
             let _ = tx.send(AppEvent::CommandResolved {
                 epoch,
                 session_id,
@@ -543,19 +496,17 @@ impl App {
         }));
     }
 
-    fn insert_slash_command(&mut self, command: CommandItem) {
-        let Some(palette) = self.command_palette.as_ref() else {
+    fn insert_slash_command(&mut self, name: String, kind: &str) {
+        let Some(palette) = self.command_palette.as_mut() else {
             return;
         };
         if !palette.original_composer.still_matches(&self.chat) {
-            if let Some(palette) = self.command_palette.as_mut() {
-                palette.error =
-                    Some("Composer changed while selecting; draft was not replaced".to_string());
-            }
+            palette.error =
+                Some("Composer changed while selecting; draft was not replaced".to_string());
             return;
         }
         let arguments = palette.arguments();
-        let mut draft = format!("/{}", command.name.trim_start_matches('/'));
+        let mut draft = format!("/{}", name.trim_start_matches('/'));
         if !arguments.is_empty() {
             draft.push(' ');
             draft.push_str(arguments);
@@ -563,21 +514,12 @@ impl App {
         self.install_command_draft(draft);
         self.set_tab(Tab::Chat);
         self.close_command_palette();
-        let kind = match command.command_type.to_ascii_lowercase().as_str() {
-            "skill" => "Skill",
-            "mcp" => "MCP",
-            _ => "Command",
-        };
         let send = self.action_key_phrase(ActionContext::Chat, ActionId::SendMessage, "sends");
         self.status_message = format!("{kind} command inserted — review; {send}");
     }
 
     pub(super) fn install_command_draft(&mut self, content: String) {
-        let lines = if content.is_empty() {
-            vec![String::new()]
-        } else {
-            content.split('\n').map(str::to_string).collect::<Vec<_>>()
-        };
+        let lines = content.split('\n').map(str::to_owned).collect::<Vec<_>>();
         let row = lines.len().saturating_sub(1).min(u16::MAX as usize) as u16;
         let column = lines
             .last()

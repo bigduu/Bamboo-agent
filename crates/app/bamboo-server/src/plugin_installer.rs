@@ -129,6 +129,7 @@
 //! worth a stable-id-mapping schema change for what `RegisteredCapabilities`
 //! already documents as the one rename (not refuse) exception.
 
+use bamboo_domain::ResultContext;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -213,10 +214,16 @@ struct InstallRollback {
     service_ids_started: Vec<String>,
 }
 
-#[derive(Default)]
-struct InstallFailureInjection {
-    before_service_replacement: bool,
-    final_provenance_commit: bool,
+/// Real installs cannot inject a failure. Tests choose a single boundary in
+/// the same transaction used for both prepared and registry-sourced installs.
+pub(crate) enum InstallFault {
+    None,
+    /// After the crash-safety journal, before replacing a running service.
+    #[cfg(all(test, unix))]
+    BeforeServiceReplacement,
+    /// After registration, before publishing Installed provenance.
+    #[cfg(test)]
+    FinalProvenanceCommit,
 }
 
 impl ServerPluginInstaller {
@@ -336,7 +343,9 @@ impl ServerPluginInstaller {
         // current previous ownership must never override it.
         let event_sinks = reconcile_exclusive(
             &declared_event_sink_ids,
-            &self.existing_event_sink_ids(&manifest.id).await?,
+            &self
+                .existing_registration_ids(&manifest.id, |caps| &caps.event_sink_ids)
+                .await?,
             &[],
         );
         if !event_sinks.foreign_conflicts.is_empty() {
@@ -355,7 +364,9 @@ impl ServerPluginInstaller {
             .collect();
         let services = reconcile_exclusive(
             &declared_service_ids,
-            &self.existing_service_ids(&manifest.id).await?,
+            &self
+                .existing_registration_ids(&manifest.id, |caps| &caps.service_ids)
+                .await?,
             &[],
         );
         if !services.foreign_conflicts.is_empty() {
@@ -385,8 +396,17 @@ impl ServerPluginInstaller {
         manifest: &PluginManifest,
         prepared_dir: &Path,
         disposition: InstallDisposition,
+        expected_plugin_id: Option<&str>,
         _guard: &PluginOperationGuard,
     ) -> PluginResult<Option<InstalledPlugin>> {
+        if let Some(expected) = expected_plugin_id {
+            if manifest.id != expected {
+                return Err(PluginError::InvalidManifest(format!(
+                    "path id '{expected}' does not match the source's manifest id '{}'",
+                    manifest.id
+                )));
+            }
+        }
         if let Some(release) = &self.official {
             let registry = InstalledPlugins::load(&self.installed_json_path()).await?;
             let floor = registry
@@ -471,46 +491,23 @@ impl ServerPluginInstaller {
         Ok(())
     }
 
-    /// Every service id currently owned by any OTHER installed plugin — the
-    /// "existing" side of [`reconcile_exclusive`] for services. There is no
-    /// single shared document analogous to `config.json` for services, so
-    /// provenance itself is the source of truth for "who owns this id".
-    ///
-    /// `exclude_plugin_id` MUST be the id of the plugin currently being
-    /// installed/upgraded and is always excluded — NOT an optional
-    /// nicety: by the time [`Self::register_services`] calls this,
-    /// `install()`'s crash-safety journal write has ALREADY upserted THIS
-    /// plugin's `Installing` row into `installed.json` with its full
-    /// INTENDED `service_ids` (see `install()`'s "Crash-safety journal"
-    /// step, which runs before every registration step). Without excluding
-    /// it, a plain fresh install would see its own not-yet-committed row as
-    /// a foreign owner of its own declared ids and refuse itself.
-    /// Because this query excludes the current row, every returned id is
-    /// unambiguously foreign. Re-declared ids from the current plugin remain
-    /// absent here and are recorded from the new manifest after preflight.
-    async fn existing_service_ids(&self, exclude_plugin_id: &str) -> PluginResult<Vec<String>> {
+    /// Collect service or event-sink IDs owned by other plugins in registry order.
+    /// Installed provenance is authoritative, even before router activation.
+    /// Exclude the installing plugin: its crash-safety journal already contains
+    /// its intended IDs and would otherwise conflict with its own registration.
+    async fn existing_registration_ids(
+        &self,
+        exclude_plugin_id: &str,
+        select: fn(&RegisteredCapabilities) -> &[String],
+    ) -> PluginResult<Vec<String>> {
         let store = InstalledPlugins::load(&self.installed_json_path()).await?;
         store.get_unique(exclude_plugin_id)?;
         Ok(store
             .list()
             .iter()
             .filter(|plugin| plugin.id != exclude_plugin_id)
-            .flat_map(|plugin| plugin.registered.service_ids.iter().cloned())
-            .collect())
-    }
-
-    /// Event-sink ids are process/AppState registration keys. Installed
-    /// provenance remains the authoritative global ownership index; the live
-    /// router only activates a reconciliation plan after this check has
-    /// rejected cross-plugin borrowing before any install mutation.
-    async fn existing_event_sink_ids(&self, exclude_plugin_id: &str) -> PluginResult<Vec<String>> {
-        let store = InstalledPlugins::load(&self.installed_json_path()).await?;
-        store.get_unique(exclude_plugin_id)?;
-        Ok(store
-            .list()
-            .iter()
-            .filter(|plugin| plugin.id != exclude_plugin_id)
-            .flat_map(|plugin| plugin.registered.event_sink_ids.iter().cloned())
+            .flat_map(|plugin| select(&plugin.registered))
+            .cloned()
             .collect())
     }
 
@@ -547,10 +544,7 @@ impl ServerPluginInstaller {
                     config.mcp.servers.retain(|server| server.id != owned_id);
                     Ok(())
                 },
-                ConfigUpdateEffects {
-                    reload_provider: bamboo_config::patch::ReloadMode::None,
-                    reconcile_mcp: bamboo_config::patch::ReloadMode::BestEffort,
-                },
+                ConfigUpdateEffects::TRY_MCP,
             )
             .await;
         if let Err(error) = result {
@@ -830,16 +824,14 @@ impl ServerPluginInstaller {
                     }
                     Ok(())
                 },
-                ConfigUpdateEffects {
-                    reload_provider: bamboo_config::patch::ReloadMode::None,
-                    reconcile_mcp: bamboo_config::patch::ReloadMode::BestEffort,
-                },
+                ConfigUpdateEffects::TRY_MCP,
                 forced_mcp_replacements,
             )
             .await
-            .map_err(|error| {
-                PluginError::Registration(format!("failed to write mcp servers to config: {error}"))
-            })?;
+            .map_err_context(
+                "failed to write mcp servers to config",
+                PluginError::Registration,
+            )?;
         // The config generation is committed and live before ownership is
         // claimed. Runtime activation is generation-serialized and reports
         // degraded MCP health on failure, preserving the installer's existing
@@ -854,7 +846,7 @@ impl ServerPluginInstaller {
 
     /// Step 1b: Services (issue #479, prereq for epic #477). Same
     /// REFUSE-on-conflict + best-effort-start shape as [`Self::register_mcp`],
-    /// against [`Self::existing_service_ids`] instead of `config.json` (there
+    /// against [`Self::existing_registration_ids`] instead of `config.json` (there
     /// is no shared config document for services — provenance itself is the
     /// ownership store, see that method's doc comment).
     async fn register_services(
@@ -873,7 +865,9 @@ impl ServerPluginInstaller {
             .iter()
             .map(|entry| entry.id.clone())
             .collect();
-        let existing_ids = self.existing_service_ids(&manifest.id).await?;
+        let existing_ids = self
+            .existing_registration_ids(&manifest.id, |caps| &caps.service_ids)
+            .await?;
         // `existing_ids` excludes this plugin row, so every collision is
         // foreign even if corrupt provenance also records it under self.
         let reconciliation = reconcile_exclusive(&declared_ids, &existing_ids, &[]);
@@ -935,9 +929,10 @@ impl ServerPluginInstaller {
         }
 
         let path = self.prompt_presets_path();
-        let mut store = load_store(&path).await.map_err(|error| {
-            PluginError::Registration(format!("failed to load prompt-presets.json: {error}"))
-        })?;
+        let mut store = load_store(&path).await.map_err_context(
+            "failed to load prompt-presets.json",
+            PluginError::Registration,
+        )?;
 
         let mut existing_ids: HashSet<String> = store
             .prompts
@@ -962,9 +957,10 @@ impl ServerPluginInstaller {
             actual_ids.push(actual_id);
         }
 
-        save_store(&path, &store).await.map_err(|error| {
-            PluginError::Registration(format!("failed to persist prompt-presets.json: {error}"))
-        })?;
+        save_store(&path, &store).await.map_err_context(
+            "failed to persist prompt-presets.json",
+            PluginError::Registration,
+        )?;
 
         Ok(actual_ids)
     }
@@ -1104,6 +1100,8 @@ impl ServerPluginInstaller {
         stopped
     }
 
+    /// Recheck prepared grants (or derive them for a direct installation)
+    /// under the plugin operation lock, before any runtime or store mutation.
     pub(crate) async fn install_with_operation(
         &self,
         manifest: &PluginManifest,
@@ -1111,117 +1109,9 @@ impl ServerPluginInstaller {
         source: PluginSource,
         disposition: InstallDisposition,
         installed_at: DateTime<Utc>,
-        _guard: &PluginOperationGuard,
-    ) -> PluginResult<InstalledPlugin> {
-        self.install_with_operation_inner(
-            manifest,
-            plugin_dir,
-            source,
-            disposition,
-            installed_at,
-            _guard,
-            None,
-            InstallFailureInjection::default(),
-        )
-        .await
-    }
-
-    /// Prepared-source install seam carrying a preflighted, canonical host
-    /// grant target. The inner transaction validates it again while holding
-    /// the plugin operation lock and before any journal/shared-store/runtime
-    /// mutation.
-    pub(crate) async fn install_with_operation_and_event_sink_grants(
-        &self,
-        manifest: &PluginManifest,
-        plugin_dir: &Path,
-        source: PluginSource,
-        disposition: InstallDisposition,
-        installed_at: DateTime<Utc>,
-        grants: &EventSinkPermissionGrants,
-        guard: &PluginOperationGuard,
-    ) -> PluginResult<InstalledPlugin> {
-        self.install_with_operation_inner(
-            manifest,
-            plugin_dir,
-            source,
-            disposition,
-            installed_at,
-            guard,
-            Some(grants),
-            InstallFailureInjection::default(),
-        )
-        .await
-    }
-
-    /// Deterministic test seam immediately after the Step-0 drop-diff and
-    /// crash-safety journal, but before every prior sink is revoked for
-    /// possible same-id service replacement.
-    #[cfg(all(test, unix))]
-    pub(crate) async fn install_with_operation_failing_before_service_replacement(
-        &self,
-        manifest: &PluginManifest,
-        plugin_dir: &Path,
-        source: PluginSource,
-        disposition: InstallDisposition,
-        installed_at: DateTime<Utc>,
-        guard: &PluginOperationGuard,
-    ) -> PluginResult<InstalledPlugin> {
-        self.install_with_operation_inner(
-            manifest,
-            plugin_dir,
-            source,
-            disposition,
-            installed_at,
-            guard,
-            None,
-            InstallFailureInjection {
-                before_service_replacement: true,
-                ..InstallFailureInjection::default()
-            },
-        )
-        .await
-    }
-
-    /// Deterministic test seam for the final `Installing` -> `Installed`
-    /// provenance commit. It exercises the complete registration and abort
-    /// path without depending on platform-specific chmod/locking behavior.
-    #[cfg(test)]
-    pub(crate) async fn install_with_operation_failing_final_commit(
-        &self,
-        manifest: &PluginManifest,
-        plugin_dir: &Path,
-        source: PluginSource,
-        disposition: InstallDisposition,
-        installed_at: DateTime<Utc>,
         prepared_event_sink_grants: Option<&EventSinkPermissionGrants>,
         guard: &PluginOperationGuard,
-    ) -> PluginResult<InstalledPlugin> {
-        self.install_with_operation_inner(
-            manifest,
-            plugin_dir,
-            source,
-            disposition,
-            installed_at,
-            guard,
-            prepared_event_sink_grants,
-            InstallFailureInjection {
-                final_provenance_commit: true,
-                ..InstallFailureInjection::default()
-            },
-        )
-        .await
-    }
-
-    async fn install_with_operation_inner(
-        &self,
-        manifest: &PluginManifest,
-        plugin_dir: &Path,
-        source: PluginSource,
-        disposition: InstallDisposition,
-        installed_at: DateTime<Utc>,
-        guard: &PluginOperationGuard,
-        prepared_event_sink_grants: Option<&EventSinkPermissionGrants>,
-        failure_injection: InstallFailureInjection,
+        fault: InstallFault,
     ) -> PluginResult<InstalledPlugin> {
         debug_assert!(guard.writer.is_some());
         if manifest.id == "jiandu" {
@@ -1368,7 +1258,8 @@ impl ServerPluginInstaller {
             }
         };
 
-        if failure_injection.before_service_replacement {
+        #[cfg(all(test, unix))]
+        if let InstallFault::BeforeServiceReplacement = fault {
             let error = PluginError::Registration(
                 "injected failure before service replacement".to_string(),
             );
@@ -1481,13 +1372,15 @@ impl ServerPluginInstaller {
                 return Err(error);
             }
         }
-        let final_commit = if failure_injection.final_provenance_commit {
-            Err(PluginError::Registration(
+        let final_commit = match fault {
+            #[cfg(test)]
+            InstallFault::FinalProvenanceCommit => Err(PluginError::Registration(
                 "injected final Installed provenance commit failure".to_string(),
-            ))
-        } else {
-            self.upsert_provenance(entry.clone(), &installed_json_path)
-                .await
+            )),
+            _ => {
+                self.upsert_provenance(entry.clone(), &installed_json_path)
+                    .await
+            }
         };
         if let Err(error) = final_commit {
             if let Some(change) = nova_prompt {
@@ -1547,7 +1440,9 @@ impl PluginInstaller for ServerPluginInstaller {
             source,
             disposition,
             installed_at,
+            None,
             &guard,
+            InstallFault::None,
         )
         .await
     }

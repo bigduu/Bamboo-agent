@@ -76,8 +76,7 @@ pub(super) enum CheckpointFit {
 }
 
 fn same_observation_request(before: &Session, committed: &Session) -> bool {
-    before.id == committed.id
-        && before.created_at == committed.created_at
+    before.same_birth(committed)
         && before.kind == committed.kind
         && before.model == committed.model
         && before.model_ref == committed.model_ref

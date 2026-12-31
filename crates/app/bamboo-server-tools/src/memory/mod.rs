@@ -1,3 +1,5 @@
+use bamboo_domain::JsonFields;
+use bamboo_engine::SessionRepository;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -37,7 +39,7 @@ const SECTION_UNAVAILABLE: &str = "Section memory requires a current server-assi
 
 #[derive(Clone)]
 pub struct MemoryTool {
-    session_repo: bamboo_engine::SessionRepository,
+    session_repo: SessionRepository,
     memory_store: MemoryStore,
     project_store: Option<Arc<ProjectStore>>,
 }
@@ -79,11 +81,7 @@ impl ResolvedMemoryAccess {
 }
 
 fn data_result(action: &str, data: impl serde::Serialize) -> ToolResult {
-    json_result(json!({"action":action,"data":data}))
-}
-
-fn json_result(payload: serde_json::Value) -> ToolResult {
-    ToolResult::text(true, payload.to_string()).with_display_preference("json")
+    ToolResult::json(json!({"action":action,"data":data}))
 }
 
 fn store_error(operation: &'static str) -> impl FnOnce(std::io::Error) -> ToolError {
@@ -98,11 +96,10 @@ fn validate_new_durable_type(
     scope: MemoryScope,
     memory_type: DurableMemoryType,
 ) -> Result<(), ToolError> {
-    if scope == MemoryScope::Global && memory_type == DurableMemoryType::Project {
-        return Err(ToolError::invalid_arguments(
-            "Project-typed memory requires Project or an assigned Section scope",
-        ));
-    }
+    ToolError::invalid_if(
+        scope == MemoryScope::Global && memory_type == DurableMemoryType::Project,
+        "Project-typed memory requires Project or an assigned Section scope",
+    )?;
     Ok(())
 }
 
@@ -127,21 +124,15 @@ fn bound_retrieval_metadata(doc: &mut DurableMemoryDocument) -> bool {
 }
 
 impl MemoryTool {
-    pub fn with_defaults(session_repo: bamboo_engine::SessionRepository) -> Self {
+    pub fn with_defaults(session_repo: SessionRepository) -> Self {
         Self::with_store(session_repo, MemoryStore::with_defaults())
     }
 
-    pub fn new(
-        session_repo: bamboo_engine::SessionRepository,
-        data_dir: impl Into<std::path::PathBuf>,
-    ) -> Self {
+    pub fn new(session_repo: SessionRepository, data_dir: impl Into<std::path::PathBuf>) -> Self {
         Self::with_store(session_repo, MemoryStore::new(data_dir))
     }
 
-    pub fn with_store(
-        session_repo: bamboo_engine::SessionRepository,
-        memory_store: MemoryStore,
-    ) -> Self {
+    pub fn with_store(session_repo: SessionRepository, memory_store: MemoryStore) -> Self {
         Self {
             session_repo,
             memory_store,
@@ -175,6 +166,20 @@ impl MemoryTool {
         Ok(self.session_repo.load(id).await.map(Box::new))
     }
 
+    async fn durable_access(
+        &self,
+        ctx: &ToolCtx,
+        scope: Option<&str>,
+        project_key: Option<&str>,
+        session_error: &'static str,
+    ) -> Result<(MemoryScope, ResolvedMemoryAccess), ToolError> {
+        let scope = Self::durable_scope(scope, session_error)?;
+        let access = self
+            .resolve_memory_access(project_key, ctx, Some(scope))
+            .await?;
+        Ok((scope, access))
+    }
+
     async fn resolve_memory_access(
         &self,
         explicit: Option<&str>,
@@ -196,14 +201,12 @@ impl MemoryTool {
             _ => None,
         };
         if let Some(project_id) = project {
-            if explicit
-                .as_deref()
-                .is_some_and(|requested| requested != project_id.as_str())
-            {
-                return Err(ToolError::invalid_arguments(
-                    "project_key cannot override the session's assigned Project",
-                ));
-            }
+            ToolError::invalid_if(
+                explicit
+                    .as_deref()
+                    .is_some_and(|requested| requested != project_id.as_str()),
+                "project_key cannot override the session's assigned Project",
+            )?;
             let section_id = if matches!(requested_scope, Some(MemoryScope::Section) | None) {
                 self.section_for_context(ctx, &project_id).await
             } else {
@@ -226,16 +229,14 @@ impl MemoryTool {
         if requested_scope == Some(MemoryScope::Section) {
             return Err(ToolError::InvalidArguments(SECTION_UNAVAILABLE.to_string()));
         }
-        if explicit.is_some() {
-            return Err(ToolError::invalid_arguments(
-                "project_key requires the session to be assigned to that Project",
-            ));
-        }
-        if requested_scope == Some(MemoryScope::Project) {
-            return Err(ToolError::invalid_arguments(
-                "Project memory requires an assigned Project",
-            ));
-        }
+        ToolError::invalid_if(
+            explicit.is_some(),
+            "project_key requires the session to be assigned to that Project",
+        )?;
+        ToolError::invalid_if(
+            requested_scope == Some(MemoryScope::Project),
+            "Project memory requires an assigned Project",
+        )?;
         Ok(ResolvedMemoryAccess {
             session,
             store: self.memory_store.clone(),
@@ -246,11 +247,8 @@ impl MemoryTool {
 
 #[async_trait]
 impl Tool for MemoryTool {
-    fn name(&self) -> &str {
-        "memory"
-    }
-
-    fn description(&self) -> &str {
+    bamboo_agent_core::static_tool_metadata!(
+        "memory",
         concat!(
             "Recall decisions and preferences. Remember or forget on explicit request. Use session_read for Session notes. ",
             "Start durable recall with a short lexical query and scope. Default compact top-3 results contain IDs and summaries, no bodies. ",
@@ -259,8 +257,8 @@ impl Tool for MemoryTool {
             "Bamboo is the trusted scope authority. Query the assigned Section first for its facts. Without a Section, keep Section-only context in Session notes. ",
             "Verify live state for changing or consequential facts. Unconfirmed reflect proposals expire. Use lessons for verified guidance. ",
             "Retrieval is embedding-free. Blank queries list records."
-        )
-    }
+        ),
+    );
 
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -438,8 +436,7 @@ impl Tool for MemoryTool {
 
     fn classify(&self, args: &serde_json::Value) -> ToolClass {
         let action = args
-            .get("action")
-            .and_then(|value| value.as_str())
+            .str_field("action")
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
@@ -462,9 +459,7 @@ impl Tool for MemoryTool {
         args: serde_json::Value,
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
-        let session_id = ctx
-            .session_id()
-            .ok_or_else(|| ToolError::execution("memory requires a session_id in tool context"))?;
+        let session_id = ctx.require_session_id("memory")?;
 
         let parsed = Self::parse_arguments(args, ctx.plan_read_only)?;
         let note = |action, topic: Option<String>, content: Option<String>, max_chars| async move {
@@ -554,38 +549,38 @@ impl Tool for MemoryTool {
             MemoryArgs::Consolidate(args) => self.consolidate(&ctx, session_id, args).await,
             MemoryArgs::Purge(args) => self.purge(&ctx, args).await,
             MemoryArgs::Inspect { scope, project_key } => {
-                let scope = Self::durable_scope(
-                    Some(&scope),
-                    "inspect supports durable scopes only in v1",
-                )?;
-                let memory_access = self
-                    .resolve_memory_access(project_key.as_deref(), &ctx, Some(scope))
+                let (scope, access) = self
+                    .durable_access(
+                        &ctx,
+                        Some(&scope),
+                        project_key.as_deref(),
+                        "inspect supports durable scopes only in v1",
+                    )
                     .await?;
-                let result = memory_access
-                    .inspect_visible(scope, "inspect memory")
-                    .await?;
+                let result = access.inspect_visible(scope, "inspect memory").await?;
                 Ok(data_result("inspect", result))
             }
             MemoryArgs::Rebuild { scope, project_key } => {
-                let scope = Self::durable_scope(
-                    Some(&scope),
-                    "rebuild supports durable scopes only in v1",
-                )?;
-                let memory_access = self
-                    .resolve_memory_access(project_key.as_deref(), &ctx, Some(scope))
+                let (scope, access) = self
+                    .durable_access(
+                        &ctx,
+                        Some(&scope),
+                        project_key.as_deref(),
+                        "rebuild supports durable scopes only in v1",
+                    )
                     .await?;
-                memory_access
+                access
                     .store
-                    .rebuild_scope(scope, memory_access.project_key.as_deref())
+                    .rebuild_scope(scope, access.project_key.as_deref())
                     .await
                     .map_err(store_error("rebuild memory artifacts"))?;
-                let inspect = memory_access
+                let inspect = access
                     .inspect_visible(scope, "inspect rebuilt memory")
                     .await?;
-                Ok(json_result(json!({
+                Ok(ToolResult::json(json!({
                     "action": "rebuild",
                     "scope": scope,
-                    "project_key": memory_access.project_key,
+                    "project_key": access.project_key,
                     "data": inspect,
                 })))
             }

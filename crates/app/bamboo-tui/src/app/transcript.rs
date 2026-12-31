@@ -281,14 +281,14 @@ impl App {
             .chat
             .block_ui
             .get(&id)
-            .map(|state| state.diff_wrap)
-            .unwrap_or(true);
+            .is_none_or(|state| state.diff_wrap);
         let total = self
             .conversation_blocks()
             .into_iter()
             .find(|block| block.id == id)
-            .map(|block| block.detail_line_count(self.chat.content_width.get(), diff_wrap))
-            .unwrap_or(0);
+            .map_or(0, |block| {
+                block.detail_line_count(self.chat.content_width.get(), diff_wrap)
+            });
         let state = self.chat.block_ui.entry(id).or_default();
         if !state.expanded || total <= CONVERSATION_DETAIL_VIEWPORT {
             return;

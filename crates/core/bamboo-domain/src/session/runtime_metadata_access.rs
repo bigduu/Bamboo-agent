@@ -22,6 +22,36 @@ pub const STARTUP_HANDOFF_AT_KEY: &str = "execute.startup_handoff_at";
 
 const MODEL_SELECTION_REVISION: &str = "session.model_selection_revision";
 
+// Only the fields whose sole policy is a typed string and a single
+// legacy copy belong here. Diagnostics, skill-mode aliases and JSON
+// payloads have additional rules and stay explicit below.
+macro_rules! mirrored_text {
+    ($( $field:ident ($key:ident) => $get:ident, $set:ident $(, $clear:ident)?; )+) => { $(
+        #[doc = concat!("Read `", stringify!($field), "`, falling back to legacy metadata.")]
+        pub fn $get(&self) -> Option<String> {
+            self.runtime_str(|m| m.$field.as_ref(), keys::$key)
+        }
+
+        #[doc = concat!("Persist `", stringify!($field), "` in typed and legacy metadata.")]
+        pub fn $set(&mut self, value: impl Into<String>) {
+            let value = value.into();
+            self.runtime_metadata_mut().$field = Some(value.clone());
+            self.metadata.insert(keys::$key.into(), value);
+        }
+
+        $(
+            #[doc = concat!("Clear both copies of `", stringify!($field), "`.")]
+            pub fn $clear(&mut self) {
+                if let Some(meta) = self.runtime_metadata.as_mut() {
+                    meta.$field = None;
+                }
+                self.metadata.remove(keys::$key);
+                self.prune_runtime_metadata();
+            }
+        )?
+    )+ };
+}
+
 impl Session {
     /// Mutable handle to the typed runtime metadata, creating it on demand.
     fn runtime_metadata_mut(&mut self) -> &mut SessionRuntimeMetadata {
@@ -53,33 +83,41 @@ impl Session {
             .or_else(|| self.metadata.get(legacy_key).cloned())
     }
 
-    // ------------------------------------------------------------------
-    // subagent_type
-    // ------------------------------------------------------------------
-
-    pub fn subagent_type(&self) -> Option<String> {
-        self.runtime_str(|m| m.subagent_type.as_ref(), keys::SUBAGENT_TYPE)
+    // Stable Project identity, versions and execution options all use the same mirror.
+    mirrored_text! {
+        subagent_type (SUBAGENT_TYPE) => subagent_type, set_subagent_type;
+        last_run_status (LAST_RUN_STATUS) => last_run_status, set_last_run_status;
+        provider_name (PROVIDER_NAME) => provider_name, set_provider_name;
+        reasoning_effort (REASONING_EFFORT) =>
+            reasoning_effort_meta, set_reasoning_effort_meta, clear_reasoning_effort_meta;
+        enhance_prompt (ENHANCE_PROMPT) => enhance_prompt, set_enhance_prompt, clear_enhance_prompt;
+        task_list_version (TASK_LIST_VERSION) =>
+            task_list_version_meta, set_task_list_version_meta, clear_task_list_version_meta;
+        todo_list_version (TODO_LIST_VERSION) => todo_list_version_meta, set_todo_list_version_meta;
+        workspace_path (WORKSPACE_PATH) => workspace_path_meta, set_workspace_path_meta;
+        project_id (PROJECT_ID) => project_id_meta, set_project_id_meta, clear_project_id_meta;
     }
 
-    pub fn set_subagent_type(&mut self, value: impl Into<String>) {
-        let value = value.into();
-        self.runtime_metadata_mut().subagent_type = Some(value.clone());
-        self.metadata.insert(keys::SUBAGENT_TYPE.to_string(), value);
+    /// Rebase the task list and its version as one unit. The caller retains
+    /// its own conversation, admission cursor and managed blocker.
+    pub fn adopt_task_control_plane(&mut self, durable: &Session) {
+        self.replace_task_control_plane(
+            durable.task_list.clone(),
+            durable.task_list_version_meta(),
+        );
     }
 
-    // ------------------------------------------------------------------
-    // last_run_status
-    // ------------------------------------------------------------------
-
-    pub fn last_run_status(&self) -> Option<String> {
-        self.runtime_str(|m| m.last_run_status.as_ref(), keys::LAST_RUN_STATUS)
-    }
-
-    pub fn set_last_run_status(&mut self, value: impl Into<String>) {
-        let value = value.into();
-        self.runtime_metadata_mut().last_run_status = Some(value.clone());
-        self.metadata
-            .insert(keys::LAST_RUN_STATUS.to_string(), value);
+    /// Restore or clear the plan and both revision copies together.
+    pub fn replace_task_control_plane(
+        &mut self,
+        plan: Option<super::TaskList>,
+        version: Option<String>,
+    ) {
+        self.task_list = plan;
+        match version {
+            Some(version) => self.set_task_list_version_meta(version),
+            None => self.clear_task_list_version_meta(),
+        }
     }
 
     // ------------------------------------------------------------------
@@ -94,8 +132,7 @@ impl Session {
         let value = value.into();
         self.retain_llm_request_diagnostic_for_error(&value);
         self.runtime_metadata_mut().last_run_error = Some(value.clone());
-        self.metadata
-            .insert(keys::LAST_RUN_ERROR.to_string(), value);
+        self.set_raw_metadata(keys::LAST_RUN_ERROR, value);
     }
 
     pub fn clear_last_run_error(&mut self) {
@@ -108,8 +145,8 @@ impl Session {
     }
 
     pub fn mark_startup_handoff_at(&mut self, at: DateTime<Utc>) {
-        self.metadata.insert(
-            STARTUP_HANDOFF_AT_KEY.into(),
+        self.set_raw_metadata(
+            STARTUP_HANDOFF_AT_KEY,
             at.to_rfc3339_opts(SecondsFormat::Millis, true),
         );
     }
@@ -117,8 +154,7 @@ impl Session {
     /// Project the current transcript tail as work pending execution.
     pub fn mark_turn_pending_at(&mut self, at: DateTime<Utc>) {
         if let Some(message) = self.messages.last() {
-            self.metadata
-                .insert(PENDING_TURN_ID_KEY.into(), message.id.clone());
+            self.set_raw_metadata(PENDING_TURN_ID_KEY, message.id.clone());
         }
         self.set_last_run_status("pending");
         self.clear_last_run_error();
@@ -127,12 +163,7 @@ impl Session {
 
     /// Remove the legacy pending projection for this exact retired input.
     pub fn retire_queued_chat_projection(&mut self, id: &super::SessionMessageId) -> bool {
-        if self
-            .metadata
-            .get(QUEUED_CHAT_INGRESS_KEY)
-            .map(String::as_str)
-            != Some(id.as_str())
-        {
+        if self.raw_metadata(QUEUED_CHAT_INGRESS_KEY) != Some(id.as_str()) {
             return false;
         }
         self.metadata.remove(QUEUED_CHAT_INGRESS_KEY);
@@ -197,21 +228,6 @@ impl Session {
             .filter(|intent| *intent == generation && !self.is_child_launch_cancelled(*intent))
     }
 
-    // ------------------------------------------------------------------
-    // provider_name
-    // ------------------------------------------------------------------
-
-    pub fn provider_name(&self) -> Option<String> {
-        self.runtime_str(|m| m.provider_name.as_ref(), keys::PROVIDER_NAME)
-    }
-
-    pub fn set_provider_name(&mut self, value: impl Into<String>) {
-        let value = value.into();
-        self.runtime_metadata_mut().provider_name = Some(value.clone());
-        self.metadata.insert(keys::PROVIDER_NAME.to_string(), value);
-    }
-
-    // ------------------------------------------------------------------
     /// Revision of the model/effort explicitly selected through the Session API.
     /// Older sessions keep their original execution defaults until edited.
     pub fn model_selection_revision(&self) -> Option<u64> {
@@ -223,8 +239,7 @@ impl Session {
             .model_selection_revision()
             .unwrap_or_default()
             .checked_add(1)?;
-        self.metadata
-            .insert(MODEL_SELECTION_REVISION.into(), revision.to_string());
+        self.set_raw_metadata(MODEL_SELECTION_REVISION, revision.to_string());
         Some(revision)
     }
 
@@ -267,8 +282,7 @@ impl Session {
                 }
             }
         }
-        self.metadata
-            .insert(MODEL_SELECTION_REVISION.into(), revision.to_string());
+        self.set_raw_metadata(MODEL_SELECTION_REVISION, revision.to_string());
     }
 
     // pending_injected_messages (JSON-string on the legacy map)
@@ -296,8 +310,7 @@ impl Session {
     pub fn set_pending_injected_messages(&mut self, messages: Vec<serde_json::Value>) {
         let serialized = serde_json::to_string(&messages).unwrap_or_else(|_| "[]".to_string());
         self.runtime_metadata_mut().pending_injected_messages = Some(messages);
-        self.metadata
-            .insert(keys::PENDING_INJECTED_MESSAGES.to_string(), serialized);
+        self.set_raw_metadata(keys::PENDING_INJECTED_MESSAGES, serialized);
     }
 
     /// True when there are queued injected messages on either plane.
@@ -330,6 +343,13 @@ impl Session {
     // ------------------------------------------------------------------
     // typed durable SessionInbox admission state (no legacy mirror)
     // ------------------------------------------------------------------
+
+    pub fn supervised_root_outcomes(&self) -> Option<&super::SupervisedRootOutcomes> {
+        self.runtime_metadata
+            .as_ref()?
+            .supervised_root_outcomes
+            .as_ref()
+    }
 
     pub fn session_inbox_admission(&self) -> Option<&super::SessionInboxAdmissionState> {
         self.runtime_metadata
@@ -367,8 +387,7 @@ impl Session {
     pub fn set_selected_skill_ids(&mut self, ids: Vec<String>) {
         let serialized = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string());
         self.runtime_metadata_mut().selected_skill_ids = Some(ids);
-        self.metadata
-            .insert(keys::SELECTED_SKILL_IDS.to_string(), serialized);
+        self.set_raw_metadata(keys::SELECTED_SKILL_IDS, serialized);
     }
 
     pub fn clear_selected_skill_ids(&mut self) {
@@ -413,7 +432,7 @@ impl Session {
     pub fn set_skill_mode(&mut self, value: impl Into<String>) {
         let value = value.into();
         self.runtime_metadata_mut().skill_mode = Some(value.clone());
-        self.metadata.insert(keys::SKILL_MODE.to_string(), value);
+        self.set_raw_metadata(keys::SKILL_MODE, value);
     }
 
     pub fn clear_skill_mode(&mut self) {
@@ -425,63 +444,16 @@ impl Session {
     }
 
     // ------------------------------------------------------------------
-    // reasoning_effort (string form)
-    // ------------------------------------------------------------------
-
-    pub fn reasoning_effort_meta(&self) -> Option<String> {
-        self.runtime_str(|m| m.reasoning_effort.as_ref(), keys::REASONING_EFFORT)
-    }
-
-    pub fn set_reasoning_effort_meta(&mut self, value: impl Into<String>) {
-        let value = value.into();
-        self.runtime_metadata_mut().reasoning_effort = Some(value.clone());
-        self.metadata
-            .insert(keys::REASONING_EFFORT.to_string(), value);
-    }
-
-    pub fn clear_reasoning_effort_meta(&mut self) {
-        if let Some(metadata) = self.runtime_metadata.as_mut() {
-            metadata.reasoning_effort = None;
-        }
-        self.metadata.remove(keys::REASONING_EFFORT);
-        self.prune_runtime_metadata();
-    }
-
-    // ------------------------------------------------------------------
-    // enhance_prompt
-    // ------------------------------------------------------------------
-
-    pub fn enhance_prompt(&self) -> Option<String> {
-        self.runtime_str(|m| m.enhance_prompt.as_ref(), keys::ENHANCE_PROMPT)
-    }
-
-    pub fn set_enhance_prompt(&mut self, value: impl Into<String>) {
-        let value = value.into();
-        self.runtime_metadata_mut().enhance_prompt = Some(value.clone());
-        self.metadata
-            .insert(keys::ENHANCE_PROMPT.to_string(), value);
-    }
-
-    pub fn clear_enhance_prompt(&mut self) {
-        if let Some(rm) = self.runtime_metadata.as_mut() {
-            rm.enhance_prompt = None;
-        }
-        self.metadata.remove(keys::ENHANCE_PROMPT);
-        self.prune_runtime_metadata();
-    }
-
-    // ------------------------------------------------------------------
     // root_orchestration_prompt
     // ------------------------------------------------------------------
 
     /// Only a standard interactive Root can carry this choice across a
     /// queued turn. Check both at ingress and against the owner's checkpoint.
     pub fn accepts_queued_root_delegation(&self) -> bool {
-        self.kind == SessionKind::Root
+        self.has_ordinary_root_authority()
             && self.parent_session_id.is_none()
             && self.spawn_depth == 0
             && self.root_session_id == self.id
-            && self.authority_identity.is_ordinary()
             && self.id != super::DEFAULT_SUPERVISOR_SESSION_ID
             && !self.root_orchestration_only_enabled()
             && !self.is_project_manager_session()
@@ -516,10 +488,7 @@ impl Session {
         let changed = self.root_orchestration_prompt_enabled() != enabled;
         if enabled {
             self.runtime_metadata_mut().root_orchestration_prompt = Some(true);
-            self.metadata.insert(
-                keys::ROOT_ORCHESTRATION_PROMPT.to_string(),
-                "true".to_string(),
-            );
+            self.set_raw_metadata(keys::ROOT_ORCHESTRATION_PROMPT, "true");
         } else {
             if let Some(metadata) = self.runtime_metadata.as_mut() {
                 metadata.root_orchestration_prompt = None;
@@ -535,73 +504,6 @@ impl Session {
                 super::model_context::ModelContextResetReason::CacheScopeChanged,
             );
         }
-    }
-
-    // ------------------------------------------------------------------
-    // task_list_version / todo_list_version (string form)
-    // ------------------------------------------------------------------
-
-    pub fn task_list_version_meta(&self) -> Option<String> {
-        self.runtime_str(|m| m.task_list_version.as_ref(), keys::TASK_LIST_VERSION)
-    }
-
-    pub fn set_task_list_version_meta(&mut self, value: impl Into<String>) {
-        let value = value.into();
-        self.runtime_metadata_mut().task_list_version = Some(value.clone());
-        self.metadata
-            .insert(keys::TASK_LIST_VERSION.to_string(), value);
-    }
-
-    pub fn todo_list_version_meta(&self) -> Option<String> {
-        self.runtime_str(|m| m.todo_list_version.as_ref(), keys::TODO_LIST_VERSION)
-    }
-
-    pub fn set_todo_list_version_meta(&mut self, value: impl Into<String>) {
-        let value = value.into();
-        self.runtime_metadata_mut().todo_list_version = Some(value.clone());
-        self.metadata
-            .insert(keys::TODO_LIST_VERSION.to_string(), value);
-    }
-
-    // ------------------------------------------------------------------
-    // workspace_path
-    // ------------------------------------------------------------------
-
-    pub fn workspace_path_meta(&self) -> Option<String> {
-        self.runtime_str(|m| m.workspace_path.as_ref(), keys::WORKSPACE_PATH)
-    }
-
-    pub fn set_workspace_path_meta(&mut self, value: impl Into<String>) {
-        let value = value.into();
-        self.runtime_metadata_mut().workspace_path = Some(value.clone());
-        self.metadata
-            .insert(keys::WORKSPACE_PATH.to_string(), value);
-    }
-
-    // ------------------------------------------------------------------
-    // project_id
-    // ------------------------------------------------------------------
-
-    /// Read the stable Project identity, preferring typed runtime metadata and
-    /// falling back to the legacy metadata string during migration.
-    pub fn project_id_meta(&self) -> Option<String> {
-        self.runtime_str(|m| m.project_id.as_ref(), keys::PROJECT_ID)
-    }
-
-    /// Persist Project identity on both planes while legacy raw-map readers
-    /// remain in the tree.
-    pub fn set_project_id_meta(&mut self, value: impl Into<String>) {
-        let value = value.into();
-        self.runtime_metadata_mut().project_id = Some(value.clone());
-        self.metadata.insert(keys::PROJECT_ID.to_string(), value);
-    }
-
-    pub fn clear_project_id_meta(&mut self) {
-        if let Some(runtime_metadata) = self.runtime_metadata.as_mut() {
-            runtime_metadata.project_id = None;
-        }
-        self.metadata.remove(keys::PROJECT_ID);
-        self.prune_runtime_metadata();
     }
 }
 
@@ -887,6 +789,31 @@ mod tests {
             .as_ref()
             .map(|m| m.pending_injected_messages.is_none())
             .unwrap_or(true));
+    }
+
+    #[test]
+    fn task_rebase_updates_both_version_copies_without_clobbering_other_fields() {
+        let mut local = Session::new("s", "model");
+        let mut saved = local.clone();
+        local.set_task_list_version_meta("stale");
+        saved
+            .metadata
+            .insert(keys::TASK_LIST_VERSION.into(), "legacy".into());
+        local.adopt_task_control_plane(&saved);
+        assert_eq!(local.task_list_version_meta().as_deref(), Some("legacy"));
+        saved.set_task_list_version_meta("current");
+        saved
+            .metadata
+            .insert(keys::TASK_LIST_VERSION.into(), "older".into());
+        local.adopt_task_control_plane(&saved);
+        assert_eq!(local.metadata[keys::TASK_LIST_VERSION], "current");
+        saved.clear_task_list_version_meta();
+        local.adopt_task_control_plane(&saved);
+        assert!(local.runtime_metadata.is_none());
+        assert!(local.task_list_version_meta().is_none());
+        local.set_project_id_meta("project");
+        local.adopt_task_control_plane(&saved);
+        assert_eq!(local.project_id_meta().as_deref(), Some("project"));
     }
 
     #[test]

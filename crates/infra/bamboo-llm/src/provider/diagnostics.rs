@@ -98,9 +98,7 @@ impl CompletionDiagnostics {
     }
 
     fn state(&self) -> MutexGuard<'_, CompletionDiagnosticState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        bamboo_domain::poison::recover_silently(self.state.lock())
     }
 
     pub(crate) fn for_single_answer() -> Self {

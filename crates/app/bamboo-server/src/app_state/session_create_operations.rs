@@ -5,6 +5,9 @@
 //! never contain the raw idempotency key, title, prompt, workspace path, or
 //! provider configuration.
 
+use bamboo_domain::io_error::optional_io;
+use bamboo_domain::io_error::{invalid_data, invalid_input};
+use bamboo_domain::ResultContext;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,7 +17,6 @@ use bamboo_domain::SessionPermissionMode;
 use chrono::{DateTime, Duration, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;
@@ -194,7 +196,7 @@ impl SessionCreateOperationStore {
             Ok::<_, io::Error>(file)
         })
         .await
-        .map_err(|error| io::Error::other(format!("join operation lock task: {error}")))??;
+        .map_err_context("join operation lock task", io::Error::other)??;
         Ok(SessionCreateOperationGuard {
             _process: process,
             file,
@@ -232,7 +234,7 @@ impl SessionCreateOperationStore {
             }
         })
         .await
-        .map_err(|error| io::Error::other(format!("join operation try-lock task: {error}")))??;
+        .map_err_context("join operation try-lock task", io::Error::other)??;
         Ok(file.map(|file| SessionCreateOperationGuard {
             _process: process,
             file,
@@ -282,11 +284,7 @@ impl SessionCreateOperationStore {
         };
         if record.is_expired(Utc::now()) {
             let path = self.path_for(key_digest);
-            match tokio::fs::remove_file(&path).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
+            optional_io(tokio::fs::remove_file(&path).await)?;
             return Ok(None);
         }
         Ok(Some(record))
@@ -295,16 +293,13 @@ impl SessionCreateOperationStore {
     async fn load_raw(&self, key_digest: &str) -> io::Result<Option<SessionCreateOperationRecord>> {
         validate_digest(key_digest)?;
         let path = self.path_for(key_digest);
-        let bytes = match tokio::fs::read(&path).await {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(bytes) = optional_io(tokio::fs::read(&path).await)? else {
+            return Ok(None);
         };
-        let record: SessionCreateOperationRecord = serde_json::from_slice(&bytes)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let record: SessionCreateOperationRecord =
+            serde_json::from_slice(&bytes).map_err(invalid_data)?;
         if record.version != STORE_VERSION || record.key_digest != key_digest {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(invalid_data(
                 "session-create operation record identity mismatch",
             ));
         }
@@ -314,8 +309,7 @@ impl SessionCreateOperationStore {
     pub(crate) async fn save(&self, record: &SessionCreateOperationRecord) -> io::Result<()> {
         validate_digest(&record.key_digest)?;
         tokio::fs::create_dir_all(&self.root).await?;
-        let bytes = serde_json::to_vec_pretty(record)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let bytes = serde_json::to_vec_pretty(record).map_err(invalid_data)?;
         atomic_write(&self.path_for(&record.key_digest), &bytes).await
     }
 
@@ -329,10 +323,8 @@ impl SessionCreateOperationStore {
     /// filenames and atomic-write temporaries are outside this store's
     /// namespace and are ignored without logging their caller-controlled text.
     pub(crate) async fn prune_expired(&self) -> io::Result<usize> {
-        let mut entries = match tokio::fs::read_dir(&self.root).await {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-            Err(error) => return Err(error),
+        let Some(mut entries) = optional_io(tokio::fs::read_dir(&self.root).await)? else {
+            return Ok(0);
         };
         let mut candidates = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
@@ -361,16 +353,15 @@ impl SessionCreateOperationStore {
                     let Some(_claim) = self.try_lock(&digest).await? else {
                         continue;
                     };
-                    if self
+                    let still_expired = self
                         .load_raw(&digest)
                         .await?
-                        .is_some_and(|current| current.is_expired(Utc::now()))
+                        .is_some_and(|current| current.is_expired(Utc::now()));
+                    if still_expired
+                        && optional_io(tokio::fs::remove_file(self.path_for(&digest)).await)?
+                            .is_some()
                     {
-                        match tokio::fs::remove_file(self.path_for(&digest)).await {
-                            Ok(()) => deleted += 1,
-                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                            Err(error) => return Err(error),
-                        }
+                        deleted += 1;
                     }
                 }
                 Ok(Some(record)) if record.expires_at.is_none() => {
@@ -407,10 +398,8 @@ impl SessionCreateOperationStore {
             return Ok(Some(digest.clone()));
         }
         let prefix = id.simple().to_string();
-        let mut entries = match tokio::fs::read_dir(&self.root).await {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(mut entries) = optional_io(tokio::fs::read_dir(&self.root).await)? else {
+            return Ok(None);
         };
         while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name();
@@ -449,10 +438,7 @@ impl SessionCreateOperationStore {
             || record.created_at != birth
             || record.expires_at.is_some()
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Root reservation changed",
-            ));
+            return Err(invalid_data("Root reservation changed"));
         }
         record
             .supervised_delivery
@@ -493,7 +479,7 @@ pub(crate) fn validate_key(raw: &str) -> Result<(), &'static str> {
 }
 
 pub(crate) fn key_digest(raw: &str) -> String {
-    hex::encode(Sha256::digest(raw.as_bytes()))
+    bamboo_domain::sha256_hex(raw.as_bytes())
 }
 
 pub(crate) fn correlation_id(key_digest: &str) -> &str {
@@ -503,29 +489,24 @@ pub(crate) fn correlation_id(key_digest: &str) -> &str {
 /// Hash a recursively canonicalized JSON representation. The canonical bytes
 /// live only in memory; the durable record contains this digest alone.
 pub(crate) fn payload_fingerprint<T: Serialize>(value: &T) -> io::Result<String> {
-    let mut value = serde_json::to_value(value)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut value = serde_json::to_value(value).map_err(invalid_data)?;
     value.sort_all_objects();
-    let bytes = serde_json::to_vec(&value)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    Ok(hex::encode(Sha256::digest(bytes)))
+    let bytes = serde_json::to_vec(&value).map_err(invalid_data)?;
+    Ok(bamboo_domain::sha256_hex(&bytes))
 }
 
 fn validate_digest(digest: &str) -> io::Result<()> {
     if digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         Ok(())
     } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid session-create operation digest",
-        ))
+        Err(invalid_input("invalid session-create operation digest"))
     }
 }
 
 async fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "operation path has no parent")
-    })?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid_input("operation path has no parent"))?;
     tokio::fs::create_dir_all(parent).await?;
     let file_name = path
         .file_name()

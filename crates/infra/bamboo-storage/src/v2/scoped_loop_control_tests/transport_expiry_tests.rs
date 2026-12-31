@@ -318,7 +318,6 @@ async fn ordinary_root_and_child_without_scoped_carrier_do_not_require_runtime_o
             .session_json_path(&session.id)
             .await
             .unwrap()
-            .unwrap()
             .parent()
             .unwrap()
             .to_owned();

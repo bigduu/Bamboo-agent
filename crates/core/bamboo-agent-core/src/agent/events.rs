@@ -1184,64 +1184,38 @@ fn default_allow_custom() -> bool {
     true
 }
 
-/// Gold evaluation checkpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GoldCheckpoint {
-    PostRound,
-    Terminal,
-}
-
-impl GoldCheckpoint {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::PostRound => "post_round",
-            Self::Terminal => "terminal",
-        }
+bamboo_domain::wire_enum! {
+    /// Gold evaluation checkpoint.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum GoldCheckpoint {
+        PostRound => "post_round",
+        Terminal => "terminal",
     }
 }
 
-/// Gold evaluator decision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GoldDecision {
-    Continue,
-    Achieved,
-    Blocked,
-    NeedInput,
-    Exhausted,
-}
-
-impl GoldDecision {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Continue => "continue",
-            Self::Achieved => "achieved",
-            Self::Blocked => "blocked",
-            Self::NeedInput => "need_input",
-            Self::Exhausted => "exhausted",
-        }
+bamboo_domain::wire_enum! {
+    /// Gold evaluator decision.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum GoldDecision {
+        Continue => "continue",
+        Achieved => "achieved",
+        Blocked => "blocked",
+        NeedInput => "need_input",
+        Exhausted => "exhausted",
     }
 }
 
-/// Confidence level for a Gold evaluation result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GoldConfidence {
-    Low,
-    Medium,
-    High,
+bamboo_domain::wire_enum! {
+    /// Confidence level for a Gold evaluation result.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum GoldConfidence {
+        Low => "low",
+        Medium => "medium",
+        High => "high",
+    }
 }
 
 impl GoldConfidence {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-        }
-    }
-
     /// Ordinal rank for threshold comparisons (`Low` < `Medium` < `High`).
     pub fn rank(self) -> u8 {
         match self {

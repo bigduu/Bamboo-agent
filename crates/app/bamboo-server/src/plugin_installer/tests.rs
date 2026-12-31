@@ -139,6 +139,7 @@ async fn jiandu_preflight_and_direct_install_reject_overlap_before_mutation() {
                     &manifest,
                     &candidate,
                     InstallDisposition::FailIfInstalled,
+                    None,
                     &guard,
                 )
                 .await
@@ -817,7 +818,7 @@ async fn exercise_nova_upgrade(retire: bool) {
     {
         let guard = auto.begin_mutation().await.unwrap();
         let failure = auto
-            .install_with_operation_failing_final_commit(
+            .install_with_operation(
                 &manifest,
                 &dir,
                 source.clone(),
@@ -825,6 +826,7 @@ async fn exercise_nova_upgrade(retire: bool) {
                 Utc::now(),
                 None,
                 &guard,
+                super::InstallFault::FinalProvenanceCommit,
             )
             .await
             .unwrap_err();
@@ -2547,7 +2549,7 @@ async fn failed_upgrade_dropping_unrelated_service_preserves_retained_live_route
 
     let guard = installer.begin_mutation().await.unwrap();
     let error = installer
-        .install_with_operation_failing_before_service_replacement(
+        .install_with_operation(
             &new_manifest,
             &plugin_dir,
             PluginSource::LocalDir {
@@ -2555,7 +2557,9 @@ async fn failed_upgrade_dropping_unrelated_service_preserves_retained_live_route
             },
             InstallDisposition::Upgrade,
             Utc::now(),
+            None,
             &guard,
+            super::InstallFault::BeforeServiceReplacement,
         )
         .await
         .expect_err("injected failure must abort before service replacement");
@@ -2856,7 +2860,7 @@ async fn portable_hook_receipt_rollback_requires_matching_restored_bundle() {
         .unwrap();
     let guard = installer.begin_mutation().await.unwrap();
     installer
-        .install_with_operation_failing_final_commit(
+        .install_with_operation(
             &new,
             &root,
             PluginSource::LocalDir { path: root.clone() },
@@ -2864,6 +2868,7 @@ async fn portable_hook_receipt_rollback_requires_matching_restored_bundle() {
             Utc::now(),
             None,
             &guard,
+            super::InstallFault::FinalProvenanceCommit,
         )
         .await
         .expect_err("injected rollback");

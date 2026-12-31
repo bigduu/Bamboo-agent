@@ -116,8 +116,7 @@ fn gold_policy_allocation_identity(
 ) -> usize {
     policy
         .resource_allocation_identity()
-        .or_else(|| delegate.resource_allocation_identity())
-        .unwrap_or(Arc::as_ptr(delegate) as *const () as usize)
+        .unwrap_or_else(|| bamboo_llm::provider::allocation_identity_for(delegate))
 }
 
 // Queue/allocation identity is intentionally not proof of dispatch provenance.
@@ -703,10 +702,7 @@ impl Agent {
             storage: Some(self.runtime.storage.clone()),
             gold_config: resolve_gold_config(
                 &config,
-                session
-                    .metadata
-                    .get(GOLD_CONFIG_METADATA_KEY)
-                    .map(String::as_str),
+                session.raw_metadata(GOLD_CONFIG_METADATA_KEY),
             ),
             summary_target_ratio: memory.as_ref().map_or(0.20, |m| m.summary_target_ratio),
             summary_safe_window_percent: memory
@@ -752,6 +748,13 @@ impl Agent {
         Agent { runtime }
     }
 
+    // A run-specific override must never mutate the shared Agent.
+    fn fork_runtime(&self, configure: impl FnOnce(&mut AgentRuntime)) -> Self {
+        let mut runtime = (*self.runtime).clone();
+        configure(&mut runtime);
+        Self::from_runtime(Arc::new(runtime))
+    }
+
     /// Return only the Host's still-current explicitly injected provider.
     #[doc(hidden)]
     pub fn legacy_injected_provider_snapshot(
@@ -785,9 +788,7 @@ impl Agent {
         &self,
         turn: super::paced_loop_wakeup::PacedLoopTurn,
     ) -> Self {
-        let mut runtime = (*self.runtime).clone();
-        runtime.paced_loop_turn = Some(turn);
-        Self::from_runtime(Arc::new(runtime))
+        self.fork_runtime(|runtime| runtime.paced_loop_turn = Some(turn))
     }
 
     /// One execution's immutable persistence capability. Shared tool/provider
@@ -797,10 +798,10 @@ impl Agent {
         &self,
         persistence: Arc<dyn RuntimeSessionPersistence>,
     ) -> Self {
-        let mut runtime = (*self.runtime).clone();
-        runtime.persistence = persistence;
-        runtime.inherited_child_wait_captured = true;
-        Self::from_runtime(Arc::new(runtime))
+        self.fork_runtime(|runtime| {
+            runtime.persistence = persistence;
+            runtime.inherited_child_wait_captured = true;
+        })
     }
 
     #[doc(hidden)]
@@ -808,9 +809,7 @@ impl Agent {
         &self,
         work: crate::ticket_runtime::managed::ManagedWorkRuntime,
     ) -> Self {
-        let mut runtime = (*self.runtime).clone();
-        runtime.managed_work = Some(Arc::new(work));
-        Self::from_runtime(Arc::new(runtime))
+        self.fork_runtime(|runtime| runtime.managed_work = Some(Arc::new(work)))
     }
 
     pub(crate) fn managed_work_runtime(
@@ -823,9 +822,7 @@ impl Agent {
     /// from configuration. The shared agent and caller-owned runs stay unchanged.
     #[doc(hidden)]
     pub fn with_config_derived_image_fallback(&self) -> Self {
-        let mut runtime = (*self.runtime).clone();
-        runtime.legacy_image_from_config = true;
-        Self::from_runtime(Arc::new(runtime))
+        self.fork_runtime(|runtime| runtime.legacy_image_from_config = true)
     }
 
     /// Replace the per-run evidence for the selected legacy Vision client.
@@ -834,9 +831,7 @@ impl Agent {
         &self,
         source: Option<Arc<bamboo_llm::provider_registry::LegacyVisionProviderSource>>,
     ) -> Self {
-        let mut runtime = (*self.runtime).clone();
-        runtime.legacy_image_provider_source = source;
-        Self::from_runtime(Arc::new(runtime))
+        self.fork_runtime(|runtime| runtime.legacy_image_provider_source = source)
     }
 
     /// Adapt the default provider for this execution while retaining every
@@ -846,17 +841,13 @@ impl Agent {
         &self,
         adapter: impl FnOnce(Arc<dyn bamboo_llm::LLMProvider>) -> Arc<dyn bamboo_llm::LLMProvider>,
     ) -> Self {
-        let mut runtime = (*self.runtime).clone();
-        runtime.provider = adapter(runtime.provider.clone());
-        Self::from_runtime(Arc::new(runtime))
+        self.fork_runtime(|runtime| runtime.provider = adapter(runtime.provider.clone()))
     }
 
     /// Keep interrupted display records in history while continuing coherent model context.
     #[doc(hidden)]
     pub fn with_interrupted_resume_context(&self) -> Self {
-        let mut runtime = (*self.runtime).clone();
-        runtime.interrupted_resume_context = true;
-        Self::from_runtime(Arc::new(runtime))
+        self.fork_runtime(|runtime| runtime.interrupted_resume_context = true)
     }
 
     /// Bind a live-bootstrap Host to this execution only. The Host must retain
@@ -866,9 +857,7 @@ impl Agent {
         &self,
         host: Arc<dyn crate::runtime::config::LiveBootstrapHost>,
     ) -> Self {
-        let mut runtime = (*self.runtime).clone();
-        runtime.live_bootstrap_host = Some(host);
-        Self::from_runtime(Arc::new(runtime))
+        self.fork_runtime(|runtime| runtime.live_bootstrap_host = Some(host))
     }
 
     /// Allow a Host-owned interactive run to follow explicit Session profile edits.
@@ -878,13 +867,14 @@ impl Agent {
         registry: Arc<bamboo_llm::ProviderRegistry>,
         sessions: crate::session_cache::SessionCache,
     ) -> Self {
-        let mut runtime = (*self.runtime).clone();
-        runtime.session_model_router = Some(Arc::new(crate::runtime::config::SessionModelRouter {
-            config: runtime.config.clone(),
-            registry,
-            sessions,
-        }));
-        Self::from_runtime(Arc::new(runtime))
+        self.fork_runtime(|runtime| {
+            runtime.session_model_router =
+                Some(Arc::new(crate::runtime::config::SessionModelRouter {
+                    config: runtime.config.clone(),
+                    registry,
+                    sessions,
+                }));
+        })
     }
 
     /// Bind a live background route to this execution without changing other roles.
@@ -893,9 +883,7 @@ impl Agent {
         &self,
         resolver: crate::runtime::config::BackgroundModelResolver,
     ) -> Self {
-        let mut runtime = (*self.runtime).clone();
-        runtime.background_model_resolver = Some(resolver);
-        Self::from_runtime(Arc::new(runtime))
+        self.fork_runtime(|runtime| runtime.background_model_resolver = Some(resolver))
     }
 
     /// Install a run-keyed auxiliary resolver on this Agent clone only.
@@ -908,14 +896,14 @@ impl Agent {
                 + Sync,
         >,
     ) -> Self {
-        let mut runtime = (*self.runtime).clone();
-        runtime.auxiliary_model_resolver_factory = Some(factory);
-        // The factory resolves background and summary with the other roles.
-        // Inherited overrides could belong to another run and would otherwise
-        // replace those selections with a second config read.
-        runtime.background_model_resolver = None;
-        runtime.resume_auxiliary_resolver = None;
-        Self::from_runtime(Arc::new(runtime))
+        self.fork_runtime(|runtime| {
+            runtime.auxiliary_model_resolver_factory = Some(factory);
+            // The factory resolves background and summary with the other roles.
+            // Inherited overrides could belong to another run and would otherwise
+            // replace those selections with a second config read.
+            runtime.background_model_resolver = None;
+            runtime.resume_auxiliary_resolver = None;
+        })
     }
 
     /// Bind a resumed Connect run's live summary/background selection.
@@ -924,9 +912,7 @@ impl Agent {
         &self,
         resolver: crate::runtime::config::ResumeAuxiliaryResolver,
     ) -> Self {
-        let mut runtime = (*self.runtime).clone();
-        runtime.resume_auxiliary_resolver = Some(resolver);
-        Self::from_runtime(Arc::new(runtime))
+        self.fork_runtime(|runtime| runtime.resume_auxiliary_resolver = Some(resolver))
     }
 
     /// Opt a Host-owned non-HTTP consumer into per-attempt Gold provenance.
@@ -936,9 +922,7 @@ impl Agent {
         &self,
         resolver: crate::runtime::host_gold::HostGoldOriginResolver,
     ) -> Self {
-        let mut runtime = (*self.runtime).clone();
-        runtime.host_gold_origin_resolver = Some(resolver);
-        Self::from_runtime(Arc::new(runtime))
+        self.fork_runtime(|runtime| runtime.host_gold_origin_resolver = Some(resolver))
     }
 
     /// Bind the Host's Gold route to this execution without changing SDK defaults.
@@ -949,10 +933,10 @@ impl Agent {
         &self,
         resolver: crate::runtime::config::GoldTargetResolver,
     ) -> Self {
-        let mut runtime = (*self.runtime).clone();
-        runtime.gold_target_resolver = Some(resolver);
-        runtime.child_resume_gold_selected = None;
-        Self::from_runtime(Arc::new(runtime))
+        self.fork_runtime(|runtime| {
+            runtime.gold_target_resolver = Some(resolver);
+            runtime.child_resume_gold_selected = None;
+        })
     }
 
     /// Add a managed Host policy while retaining any inherited Gold policy.
@@ -961,12 +945,12 @@ impl Agent {
         &self,
         resolver: crate::runtime::config::GoldTargetResolver,
     ) -> Self {
-        let mut runtime = (*self.runtime).clone();
-        runtime.gold_target_resolver = Some(compose_child_gold_policy(
-            runtime.gold_target_resolver.take(),
-            resolver,
-        ));
-        Self::from_runtime(Arc::new(runtime))
+        self.fork_runtime(|runtime| {
+            runtime.gold_target_resolver = Some(compose_child_gold_policy(
+                runtime.gold_target_resolver.take(),
+                resolver,
+            ));
+        })
     }
 
     // Only managed child resume opts into an exact selected-main check. SDK
@@ -976,13 +960,13 @@ impl Agent {
         selected: Arc<dyn bamboo_llm::LLMProvider>,
         resolver: crate::runtime::config::GoldTargetResolver,
     ) -> Self {
-        let mut runtime = (*self.runtime).clone();
-        runtime.gold_target_resolver = Some(compose_child_gold_policy(
-            runtime.gold_target_resolver.take(),
-            resolver,
-        ));
-        runtime.child_resume_gold_selected = Some(selected);
-        Self::from_runtime(Arc::new(runtime))
+        self.fork_runtime(|runtime| {
+            runtime.gold_target_resolver = Some(compose_child_gold_policy(
+                runtime.gold_target_resolver.take(),
+                resolver,
+            ));
+            runtime.child_resume_gold_selected = Some(selected);
+        })
     }
 
     /// Install the registered SDK adapter on this execution's runtime only.
@@ -1000,9 +984,7 @@ impl Agent {
         &self,
         host: Arc<dyn crate::runtime::config::SkillExecutionHost>,
     ) -> Self {
-        let mut runtime = (*self.runtime).clone();
-        runtime.sdk_skill_execution_host = Some(host);
-        Self::from_runtime(Arc::new(runtime))
+        self.fork_runtime(|runtime| runtime.sdk_skill_execution_host = Some(host))
     }
 
     /// Bind Workspace adoption to this execution without opting into Skill mode.
@@ -1011,9 +993,7 @@ impl Agent {
         &self,
         host: Arc<dyn crate::runtime::config::WorkspaceExecutionHost>,
     ) -> Self {
-        let mut runtime = (*self.runtime).clone();
-        runtime.workspace_execution_host = Some(host);
-        Self::from_runtime(Arc::new(runtime))
+        self.fork_runtime(|runtime| runtime.workspace_execution_host = Some(host))
     }
 
     /// Run the genuine portable submission hook before F and append. No old

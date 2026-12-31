@@ -6,6 +6,7 @@ use bamboo_compression::limits::{
 };
 use bamboo_compression::{ModelLimitsRegistry, TiktokenTokenCounter, TokenBudget, TokenCounter};
 use bamboo_domain::bounded_dedup::{BoundedFingerprintSet, DEFAULT_BOUNDED_FINGERPRINT_CAPACITY};
+use bamboo_domain::io_error::invalid_data;
 use bamboo_llm::provider::{LLMProvider, ProviderModelInfo};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -386,8 +387,7 @@ async fn resolve_configured_model_limit(
     let mut dedicated_registry = ModelLimitsRegistry::with_config_path(model_limits_path);
     let loaded = if let Some(section) = &config.model_limits_section {
         let snapshot = section.snapshot();
-        apply_model_limits_section(&mut dedicated_registry, &snapshot.data)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        apply_model_limits_section(&mut dedicated_registry, &snapshot.data).map_err(invalid_data)
     } else {
         dedicated_registry.load_user_config().await
     };

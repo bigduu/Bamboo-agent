@@ -71,7 +71,7 @@ pub(crate) fn prepare_with_fallback<T: Serialize + ?Sized>(
 ) -> ResponseResult<Option<PreparedMutationIdempotency>> {
     let key = if let Some(value) = request.headers().get(IDEMPOTENCY_KEY_HEADER) {
         let Ok(value) = value.to_str() else {
-            return Err(invalid_key_response(
+            return Err(invalid_idempotency_key_response(
                 "Idempotency-Key must contain only visible ASCII characters",
             )
             .into());
@@ -83,7 +83,7 @@ pub(crate) fn prepare_with_fallback<T: Serialize + ?Sized>(
     let Some(raw_key) = key else {
         return Ok(None);
     };
-    validate_key(raw_key).map_err(invalid_key_response)?;
+    validate_key(raw_key).map_err(invalid_idempotency_key_response)?;
 
     // Domain-separate mutation families while retaining the existing key
     // validation and SHA-256 implementation shared with POST /sessions.
@@ -108,24 +108,18 @@ pub(crate) fn prepare_with_fallback<T: Serialize + ?Sized>(
     }))
 }
 
-fn invalid_key_response(message: &str) -> HttpResponse {
-    HttpResponse::BadRequest().json(serde_json::json!({
-        "error": {
-            "type": "api_error",
-            "code": "invalid_idempotency_key",
-            "message": message,
-        }
-    }))
+pub(crate) fn invalid_idempotency_key_response(message: &str) -> HttpResponse {
+    HttpResponse::BadRequest().json(crate::error::api_error_body!(
+        "invalid_idempotency_key",
+        message,
+    ))
 }
 
 pub(crate) fn conflict_response() -> HttpResponse {
-    HttpResponse::Conflict().json(serde_json::json!({
-        "error": {
-            "type": "api_error",
-            "code": "idempotency_key_conflict",
-            "message": "Idempotency-Key was already used with a different request payload",
-        }
-    }))
+    HttpResponse::Conflict().json(crate::error::api_error_body!(
+        "idempotency_key_conflict",
+        "Idempotency-Key was already used with a different request payload",
+    ))
 }
 
 #[derive(Clone)]

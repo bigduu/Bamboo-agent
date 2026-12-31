@@ -5,6 +5,7 @@
 //! this helper so a stale in-memory Auto/Bypass snapshot cannot outrun a newer
 //! durable Default/Plan transition.
 
+use crate::runtime::runner::state_bridge::authoritative_permissions;
 use bamboo_agent_core::storage::Storage;
 use bamboo_agent_core::tools::{
     plan_mode_allows_tool, ExecutingSupervisorObservation, PendingToolOperation,
@@ -12,8 +13,9 @@ use bamboo_agent_core::tools::{
     PENDING_TOOL_OPERATION_METADATA_KEY,
 };
 use bamboo_agent_core::{AgentError, Message, PendingQuestionSource, Role, Session};
+use bamboo_domain::JsonFields;
 use bamboo_domain::{
-    permission_request_generation, AgentRuntimeState, PermissionMode,
+    permission_request_generation, AgentRuntimeState, PermissionMode, ResultContext,
     SESSION_COORDINATION_TOOL_NAME,
 };
 use bamboo_tools::permission::{
@@ -66,9 +68,7 @@ impl PermissionReplayOrigin {
         let Ok(payload) = serde_json::from_str::<serde_json::Value>(&message.content) else {
             return;
         };
-        if payload.get("status").and_then(serde_json::Value::as_str)
-            != Some("awaiting_permission_approval")
-        {
+        if payload.str_field("status") != Some("awaiting_permission_approval") {
             return;
         }
         let Some(request) = payload
@@ -280,7 +280,7 @@ pub fn restore_permission_replay_execution(
     }
     RetainedToolExecution::new(&target.tool_call, execution_name, known, contract)
         .map(Some)
-        .map_err(|error| AgentError::Tool(error.to_string()))
+        .map_err_text(AgentError::Tool)
 }
 
 fn unknown_spawn_contract() -> AgentError {
@@ -341,7 +341,7 @@ pub fn resolve_permission_replay_owner(
 ) -> Result<Option<String>, AgentError> {
     session
         .check_execution_compatibility()
-        .map_err(|error| AgentError::Tool(error.to_string()))?;
+        .map_err_text(AgentError::Tool)?;
     let operation = retained_operation(session, target)?;
     let request = retained_request(session, target)?;
     if let Some(operation) = operation {
@@ -649,7 +649,7 @@ pub fn validate_permission_replay_authority(
 ) -> Result<Option<ExecutingSupervisorObservation>, AgentError> {
     session
         .check_execution_compatibility()
-        .map_err(|error| AgentError::Tool(error.to_string()))?;
+        .map_err_text(AgentError::Tool)?;
     if let Some(operation) = retained_operation(session, target)? {
         if operation.execution_name() != execution_name {
             return Err(AgentError::Tool(
@@ -748,11 +748,10 @@ fn validated_replay_approvals(
         .cloned()
         .map(serde_json::from_value::<Vec<PermissionReplayApproval>>)
         .transpose()
-        .map_err(|error| {
-            AgentError::Tool(format!(
-                "permission replay approval ledger is invalid: {error}"
-            ))
-        })?
+        .map_err_context(
+            "permission replay approval ledger is invalid",
+            AgentError::Tool,
+        )?
         .unwrap_or_default();
     let (request, receipt) = message_permission_contract(session, target)?;
     if receipt.session_id != session.id || request.request_generation != replay_generation {
@@ -866,8 +865,7 @@ pub fn repark_permission_replay(
     let payload = match serde_json::from_str::<serde_json::Value>(&result.result) {
         Ok(payload)
             if result.display_preference.as_deref() == Some("request_permissions")
-                && payload.get("status").and_then(serde_json::Value::as_str)
-                    == Some("awaiting_permission_approval") =>
+                && payload.str_field("status") == Some("awaiting_permission_approval") =>
         {
             payload
         }
@@ -908,13 +906,11 @@ pub fn repark_permission_replay(
         ));
     }
     let question = payload
-        .get("question")
-        .and_then(serde_json::Value::as_str)
+        .str_field("question")
         .unwrap_or("Permission required")
         .to_string();
     let options = payload
-        .get("options")
-        .and_then(serde_json::Value::as_array)
+        .array_field("options")
         .map(|options| {
             options
                 .iter()
@@ -923,10 +919,7 @@ pub fn repark_permission_replay(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let allow_custom = payload
-        .get("allow_custom")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
+    let allow_custom = payload.bool_field("allow_custom").unwrap_or(false);
 
     let (old_request, old_receipt) = message_permission_contract(session, target)?;
     if old_receipt.session_id != session.id {
@@ -962,11 +955,10 @@ pub fn repark_permission_replay(
         .cloned()
         .map(serde_json::from_value::<Vec<PermissionReplayApproval>>)
         .transpose()
-        .map_err(|error| {
-            AgentError::Tool(format!(
-                "permission replay approval ledger is invalid: {error}"
-            ))
-        })?
+        .map_err_context(
+            "permission replay approval ledger is invalid",
+            AgentError::Tool,
+        )?
         .unwrap_or_default();
     if !approvals.iter().any(|approval| {
         approval.request == old_approval.request && approval.decision == old_approval.decision
@@ -1037,10 +1029,7 @@ pub fn repark_permission_replay(
     ] {
         session.metadata.remove(stale_resume_marker);
     }
-    session.metadata.insert(
-        "runtime.suspend_reason".to_string(),
-        "awaiting_clarification".to_string(),
-    );
+    session.set_raw_metadata("runtime.suspend_reason", "awaiting_clarification");
     session.set_last_run_status("suspended");
     Ok(Some(ReparkedPermissionApproval {
         question,
@@ -1056,10 +1045,7 @@ fn revised_since_request(running: &Session, durable: &Session) -> Result<bool, A
     let Some(id) = running.metadata.get(PERMISSION_REEXECUTE_METADATA_KEY) else {
         return Ok(false);
     };
-    let generation = running
-        .metadata
-        .get(PERMISSION_REEXECUTE_GENERATION_METADATA_KEY)
-        .map(String::as_str);
+    let generation = running.raw_metadata(PERMISSION_REEXECUTE_GENERATION_METADATA_KEY);
     // Reuse the full authoritative history already loaded for replay. Match
     // the exact result occurrence even when a provider reuses a tool ID.
     let Some(original) = find_permission_replay_target(running, id, generation) else {
@@ -1099,67 +1085,25 @@ pub async fn refresh_approval_replay_posture(
 ) -> Result<ApprovalReplayDecision, AgentError> {
     session
         .check_execution_compatibility()
-        .map_err(|error| AgentError::Tool(error.to_string()))?;
+        .map_err_text(AgentError::Tool)?;
+    const REFRESH_ERROR: &str = "authoritative approval replay posture refresh failed closed";
     let latest = storage
         .load_execution_admission_snapshot(&session.id)
         .await
-        .map_err(|error| {
-            AgentError::Tool(format!(
-                "authoritative approval replay posture refresh failed closed: {error}"
-            ))
-        })?
-        .ok_or_else(|| {
-            AgentError::Tool(
-                "authoritative approval replay posture refresh failed closed: session missing"
-                    .to_string(),
-            )
-        })?;
+        .map_err_context(REFRESH_ERROR, AgentError::Tool)?
+        .ok_or_else(|| AgentError::Tool(format!("{REFRESH_ERROR}: session missing")))?;
     latest
         .check_execution_compatibility()
-        .map_err(|error| AgentError::Tool(error.to_string()))?;
-    let latest_runtime = latest.agent_runtime_state.as_ref().ok_or_else(|| {
-        AgentError::Tool(
-            "authoritative approval replay posture refresh failed closed: typed mode missing"
-                .to_string(),
-        )
-    })?;
+        .map_err_text(AgentError::Tool)?;
+    let (latest_runtime, fresher_audit) =
+        authoritative_permissions(session, &latest, Default::default(), REFRESH_ERROR)?;
     let disk_mode = latest_runtime.effective_permission_mode();
-    let current_mode = session
-        .agent_runtime_state
-        .as_ref()
-        .map(AgentRuntimeState::effective_permission_mode)
-        .unwrap_or_default();
-
-    let should_adopt_audit = bamboo_domain::disk_permission_posture_is_fresher(
-        current_mode,
-        &session.metadata,
-        disk_mode,
-        &latest.metadata,
-    );
-    let fresher_audit = bamboo_domain::fresher_disk_permission_audit(
-        current_mode,
-        &session.metadata,
-        disk_mode,
-        &latest.metadata,
-    );
-    if should_adopt_audit && fresher_audit.is_none() {
-        return Err(AgentError::Tool(
-            "authoritative approval replay posture refresh failed closed: complete audit unavailable"
-                .to_string(),
-        ));
-    }
-
-    // A replay may arrive after this Root ID was deleted and recreated, or
-    // after a host narrowed its tool catalog. Validate the same durable birth
-    // and revision proof used by normal tool dispatch before any grant or
-    // replay-marker mutation.
     session
         .adopt_root_tool_authority_from(&latest)
-        .map_err(|error| {
-            AgentError::Tool(format!(
-                "authoritative approval replay Root tool authority failed closed: {error}"
-            ))
-        })?;
+        .map_err_context(
+            "authoritative approval replay Root tool authority failed closed",
+            AgentError::Tool,
+        )?;
     if let Some(audit) = fresher_audit {
         audit.write_to(&mut session.metadata);
     }

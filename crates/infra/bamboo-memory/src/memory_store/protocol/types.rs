@@ -132,42 +132,33 @@ impl Default for MemoryRecallOptions {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum MemoryScope {
-    Session,
-    Project,
-    Global,
-    Section,
-}
-
-impl MemoryScope {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Session => "session",
-            Self::Project => "project",
-            Self::Global => "global",
-            Self::Section => "section",
-        }
+bamboo_domain::wire_enum! {
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+    pub enum MemoryScope {
+        Session => "session",
+        Project => "project",
+        Global => "global",
+        Section => "section",
     }
 }
 
-/// Independent time horizon attached to a memory, when provided.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[serde(rename_all = "snake_case")]
-pub enum TemporalGranularity {
-    /// Finest granularity. Highest churn, fastest to go stale (debugging notes,
-    /// today's working context). Least prefix-cache friendly → ranks last.
-    Day,
-    /// Sprint-level / weekly priorities and progress.
-    Week,
-    /// Monthly decisions and phase summaries.
-    Month,
-    /// Quarter-level direction, large refactor plans.
-    Quarter,
-    /// Coarsest granularity. Lowest churn, longest-lived (long-term goals, system
-    /// evolution). Most prefix-cache friendly → ranks first.
-    Year,
+bamboo_domain::wire_enum! {
+    /// Independent time horizon attached to a memory, when provided.
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub enum TemporalGranularity {
+        /// Finest granularity. Highest churn, fastest to go stale (debugging notes,
+        /// today's working context). Least prefix-cache friendly → ranks last.
+        Day => "day",
+        /// Sprint-level / weekly priorities and progress.
+        Week => "week",
+        /// Monthly decisions and phase summaries.
+        Month => "month",
+        /// Quarter-level direction, large refactor plans.
+        Quarter => "quarter",
+        /// Coarsest granularity. Lowest churn, longest-lived (long-term goals, system
+        /// evolution). Most prefix-cache friendly → ranks first.
+        Year => "year",
+    }
 }
 
 impl TemporalGranularity {
@@ -187,16 +178,6 @@ impl TemporalGranularity {
         Self::cache_stability_rank(granularity) > Self::cache_stability_rank(Some(Self::Month))
     }
 
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Day => "day",
-            Self::Week => "week",
-            Self::Month => "month",
-            Self::Quarter => "quarter",
-            Self::Year => "year",
-        }
-    }
-
     /// Parse a case-insensitive granularity token. Returns `None` for unknown values
     /// so callers can decide whether to error or fall back to the default.
     pub fn parse(value: &str) -> Option<Self> {
@@ -211,45 +192,24 @@ impl TemporalGranularity {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum DurableMemoryType {
-    User,
-    Feedback,
-    Project,
-    Reference,
-}
-
-impl DurableMemoryType {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::Feedback => "feedback",
-            Self::Project => "project",
-            Self::Reference => "reference",
-        }
+bamboo_domain::wire_enum! {
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+    pub enum DurableMemoryType {
+        User => "user",
+        Feedback => "feedback",
+        Project => "project",
+        Reference => "reference",
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum DurableMemoryStatus {
-    Active,
-    Stale,
-    Superseded,
-    Contradicted,
-    Archived,
-}
-
-impl DurableMemoryStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Stale => "stale",
-            Self::Superseded => "superseded",
-            Self::Contradicted => "contradicted",
-            Self::Archived => "archived",
-        }
+bamboo_domain::wire_enum! {
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+    pub enum DurableMemoryStatus {
+        Active => "active",
+        Stale => "stale",
+        Superseded => "superseded",
+        Contradicted => "contradicted",
+        Archived => "archived",
     }
 }
 

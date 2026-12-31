@@ -5,7 +5,7 @@ use crate::model_config_helper::{parse_session_gold_config, GOLD_CONFIG_METADATA
 use crate::runtime::config::AgentLoopConfig;
 use crate::runtime::goal_state::{read_goal_state, GoalState};
 use bamboo_agent_core::{AgentError, Message, Role, Session};
-use bamboo_domain::{AgentHookPoint, SessionKind};
+use bamboo_domain::{AgentHookPoint, ResultContext};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -24,25 +24,20 @@ pub struct GoalRestartCheckpoint {
 }
 
 fn supported_root(session: &Session) -> bool {
-    session.kind == SessionKind::Root
-        && session.authority_identity.is_ordinary()
+    session.has_ordinary_root_authority()
         && !crate::ticket_runtime::is_managed_work_root(session)
         && !session.has_runtime_wait()
 }
 
 fn explicitly_enabled(session: &Session, goal: &GoalState) -> bool {
-    parse_session_gold_config(
-        session
-            .metadata
-            .get(GOLD_CONFIG_METADATA_KEY)
-            .map(String::as_str),
+    parse_session_gold_config(session.raw_metadata(GOLD_CONFIG_METADATA_KEY)).is_some_and(
+        |config| {
+            config.enabled
+                && config.auto_continue_enabled
+                && config.resume_after_restart
+                && config.effective_goal() == Some(goal.objective.as_str())
+        },
     )
-    .is_some_and(|config| {
-        config.enabled
-            && config.auto_continue_enabled
-            && config.resume_after_restart
-            && config.effective_goal() == Some(goal.objective.as_str())
-    })
 }
 
 pub(crate) async fn arm(session: &mut Session, config: &AgentLoopConfig) {
@@ -86,7 +81,7 @@ pub(crate) async fn arm(session: &mut Session, config: &AgentLoopConfig) {
         message_id: message.id.clone(),
     };
     if let Ok(value) = serde_json::to_string(&checkpoint) {
-        session.metadata.insert(CHECKPOINT.into(), value);
+        session.set_raw_metadata(CHECKPOINT, value);
         if let Err(error) = persistence.checkpoint_runtime_session(session).await {
             // A failed acknowledgement can follow a successful write. Keep
             // the local marker so the next round still has to withdraw it.
@@ -113,16 +108,15 @@ pub(crate) async fn disarm_before_round(
         .is_some_and(|value| value != DISARMED)
     {
         // Persist a tombstone because runtime metadata merges preserve absent keys.
-        session.metadata.insert(CHECKPOINT.into(), DISARMED.into());
+        session.set_raw_metadata(CHECKPOINT, DISARMED);
         if let Some(persistence) = config.persistence.as_ref() {
             persistence
                 .checkpoint_runtime_session(session)
                 .await
-                .map_err(|error| {
-                    AgentError::Tool(format!(
-                        "Could not fence the Goal restart checkpoint: {error}"
-                    ))
-                })?;
+                .map_err_context(
+                    "Could not fence the Goal restart checkpoint",
+                    AgentError::Tool,
+                )?;
         }
     }
     Ok(())
@@ -161,8 +155,6 @@ pub fn eligible_checkpoint(
 }
 
 pub(crate) fn consume(session: &mut Session, checkpoint: &GoalRestartCheckpoint) {
-    session.metadata.insert(CHECKPOINT.into(), DISARMED.into());
-    session
-        .metadata
-        .insert(ATTEMPTED_GOAL.into(), checkpoint.goal_created_at.clone());
+    session.set_raw_metadata(CHECKPOINT, DISARMED);
+    session.set_raw_metadata(ATTEMPTED_GOAL, checkpoint.goal_created_at.clone());
 }

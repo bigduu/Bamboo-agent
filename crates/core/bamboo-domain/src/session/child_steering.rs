@@ -2,7 +2,6 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::{ActorActivationFence, Session, SessionKind, MAX_SESSION_PEER_MESSAGE_BYTES};
 
@@ -234,5 +233,5 @@ impl ChildSteeringRecord {
 
 fn steering_digest(value: &impl Serialize) -> String {
     let bytes = serde_json::to_vec(value).expect("Child steering identity is serializable");
-    hex::encode(Sha256::digest(bytes))
+    crate::sha256_hex(&bytes)
 }

@@ -5,7 +5,7 @@ use super::{
     Session, ToolHistoryProjection, ToolSchema,
 };
 use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
-use bamboo_domain::{session::history::is_hidden_from_ui, SessionKind};
+use bamboo_domain::session::history::is_hidden_from_ui;
 use bamboo_tools::tools::exec_command::{ArgumentPreviewBudget, ExecCommandScope};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -73,8 +73,7 @@ fn can_read_receipts(
         && native_protocol.is_none()
         && session.provider_transcript.groups().is_empty()
         && session_previous_response_id(session).is_none()
-        && session.kind == SessionKind::Root
-        && session.authority_identity.is_ordinary()
+        && session.has_ordinary_root_authority()
         && !session.is_project_manager_session()
         && session.supervisor_management.is_none()
         && !session.root_orchestration_only

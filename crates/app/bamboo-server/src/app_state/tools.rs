@@ -294,7 +294,7 @@ impl bamboo_engine::external_agents::runtime::NativeToolCeilingSource for HostNa
             .runtime_metadata
             .as_ref()
             .and_then(|meta| meta.project_id.as_deref());
-        let legacy = session.metadata.get("project_id").map(String::as_str);
+        let legacy = session.raw_metadata("project_id");
         let parse = |raw: &str| bamboo_domain::ProjectId::parse(raw.trim()).map_err(|_| invalid());
         let typed = typed.map(parse).transpose()?;
         let legacy = legacy.map(parse).transpose()?;

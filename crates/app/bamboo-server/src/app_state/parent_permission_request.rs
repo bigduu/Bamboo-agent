@@ -1,16 +1,16 @@
 //! Durable audit of the existing forced-ask reviewer, not a permission grant or
 //! a ParentRequest resolution/wait-cycle protocol.
 use bamboo_agent_core::{storage::Storage, Session};
+use bamboo_domain::json_size;
 use bamboo_domain::{
-    ActorDirectoryPort, ActorLogicalState, ActorSession, SessionKind, SessionMessageContent,
-    SessionMessageEnvelope, SessionMessageId, SessionProviderMessage, SessionRuntimeInstruction,
+    ActorDirectoryPort, ActorLogicalState, ActorSession, ParentRequest, SessionKind,
+    SessionMessageContent, SessionMessageEnvelope, SessionProviderMessage,
+    SessionRuntimeInstruction, PARENT_REQUEST_MAX_BYTES as MAX_REQUEST_BYTES,
 };
 use bamboo_subagent::proto::LogicalSessionIdentity;
 use bamboo_tools::permission::{PermissionReasonCode, PermissionRequest, PermissionType};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-
-const MAX_REQUEST_BYTES: usize = 8 * 1024;
 const MAX_PARENT_LINEAGE_ACTORS: usize = 16;
 
 /// Session ancestry describes the requested relationship; ActorDirectory is
@@ -221,11 +221,7 @@ pub(super) fn envelope(
         project_id: child.project_id.clone(),
         request_id: &request.request_id,
         request_generation: &request.request_generation,
-        operation_digest: SessionMessageId::stable(
-            "permission-operation",
-            &serde_json::to_value(request).ok()?,
-        )
-        .to_string(),
+        operation_digest: request.operation_digest().ok()?.to_string(),
         policy_revision: request.policy_revision,
         reason: request.reason_code,
         tool: tool.clone(),
@@ -233,13 +229,12 @@ pub(super) fn envelope(
         resource: resource.clone(),
     })
     .ok()?;
-    let id = SessionMessageId::stable(
-        "direct-parent-forced-approval-v1",
-        &json!({
-            "child": child.actor_id, "birth": child.session_created_at,
-            "parent": parent.id, "parent_birth": parent.created_at,
-            "generation": request.request_generation,
-        }),
+    let id = ParentRequest::forced_permission_id(
+        &child.actor_id,
+        child.session_created_at,
+        &parent.id,
+        parent.created_at,
+        &request.request_generation,
     );
     let display = format!("Child {} asks to use {tool} ({}) on {resource}. Direct parent: reply SubAgent(reply_to=\"{}\", message=\"approve_once\") or message=\"deny\" by deadline. No grant.", child.actor_id, request.permission_type.description(), id);
     let envelope = SessionMessageEnvelope::runtime_instruction(
@@ -259,7 +254,7 @@ pub(super) fn envelope(
         chrono::Utc::now(),
         None,
     );
-    (serde_json::to_vec(&envelope).ok()?.len() <= MAX_REQUEST_BYTES).then_some((envelope, display))
+    json_size::fits(&envelope, MAX_REQUEST_BYTES).then_some((envelope, display))
 }
 
 /// Transient review input is separate from the redacted durable audit. The

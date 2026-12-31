@@ -10,6 +10,7 @@ use super::{
 use crate::runtime::context_compaction::{
     BackgroundMessageSummaries, BackgroundSummaryContent, BackgroundSummaryOutput,
 };
+use crate::runtime::runner::round_lifecycle::stream_execution::RequestProjection;
 use bamboo_compression::{
     context_window_usage_percent, normalized_summary_target_ratio, CompressionCandidatePlan,
 };
@@ -304,11 +305,8 @@ pub(super) async fn adopt(
     let projection = projected_summary_request_tokens(
         session,
         &plan,
-        config,
-        model_name,
+        RequestProjection::new(config, model_name, tool_schemas, llm),
         &session_id,
-        tool_schemas,
-        llm,
         budget,
         counter,
         None,

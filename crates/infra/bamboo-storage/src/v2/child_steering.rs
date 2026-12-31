@@ -1,5 +1,6 @@
 //! A local Child steering obligation is admitted by one durable replacement.
 
+use bamboo_domain::io_error::optional_io;
 use bamboo_domain::{
     AdmissionCommit, AdmissionGate, ChildSteeringKey, ChildSteeringPhase, ChildSteeringRecord,
 };
@@ -29,9 +30,9 @@ impl SessionStoreV2 {
         record: &ChildSteeringRecord,
         runner_active: bool,
     ) -> io::Result<Option<Session>> {
-        record.validate().map_err(other_io_error)?;
+        record.validate().map_err(Error::other)?;
         let ChildSteeringPhase::Stopped { message } = &record.phase else {
-            return Err(other_io_error(
+            return Err(Error::other(
                 "Child steering draft requires a confirmed stop",
             ));
         };
@@ -42,15 +43,14 @@ impl SessionStoreV2 {
                 .as_ref()
                 != Some(record)
         {
-            return Err(other_io_error(
+            return Err(Error::other(
                 "Child steering draft requires its admitted operation",
             ));
         }
         let started = Instant::now();
         validate_session_id(root_id)?;
         let child_id = &record.key.child_id;
-        let lifecycle = self.lock_default_writer_lifecycle().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
+        let (lifecycle, task) = self.lock_writer_and_task().await?;
         let writer = self
             .acquire_session_write_lock(child_id, SaveKind::Full)
             .await?;
@@ -79,7 +79,7 @@ impl SessionStoreV2 {
             .find(|previous| previous.id == draft.id)
         {
             if previous.role != Role::User || previous.content != draft.content {
-                return Err(other_io_error("Child steering draft receipt conflicts"));
+                return Err(Error::other("Child steering draft receipt conflicts"));
             }
             sync_directory(&self.abs_path_from_rel(&Self::child_rel_path(root_id, child_id)))
                 .await?;
@@ -116,9 +116,9 @@ impl SessionStoreV2 {
         if exact_predecessor {
             child
                 .advance_child_launch_generation()
-                .ok_or_else(|| other_io_error("Child launch generation exhausted"))?;
+                .ok_or_else(|| Error::other("Child launch generation exhausted"))?;
         }
-        child.metadata.insert(DRAFT_OPERATION.into(), operation);
+        child.set_raw_metadata(DRAFT_OPERATION, operation);
         child.add_message(draft.clone());
         child.set_last_run_status("pending");
         child.clear_last_run_error();
@@ -188,10 +188,10 @@ impl SessionStoreV2 {
     /// Read only the steering namespace during boot. Ordinary Children do
     /// not need a full Session load or a new scheduler entry.
     pub async fn child_steering_ids(&self) -> io::Result<Vec<String>> {
-        let mut entries = match fs::read_dir(self.bamboo_home_dir.join(STEERING_DIRECTORY)).await {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error),
+        let Some(mut entries) =
+            optional_io(fs::read_dir(self.bamboo_home_dir.join(STEERING_DIRECTORY)).await)?
+        else {
+            return Ok(Vec::new());
         };
         let mut children = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
@@ -213,14 +213,14 @@ impl ChildSteeringJournal {
 
     pub async fn receipt(&self, key: &ChildSteeringKey) -> io::Result<Option<ChildSteeringRecord>> {
         if key.child_id != self.child_id {
-            return Err(other_io_error("Child steering journal target changed"));
+            return Err(Error::other("Child steering journal target changed"));
         }
         let record = read_record(&self.receipt_path(key), &self.child_id).await?;
         if record
             .as_ref()
             .is_some_and(|record| record.key != *key || record.phase.is_pending())
         {
-            return Err(other_io_error(
+            return Err(Error::other(
                 "Child steering receipt does not match its operation",
             ));
         }
@@ -235,14 +235,14 @@ impl ChildSteeringJournal {
         admission: &AdmissionGate,
     ) -> io::Result<AdmissionCommit<()>> {
         if !matches!(record.phase, ChildSteeringPhase::Accepted { .. }) {
-            return Err(other_io_error(
+            return Err(Error::other(
                 "Child steering admission requires an accepted intent",
             ));
         }
         let bytes = self.encode(record)?;
         if let Some(previous) = self.current().await? {
             if previous.phase.is_pending() || previous.key == record.key {
-                return Err(other_io_error(
+                return Err(Error::other(
                     "Child steering already has an operation to reconcile",
                 ));
             }
@@ -261,7 +261,7 @@ impl ChildSteeringJournal {
             .current()
             .await?
             .filter(|record| record.same_operation(next))
-            .ok_or_else(|| other_io_error("Child steering operation changed"))?;
+            .ok_or_else(|| Error::other("Child steering operation changed"))?;
         if previous == *next {
             return sync_directory(&self.directory).await;
         }
@@ -282,7 +282,7 @@ impl ChildSteeringJournal {
             )
         );
         if !legal {
-            return Err(other_io_error("Invalid Child steering phase transition"));
+            return Err(Error::other("Invalid Child steering phase transition"));
         }
         self.write_record(self.directory.join(CURRENT_RECORD), self.encode(next)?)
             .await
@@ -295,12 +295,12 @@ impl ChildSteeringJournal {
 
     fn encode(&self, record: &ChildSteeringRecord) -> io::Result<Vec<u8>> {
         if record.key.child_id != self.child_id {
-            return Err(other_io_error("Child steering journal target changed"));
+            return Err(Error::other("Child steering journal target changed"));
         }
-        record.validate().map_err(other_io_error)?;
+        record.validate().map_err(Error::other)?;
         let bytes = serde_json::to_vec(record)?;
         if bytes.len() as u64 > MAX_RECORD_BYTES {
-            return Err(other_io_error(
+            return Err(Error::other(
                 "Child steering record exceeds its storage limit",
             ));
         }
@@ -316,24 +316,22 @@ impl ChildSteeringJournal {
 }
 
 async fn read_record(path: &Path, child_id: &str) -> io::Result<Option<ChildSteeringRecord>> {
-    let file = match fs::File::open(path).await {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+    let Some(file) = optional_io(fs::File::open(path).await)? else {
+        return Ok(None);
     };
     let mut bytes = Vec::new();
     file.take(MAX_RECORD_BYTES + 1)
         .read_to_end(&mut bytes)
         .await?;
     if bytes.len() as u64 > MAX_RECORD_BYTES {
-        return Err(other_io_error(
+        return Err(Error::other(
             "Child steering record exceeds its storage limit",
         ));
     }
     let record: ChildSteeringRecord = serde_json::from_slice(&bytes)?;
-    record.validate().map_err(other_io_error)?;
+    record.validate().map_err(Error::other)?;
     if record.key.child_id != child_id {
-        return Err(other_io_error("Child steering journal target changed"));
+        return Err(Error::other("Child steering journal target changed"));
     }
     Ok(Some(record))
 }

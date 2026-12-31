@@ -17,6 +17,7 @@
 //!
 //! [render_pending_ask_type]: crate::connect::render::PendingAsk
 
+use bamboo_domain::io_error::not_found;
 use std::sync::Arc;
 
 use tokio::sync::broadcast;
@@ -602,9 +603,7 @@ impl Responder for EngineResponder {
                         && matches!(
                             (handoff.root_actor_writer(), persistence.root_actor_writer()),
                             (Some(handoff_owner), Some(persist_owner))
-                                if handoff_owner.fence == persist_owner.fence
-                                    && handoff_owner.created_at == persist_owner.created_at
-                                    && handoff_owner.conversation_generation == persist_owner.conversation_generation
+                                if handoff_owner == persist_owner
                         ) =>
                 {
                     Some(persistence)
@@ -711,7 +710,7 @@ impl Responder for EngineResponder {
                 None
             };
 
-            let transition = plan_mode_transition_event(session_id, plan_mode_transition.as_ref());
+            let transition = plan_mode_transition.map(|transition| transition.into_event(session_id));
             if target_changed || terminal_stop || startup_error.is_some() {
                 let stopped_message = terminal_stop.then(|| {
                     session
@@ -866,39 +865,6 @@ async fn publish_recorded_response_and_abandon(
     published
 }
 
-fn plan_mode_transition_event(
-    session_id: &str,
-    transition: Option<&bamboo_engine::session_app::respond::PlanModeTransition>,
-) -> Option<AgentEvent> {
-    use bamboo_engine::session_app::respond::PlanModeTransition;
-    transition.map(|transition| match transition {
-        PlanModeTransition::Entered {
-            reason,
-            pre_permission_mode,
-            entered_at,
-            status,
-            plan_file_path,
-        } => AgentEvent::PlanModeEntered {
-            session_id: session_id.to_string(),
-            reason: reason.clone(),
-            pre_permission_mode: pre_permission_mode.clone(),
-            entered_at: *entered_at,
-            status: *status,
-            plan_file_path: plan_file_path.clone(),
-        },
-        PlanModeTransition::Exited {
-            approved,
-            restored_mode,
-            plan,
-        } => AgentEvent::PlanModeExited {
-            session_id: session_id.to_string(),
-            approved: *approved,
-            restored_mode: restored_mode.clone(),
-            plan: plan.clone(),
-        },
-    })
-}
-
 // ---------------------------------------------------------------------------
 // ConnectResumePort — ResumeExecutionPort for connect-bridged sessions
 // ---------------------------------------------------------------------------
@@ -912,6 +878,7 @@ fn plan_mode_transition_event(
 /// remain a later phase, same as the fresh-prompt path), rather than the
 /// server handler layer's `spawn_agent_execution` (which pulls in
 /// `AppState`-specific wiring connect deliberately doesn't use).
+#[derive(Clone)]
 struct ConnectResumePort {
     ctx: ConnectContext,
     provider_override: Option<Arc<dyn bamboo_llm::LLMProvider>>,
@@ -946,9 +913,7 @@ impl ResumeExecutionPort for ConnectResumePort {
             .inspect_for_response(reservation.session_id())
             .await
             .map_err(std::io::Error::other)?
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "response session missing")
-            })?;
+            .ok_or_else(|| not_found("response session missing"))?;
         self.ctx
             .bind_root_execution(reservation, &session)
             .await
@@ -986,14 +951,7 @@ impl ResumeExecutionPort for ConnectResumePort {
         &self,
         request: ResumeSpawnRequest,
     ) -> Result<(), ResumeSpawnRequest> {
-        let owner = ConnectResumePort {
-            ctx: self.ctx.clone(),
-            provider_override: self.provider_override.clone(),
-            model_origin: self.model_origin.clone(),
-            legacy_vision_provider_source: self.legacy_vision_provider_source.clone(),
-            selected_provider_name: self.selected_provider_name.clone(),
-            model_reasoning_effort: self.model_reasoning_effort,
-        };
+        let owner = self.clone();
         tokio::spawn(async move {
             ResumeExecutionPort::spawn_resume_execution(&owner, request).await;
         });
@@ -1004,14 +962,7 @@ impl ResumeExecutionPort for ConnectResumePort {
         &self,
         request: ResumeSpawnRequest,
     ) -> Result<(), ResumeSpawnRequest> {
-        let owner = ConnectResumePort {
-            ctx: self.ctx.clone(),
-            provider_override: self.provider_override.clone(),
-            model_origin: self.model_origin.clone(),
-            legacy_vision_provider_source: self.legacy_vision_provider_source.clone(),
-            selected_provider_name: self.selected_provider_name.clone(),
-            model_reasoning_effort: self.model_reasoning_effort,
-        };
+        let owner = self.clone();
         tokio::spawn(async move {
             ResumeExecutionPort::spawn_configured_resume_execution(&owner, request).await;
         });
@@ -1109,7 +1060,7 @@ impl ConnectResumePort {
                 .with_legacy_vision_provider_source(self.legacy_vision_provider_source.clone()),
         );
 
-        let (mpsc_tx, _forwarder_handle, mut history_commit_barrier) =
+        let (mpsc_tx, _forwarder_handle, history_commit_barrier) =
             create_event_forwarder_with_root_actor(
                 session_id.clone(),
                 execution_reservation.run_id().to_string(),
@@ -1118,26 +1069,6 @@ impl ConnectResumePort {
                 self.ctx.account_feed_inbox.clone(),
                 root_publication,
             );
-        let response_events = execution_reservation.take_root_response_events();
-        if !response_events.is_empty() {
-            for event in response_events {
-                if mpsc_tx.send(event).await.is_err() {
-                    execution_reservation.abandon().await;
-                    return;
-                }
-            }
-            if !history_commit_barrier
-                .send_and_wait(&mpsc_tx, session_id.clone())
-                .await
-            {
-                tracing::warn!(%session_id, "Root Connect response publication was not confirmed");
-                execution_reservation.abandon().await;
-                return;
-            }
-        }
-
-        // An approved tool has only a placeholder result. Complete its replay
-        // through the shared adapter before the model sees the transcript.
         let next = Successor {
             session_id,
             session,
@@ -1194,19 +1125,14 @@ impl ConnectResumePort {
                 child_completion_handler: None,
             });
         };
-        let (call_id, generation) = match next.pending_replay() {
-            PendingReplay::Approved {
+        let (next, call_id, generation) = match next.prepare(true).await {
+            None => return,
+            Some(PendingReplay::Approved {
+                next,
                 call_id,
                 generation,
-            } => (call_id, generation),
-            PendingReplay::OrphanedGeneration => {
-                tracing::error!(
-                    session_id = %next.session_id,
-                    "connect found orphaned permission replay generation marker; refusing to resume"
-                );
-                return;
-            }
-            PendingReplay::Ordinary => {
+            }) => (next, call_id, generation),
+            Some(PendingReplay::Ordinary(next)) => {
                 start(&self.ctx, next);
                 return;
             }

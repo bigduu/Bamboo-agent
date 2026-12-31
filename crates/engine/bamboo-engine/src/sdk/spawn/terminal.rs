@@ -54,10 +54,8 @@ pub(super) async fn reconcile(
     // answer that may commit after this read. Keep the handoff marker until
     // that save consumes it, and never let this old Run publish a terminal
     // ChildCompletion even if the answer already cleared the pending ask.
-    let parent_question_handoff = session
-        .metadata
-        .get("runtime.actor_parent_question_handoff")
-        .is_some_and(|value| value == "true");
+    let parent_question_handoff =
+        session.raw_metadata("runtime.actor_parent_question_handoff") == Some("true");
     if parent_question_handoff {
         if let Some(durable) = durable_child.as_ref() {
             session
@@ -65,9 +63,7 @@ pub(super) async fn reconcile(
                 .clone_from(&durable.pending_question);
             match durable.metadata.get("runtime.suspend_reason") {
                 Some(reason) => {
-                    session
-                        .metadata
-                        .insert("runtime.suspend_reason".into(), reason.clone());
+                    session.set_raw_metadata("runtime.suspend_reason", reason.clone());
                 }
                 None => {
                     session.metadata.remove("runtime.suspend_reason");

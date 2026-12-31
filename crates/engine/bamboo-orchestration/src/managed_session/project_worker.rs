@@ -23,7 +23,7 @@ pub fn followup_reference(
         || worker.root_session_id != worker.id
         || worker.parent_session_id.is_some()
         || worker.project_id_meta().as_deref() != Some(project.as_str())
-        || worker.metadata.get("session.origin.v1").map(String::as_str) != Some(WORKER_ORIGIN)
+        || worker.raw_metadata("session.origin.v1") != Some(WORKER_ORIGIN)
         || worker
             .metadata
             .contains_key(bamboo_domain::CONNECT_SESSION_ORIGIN_KEY)

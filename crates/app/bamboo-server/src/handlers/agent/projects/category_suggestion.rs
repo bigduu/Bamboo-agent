@@ -1,3 +1,4 @@
+use crate::error::or_respond;
 use actix_web::{http::StatusCode, web, HttpResponse, Resource, Result};
 use bamboo_domain::{ProjectId, ProjectStatus};
 use bamboo_engine::session_app::category_suggestion::{suggest, Suggestion, DEADLINE};
@@ -25,10 +26,7 @@ async fn post(
     path: web::Path<String>,
     body: web::Json<SuggestionRequest>,
 ) -> Result<HttpResponse> {
-    let id = match super::parse_id(&path) {
-        Ok(id) => id,
-        Err(response) => return Ok(*response),
-    };
+    let id = or_respond!(super::parse_id(&path));
     let deadline = Instant::now() + DEADLINE;
     timeout_at(
         deadline,
@@ -104,13 +102,11 @@ async fn suggest_in_project(
 }
 
 fn suggestion_response(id: &ProjectId, category: Option<String>, outcome: &str) -> HttpResponse {
-    HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(serde_json::json!({
-            "project_id": id,
-            "category": category,
-            "outcome": outcome,
-        }))
+    crate::handlers::no_store_json(serde_json::json!({
+        "project_id": id,
+        "category": category,
+        "outcome": outcome,
+    }))
 }
 
 #[cfg(test)]

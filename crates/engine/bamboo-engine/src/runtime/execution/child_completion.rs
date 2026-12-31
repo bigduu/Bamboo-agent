@@ -80,9 +80,7 @@ struct PendingDeliverySource {
 }
 
 fn digest(value: impl Serialize) -> Option<String> {
-    Some(hex::encode(Sha256::digest(
-        serde_json::to_vec(&value).ok()?,
-    )))
+    Some(bamboo_domain::sha256_hex(&serde_json::to_vec(&value).ok()?))
 }
 
 fn source_project(session: &Session) -> Option<Option<String>> {
@@ -163,9 +161,7 @@ impl ChildCompletionSource {
             .and_then(|s| serde_json::to_string(&s).ok())
             .filter(|s| s.len() <= 4096)
         {
-            session
-                .metadata
-                .insert(TERMINAL_SOURCE_KEY.to_string(), source);
+            session.set_raw_metadata(TERMINAL_SOURCE_KEY, source);
         }
     }
 
@@ -269,7 +265,7 @@ impl ChildCompletionSource {
             pending_confirmation: source,
         })
         .map_err(|error| error.to_string())?;
-        session.metadata.insert(TERMINAL_SOURCE_KEY.into(), pending);
+        session.set_raw_metadata(TERMINAL_SOURCE_KEY, pending);
         Ok(true)
     }
 
@@ -316,7 +312,7 @@ impl ChildCompletionSource {
         if raw.len() > 4096 {
             return Err("Child delivery source exceeds its size bound".into());
         }
-        session.metadata.insert(TERMINAL_SOURCE_KEY.into(), raw);
+        session.set_raw_metadata(TERMINAL_SOURCE_KEY, raw);
         Ok(true)
     }
 

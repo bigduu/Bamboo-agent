@@ -8,7 +8,7 @@ use bamboo_llm::provider::{
     guarded_snapshot_forwarded_provider, native_transcript_protocol_for, LLMProvider,
     LLMRequestOptions, ProviderModelInfo, Result,
 };
-use bamboo_llm::{LLMStream, PromptIR, ProviderVisibleToolFootprint};
+use bamboo_llm::{LLMError, LLMStream, PromptIR, ProviderVisibleToolFootprint};
 
 /// An `LLMProvider` wrapper that always delegates to the latest provider stored in a shared lock.
 ///
@@ -59,9 +59,7 @@ impl LLMProvider for ReloadableProvider {
             return Ok(None);
         };
         let current = self.inner.try_read().map_err(|_| {
-            bamboo_llm::LLMError::Api(
-                "Provider is being reconfigured; retry background work".into(),
-            )
+            LLMError::Api("Provider is being reconfigured; retry background work".into())
         })?;
         Ok(Arc::ptr_eq(&*current, injected).then(|| current.clone()))
     }
@@ -71,9 +69,7 @@ impl LLMProvider for ReloadableProvider {
             .inner
             .try_read()
             .map_err(|_| {
-                bamboo_llm::LLMError::Api(
-                    "Provider is being reconfigured; retry the queued evaluation".into(),
-                )
+                LLMError::Api("Provider is being reconfigured; retry the queued evaluation".into())
             })?
             .clone();
         let inner = self.inner.clone();
@@ -85,12 +81,10 @@ impl LLMProvider for ReloadableProvider {
                 return Ok(());
             }
             let current = inner.try_read().map_err(|_| {
-                bamboo_llm::LLMError::Api(
-                    "Provider is being reconfigured; retry the request".into(),
-                )
+                LLMError::Api("Provider is being reconfigured; retry the request".into())
             })?;
             if !Arc::ptr_eq(&current, &selected) {
-                return Err(bamboo_llm::LLMError::Api(
+                return Err(LLMError::Api(
                     "Provider changed before dispatch; retry the request".into(),
                 ));
             }
@@ -99,10 +93,10 @@ impl LLMProvider for ReloadableProvider {
         .map(Some)
     }
 
-    fn known_pre_dispatch_error(&self) -> Option<bamboo_llm::LLMError> {
+    fn known_pre_dispatch_error(&self) -> Option<LLMError> {
         match self.inner.try_read() {
             Ok(provider) => provider.known_pre_dispatch_error(),
-            Err(_) => Some(bamboo_llm::LLMError::Api(
+            Err(_) => Some(LLMError::Api(
                 "Provider is being reconfigured; retry the auxiliary evaluation".into(),
             )),
         }

@@ -92,10 +92,7 @@ pub(crate) async fn mutate(
     }
 
     let target = format!("POST /api/v1/sessions/{session_id}/loop");
-    let prepared = match mutation_idempotency::prepare(&request, "session-loop", &target, &*body) {
-        Ok(prepared) => prepared,
-        Err(response) => return *response,
-    };
+    let prepared = crate::error::or_respond!(direct: mutation_idempotency::prepare(&request, "session-loop", &target, &*body));
     let operation = || apply(&state, &session_id, body.into_inner().into());
     match prepared {
         Some(prepared) => {
@@ -110,9 +107,7 @@ pub(crate) async fn mutate(
 
 async fn apply(state: &AppState, session_id: &str, command: PacedLoopCommand) -> HttpResponse {
     match state.apply_paced_loop(session_id, command).await {
-        Ok(record) => HttpResponse::Ok()
-            .insert_header(("Cache-Control", "no-store"))
-            .json(LoopResponse { session_id, record }),
+        Ok(record) => crate::handlers::no_store_json(LoopResponse { session_id, record }),
         Err(error) => error_response(error),
     }
 }
@@ -234,18 +229,16 @@ pub(crate) async fn handle_chat_command(
     };
 
     match state.apply_paced_loop(session_id, command).await {
-        Ok(record) => HttpResponse::Ok()
-            .insert_header(("Cache-Control", "no-store"))
-            .json(json!({
-                "session_id": session_id,
-                "stream_url": format!("/api/v1/events/{session_id}"),
-                "status": "accepted",
-                "loop_command": {
-                    "action": action,
-                    "should_execute": false,
-                    "loop": record,
-                },
-            })),
+        Ok(record) => crate::handlers::no_store_json(json!({
+            "session_id": session_id,
+            "stream_url": format!("/api/v1/events/{session_id}"),
+            "status": "accepted",
+            "loop_command": {
+                "action": action,
+                "should_execute": false,
+                "loop": record,
+            },
+        })),
         Err(error) => error_response(error),
     }
 }

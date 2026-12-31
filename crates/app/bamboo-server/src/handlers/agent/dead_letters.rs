@@ -97,10 +97,8 @@ pub async fn inspect(
         return error(StatusCode::BAD_REQUEST, "invalid_dead_letter_limit");
     }
     let target = path.into_inner();
-    let (principal, session_created_at) = match principal_for(&state, &target).await {
-        Ok(value) => value,
-        Err(response) => return *response,
-    };
+    let (principal, session_created_at) =
+        crate::error::or_respond!(direct: principal_for(&state, &target).await);
     match state
         .session_inbox
         .inspect_dead_letters(&target, limit, &principal)
@@ -168,10 +166,8 @@ pub async fn retry(
     if body.generation == 0 {
         return error(StatusCode::BAD_REQUEST, "invalid_dead_letter_generation");
     }
-    let (principal, session_created_at) = match principal_for(&state, &target).await {
-        Ok(value) => value,
-        Err(response) => return *response,
-    };
+    let (principal, session_created_at) =
+        crate::error::or_respond!(direct: principal_for(&state, &target).await);
     if body.session_created_at != session_created_at {
         return error(StatusCode::CONFLICT, "session_lifetime_mismatch");
     }

@@ -110,8 +110,7 @@ fn state(worker: &Session, live: Option<&str>) -> String {
 
 fn run(worker: &Session, live: Option<&str>) -> String {
     live.or_else(|| worker.host_run_id())
-        .map(|id| digest(json!(id))[..24].to_owned())
-        .unwrap_or_else(|| "-".into())
+        .map_or_else(|| "-".into(), |id| digest(json!(id))[..24].to_owned())
 }
 
 pub fn condition(

@@ -1,6 +1,6 @@
 //! Dedicated same-process Child execution writer. Root capabilities remain Root-only.
 use super::*;
-use crate::session_inbox::{FileSessionInbox, InboxAuthority, OwnedFilesystem};
+use crate::session_inbox::{FileSessionInbox, OwnedFilesystem};
 use bamboo_domain::{
     ActorActivationStatus, ActorDirectoryEntry, ChildActorRuntimeSave, ChildActorRuntimeWrite,
     ParentQuestion, ParentQuestionResolution, PendingQuestionSource,
@@ -111,14 +111,7 @@ impl ChildActorWriteProof {
                 s.root_session_id = s.id.clone();
             }
         }
-        if main.id != side.id
-            || main.kind != side.kind
-            || main.created_at != side.created_at
-            || main.parent_session_id != side.parent_session_id
-            || main.parent_created_at != side.parent_created_at
-            || main.root_session_id != side.root_session_id
-            || main.spawn_depth != side.spawn_depth
-            || main.authority_identity != side.authority_identity
+        if !super::same_runtime_identity(&main, &side)
             || main.project_id_meta() != side.project_id_meta()
         {
             return Err(conflict("canonical identity pair changed"));
@@ -182,11 +175,12 @@ impl ChildActorWriteProof {
             .map(bamboo_domain::ProjectId::parse)
             .transpose()
             .map_err(conflict)?;
-        actor_directory::validate_census_witnesses(&record, &marker, &main, project.as_ref())
-            .map_err(conflict)?;
-        actor_directory::validate_census_witnesses(&record, &marker, &side, project.as_ref())
-            .map_err(conflict)?;
-        let entry: ActorDirectoryEntry = actor_transcript::decode(&record).map_err(conflict)?;
+        let entry =
+            actor_directory::read_actor_pair(&record, &marker, &main, &side, project.as_ref())
+                .map_err(conflict)?;
+        // The transcript codec also rejects invalid UTF-8 in ignored JSON values.
+        std::str::from_utf8(&record)
+            .map_err(|_| conflict(actor_transcript::ActorTranscriptAppendError::InvalidSource))?;
         let activation = actor_directory::current_live(&entry, &self.owner.fence, Utc::now())
             .map_err(conflict)?;
         if activation.status != ActorActivationStatus::Running {
@@ -322,10 +316,7 @@ impl ChildActorWriteProof {
             {
                 return Err(conflict("Child clarification occurrence changed"));
             }
-            candidate.metadata.insert(
-                "runtime.actor_parent_question_handoff".into(),
-                "true".into(),
-            );
+            candidate.set_raw_metadata("runtime.actor_parent_question_handoff", "true");
             crate::session_merge::adopt_durable_actor_parent_question_handoff(candidate, &durable)?;
             candidate.metadata_version = candidate.metadata_version.max(durable.metadata_version);
             return Ok(());
@@ -372,8 +363,8 @@ impl ChildActorWriteProof {
                 ));
             }
         }
-        normalized.metadata.insert(
-            PARENT_QUESTION_REQUEST_KEY.into(),
+        normalized.set_raw_metadata(
+            PARENT_QUESTION_REQUEST_KEY,
             serde_json::to_string(&request).map_err(conflict)?,
         );
         normalized.metadata_version = normalized
@@ -448,12 +439,9 @@ impl SessionStoreV2 {
         read: ProofRead,
     ) -> io::Result<Arc<DefaultWriterGuards>> {
         let proof = ChildActorWriteProof::new(self.sessions_dir.clone(), owner.clone())?;
-        let lifecycle = self.lock_default_writer_lifecycle().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
-        let session = self
-            .acquire_session_write_lock(&owner.fence.actor_id, kind)
+        let mut guards = self
+            .lock_default_writer(&owner.fence.actor_id, kind)
             .await?;
-        let mut guards = DefaultWriterGuards::shared(lifecycle, task, session);
         Arc::get_mut(&mut guards)
             .expect("fresh Child guards")
             .child_actor = Some(proof.clone());
@@ -560,13 +548,8 @@ impl SessionStoreV2 {
                 .await?,
         );
         let proof = guards.child_actor.clone().expect("bound Child proof");
-        let (directory, filesystem) = inbox
-            .filesystem_with_authority(
-                target,
-                InboxAuthority::Root {
-                    _guard: guards.physical.clone(),
-                },
-            )
+        let (directory, filesystem) = guards
+            .inbox_filesystem(inbox, target)
             .await
             .map_err(conflict)?;
         Ok((
@@ -646,13 +629,8 @@ impl SessionStoreV2 {
         if let Some((inbox, claim)) = input {
             let inbox = self.bound_child_inbox(owner, &inbox)?;
             let proof = guards.child_actor.clone().expect("bound Child proof");
-            let (directory, filesystem) = inbox
-                .filesystem_with_authority(
-                    &session.id,
-                    InboxAuthority::Root {
-                        _guard: guards.physical.clone(),
-                    },
-                )
+            let (directory, filesystem) = guards
+                .inbox_filesystem(&inbox, &session.id)
                 .await
                 .map_err(conflict)?;
             let input = ChildActorInputProof {
@@ -683,12 +661,7 @@ impl SessionStoreV2 {
                 .load_session_unlocked(&session.id)
                 .await?
                 .ok_or_else(|| conflict("Child disappeared at finalization"))?;
-            if candidate
-                .agent_runtime_state
-                .as_ref()
-                .and_then(|s| s.waiting_for_children.as_ref())
-                == Some(wait)
-            {
+            if candidate.child_wait() == Some(wait) {
                 crate::session_merge::adopt_finalized_child_wait(&mut candidate, &latest, true);
             }
         }

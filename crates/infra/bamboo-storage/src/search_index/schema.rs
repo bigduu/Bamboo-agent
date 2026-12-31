@@ -1,7 +1,7 @@
 use super::{
-    cjk_bigram_projection, literal_trigram_projection, params, to_io_error, Connection,
-    OptionalExtension,
+    cjk_bigram_projection, literal_trigram_projection, params, Connection, OptionalExtension,
 };
+use std::io;
 
 const VERSION: &str = "5";
 const LEGACY_SESSION_COLUMNS: &str =
@@ -35,11 +35,11 @@ const PUBLISH_VERSION: &str =
     "INSERT INTO session_search_meta (key, value) VALUES ('schema_version', ?1)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE value != excluded.value";
 
-fn sql_error(error: rusqlite::Error) -> std::io::Error {
-    to_io_error(format!("sqlite search schema failed: {error}"))
+fn sql_error(error: rusqlite::Error) -> io::Error {
+    io::Error::other(format!("sqlite search schema failed: {error}"))
 }
 
-fn create_table(conn: &Connection, name: &str, fields: &str) -> std::io::Result<()> {
+fn create_table(conn: &Connection, name: &str, fields: &str) -> io::Result<()> {
     // Names/fields are static application definitions, never database input.
     conn.execute_batch(&format!(
         "CREATE TABLE {name} (search_rowid INTEGER PRIMARY KEY, {fields});"
@@ -47,7 +47,7 @@ fn create_table(conn: &Connection, name: &str, fields: &str) -> std::io::Result<
     .map_err(sql_error)
 }
 
-fn validate_fts_shape(conn: &Connection, search_projections: bool) -> std::io::Result<()> {
+fn validate_fts_shape(conn: &Connection, search_projections: bool) -> io::Result<()> {
     let mut definitions = vec![
         (
             "sessions_search_fts",
@@ -76,7 +76,7 @@ fn validate_fts_shape(conn: &Connection, search_projections: bool) -> std::io::R
             )
             .optional()
             .map_err(sql_error)?
-            .ok_or_else(|| to_io_error(format!("unsupported search FTS shape: {table}")))?;
+            .ok_or_else(|| io::Error::other(format!("unsupported search FTS shape: {table}")))?;
         let columns = conn
             .prepare(&format!("PRAGMA table_info({table})"))
             .map_err(sql_error)?
@@ -92,7 +92,7 @@ fn validate_fts_shape(conn: &Connection, search_projections: bool) -> std::io::R
         if columns.join(",") != expected
             || !compact_sql.contains(&format!("usingfts5({definition})"))
         {
-            return Err(to_io_error(format!(
+            return Err(io::Error::other(format!(
                 "unsupported search FTS shape: {table}"
             )));
         }
@@ -100,11 +100,11 @@ fn validate_fts_shape(conn: &Connection, search_projections: bool) -> std::io::R
     Ok(())
 }
 
-fn validate_fts(conn: &Connection) -> std::io::Result<()> {
+fn validate_fts(conn: &Connection) -> io::Result<()> {
     validate_fts_shape(conn, true)
 }
 
-fn has_v5_column(conn: &Connection) -> std::io::Result<bool> {
+fn has_v5_column(conn: &Connection) -> io::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions_search')
          WHERE name = 'source_revision')",
@@ -119,7 +119,7 @@ fn validate_columns(
     table: &str,
     columns: &str,
     stable_ids: bool,
-) -> std::io::Result<()> {
+) -> io::Result<()> {
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_info({table})"))
         .map_err(sql_error)?;
@@ -147,7 +147,7 @@ fn validate_columns(
                 || !actual[0].1.eq_ignore_ascii_case("INTEGER")
                 || actual[0].2 != 1))
     {
-        return Err(to_io_error(format!(
+        return Err(io::Error::other(format!(
             "unsupported search index table shape: {table}"
         )));
     }
@@ -174,7 +174,7 @@ fn validate_columns(
             || *primary_key != expected_pk
             || *not_null != expected_not_null
         {
-            return Err(to_io_error(format!(
+            return Err(io::Error::other(format!(
                 "unsupported search column: {table}.{name}"
             )));
         }
@@ -204,7 +204,7 @@ fn validate_columns(
             // INTEGER PRIMARY KEY DESC is not a rowid alias and creates a PK
             // index. Reject it (and composite PKs) rather than trust VACUUM.
             if origin == "pk" {
-                return Err(to_io_error(format!(
+                return Err(io::Error::other(format!(
                     "search_rowid must alias rowid: {table}"
                 )));
             }
@@ -223,7 +223,7 @@ fn validate_columns(
             }
         }
         if !found_key {
-            return Err(to_io_error(format!(
+            return Err(io::Error::other(format!(
                 "missing search identity constraint: {table}"
             )));
         }
@@ -231,7 +231,7 @@ fn validate_columns(
     Ok(())
 }
 
-fn rebuild_fts(conn: &Connection) -> std::io::Result<()> {
+fn rebuild_fts(conn: &Connection) -> io::Result<()> {
     conn.execute_batch(
         "DROP TABLE IF EXISTS sessions_search_fts;
          DROP TABLE IF EXISTS session_messages_search_fts;
@@ -303,7 +303,7 @@ fn rebuild_fts(conn: &Connection) -> std::io::Result<()> {
     Ok(())
 }
 
-fn migrate_v3(conn: &Connection) -> std::io::Result<()> {
+fn migrate_v3(conn: &Connection) -> io::Result<()> {
     validate_columns(conn, "sessions_search", LEGACY_SESSION_COLUMNS, false)?;
     validate_columns(
         conn,
@@ -369,7 +369,7 @@ fn migrate_v3(conn: &Connection) -> std::io::Result<()> {
     rebuild_fts(conn)
 }
 
-fn migrate_v4(conn: &Connection) -> std::io::Result<()> {
+fn migrate_v4(conn: &Connection) -> io::Result<()> {
     validate_columns(conn, "sessions_search", LEGACY_SESSION_COLUMNS, true)?;
     validate_columns(
         conn,
@@ -388,13 +388,13 @@ fn migrate_v4(conn: &Connection) -> std::io::Result<()> {
     rebuild_fts(conn)
 }
 
-fn validate_v5(conn: &Connection) -> std::io::Result<()> {
+fn validate_v5(conn: &Connection) -> io::Result<()> {
     validate_columns(conn, "sessions_search", SESSION_COLUMNS, true)?;
     validate_columns(conn, "session_messages_search", MESSAGE_COLUMNS, true)?;
     validate_fts(conn)
 }
 
-fn read_schema_version(conn: &Connection) -> std::io::Result<Option<String>> {
+fn read_schema_version(conn: &Connection) -> io::Result<Option<String>> {
     let has_meta: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'session_search_meta')",
@@ -415,7 +415,7 @@ fn read_schema_version(conn: &Connection) -> std::io::Result<Option<String>> {
     }
 }
 
-pub(super) fn initialize(conn: &mut Connection) -> std::io::Result<()> {
+pub(super) fn initialize(conn: &mut Connection) -> io::Result<()> {
     // Validate an already initialized index from one read snapshot. An
     // ordinary index writer can keep running while another Store opens.
     let read = conn.transaction().map_err(sql_error)?;
@@ -474,7 +474,9 @@ pub(super) fn initialize(conn: &mut Connection) -> std::io::Result<()> {
                 )
                 .map_err(sql_error)?;
             if existing {
-                return Err(to_io_error("unversioned existing search index schema"));
+                return Err(io::Error::other(
+                    "unversioned existing search index schema".to_owned(),
+                ));
             }
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS session_search_meta
@@ -485,7 +487,7 @@ pub(super) fn initialize(conn: &mut Connection) -> std::io::Result<()> {
             create_table(&tx, "session_messages_search", MESSAGE_FIELDS)?;
         }
         Some(unknown) => {
-            return Err(to_io_error(format!(
+            return Err(io::Error::other(format!(
                 "unsupported search index schema version: {unknown}"
             )));
         }

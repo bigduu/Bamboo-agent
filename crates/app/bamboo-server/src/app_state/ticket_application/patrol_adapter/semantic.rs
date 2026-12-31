@@ -148,13 +148,11 @@ impl RegisteredRoute {
         let target = ProviderModelRef::new(&selection.provider, &selection.model);
         let route = Self::capture_configured(sources, config, target)?;
         let (input_ceiling, output_ceiling) = route.model_ceilings.ok_or_else(unavailable)?;
-        if input_ceiling > selection.max_input_tokens.get()
-            || output_ceiling < selection.max_output_tokens.get()
-        {
-            return Err(Error::blocked(
-                "registered patrol model exceeds the configured token ceilings",
-            ));
-        }
+        Error::block_if(
+            input_ceiling > selection.max_input_tokens.get()
+                || output_ceiling < selection.max_output_tokens.get(),
+            "registered patrol model exceeds the configured token ceilings",
+        )?;
         Ok(route)
     }
 

@@ -7,6 +7,7 @@ use bamboo_config::{
     presets::{Action, Category},
     KeywordMaskingConfig, MaskingPreviewError,
 };
+use bamboo_domain::poison::recover_silently;
 use ring::{hmac, rand::SystemRandom};
 use serde::Serialize;
 use serde_json::Value;
@@ -56,17 +57,11 @@ impl Conversation {
     }
 
     pub(super) fn current(&self) -> Option<Arc<Table>> {
-        self.response
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        recover_silently(self.response.lock()).clone()
     }
 
     pub(super) fn take(&self) -> Option<Arc<Table>> {
-        self.response
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
+        recover_silently(self.response.lock()).take()
     }
 }
 
@@ -191,8 +186,7 @@ impl ProviderMasking {
         if scan.activity.requests != 0 {
             self.activity.add(scan.activity);
             if let Some(scope) = conversation {
-                *scope.response.lock().unwrap_or_else(|e| e.into_inner()) =
-                    scan.table.map(Arc::new);
+                *recover_silently(scope.response.lock()) = scan.table.map(Arc::new);
             }
         }
         if let Some(p) = &self.config.presets_v2 {
