@@ -319,6 +319,16 @@ fn anthropic_counted_stream(
     block: Value,
     delta: Value,
 ) -> ResponseTemplate {
+    stream(anthropic_counted_body(input, output, reason, block, delta))
+}
+
+fn anthropic_counted_body(
+    input: u64,
+    output: u64,
+    reason: &str,
+    block: Value,
+    delta: Value,
+) -> String {
     let events = [
         (
             "message_start",
@@ -340,12 +350,10 @@ fn anthropic_counted_stream(
         ),
         ("message_stop", json!({})),
     ];
-    stream(
-        events
-            .into_iter()
-            .map(|(name, data)| format!("event: {name}\ndata: {data}\n\n"))
-            .collect(),
-    )
+    events
+        .into_iter()
+        .map(|(name, data)| format!("event: {name}\ndata: {data}\n\n"))
+        .collect()
 }
 
 #[tokio::test]
@@ -1244,3 +1252,6 @@ mod acp;
 
 #[path = "headless_cli_config/startup.rs"]
 mod startup;
+
+#[path = "headless_cli_config/stdout.rs"]
+mod stdout;

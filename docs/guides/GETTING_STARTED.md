@@ -102,6 +102,14 @@ Use `--stream-json` (or `--raw`) for an NDJSON event stream that ends with the
 same `result` object. Choose one output flag per invocation. Both modes write
 logs to stderr and preserve the process exit code.
 
+If a reader closes the pipe, the headless CLI stops writing on the first
+failed write or flush, reports `stdout delivery failed` on stderr and exits
+with code 1. If the opening stream event fails, Bamboo does not start the
+model request. If output fails during execution, Bamboo cancels the active
+work and drains it. A completed run keeps its recorded outcome even when
+delivery of the final JSON fails. Check `run.json` in the run's
+`--artifacts-dir` before deciding whether to repeat a task.
+
 A run can finish with a partial answer. Check `finish_reason` for the last
 root model response and `truncated` for an explicit output limit. For example,
 `length` sets `truncated` to `true` even when the model returned text. Both
