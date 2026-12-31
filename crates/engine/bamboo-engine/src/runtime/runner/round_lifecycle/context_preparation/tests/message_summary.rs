@@ -3791,6 +3791,8 @@ async fn one_turn_decision_survives_repreparation_and_concurrent_overflow() {
     };
     use crate::runtime::context_compaction::ContextCompactions;
     use bamboo_domain::{SessionAuthorityIdentity, DEFAULT_SUPERVISOR_SESSION_ID as SID};
+    // Parallel prompt tests may publish an EnvSnapshot that puts the intact input over budget.
+    let _env = isolate_prompt_safe_env_cache().await;
     struct ConcurrentAppend;
     #[async_trait::async_trait]
     impl RuntimeSessionPersistence for ConcurrentAppend {
