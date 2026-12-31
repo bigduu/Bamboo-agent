@@ -364,6 +364,7 @@ async fn terminal_stream_timeout_receipt_reaches_live_events_and_the_existing_ch
     assert!(captured.matches_error_message(&error.to_string()));
     let wire = serde_json::to_value(&captured).unwrap();
     assert_eq!(wire["phase"], "transport_idle");
+    assert_eq!(wire["last_activity"], "semantic");
     assert_eq!(wire["deadline_ms"], 1_000);
     assert_eq!(wire["semantic_output_started"], true);
     assert_eq!(wire["retry_safe"], false);

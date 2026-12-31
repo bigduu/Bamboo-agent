@@ -1548,6 +1548,98 @@ async fn sse_comment_heartbeats_survive_transport_timeout_until_responses_comple
 }
 
 #[tokio::test(start_paused = true)]
+async fn managed_watchdog_distinguishes_activity_without_retaining_content() {
+    let session = bamboo_domain::Session::new("managed-stream", "test-model");
+    for started in [false, true] {
+        for (chunk, category) in [
+            (LLMChunk::TransportActivity, "transport_marker"),
+            (LLMChunk::Token(String::new()), "empty_delta"),
+            (
+                LLMChunk::UsageSummary {
+                    output_tokens: 777,
+                    thinking_tokens: 888,
+                },
+                "usage",
+            ),
+            (LLMChunk::ResponseId("PRIVATE_RESPONSE".into()), "protocol"),
+        ] {
+            let mut context = timeout_context(5, 3, 3).begin_request();
+            context.managed_response_established();
+            let stream = stream::iter(started.then(|| Ok(LLMChunk::Token("PRIVATE_TEXT".into()))))
+                .chain(stream::once(async move {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    Ok(chunk)
+                }))
+                .chain(stream::pending());
+            let begin = tokio::time::Instant::now();
+            let error = consume_llm_stream_internal(
+                Box::pin(stream),
+                None,
+                &CancellationToken::new(),
+                &session.id,
+                &context,
+            )
+            .await
+            .err()
+            .expect("stream must time out");
+            assert_eq!(begin.elapsed(), Duration::from_secs(3));
+            let AgentError::StreamTimeout(ref timeout) = error else {
+                panic!("{error}")
+            };
+            assert!(!timeout.retry_safe());
+            let receipt = timeout.diagnostic(&session).unwrap();
+            assert!(receipt.matches_error_message(&error.to_string()));
+            let wire = serde_json::to_value(&receipt).unwrap();
+            assert_eq!(
+                wire["phase"],
+                if started {
+                    "semantic_idle"
+                } else {
+                    "first_semantic"
+                }
+            );
+            assert_eq!(wire["deadline_ms"], 3000);
+            assert_eq!(wire["last_transport_ms_ago"], 1000);
+            assert_eq!(wire["semantic_output_started"], started);
+            assert_eq!(wire["retry_safe"], false);
+            assert!(!wire.to_string().contains("PRIVATE_"));
+            assert!(!error.to_string().contains("PRIVATE_"));
+            assert_eq!(wire["last_activity"], category);
+            assert!(error
+                .to_string()
+                .contains(&format!(", last_activity={category}.")));
+            let mut stored = session.clone();
+            assert!(stored.record_llm_request_diagnostic(receipt.clone()));
+            stored.set_last_run_error(error.to_string());
+            assert_eq!(stored.last_run_diagnostic(), Some(receipt));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn watchdog_reports_combined_activity_without_guessing_what_a_marker_means() {
+    let mut context = timeout_context(5, 3, 3);
+    let input = stream::once(async { Ok(LLMChunk::Token("withheld".into())) });
+    let buffered = context
+        .observe_answer_before_masking(Box::pin(input))
+        .map(|_| Ok(LLMChunk::TransportActivity))
+        .chain(stream::pending());
+    let error = consume_llm_stream_internal(
+        Box::pin(buffered),
+        None,
+        &CancellationToken::new(),
+        "masked",
+        &context,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("phase=semantic_idle"));
+    assert!(error.to_string().contains("last_activity=unknown"));
+    assert!(!error.to_string().contains("withheld"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn keepalives_do_not_make_first_semantic_deadline_unbounded() {
     let stream: LLMStream = Box::pin(stream::unfold((), |_| async {
         tokio::time::sleep(Duration::from_secs(20)).await;

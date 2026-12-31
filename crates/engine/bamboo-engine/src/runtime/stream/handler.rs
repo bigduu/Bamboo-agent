@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use bamboo_agent_core::tools::ToolCall;
 use bamboo_agent_core::{AgentError, AgentEvent, StreamTimeoutError, StreamTimeoutPhase};
 use bamboo_config::StreamTimeoutConfig;
-use bamboo_llm::retry::{InitialHttpRetry, InitialHttpRetryObserver};
+use bamboo_llm::retry::InitialHttpRetryObserver;
 use bamboo_llm::LLMStream;
 
 mod chunk_handling;
@@ -190,34 +190,14 @@ impl StreamTimeoutContext {
         self.turn_retry_eligible = false;
     }
 
-    fn timeout_error(
+    fn timeout(
         &self,
-        session_id: &str,
         phase: StreamTimeoutPhase,
         deadline: Duration,
         last_transport: Duration,
         last_semantic: Option<Duration>,
-    ) -> AgentError {
-        self.timeout_error_with_http_retry(
-            session_id,
-            phase,
-            deadline,
-            last_transport,
-            last_semantic,
-            None,
-        )
-    }
-
-    fn timeout_error_with_http_retry(
-        &self,
-        session_id: &str,
-        phase: StreamTimeoutPhase,
-        deadline: Duration,
-        last_transport: Duration,
-        last_semantic: Option<Duration>,
-        http_retry: Option<InitialHttpRetry>,
-    ) -> AgentError {
-        let mut timeout = StreamTimeoutError::new(
+    ) -> StreamTimeoutError {
+        StreamTimeoutError::new(
             phase,
             deadline,
             self.provider.clone(),
@@ -225,13 +205,13 @@ impl StreamTimeoutContext {
             last_transport,
             last_semantic,
             self.turn_retry_eligible,
-        );
-        if let Some(retry) = http_retry {
-            timeout = timeout.with_last_http_retry(retry.status, retry.delay);
-        }
-        tracing::warn!("[{}] LLM stream watchdog expired: {}", session_id, timeout,);
-        AgentError::StreamTimeout(timeout)
+        )
     }
+}
+
+fn report_timeout(session_id: &str, timeout: StreamTimeoutError) -> AgentError {
+    tracing::warn!("[{}] LLM stream watchdog expired: {}", session_id, timeout);
+    AgentError::StreamTimeout(timeout)
 }
 
 impl Default for StreamTimeoutContext {
@@ -304,14 +284,16 @@ where
                 // An inner bounded request policy owns this attempt budget.
                 // A shorter outer watchdog must not reset it through turn retry.
                 context.turn_retry_eligible &= !http_retry_observer.request_budget_managed();
-                Err(context.timeout_error_with_http_retry(
-                    session_id,
+                let mut timeout = context.timeout(
                     StreamTimeoutPhase::Bootstrap,
                     deadline,
                     now.saturating_duration_since(started_at),
                     None,
-                    http_retry_observer.last(),
-                ))
+                );
+                if let Some(retry) = http_retry_observer.last() {
+                    timeout = timeout.with_last_http_retry(retry.status, retry.delay);
+                }
+                Err(report_timeout(session_id, timeout))
             }
         }
     })
