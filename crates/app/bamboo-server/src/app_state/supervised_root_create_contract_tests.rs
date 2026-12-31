@@ -2186,12 +2186,38 @@ async fn saved_goal_is_frozen_for_one_creation_and_only_sent_as_inbox_metadata()
     assert_eq!(args["tasks"][3]["completionCriteria"], json!(["exact sum"]));
     assert!(!args.to_string().contains("private note") && !args.to_string().contains("unrelated"));
     plan.items[4].depends_on[2] = "E".into();
-    assert!(f
-        .creator
-        .repo
-        .update_task_list_control_plane(id, &plan, "8")
-        .await
-        .unwrap());
+    // A concurrent edit cannot slip between snapshot selection and
+    // reservation. After release a new selector sees the edit, but the
+    // admitted request below still replays the original operation.
+    let (started, held) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    let reserving = store.with_supervisor_dispatch_reservation(
+        &caller,
+        request.ready_from.as_ref(),
+        |_, snapshot| async move {
+            assert_eq!(snapshot.as_ref(), Some(frozen));
+            started.send(()).unwrap();
+            resume.await.unwrap();
+            Ok(())
+        },
+    );
+    let editing = async {
+        held.await.unwrap();
+        let edit = f
+            .creator
+            .repo
+            .update_task_list_control_plane(id, &plan, "8");
+        tokio::pin!(edit);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut edit)
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        assert!(edit.await.unwrap());
+    };
+    let (result, ()) = tokio::join!(reserving, editing);
+    result.unwrap();
     let (restarted, inbox, activation) = Fixture::open(f.home.path()).await;
     enable_notices(&inbox);
     let again = accepted(

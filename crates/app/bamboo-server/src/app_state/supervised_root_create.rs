@@ -417,42 +417,29 @@ impl SupervisedRootCreator {
             operation
         });
         let id = operation.session_id.clone();
-        if !replayed {
-            if let Some(selector) = &request.ready_from {
-                let CreationAuthority::Supervisor {
-                    original_caller: Some(caller),
-                    ..
-                } = authority
-                else {
-                    return Err(ToolError::InvalidArguments(
-                        "ready_from requires an observed Supervisor".into(),
-                    ));
-                };
-                if managed.is_some() {
-                    return Err(ToolError::InvalidArguments(
-                        "ready_from cannot replace managed Work".into(),
-                    ));
-                }
-                let source = self
-                    .store
-                    .load_task_control_plane(&caller.session_id)
-                    .await
-                    .map_err(|error| {
-                        ToolError::Execution(format!("Task source read failed: {error}"))
-                    })?
-                    .filter(|session| caller.matches_session(session))
-                    .ok_or_else(|| ToolError::Execution("Task source caller changed".into()))?;
-                operation.goal_tasks =
-                    Some(Box::new(selector.snapshot(&source).map_err(|error| {
-                        ToolError::InvalidArguments(error.into())
-                    })?));
-            }
+        if request.ready_from.is_some()
+            && (managed.is_some()
+                || !matches!(
+                    authority,
+                    CreationAuthority::Supervisor {
+                        original_caller: Some(_),
+                        ..
+                    }
+                ))
+        {
+            return Err(ToolError::invalid_arguments(
+                "ready_from requires an observed Supervisor creating independent work",
+            ));
         }
-        if operation.goal_tasks.as_ref().map(|graph| &graph.source) != request.ready_from.as_ref()
-            || operation
-                .goal_tasks
-                .as_ref()
-                .is_some_and(|graph| graph.validate().is_err())
+        // A replay must use the reserved snapshot even if the caller has
+        // moved to a newer Task version. Fresh selections are loaded below.
+        if replayed
+            && (operation.goal_tasks.as_ref().map(|graph| &graph.source)
+                != request.ready_from.as_ref()
+                || operation
+                    .goal_tasks
+                    .as_ref()
+                    .is_some_and(|graph| graph.validate().is_err()))
         {
             return Ok(blocked(
                 operation_id,
@@ -551,20 +538,28 @@ impl SupervisedRootCreator {
                     let reserved = &mut operation;
                     let worker = &mut candidate;
                     self.store
-                        .with_supervisor_dispatch_permission_mode(caller, |mode| async move {
-                            reserved.supervisor_execution_permission_mode = Some(mode);
-                            self.operations.save(reserved).await?;
-                            worker
-                                .agent_runtime_state
-                                .get_or_insert_with(Default::default)
-                                .set_permission_mode(mode);
-                            Ok(())
-                        })
+                        .with_supervisor_dispatch_reservation(
+                            caller,
+                            request.ready_from.as_ref(),
+                            |mode, snapshot| async move {
+                                reserved.goal_tasks = snapshot;
+                                reserved.supervisor_execution_permission_mode = Some(mode);
+                                self.operations.save(reserved).await?;
+                                worker
+                                    .agent_runtime_state
+                                    .get_or_insert_with(Default::default)
+                                    .set_permission_mode(mode);
+                                Ok(())
+                            },
+                        )
                         .await
                 }
                 _ => self.operations.save(&operation).await,
             };
             save.map_err(|error| {
+                if request.ready_from.is_some() && error.kind() == io::ErrorKind::InvalidInput {
+                    return ToolError::invalid_arguments(error);
+                }
                 ToolError::Execution(format!("creation reservation unavailable: {error}"))
             })?;
         }
