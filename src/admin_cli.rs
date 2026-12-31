@@ -516,6 +516,74 @@ fn format_pending_question(session_id: &str, v: &serde_json::Value) -> Option<St
     Some(out)
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+struct SessionRunOutput {
+    session_id: String,
+    session_created_at: chrono::DateTime<chrono::Utc>,
+    run_id: String,
+    output_scope: String,
+    runner_status: String,
+    output_truncated: bool,
+    output: bamboo_engine::runtime::execution::visible_messages::VisibleMessageSnapshot,
+    input: RunInput,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct RunInput {
+    message_id: String,
+    ingress_seq: u64,
+}
+
+/// Fetch exactly one retained run. A session may have a newer run or have
+/// been replaced entirely since the caller received its submission receipt.
+pub async fn session_output(
+    conn: ConnArgs,
+    session_id: &str,
+    session_created_at: &str,
+    run_id: &str,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::io::Write;
+
+    guard_id_segment("session id", session_id)?;
+    guard_id_segment("run id", run_id)?;
+    let created_at = chrono::DateTime::parse_from_rfc3339(session_created_at)
+        .context("expected --session-created-at to be an RFC 3339 timestamp")?;
+    let base = conn.api_base();
+    let url = format!("{base}/sessions/{session_id}/runs/{run_id}/output");
+    let request = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?
+        .get(url)
+        .header("Bamboo-Session-Created-At", session_created_at);
+    let response = send_request(&base, request, REQUEST_TIMEOUT).await?;
+    let status = response.status();
+    if !status.is_success() {
+        let reason = match status {
+            reqwest::StatusCode::CONFLICT => "the original session or run no longer matches",
+            reqwest::StatusCode::GONE => "the server no longer retains this session or run output",
+            reqwest::StatusCode::NOT_FOUND => "the selected output was not found on this server",
+            _ => "the server could not provide the selected output",
+        };
+        anyhow::bail!("run output unavailable (HTTP {status}): {reason}");
+    }
+    let selected: SessionRunOutput = response.json().await.context("invalid server run output")?;
+    if selected.session_id != session_id
+        || selected.run_id != run_id
+        || selected.session_created_at != created_at
+    {
+        anyhow::bail!("server response does not match the original session and run");
+    }
+    if selected.output_scope != "visible_messages" {
+        anyhow::bail!("expected visible_messages output for the selected run");
+    }
+    let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+    serde_json::to_writer(&mut stdout, &selected)?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()?;
+    Ok(())
+}
+
 /// `bamboo session show <id>` — one session's detail
 /// (`GET /api/v1/sessions/{id}`), pretty or as raw JSON.
 pub async fn session_show(conn: ConnArgs, session_id: &str, json: bool) -> anyhow::Result<()> {
