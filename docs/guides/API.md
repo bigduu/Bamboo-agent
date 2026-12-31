@@ -56,6 +56,19 @@ the `supervisor.personal_ledger.v1` bootstrap capability. This signals server
 support for the conversation tool. Current session policy and permissions
 still apply. Older hosts can continue to open the same conversation.
 
+### Ticket ingress from chat
+
+When `GET /api/v1/bootstrap` advertises `tickets.default_supervisor_ingress.v1`,
+only `bamboo-default-supervisor` can create a new Ticket ingress record from
+chat. Clients may skip `GET /api/v1/tickets/scope` for ordinary chat in other
+sessions. Keep scope negotiation for the default Supervisor, explicit Work
+views, and pending Work replies or retries. Preserve existing message IDs and
+references. On older servers without this capability, retain scope negotiation.
+
+The capability describes routing. It grants no permissions and does not imply
+that a Ticket scope exists or allows writes. The Host still checks owner
+access, the published binding and the canonical Supervisor identity.
+
 ### Personal follow-ups
 
 Require `supervisor.personal_followups.v1` and an existing default Supervisor.
