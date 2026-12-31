@@ -92,6 +92,7 @@ fn peer_reply_offer_is_request_local_for_worker_and_leaf() {
         assert_eq!(serde_json::to_value(&wire[1]).unwrap(), json!(tools[0]));
         let hint = peer_reply_advisory(&child, &cfg, input, &tools, &wire, StickyFallback).unwrap();
         assert!(!hint.contains("discover") && hint.contains("trigger_turn"));
+        assert!(!hint.contains("message_fields"));
         assert!(!offer.valid_after_response(&child, &cfg, &tools, &tools));
         child.add_message(call());
         assert!(offer.valid_after_response(&child, &cfg, &tools, &tools));
@@ -105,6 +106,31 @@ fn peer_reply_offer_is_request_local_for_worker_and_leaf() {
         )
         .is_none());
     }
+}
+
+#[test]
+fn peer_reply_mentions_the_field_check_only_for_a_matching_local_schema() {
+    let (child, mut port) = peer_reply_fixture();
+    let cfg = AgentLoopConfig::default();
+    let hint = |port: &ToolSchema| {
+        let tools = std::slice::from_ref(port);
+        peer_reply_advisory(
+            &child,
+            &cfg,
+            child.messages.last(),
+            tools,
+            tools,
+            CapabilityLoadingMode::LegacyFullCatalog,
+        )
+        .unwrap()
+    };
+    port.function.parameters["properties"]["message_fields"] =
+        json!({"type":"integer","minimum":1,"maximum":16});
+    let text = hint(&port);
+    assert!(text.contains("message_fields") && text.contains("ASCII"));
+    assert!(!text.contains("private question"));
+    port.function.parameters["properties"]["message_fields"]["type"] = json!("string");
+    assert!(!hint(&port).contains("message_fields"));
 }
 
 #[test]
