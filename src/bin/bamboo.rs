@@ -1613,7 +1613,7 @@ async fn run(telemetry: &mut TelemetryGuard) {
             } else {
                 // clap enforces `answer` is present when --pending is absent.
                 let answer = answer.unwrap_or_default();
-                admin_cli::respond(conn, &session_id, &answer).await
+                admin_cli::respond(conn.into(), &session_id, &answer).await
             };
 
             report(telemetry, result);

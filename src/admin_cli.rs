@@ -417,7 +417,7 @@ fn format_pending_question(session_id: &str, v: &serde_json::Value) -> Option<St
     }
     let question = v.str_field("question").unwrap_or("");
     let mut out = format!("session:  {session_id}\nquestion: {question}\n");
-    if let Some(options) = v.array_field("options") {
+    if let Some(options) = v.get("options").and_then(|o| o.as_array()) {
         if !options.is_empty() {
             out.push_str("options:\n");
             for (i, opt) in options.iter().enumerate() {
