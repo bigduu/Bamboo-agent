@@ -21,6 +21,13 @@ const MAX_ITEMS: usize = 64 * 1024;
 #[derive(Default, Clone)]
 pub(super) struct History(Arc<Mutex<Option<Arc<Prefix>>>>);
 
+impl std::fmt::Debug for History {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Store diagnostics must never include transcript bytes or messages.
+        f.debug_struct("History").finish_non_exhaustive()
+    }
+}
+
 struct Prefix {
     generation: Uuid,
     // The complete array except for its closing bracket.
