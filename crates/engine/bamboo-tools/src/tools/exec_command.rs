@@ -1272,6 +1272,8 @@ impl Tool for ExecCommandTool {
         "Run a shell command and wait up to yield_time_ms. \
          Group related commands with a known order and a shared working directory in one exec_command call. \
          Set the shared directory with workdir and use && in cmd when the next step requires the previous one to succeed. \
+         Use Grep with path and pattern for file searches where no matches are expected. Check for partial coverage. \
+         Consecutive nonzero exits and executor errors share one exec_command limit in the same round. Exit 0 resets it. \
          Send independent checks as separate tool calls in the same response. \
          Inspect a result before choosing any command that depends on it. \
          Keep builds and tests you need to verify attached to this call. \

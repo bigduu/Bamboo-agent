@@ -46,7 +46,7 @@ impl DeliveryProgress {
             "Write" | "Edit" | "apply_patch" => self.batch.wrote = true,
             "Read" => self.batch.read = true,
             "exec_command" | "write_stdin"
-                if matches!(shell, ShellAccountingOutcome::Terminal(true)) =>
+                if matches!(shell, ShellAccountingOutcome::Terminal(Some(0))) =>
             {
                 self.batch.command_completed = true;
             }
