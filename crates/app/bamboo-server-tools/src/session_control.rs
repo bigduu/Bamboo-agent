@@ -547,6 +547,8 @@ enum SessionControlArgs {
     },
     Create {
         request: SupervisedRootCreateRequest,
+        #[serde(default, deserialize_with = "deserialize_present")]
+        goal: Option<root_creation::Goal>,
     },
     Followup {
         target_session_id: String,
@@ -728,6 +730,12 @@ impl Tool for SessionControlTool {
                 json!(["followup", "loop", "scope", "directory", "create"]);
             schema["properties"]["action"]["description"] = json!("scope needs only action; directory needs only optional query/limit/cursor; create needs request; followup/loop need the existing target_session_id and action-specific fields.");
             schema["properties"]["request"] = root_creation::request_schema();
+            schema["properties"]["goal"] = json!({
+                "type":"object","additionalProperties":false,"required":["scope"],
+                "description":"create only. Delegate an independent assignment to a Manager with a Task graph and material notifications. Project scope binds a workspace only. Use work_project_manager for Project goals and approvals. Omit goal for a direct Worker.",
+                "properties":{"scope":{"type":"string","enum":["standalone","project"],
+                    "description":"standalone requires both location fields omitted. project requires both verified request.project_id and request.workspace_path, even with one Project."}}
+            });
             schema["properties"]["query"] = json!({"type": ["string", "null"], "maxLength": 128,
                 "description": "directory only: optional lexical filter over session_id/project_id/title."});
             schema["properties"]["limit"] = json!({"type": ["integer", "null"], "minimum": 1, "maximum": 20,
@@ -1004,6 +1012,9 @@ impl Tool for SessionControlTool {
             "description":"followup only, for an independent Root. Request durable notices for a recorded blocker or handoff from the admitted input's exact run. After dispatch, finish the short coordinating response while task Sessions continue. A notice returns through this Supervisor's Inbox when evidence changes. Preserve this flag with every retry."
         });
         for variant in schema["oneOf"].as_array_mut().expect("action variants") {
+            if self.root_creator.is_some() && variant["properties"]["action"]["const"] != "create" {
+                variant["properties"]["goal"] = forbidden_property.clone();
+            }
             if variant["properties"]["action"]["const"] != "followup" {
                 variant["properties"]["notify_on_material_event"] = forbidden_property.clone();
             }
@@ -1104,8 +1115,12 @@ impl Tool for SessionControlTool {
                     })
                     .map(|serialized| ToolOutcome::Completed(ToolResult::text(true, serialized)));
             }
-            SessionControlArgs::Create { request } => {
-                request.validate()?;
+            SessionControlArgs::Create { mut request, goal } => {
+                if let Some(goal) = goal {
+                    goal.prepare(&mut request)?;
+                } else {
+                    request.validate()?;
+                }
                 let creator = self.root_creator.as_ref().ok_or_else(|| ToolError::execution("supervised_root_create_unavailable: this Host has no scoped Root creation port"))?;
                 return creator
                     .create_observed(original, request)

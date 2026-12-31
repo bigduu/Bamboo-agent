@@ -978,3 +978,15 @@ mod hook_tests {
 
 #[cfg(test)]
 mod self_control_tests;
+
+#[cfg(test)]
+pub(super) fn delivery_for_replay(
+    parent: &Session,
+    admitted: &[bamboo_domain::Message],
+) -> bamboo_domain::Message {
+    let mut replies = delivery_reply::DeliveryReplies::default();
+    replies.observe_admission(parent, true, admitted);
+    replies
+        .into_message()
+        .expect("Host delivery for completed Workers")
+}

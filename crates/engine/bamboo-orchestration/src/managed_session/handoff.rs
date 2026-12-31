@@ -195,6 +195,7 @@ impl WorkerSummary {
 }
 
 pub struct CompletedDeliveryUpdate {
+    pub source_id: String,
     pub target_session_id: String,
     pub run_id: String,
     pub report: String,
@@ -253,6 +254,7 @@ pub fn completed_delivery_update(
         text
     });
     Some(CompletedDeliveryUpdate {
+        source_id: message.id.clone(),
         target_session_id: target_session_id.to_owned(),
         run_id: run_id.to_owned(),
         report,

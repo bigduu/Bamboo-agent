@@ -115,6 +115,17 @@ impl DeliveryReplies {
         if !self.pending() {
             return None;
         }
+        // The display copy is durable. An authenticated source list allows
+        // request projection to suppress exactly these duplicated reports.
+        let sources = self
+            .reports
+            .iter()
+            .map(|r| {
+                r.git_verification
+                    .is_none()
+                    .then(|| r.update.source_id.clone())
+            })
+            .collect::<Option<Vec<_>>>();
         let text = self
             .reports
             .into_iter()
@@ -124,7 +135,12 @@ impl DeliveryReplies {
             })
             .collect::<Vec<_>>()
             .join("\n\n");
-        Some(Message::assistant(text, None))
+        let mut reply = Message::assistant(text, None);
+        if let Some(sources) = sources {
+            use bamboo_orchestration::managed_session::board::DELIVERY_SOURCES;
+            reply.metadata = Some(serde_json::json!({(DELIVERY_SOURCES): sources}));
+        }
+        Some(reply)
     }
 }
 

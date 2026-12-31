@@ -195,7 +195,7 @@ impl Watch {
         )
     }
 
-    fn terminal_id(&self) -> SessionMessageId {
+    pub(in crate::managed_session) fn terminal_id(&self) -> SessionMessageId {
         self.notice_id(WorkerAction::ReviewResult, None)
     }
 
