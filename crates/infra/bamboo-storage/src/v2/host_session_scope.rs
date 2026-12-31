@@ -9,25 +9,19 @@ use bamboo_domain::{
 };
 use std::collections::BTreeSet;
 
-fn denied(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, message.into())
-}
-
 pub(crate) fn validate_host_peer_envelope(
     caller: &SessionCallerReference,
     target_created_at: chrono::DateTime<chrono::Utc>,
     envelope: &bamboo_domain::SessionMessageEnvelope,
     run_fenced: bool,
 ) -> io::Result<bamboo_domain::HostSessionPeerIdentity> {
-    use bamboo_domain::{SessionMessageBody, SessionMessageKind, SessionMessageSource};
-    envelope
-        .validate()
-        .map_err(|error| denied(error.to_string()))?;
+    use bamboo_domain::{SessionMessageBody, SessionMessageKind};
+    envelope.validate().map_err(denied)?;
     let operation = envelope
         .correlation_id
         .as_deref()
         .ok_or_else(|| denied("host_session_send_operation_missing"))?;
-    bamboo_domain::SessionMessageId::parse(operation).map_err(|error| denied(error.to_string()))?;
+    bamboo_domain::SessionMessageId::parse(operation).map_err(denied)?;
     let identity = if run_fenced {
         bamboo_domain::HostSessionPeerIdentity::for_running_peer
     } else {
@@ -46,10 +40,7 @@ pub(crate) fn validate_host_peer_envelope(
         }
         _ => return Err(denied("host_session_send_requires_bounded_text")),
     };
-    if envelope.source
-        != (SessionMessageSource::Session {
-            session_id: caller.session_id.clone(),
-        })
+    if !envelope.source.is_session(&caller.session_id)
         || envelope.kind != SessionMessageKind::PeerMessage
         || envelope.id != identity.message_id
         || envelope.thread_id != identity.thread_id
@@ -233,14 +224,14 @@ impl SessionStoreV2 {
             binding
                 .caller
                 .check_session(&authority.source)
-                .map_err(|error| denied(error.to_string()))?;
+                .map_err(denied)?;
             let target = binding
                 .target(&authority.target.id, HostSessionRight::SendPeer)
-                .map_err(|error| denied(error.to_string()))?;
+                .map_err(denied)?;
             target
                 .observation
                 .check_session(&authority.target)
-                .map_err(|error| denied(error.to_string()))?;
+                .map_err(denied)?;
             let observed = bamboo_domain::SupervisorCurrentUserTarget::capture_with_ancestors(
                 &authority.target,
                 &target.observation.ancestors,
@@ -328,6 +319,21 @@ impl SessionStoreV2 {
         })
     }
 
+    /// Re-read under the delivery or scope guards. The stable grant can
+    /// survive a reset, but the original operation never does.
+    pub(super) async fn recheck_host_caller(
+        &self,
+        caller: &SessionCallerReference,
+    ) -> io::Result<Session> {
+        let current = self
+            .peer_delivery_session(&caller.session_id, &caller.root_session_id)
+            .await?;
+        if !caller.matches_session(&current) {
+            return Err(denied("host_session_operation_caller_changed"));
+        }
+        Ok(current)
+    }
+
     pub(crate) async fn lock_unscoped_peer_delivery(
         &self,
         caller: &SessionCallerReference,
@@ -345,12 +351,7 @@ impl SessionStoreV2 {
             .retain_never_installed(&caller.session_id)
             .await?;
         let authority = self.lock_peer_delivery(source, target, None).await?;
-        let current = self
-            .peer_delivery_session(&caller.session_id, &caller.root_session_id)
-            .await?;
-        if !caller.matches_session(&current) {
-            return Err(denied("host_session_operation_caller_changed"));
-        }
+        self.recheck_host_caller(caller).await?;
         Ok(LegacySessionDeliveryGuards {
             inbox_dir: authority.inbox_dir.clone(),
             _authority: LegacySessionDeliveryAuthority::Peer { _guard: authority },
@@ -385,7 +386,7 @@ impl SessionStoreV2 {
         let deadline = self
             .remote_peer_commit_deadline(&current, fence, placement)
             .await
-            .map_err(|error| denied(error.to_string()))?;
+            .map_err(denied)?;
         Ok((
             authority,
             bamboo_domain::AdmissionGate::with_deadline(deadline),
@@ -436,9 +437,7 @@ impl SessionStoreV2 {
         expected_revision: u64,
         binding: HostSessionScopeBinding,
     ) -> io::Result<HostSessionScopeToken> {
-        binding
-            .validate()
-            .map_err(|error| denied(error.to_string()))?;
+        binding.validate().map_err(denied)?;
         let publication = self
             .host_scope_registry
             .begin_install(&binding.caller.identity.session_id, expected_revision)
@@ -490,9 +489,7 @@ impl SessionStoreV2 {
             let parent = self
                 .peer_delivery_session_view(parent_id, root, control_only)
                 .await?;
-            parent
-                .validate_conversation_state()
-                .map_err(|error| denied(error.to_string()))?;
+            parent.validate_conversation_state().map_err(denied)?;
             if parent.id != expected.actor_id
                 || parent.created_at != expected.session_created_at
                 || parent.metadata_version != expected.metadata_version
@@ -590,9 +587,7 @@ impl SessionStoreV2 {
             roots.insert(id.clone());
         }
         for observation in observations {
-            observation
-                .validate()
-                .map_err(|error| denied(error.to_string()))?;
+            observation.validate().map_err(denied)?;
             let expected = &observation.identity;
             validate_session_id(&expected.session_id)?;
             validate_session_id(&expected.root_session_id)?;
@@ -605,12 +600,8 @@ impl SessionStoreV2 {
                     control_only,
                 )
                 .await?;
-            observation
-                .check_session(&current)
-                .map_err(|error| denied(error.to_string()))?;
-            current
-                .check_execution_compatibility()
-                .map_err(|error| denied(error.to_string()))?;
+            observation.check_session(&current).map_err(denied)?;
+            current.check_execution_compatibility().map_err(denied)?;
             ordered.insert((0, expected.root_session_id.clone()));
             ordered.insert((current.spawn_depth, current.id.clone()));
             roots.insert(current.root_session_id.clone());
@@ -659,12 +650,8 @@ impl SessionStoreV2 {
                 control_only,
             )
             .await?;
-        observation
-            .check_session(&current)
-            .map_err(|error| denied(error.to_string()))?;
-        current
-            .check_execution_compatibility()
-            .map_err(|error| denied(error.to_string()))?;
+        observation.check_session(&current).map_err(denied)?;
+        current.check_execution_compatibility().map_err(denied)?;
         self.check_host_scope_lineage(observation, &current, control_only)
             .await?;
         Ok(current)
@@ -689,13 +676,7 @@ impl SessionStoreV2 {
         let _guards = self
             .lock_host_scope_observations(&observations, Some(scope), &[])
             .await?;
-        let current = self
-            .peer_delivery_session(&caller.session_id, &caller.root_session_id)
-            .await?;
-        // The stable grant survives reset; the original operation never does.
-        if !caller.matches_session(&current) {
-            return Err(denied("host_session_operation_caller_changed"));
-        }
+        self.recheck_host_caller(caller).await?;
         Ok(targets)
     }
 
@@ -709,19 +690,14 @@ impl SessionStoreV2 {
         let binding = scope.token().binding();
         let target = binding
             .target(target_id, HostSessionRight::InspectBoundedProgress)
-            .map_err(|error| denied(error.to_string()))?
+            .map_err(denied)?
             .observation
             .clone();
         let observations = [binding.caller.clone(), target.clone()];
         let _guards = self
             .lock_host_scope_observations(&observations, Some(scope), &[])
             .await?;
-        let current = self
-            .peer_delivery_session(&caller.session_id, &caller.root_session_id)
-            .await?;
-        if !caller.matches_session(&current) {
-            return Err(denied("host_session_operation_caller_changed"));
-        }
+        self.recheck_host_caller(caller).await?;
         self.peer_delivery_session(
             &target.identity.session_id,
             &target.identity.root_session_id,
@@ -739,7 +715,7 @@ impl SessionStoreV2 {
         let binding = scope.token().binding();
         let target = binding
             .target(target_id, HostSessionRight::ReadContextView)
-            .map_err(|error| denied(error.to_string()))?
+            .map_err(denied)?
             .observation
             .clone();
         if target.identity.session_id != target.identity.root_session_id {
@@ -749,12 +725,7 @@ impl SessionStoreV2 {
         let _guards = self
             .lock_host_scope_observations(&observations, Some(scope), &[])
             .await?;
-        let current = self
-            .peer_delivery_session(&caller.session_id, &caller.root_session_id)
-            .await?;
-        if !caller.matches_session(&current) {
-            return Err(denied("host_session_operation_caller_changed"));
-        }
+        self.recheck_host_caller(caller).await?;
         self.load_root_authority_unchecked(target_id)
             .await?
             .ok_or_else(|| denied("context view target disappeared"))
@@ -771,7 +742,7 @@ impl SessionStoreV2 {
         let binding = scope.token().binding();
         let target = binding
             .target(&envelope.target_session_id, HostSessionRight::SendPeer)
-            .map_err(|error| denied(error.to_string()))?
+            .map_err(denied)?
             .observation
             .clone();
         let identity =
@@ -780,12 +751,7 @@ impl SessionStoreV2 {
         let guards = self
             .lock_host_scope_observations(&observations, Some(scope), &[])
             .await?;
-        let current = self
-            .peer_delivery_session(&caller.session_id, &caller.root_session_id)
-            .await?;
-        if !caller.matches_session(&current) {
-            return Err(denied("host_session_operation_caller_changed"));
-        }
+        let current = self.recheck_host_caller(caller).await?;
         let current_target = self
             .peer_delivery_control_session(
                 &target.identity.session_id,

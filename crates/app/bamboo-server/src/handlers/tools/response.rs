@@ -33,9 +33,7 @@ pub(super) fn build_execution_response(
     } else {
         serde_json::to_string(&payload)
     };
-    Ok(ToolExecutionResponse {
-        result: encoded.map_err(AppError::SerializationError)?,
-    })
+    Ok(ToolExecutionResponse { result: encoded? })
 }
 
 #[cfg(test)]

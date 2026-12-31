@@ -46,7 +46,11 @@ use bamboo_tickets::{
     ExecutionWorkspace, Operation, Result, ScopeBinding, Snapshot, SnapshotRef, TicketService,
     WorkState, CLAIM_CANDIDATE_LIMIT,
 };
-use tokio::{sync::Notify, task::JoinHandle, time::Instant};
+use tokio::{
+    sync::{MutexGuard, Notify},
+    task::JoinHandle,
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 
 pub mod ready_recovery;
@@ -193,11 +197,10 @@ impl ReadyAdmissionFence {
     /// under the actual synchronous publication mutex, including late disk jobs.
     pub fn patrol_notice_gate(&self) -> Result<bamboo_domain::AdmissionGate> {
         self.check()?;
-        if self.retry.is_some() {
-            return Err(Error::blocked(
-                "Patrol notice cannot use a retry admission fence",
-            ));
-        }
+        Error::block_if(
+            self.retry.is_some(),
+            "Patrol notice cannot use a retry admission fence",
+        )?;
         Ok(bamboo_domain::AdmissionGate::with_deadline(
             self.expires.into_std(),
         ))
@@ -273,7 +276,7 @@ pub trait ReadyWorkHost: Send + Sync {
 }
 
 struct InstalledPolicy {
-    policy: ReadyWorkPolicy,
+    policy: Arc<ReadyWorkPolicy>,
     binding: ScopeBinding,
     epoch: u64,
     expires: Instant,
@@ -335,7 +338,42 @@ impl ReadyWorkScheduler {
         }
     }
 
+    fn current_generation(&self) -> Arc<PolicyGeneration> {
+        self.revocation
+            .lock()
+            .expect("Ready policy revocation")
+            .current
+            .clone()
+    }
+
+    // Both install and reconcile enter the generation before taking state.
+    // Keep the generation active through the entire operation so revoke can
+    // wait for any in-flight synchronous admission, even after cancellation.
+    async fn lock_policy<'a>(
+        &'a self,
+        generation: &'a PolicyGeneration,
+        revoked: &CancellationToken,
+    ) -> Option<(MutexGuard<'a, ()>, MutexGuard<'a, Option<InstalledPolicy>>)> {
+        let active = tokio::select! {
+            biased;
+            _ = revoked.cancelled() => return None,
+            active = generation.active.lock() => active,
+        };
+        if revoked.is_cancelled() {
+            return None;
+        }
+        let state = tokio::select! {
+            biased;
+            _ = revoked.cancelled() => return None,
+            state = self.state.lock() => state,
+        };
+        // A completed lock future can win a cross-thread cancellation race.
+        // Never let an old pass use or clear a newer explicit installation.
+        (!revoked.is_cancelled()).then_some((active, state))
+    }
+
     pub async fn install(&self, host: &dyn ReadyWorkHost, policy: ReadyWorkPolicy) -> Result<()> {
+        let mut work_ids = BTreeSet::new();
         if !(1..=3).contains(&policy.capacity)
             || policy.grants.is_empty()
             || policy.grants.len() > CLAIM_CANDIDATE_LIMIT
@@ -343,7 +381,8 @@ impl ReadyWorkScheduler {
             || policy.lifetime.is_zero()
             || policy.lifetime > Duration::from_secs(3600)
             || policy.grants.iter().any(|grant| {
-                grant.work_id.is_empty()
+                !work_ids.insert(&grant.work_id)
+                    || grant.work_id.is_empty()
                     || grant.work_id.len() > 256
                     || grant.contract_revision == 0
                     || grant.context_hash.len() != 64
@@ -352,40 +391,16 @@ impl ReadyWorkScheduler {
                         .bytes()
                         .all(|byte| byte.is_ascii_hexdigit())
             })
-            || policy
-                .grants
-                .iter()
-                .map(|grant| &grant.work_id)
-                .collect::<BTreeSet<_>>()
-                .len()
-                != policy.grants.len()
         {
             return Err(Error::invalid("invalid bounded Ready Work policy"));
         }
-        let generation = self
-            .revocation
-            .lock()
-            .expect("Ready policy revocation")
-            .current
-            .clone();
+        let generation = self.current_generation();
         let revoked = generation.revoked.child_token();
         let installation_revoked = || Error::blocked("Host policy revoked before installation");
-        let _active = tokio::select! {
-            biased;
-            _ = revoked.cancelled() => return Err(installation_revoked()),
-            active = generation.active.lock() => active,
-        };
-        if revoked.is_cancelled() {
-            return Err(installation_revoked());
-        }
-        let mut state = tokio::select! {
-            biased;
-            _ = revoked.cancelled() => return Err(installation_revoked()),
-            state = self.state.lock() => state,
-        };
-        if revoked.is_cancelled() {
-            return Err(installation_revoked());
-        }
+        let (_active, mut state) = self
+            .lock_policy(&generation, &revoked)
+            .await
+            .ok_or_else(installation_revoked)?;
         if state
             .as_ref()
             .is_some_and(|old| !old.revoked.is_cancelled())
@@ -409,7 +424,7 @@ impl ReadyWorkScheduler {
         *state = Some(InstalledPolicy {
             expires: Instant::now() + policy.lifetime,
             revoked,
-            policy,
+            policy: Arc::new(policy),
             binding: snapshot.binding,
             epoch: snapshot.authority_epoch,
             failures: BTreeMap::new(),
@@ -450,31 +465,11 @@ impl ReadyWorkScheduler {
     /// At most one existing intent reconciliation or one new Start per pass.
     /// A scope conflict requires fresh eligibility, never a refreshed CAS alone.
     pub async fn reconcile(&self, host: &dyn ReadyWorkHost) -> Result<ReadyReconcile> {
-        let generation = self
-            .revocation
-            .lock()
-            .expect("Ready policy revocation")
-            .current
-            .clone();
+        let generation = self.current_generation();
         let cancelled = generation.revoked.child_token();
-        let _active = tokio::select! {
-            biased;
-            _ = cancelled.cancelled() => return Ok(ReadyReconcile::Disabled),
-            active = generation.active.lock() => active,
-        };
-        if cancelled.is_cancelled() {
+        let Some((_active, mut state)) = self.lock_policy(&generation, &cancelled).await else {
             return Ok(ReadyReconcile::Disabled);
-        }
-        let mut state = tokio::select! {
-            biased;
-            _ = cancelled.cancelled() => return Ok(ReadyReconcile::Disabled),
-            state = self.state.lock() => state,
         };
-        // A completed lock future can win a cross-thread cancellation race.
-        // Never let that old pass use or clear a newer explicit installation.
-        if cancelled.is_cancelled() {
-            return Ok(ReadyReconcile::Disabled);
-        }
         let Some(installed) = state.as_mut() else {
             return Ok(ReadyReconcile::Disabled);
         };
@@ -499,7 +494,7 @@ impl ReadyWorkScheduler {
         host: &dyn ReadyWorkHost,
         installed: &mut InstalledPolicy,
     ) -> Result<ReadyReconcile> {
-        let policy = Arc::new(installed.policy.clone());
+        let policy = Arc::clone(&installed.policy);
         host.check_budget(policy.max_rounds).await?;
         let (service, authority) = host.authority().await?;
         let (_, snapshot) = service.published()?;
@@ -533,7 +528,6 @@ impl ReadyWorkScheduler {
             return Ok(ReadyReconcile::Disabled);
         }
         let mut candidates = Vec::new();
-        let mut retry_permits = BTreeMap::new();
         let mut blocked = None;
         let mut pending_wait = None;
         let mut objectives = snapshot.objective_scope();
@@ -548,16 +542,16 @@ impl ReadyWorkScheduler {
             if !objectives.is_open(work) {
                 continue;
             }
-            let pending = work
+            let active = work
                 .active_assignment
                 .as_ref()
-                .and_then(|id| snapshot.assignments.get(id))
-                .filter(|assignment| {
-                    assignment.state == AssignmentState::DispatchPending
-                        && assignment.runtime.is_none()
-                        && assignment.authority_epoch == installed.epoch
-                        && assignment.generation == 1
-                });
+                .and_then(|id| snapshot.assignments.get(id));
+            let pending = active.filter(|assignment| {
+                assignment.state == AssignmentState::DispatchPending
+                    && assignment.runtime.is_none()
+                    && assignment.authority_epoch == installed.epoch
+                    && assignment.generation == 1
+            });
             if pending.is_none()
                 && (work.generation != 0
                     || work.state != WorkState::Ready
@@ -566,13 +560,9 @@ impl ReadyWorkScheduler {
                     || work.active_assignment.is_some())
             {
                 if self.recovery.is_some()
-                    && work
-                        .active_assignment
-                        .as_ref()
-                        .and_then(|id| snapshot.assignments.get(id))
-                        .is_some_and(|assignment| {
-                            assignment.state == AssignmentState::OutcomeUnknown
-                        })
+                    && active.is_some_and(|assignment| {
+                        assignment.state == AssignmentState::OutcomeUnknown
+                    })
                 {
                     let report = ReadyReconcile::Blocked {
                         work_id: work.id.clone(), kind: ReadyBlockKind::OutcomeUnknown,
@@ -595,21 +585,15 @@ impl ReadyWorkScheduler {
                         pending_key: pending.map(|assignment| assignment.dispatch_key.as_str()),
                     })
                     .await
-                {
-                    Ok(RetryGate::Permit(permit)) => Some(permit),
-                    Ok(RetryGate::Report(report)) => {
-                        if pending.is_some() {
-                            pending_wait.get_or_insert(report.clone());
-                        }
-                        blocked.get_or_insert(report);
-                        continue;
-                    }
-                    Err(error) => {
-                        let report = ReadyReconcile::Blocked {
+                    .unwrap_or_else(|error| {
+                        RetryGate::Report(ReadyReconcile::Blocked {
                             work_id: work.id.clone(),
                             kind: ReadyBlockKind::Resource,
                             reason: format!("durable retry metadata unavailable: {error}"),
-                        };
+                        })
+                    }) {
+                    RetryGate::Permit(permit) => Some(permit),
+                    RetryGate::Report(report) => {
                         if pending.is_some() {
                             pending_wait.get_or_insert(report.clone());
                         }
@@ -627,12 +611,12 @@ impl ReadyWorkScheduler {
                     Some(assignment) => snapshot.project.assignment_contexts.get(&assignment.id),
                     None => snapshot.project.work_contexts.get(&work.id),
                 };
-                if snapshot.project.links.get(&work.id) != Some(&policy.project_id)
-                    || context_hash != Some(&grant.context_hash)
-                    || work.contract_revision != grant.contract_revision
-                {
-                    return Err(Error::denied("Host Project/context decision is stale"));
-                }
+                Error::deny_if(
+                    snapshot.project.links.get(&work.id) != Some(&policy.project_id)
+                        || context_hash != Some(&grant.context_hash)
+                        || work.contract_revision != grant.contract_revision,
+                    "Host Project/context decision is stale",
+                )?;
                 if pending.is_none() {
                     if !dispatch::eligible_in(
                         &mut objectives,
@@ -658,23 +642,22 @@ impl ReadyWorkScheduler {
                 }
                 // Pending attempts reach ensure_fenced with their immutable
                 // spec; the Host checks that spec's live resources before send.
-                if !scheduling::workspace_available(
-                    &snapshot,
-                    &grant.workspace,
-                    pending.map(|own| own.id.as_str()),
-                ) {
-                    return Err(Error::blocked(
-                        "workspace still has an execution/effect owner",
-                    ));
-                }
+                Error::block_if(
+                    !scheduling::workspace_available(
+                        &snapshot,
+                        &grant.workspace,
+                        pending.map(|own| own.id.as_str()),
+                    ),
+                    "workspace still has an execution/effect owner",
+                )?;
                 if let Some(assignment) = pending {
                     let intent = &snapshot.intents[&assignment.dispatch_key];
-                    if intent.immutable_spec.project_context_hash.as_ref()
-                        != Some(&grant.context_hash)
-                        || intent.immutable_spec.workspace.as_ref() != Some(&grant.workspace)
-                    {
-                        return Err(Error::denied("pending intent differs from Host decision"));
-                    }
+                    Error::deny_if(
+                        intent.immutable_spec.project_context_hash.as_ref()
+                            != Some(&grant.context_hash)
+                            || intent.immutable_spec.workspace.as_ref() != Some(&grant.workspace),
+                        "pending intent differs from Host decision",
+                    )?;
                 }
                 Ok(())
             }
@@ -684,17 +667,12 @@ impl ReadyWorkScheduler {
                 // commit fences the whole selection before Start reservation.
                 // On the same board a stale Project resource blocks only this
                 // grant, leaving unrelated grants eligible.
-                if matches!(error, Error::RevisionConflict) && service.published()?.0 != commit {
+                if matches!(error, Error::RevisionConflict) && service.published_commit()? != commit
+                {
                     return Err(error);
                 }
                 let report = self
-                    .failure_report(
-                        installed,
-                        &work.id,
-                        permit,
-                        (classify_block(&error), error.to_string()),
-                        &service,
-                    )
+                    .dispatch_report(installed, &work.id, permit, Err(error), &service)
                     .await?;
                 if pending.is_some() {
                     return Ok(report);
@@ -721,62 +699,38 @@ impl ReadyWorkScheduler {
                 host.check_budget(policy.max_rounds).await?;
                 self.check_admission_time(installed, permit.as_ref())?;
                 let fence = self.admission_fence(installed, permit.as_ref());
-                match host
+                let result = host
                     .ensure_fenced(
                         &assignment.dispatch_key,
                         &intent.immutable_spec,
                         policy.max_rounds,
                         &fence,
                     )
-                    .await
-                {
-                    Ok(ReadyDispatch::Observed { dispatch_key }) => {
-                        if let (Some(recovery), Some(permit)) = (&self.recovery, permit) {
-                            recovery
-                                .observed(permit, &dispatch_key, &service.published()?.1)
-                                .await?;
-                        }
-                        return Ok(ReadyReconcile::Dispatched {
-                            work_id: work.id.clone(),
-                            dispatch_key,
-                        });
-                    }
-                    Ok(ReadyDispatch::Blocked { kind, reason }) => {
-                        return self
-                            .failure_report(installed, &work.id, permit, (kind, reason), &service)
-                            .await;
-                    }
-                    Err(error) => {
-                        return self
-                            .failure_report(
-                                installed,
-                                &work.id,
-                                permit,
-                                (classify_block(&error), error.to_string()),
-                                &service,
-                            )
-                            .await;
-                    }
-                }
+                    .await;
+                return self
+                    .dispatch_report(installed, &work.id, permit, result, &service)
+                    .await;
             }
-            candidates.push(ClaimCandidate {
-                work_id: work.id.clone(),
-                workspace: Some(grant.workspace.clone()),
-            });
-            if let Some(permit) = permit {
-                retry_permits.insert(work.id.clone(), permit);
-            }
+            // Keep retry authorization attached to the candidate through ranking.
+            candidates.push((work, &grant.workspace, permit));
         }
-        // Give the ledger one choice, keeping policy here. It independently
-        // rechecks capacity, the whole-board fence and claim eligibility.
-        let candidate = if candidates.len() > 1 {
+
+        // Present only the winning candidate to the ledger for its own
+        // capacity and eligibility checks. No need to clone discarded workspaces.
+        let selected = if candidates.len() > 1 {
             let schedule = scheduling::Schedule::new(&snapshot);
             candidates
                 .into_iter()
-                .min_by_key(|candidate| schedule.rank(&snapshot.tickets[&candidate.work_id]))
+                .min_by_key(|(work, _, _)| schedule.rank(work))
         } else {
             candidates.pop()
         };
+        let candidate = selected
+            .as_ref()
+            .map(|(work, workspace, _)| ClaimCandidate {
+                work_id: work.id.clone(),
+                workspace: Some((*workspace).clone()),
+            });
         let observed = SnapshotRef {
             commit,
             seq: snapshot.seq,
@@ -802,7 +756,7 @@ impl ReadyWorkScheduler {
             ClaimDecision::NoEligibleWork => Ok(blocked.unwrap_or(ReadyReconcile::Idle)),
             ClaimDecision::Prepared(command) => {
                 let work_id = match &command.operations[0] {
-                    Operation::Start { work_id, .. } => work_id.clone(),
+                    Operation::Start { work_id, .. } => work_id,
                     _ => unreachable!(),
                 };
                 if Instant::now() >= installed.expires {
@@ -810,53 +764,31 @@ impl ReadyWorkScheduler {
                 }
                 host.check_budget(policy.max_rounds).await?;
                 let permit = if let Some(recovery) = &self.recovery {
-                    let permit = retry_permits.remove(&work_id).ok_or_else(|| {
-                        Error::unavailable("selected Work has no durable retry check")
-                    })?;
+                    let permit = selected
+                        .filter(|(work, _, _)| &work.id == work_id)
+                        .and_then(|(_, _, permit)| permit)
+                        .ok_or_else(|| {
+                            Error::unavailable("selected Work has no durable retry check")
+                        })?;
                     Some(recovery.reserve_start(permit, &command).await?)
                 } else {
                     None
                 };
                 self.check_admission_time(installed, permit.as_ref())?;
                 let fence = self.admission_fence(installed, permit.as_ref());
-                match host
+                let result = host
                     .dispatch_fenced(&command, policy.max_rounds, &fence)
-                    .await
-                {
-                    Ok(ReadyDispatch::Observed { dispatch_key }) => {
-                        if let (Some(recovery), Some(permit)) = (&self.recovery, permit) {
-                            recovery
-                                .observed(permit, &dispatch_key, &service.published()?.1)
-                                .await?;
-                        }
-                        Ok(ReadyReconcile::Dispatched {
-                            work_id,
-                            dispatch_key,
-                        })
+                    .await;
+                // Only a new Start may return its reservation on a revision
+                // conflict. A pending intent has already committed to the ledger.
+                if matches!(result, Err(Error::RevisionConflict)) {
+                    if let (Some(recovery), Some(permit)) = (&self.recovery, permit) {
+                        recovery.conflict(permit).await?;
                     }
-                    Ok(ReadyDispatch::Blocked { kind, reason }) => {
-                        self.failure_report(installed, &work_id, permit, (kind, reason), &service)
-                            .await
-                    }
-                    // A scope conflict fences this observed selection; retry
-                    // only after another full read and eligibility check.
-                    Err(Error::RevisionConflict) => {
-                        if let (Some(recovery), Some(permit)) = (&self.recovery, permit) {
-                            recovery.conflict(permit).await?;
-                        }
-                        Err(Error::RevisionConflict)
-                    }
-                    Err(error) => {
-                        self.failure_report(
-                            installed,
-                            &work_id,
-                            permit,
-                            (classify_block(&error), error.to_string()),
-                            &service,
-                        )
-                        .await
-                    }
+                    return Err(Error::RevisionConflict);
                 }
+                self.dispatch_report(installed, work_id, permit, result, &service)
+                    .await
             }
         }
     }
@@ -895,15 +827,29 @@ impl ReadyWorkScheduler {
         }
     }
 
-    async fn failure_report(
+    async fn dispatch_report(
         &self,
         installed: &mut InstalledPolicy,
         work_id: &str,
         permit: Option<RetryPermit>,
-        failure: (ReadyBlockKind, String),
+        result: Result<ReadyDispatch>,
         service: &TicketService,
     ) -> Result<ReadyReconcile> {
-        let (kind, reason) = failure;
+        let (kind, reason) = match result {
+            Ok(ReadyDispatch::Observed { dispatch_key }) => {
+                if let (Some(recovery), Some(permit)) = (&self.recovery, permit) {
+                    recovery
+                        .observed(permit, &dispatch_key, &service.published()?.1)
+                        .await?;
+                }
+                return Ok(ReadyReconcile::Dispatched {
+                    work_id: work_id.to_owned(),
+                    dispatch_key,
+                });
+            }
+            Ok(ReadyDispatch::Blocked { kind, reason }) => (kind, reason),
+            Err(error) => (classify_block(&error), error.to_string()),
+        };
         if let (Some(recovery), Some(permit)) = (&self.recovery, permit) {
             recovery
                 .failure(permit, kind, reason, &service.published()?.1)

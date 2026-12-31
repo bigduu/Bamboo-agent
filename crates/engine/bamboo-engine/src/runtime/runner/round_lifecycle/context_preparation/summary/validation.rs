@@ -50,11 +50,8 @@ impl Run<'_, '_> {
         let projected = projected_summary_request_tokens(
             session,
             plan,
-            config,
-            model_name,
+            RequestProjection::new(config, model_name, tool_schemas, llm),
             session_id,
-            tool_schemas,
-            llm,
             budget,
             counter,
             hashes,

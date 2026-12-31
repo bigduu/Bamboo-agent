@@ -1,6 +1,7 @@
 //! Bounded Worker observation submitted to the Host before a Child question
 //! may become visible. Identity and Run authority are deliberately absent.
 
+use crate::json_size;
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
@@ -34,8 +35,7 @@ impl ParentQuestionCheckpointV1 {
         if self.version != 1
             || self.suffix.is_empty()
             || self.suffix.len() > Self::MAX_SUFFIX_MESSAGES
-            || serde_json::to_vec(&self.suffix)
-                .map_or(true, |bytes| bytes.len() > Self::MAX_SUFFIX_BYTES)
+            || !json_size::fits(&self.suffix, Self::MAX_SUFFIX_BYTES)
             || self.pending.source != PendingQuestionSource::AgenticClarification
             || self.tool_call_id.is_empty()
             || self.tool_call_id.len() > 128
@@ -59,10 +59,7 @@ impl ParentQuestionCheckpointV1 {
             if SessionMessageId::parse(message.id.clone()).is_err()
                 || !ids.insert(message.id.as_str())
                 || !matches!(message.role, Role::Assistant | Role::Tool)
-                || message
-                    .metadata
-                    .as_ref()
-                    .is_some_and(|metadata| metadata.get("session_message").is_some())
+                || message.metadata_value("session_message").is_some()
             {
                 return Err("unsupported Child question transcript");
             }

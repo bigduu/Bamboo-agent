@@ -19,8 +19,7 @@ pub(super) async fn load_recent_store(
         }
         Err(error) => return Err(AppError::StorageError(error)),
     };
-    let store = serde_json::from_str::<RecentWorkspaceStore>(&content)
-        .map_err(AppError::SerializationError)?;
+    let store = serde_json::from_str::<RecentWorkspaceStore>(&content)?;
     Ok(store)
 }
 
@@ -32,7 +31,7 @@ pub(super) async fn save_recent_store(
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let content = serde_json::to_string_pretty(store).map_err(AppError::SerializationError)?;
+    let content = serde_json::to_string_pretty(store)?;
     tokio::fs::write(&path, content).await?;
     Ok(())
 }

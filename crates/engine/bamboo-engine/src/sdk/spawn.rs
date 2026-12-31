@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use bamboo_agent_core::{AgentEvent, Role, SessionKind};
 use bamboo_domain::{
-    AgentRuntimeState, AgentStatusState, SuspensionState, WaitingForBashState,
+    AgentRuntimeState, AgentStatusState, ResultContext, SuspensionState, WaitingForBashState,
     WaitingForChildrenState,
 };
 
@@ -101,9 +101,7 @@ fn reconcile_actor_host_wait(
             resumable: true,
             hook_point: Some(hook_point.to_string()),
         });
-        session
-            .metadata
-            .insert("runtime.suspend_reason".to_string(), reason.to_string());
+        session.set_raw_metadata("runtime.suspend_reason", reason.to_string());
     } else if durable_available
         && runtime_state.suspension.as_ref().is_some_and(|suspension| {
             matches!(
@@ -123,9 +121,7 @@ fn reconcile_actor_host_wait(
     // Keep the rolling-upgrade/raw-reader mirror coherent with the typed
     // control plane. A stale legacy Idle must never mask typed Suspended.
     if let Ok(serialized) = serde_json::to_string(&runtime_state) {
-        session
-            .metadata
-            .insert("agent.runtime.state".to_string(), serialized);
+        session.set_raw_metadata("agent.runtime.state", serialized);
     }
 }
 
@@ -188,7 +184,7 @@ async fn await_owned_child_setup(
 ) -> Result<(), String> {
     tokio::spawn(setup)
         .await
-        .map_err(|error| format!("Child setup task failed: {error}"))?
+        .error_context("Child setup task failed")?
 }
 
 /// Local publication helpers do not own external writes, but must be gone
@@ -290,7 +286,7 @@ async fn commit_child_delivery(
         .ok_or_else(timeout)?,
         Err(_) => return Err(timeout()),
     };
-    result.map_err(|error| format!("Host child delivery proof was not committed: {error}"))
+    result.error_context("Host child delivery proof was not committed")
 }
 
 /// Once a backend can have published the source, only an unchanged pending
@@ -547,7 +543,7 @@ async fn run_child_spawn_inner(
                 child_tx.clone(),
             )
             .await
-            .map_err(|error| error.to_string())?;
+            .stringify_err()?;
     }
 
     let watchdog_policy = if local_backend {

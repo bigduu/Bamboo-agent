@@ -3,7 +3,7 @@
 use crate::runtime::stream::handler::StreamHandlingOutput;
 use bamboo_agent_core::tools::{ToolExecutionSessionFlags, ToolExecutor};
 use bamboo_agent_core::{AgentError, Role, Session};
-use bamboo_domain::{AgentHookPoint, SessionCallerReference, ToolCall};
+use bamboo_domain::{AgentHookPoint, ResultContext, SessionCallerReference, ToolCall};
 use bamboo_llm::{LLMChunk, LLMStream};
 use futures::StreamExt;
 use std::sync::Arc;
@@ -45,9 +45,10 @@ impl ObservationReceipt {
             return Ok(());
         };
         let started = std::time::Instant::now();
-        let result = task.await.map_err(|error| {
-            AgentError::LLMNonRetryable(format!("observation usage writer failed: {error}"))
-        })?;
+        let result = task.await.map_err_context(
+            "observation usage writer failed",
+            AgentError::LLMNonRetryable,
+        )?;
         tracing::debug!(target:"bamboo.session_persistence", phase="observation_usage_join",
             wait_us=started.elapsed().as_micros() as u64, success=result.is_ok(),
             "Settled read-only model usage");

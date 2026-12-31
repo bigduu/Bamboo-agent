@@ -25,12 +25,7 @@ pub fn same_session_tool_contract(left: Option<u32>, right: Option<u32>) -> bool
 }
 
 pub fn independent_root_spawn_reference(reference: &str) -> bool {
-    let name = reference
-        .trim()
-        .rsplit("::")
-        .next()
-        .unwrap_or(reference)
-        .trim();
+    let name = crate::tool_name_suffix(reference).trim();
     name.eq_ignore_ascii_case("spawn_session") || name.eq_ignore_ascii_case("spawnSession")
 }
 
@@ -51,7 +46,7 @@ pub fn resolve_session_tool_reference(
         if contains(exact) {
             return Some(exact.to_string());
         }
-        let unqualified = exact.rsplit("::").next().unwrap_or(exact).trim();
+        let unqualified = crate::tool_name_suffix(exact).trim();
         if unqualified != exact && contains(unqualified) {
             return Some(unqualified.to_string());
         }

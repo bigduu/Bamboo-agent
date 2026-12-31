@@ -259,28 +259,27 @@ fn append_reconciliation_events(
         .collect::<BTreeSet<_>>();
 
     for block_type in types {
-        match current.get(&block_type) {
-            Some(block) => {
-                let digest = model_context_block_sha256(block);
-                let previous = state.baselines.get(&block_type).cloned();
-                if previous
-                    .as_ref()
-                    .is_some_and(|baseline| baseline.content_sha256 == digest)
-                {
-                    continue;
-                }
-                let revision = previous
-                    .as_ref()
-                    .map_or(1, |baseline| baseline.revision.saturating_add(1));
-                let supersedes_revision = previous.as_ref().map(|baseline| baseline.revision);
-                let sequence = state.next_sequence;
-                let id = deterministic_model_context_event_id(
-                    session_id,
-                    state.prefix_epoch,
-                    block_type,
-                    revision,
-                    &digest,
-                );
+        let block = current.get(&block_type);
+        let previous = state.baselines.get(&block_type);
+        let digest = block.map_or_else(
+            || removed_model_context_sha256(block_type),
+            model_context_block_sha256,
+        );
+        if previous.is_some_and(|baseline| baseline.content_sha256 == digest) {
+            continue;
+        }
+        let supersedes_revision = previous.map(|baseline| baseline.revision);
+        let revision = supersedes_revision.map_or(1, |r| r.saturating_add(1));
+        let sequence = state.next_sequence;
+        let id = deterministic_model_context_event_id(
+            session_id,
+            state.prefix_epoch,
+            block_type,
+            revision,
+            &digest,
+        );
+        let (kind, rendered_text) = match (block, supersedes_revision) {
+            (Some(block), _) => {
                 // Only the initial snapshot has no prior revision to explain.
                 // Preserve scope and priority. Event identity and digest stay
                 // on the durable event.
@@ -306,74 +305,41 @@ fn append_reconciliation_events(
                         supersedes_revision,
                     )
                 };
-                state.events.push(ModelContextEvent {
-                    id,
-                    epoch: state.prefix_epoch,
-                    sequence,
-                    anchor_message_id: anchor_message_id.clone(),
-                    block_type,
-                    revision,
-                    supersedes_revision,
-                    kind: ModelContextEventKind::Snapshot,
-                    content_sha256: digest.clone(),
-                    rendered_text,
-                });
-                state.baselines.insert(
-                    block_type,
-                    ContextBlockBaseline {
-                        revision,
-                        content_sha256: digest,
-                    },
-                );
-                state.next_sequence = state.next_sequence.saturating_add(1);
+                (ModelContextEventKind::Snapshot, rendered_text)
             }
-            None => {
-                let Some(previous) = state.baselines.get(&block_type).cloned() else {
-                    continue;
-                };
-                let digest = removed_model_context_sha256(block_type);
-                if previous.content_sha256 == digest {
-                    continue;
-                }
-                let revision = previous.revision.saturating_add(1);
-                let sequence = state.next_sequence;
-                let id = deterministic_model_context_event_id(
-                    session_id,
-                    state.prefix_epoch,
-                    block_type,
-                    revision,
-                    &digest,
-                );
-                let rendered_text = render_model_context_removal(
+            (None, Some(prior)) => (
+                ModelContextEventKind::Removed,
+                render_model_context_removal(
                     &id,
                     state.prefix_epoch,
                     sequence,
                     block_type,
                     revision,
-                    previous.revision,
-                );
-                state.events.push(ModelContextEvent {
-                    id,
-                    epoch: state.prefix_epoch,
-                    sequence,
-                    anchor_message_id: anchor_message_id.clone(),
-                    block_type,
-                    revision,
-                    supersedes_revision: Some(previous.revision),
-                    kind: ModelContextEventKind::Removed,
-                    content_sha256: digest.clone(),
-                    rendered_text,
-                });
-                state.baselines.insert(
-                    block_type,
-                    ContextBlockBaseline {
-                        revision,
-                        content_sha256: digest,
-                    },
-                );
-                state.next_sequence = state.next_sequence.saturating_add(1);
-            }
-        }
+                    prior,
+                ),
+            ),
+            (None, None) => continue,
+        };
+        state.events.push(ModelContextEvent {
+            id,
+            epoch: state.prefix_epoch,
+            sequence,
+            anchor_message_id: anchor_message_id.clone(),
+            block_type,
+            revision,
+            supersedes_revision,
+            kind,
+            content_sha256: digest.clone(),
+            rendered_text,
+        });
+        state.baselines.insert(
+            block_type,
+            ContextBlockBaseline {
+                revision,
+                content_sha256: digest,
+            },
+        );
+        state.next_sequence = sequence.saturating_add(1);
     }
 }
 

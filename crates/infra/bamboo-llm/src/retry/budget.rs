@@ -88,10 +88,7 @@ impl InitialRequestBudget {
         let mut start = self.observation(started, "send_headers", "none", None);
         // Compatibility fallbacks also increment attempts, but have no scheduled delay.
         if previous_attempt > 0 {
-            let previous = self
-                .latest
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+            let previous = bamboo_domain::poison::recover_silently(self.latest.lock())
                 .as_ref()
                 .map(|previous| &previous.diagnostic)
                 .filter(|d| d.attempt == previous_attempt)

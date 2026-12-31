@@ -16,6 +16,7 @@ pub(crate) use book::Edit;
 pub(crate) use tool::PersonalFollowupTool;
 
 use super::ticket_application::TicketApplication;
+use bamboo_domain::sha256_hex as digest;
 use bamboo_domain::{
     Session, SessionCallerReference, SessionConversationFence, Storage, SupervisorReference,
     DEFAULT_SUPERVISOR_SESSION_ID,
@@ -28,7 +29,6 @@ use chrono::Utc;
 use persistence::{Guard, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Arc};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -76,10 +76,6 @@ impl Source {
         }
         Ok(())
     }
-}
-
-fn digest(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]

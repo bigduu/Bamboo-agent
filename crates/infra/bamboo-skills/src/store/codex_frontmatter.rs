@@ -145,8 +145,7 @@ fn repair_frontmatter_scalar_fields(frontmatter: &str, protected_keys: &[&str]) 
         // when host controls are protected instead of treating it as prose.
         let protected_key = !protected_keys.is_empty()
             && serde_yaml::from_str::<String>(key.trim())
-                .map(|key| protected_keys.contains(&key.as_str()))
-                .unwrap_or(true);
+                .map_or(true, |key| protected_keys.contains(&key.as_str()));
         if key.trim().is_empty()
             || protected_key
             || !value.chars().next().is_none_or(char::is_whitespace)

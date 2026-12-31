@@ -10,46 +10,41 @@ impl MemoryTool {
     pub(super) async fn find_duplicates(
         &self,
         ctx: &ToolCtx,
-        request: args::FindDuplicates,
+        arg: args::FindDuplicates,
     ) -> Result<ToolResult, ToolError> {
-        let args::FindDuplicates {
-            scope,
-            title,
-            content,
-            r#type,
-            tags,
-            keywords,
-            entities,
-            project_key,
-            options,
-        } = request;
-        let scope =
-            Self::durable_scope(Some(&scope), "find_duplicates supports durable scopes only")?;
-        let r#type = r#type.as_deref().map(Self::parse_type).transpose()?;
-        let memory_access = self
-            .resolve_memory_access(project_key.as_deref(), ctx, Some(scope))
+        let scope = Self::durable_scope(
+            Some(&arg.scope),
+            "find_duplicates supports durable scopes only",
+        )?;
+        let r#type = arg.r#type.as_deref().map(Self::parse_type).transpose()?;
+        let access = self
+            .resolve_memory_access(arg.project_key.as_deref(), ctx, Some(scope))
             .await?;
-        let limit = options
+        let limit = arg
+            .options
             .and_then(|value| value.limit)
             .unwrap_or(5)
             .clamp(1, MAX_QUERY_LIMIT);
-        let mut candidates = memory_access
+        let mut candidates = access
             .store
             .find_duplicate_candidates_with_retrieval(
                 scope,
-                memory_access.project_key.as_deref(),
+                access.project_key.as_deref(),
                 r#type,
-                &title,
-                content.as_deref().unwrap_or(""),
-                &tags,
-                &MemoryRetrievalInput { keywords, entities },
+                &arg.title,
+                arg.content.as_deref().unwrap_or(""),
+                &arg.tags,
+                &MemoryRetrievalInput {
+                    keywords: arg.keywords,
+                    entities: arg.entities,
+                },
                 limit,
             )
             .await
             .map_err(store_error("find duplicates"))?;
-        let visibility = memory_access.visibility().await?;
+        let visibility = access.visibility().await?;
         candidates.retain(|item| visibility.allows(item.scope, &item.id));
-        Ok(json_result(json!({
+        Ok(ToolResult::json(json!({
             "action": "find_duplicates",
             "candidates": candidates,
         })))
@@ -58,32 +53,29 @@ impl MemoryTool {
     pub(super) async fn scan_blobs(
         &self,
         ctx: &ToolCtx,
-        request: args::ScanBlobs,
+        arg: args::ScanBlobs,
     ) -> Result<ToolResult, ToolError> {
-        let args::ScanBlobs {
-            scope,
-            project_key,
-            min_sections,
-            options,
-        } = request;
-        let scope = Self::durable_scope(Some(&scope), "scan_blobs supports durable scopes only")?;
-        let memory_access = self
-            .resolve_memory_access(project_key.as_deref(), ctx, Some(scope))
+        let (scope, access) = self
+            .durable_access(
+                ctx,
+                Some(&arg.scope),
+                arg.project_key.as_deref(),
+                "scan_blobs supports durable scopes only",
+            )
             .await?;
-        let min_sections = min_sections.unwrap_or(3);
-        let limit = scan_limit(options);
-        let mut report = memory_access
+        let limit = scan_limit(arg.options);
+        let mut report = access
             .store
             .scan_blob_candidates(
                 scope,
-                memory_access.project_key.as_deref(),
-                min_sections,
+                access.project_key.as_deref(),
+                arg.min_sections.unwrap_or(3),
                 limit,
             )
             .await
             .map_err(store_error("scan blobs"))?;
-        memory_access.visibility().await?.blobs(&mut report);
-        Ok(json_result(json!({
+        access.visibility().await?.blobs(&mut report);
+        Ok(ToolResult::json(json!({
             "action": "scan_blobs",
             "report": report,
         })))
@@ -92,34 +84,30 @@ impl MemoryTool {
     pub(super) async fn scan_duplicates(
         &self,
         ctx: &ToolCtx,
-        request: args::ScanDuplicates,
+        arg: args::ScanDuplicates,
     ) -> Result<ToolResult, ToolError> {
-        let args::ScanDuplicates {
-            scope,
-            project_key,
-            min_score,
-            options,
-        } = request;
-        let scope =
-            Self::durable_scope(Some(&scope), "scan_duplicates supports durable scopes only")?;
-        let memory_access = self
-            .resolve_memory_access(project_key.as_deref(), ctx, Some(scope))
+        let (scope, access) = self
+            .durable_access(
+                ctx,
+                Some(&arg.scope),
+                arg.project_key.as_deref(),
+                "scan_duplicates supports durable scopes only",
+            )
             .await?;
-        let min_score = min_score.unwrap_or(0.6);
-        let limit = scan_limit(options);
-        let mut report = memory_access
+        let limit = scan_limit(arg.options);
+        let mut report = access
             .store
             .scan_duplicate_clusters(
                 scope,
-                memory_access.project_key.as_deref(),
-                min_score,
+                access.project_key.as_deref(),
+                arg.min_score.unwrap_or(0.6),
                 5,
                 limit,
             )
             .await
             .map_err(store_error("scan duplicates"))?;
-        memory_access.visibility().await?.duplicates(&mut report);
-        Ok(json_result(json!({
+        access.visibility().await?.duplicates(&mut report);
+        Ok(ToolResult::json(json!({
             "action": "scan_duplicates",
             "report": report,
         })))

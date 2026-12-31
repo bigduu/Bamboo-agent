@@ -211,14 +211,13 @@ fn run_config_error(error: RunConfigError) -> HttpResponse {
         RunConfigError::Invalid(message) => {
             crate::error::json_error(StatusCode::BAD_REQUEST, message)
         }
-        RunConfigError::Archived(id) => HttpResponse::Conflict().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "project_archived",
-                "message": "run_config.project_id must reference an active Project"
-            },
-            "project_id": id,
-        })),
+        RunConfigError::Archived(id) => {
+            HttpResponse::Conflict().json(crate::error::api_error_body!(
+                "project_archived",
+                "run_config.project_id must reference an active Project",
+                "project_id": id,
+            ))
+        }
         RunConfigError::Project {
             id,
             source: bamboo_projects::ProjectStoreError::NotFound(_),

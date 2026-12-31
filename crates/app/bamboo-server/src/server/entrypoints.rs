@@ -1,3 +1,4 @@
+use bamboo_domain::ResultContext;
 use std::{
     net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
@@ -36,7 +37,7 @@ fn bound_addresses(listeners: &[TcpListener]) -> Result<Vec<SocketAddr>, String>
         .map(|listener| {
             listener
                 .local_addr()
-                .map_err(|error| format!("Failed to read bound HTTP address: {error}"))
+                .error_context("Failed to read bound HTTP address")
         })
         .collect()
 }
@@ -159,7 +160,7 @@ fn resolve_runtime_static_dir(
     }
 
     let status = ensure_current_frontend_dir_in(bamboo_home_dir, None)
-        .map_err(|e| format!("Failed to prepare Bamboo frontend assets: {e}"))?;
+        .error_context("Failed to prepare Bamboo frontend assets")?;
     let frontend_dir = canonicalize_static_dir(&status.frontend_dir)?;
 
     let action = if status.refreshed {
@@ -206,7 +207,7 @@ pub async fn run_with_tls(
 
     let app_state = AppState::new(bamboo_home_dir.clone())
         .await
-        .map_err(|e| format!("Failed to initialize app state: {e}"))?
+        .error_context("Failed to initialize app state")?
         .into_http_data();
     // Retained for graceful shutdown after the server stops — the `move` factory
     // below consumes `app_state`. #119.
@@ -238,7 +239,7 @@ pub async fn run_with_tls(
         rustls_cfg.clone(),
         Some(app_state_for_shutdown.proactive_shutdown.clone()),
     )
-    .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
+    .error_context("Failed to build HTTP/1.1 server")?;
 
     log_running_server(scheme, "127.0.0.1", port, &addresses);
 
@@ -375,7 +376,7 @@ pub async fn run_with_managed_shutdown(
         return Err("Managed Bamboo shutdown requires a loopback desktop bind".into());
     }
     let shutdown = ManagedShutdown::new(shutdown_directory)
-        .map_err(|error| format!("Cannot initialize managed Bamboo shutdown: {error}"))?;
+        .error_context("Cannot initialize managed Bamboo shutdown")?;
     let mode = ServeMode::Managed {
         native_scope,
         shutdown,
@@ -429,7 +430,7 @@ async fn serve(
     } else {
         AppState::new(bamboo_home_dir.clone()).await
     }
-    .map_err(|e| format!("Failed to initialize app state: {e}"))?;
+    .error_context("Failed to initialize app state")?;
     let mut require_password = false;
     let mut password_update = None;
     let (native_scope, startup_password) = match &mut mode {
@@ -522,13 +523,13 @@ async fn serve(
         rustls_cfg.clone(),
         Some(app_state_for_shutdown.proactive_shutdown.clone()),
     )
-    .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
+    .error_context("Failed to build HTTP/1.1 server")?;
 
     log_running_server(scheme, bind, port, &addresses);
     let native_channel = if native_scope {
         Some(
             super::supervisor_host_protocol::NativeChannel::start(app_state_for_shutdown.clone())
-                .map_err(|e| format!("Native Supervisor channel unavailable: {e}"))?,
+                .error_context("Native Supervisor channel unavailable")?,
         )
     } else {
         None
@@ -590,9 +591,9 @@ async fn serve(
     #[cfg(target_os = "macos")]
     app_state_for_shutdown.browser.ensure_native_shutdown()?;
     if let Some(committed) = committed_update {
-        committed.finalize().map_err(|error| {
-            format!("Cannot authorize the planned update after shutdown: {error}")
-        })?;
+        committed
+            .finalize()
+            .error_context("Cannot authorize the planned update after shutdown")?;
     }
     Ok(())
 }

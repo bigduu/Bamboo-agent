@@ -3,7 +3,6 @@
 use bamboo_agent_core::tools::executor::McpSkillTool;
 use bamboo_agent_core::{FunctionSchema, ToolCall, ToolError, ToolSchema};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub struct Command {
@@ -238,7 +237,7 @@ fn render_skill(
     tools: &BTreeMap<String, FunctionSchema>,
     instructions: Option<&str>,
 ) -> String {
-    let digest = hex::encode(Sha256::digest(server.as_bytes()));
+    let digest = bamboo_domain::sha256_hex(server.as_bytes());
     let id = &digest[..16];
     let description = json!(format!(
         "Use the MCP service {server} through Bamboo commands."

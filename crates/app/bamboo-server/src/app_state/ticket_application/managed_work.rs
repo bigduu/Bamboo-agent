@@ -78,9 +78,7 @@ impl TicketApplication {
             work_id, workspace, ..
         }] = command.operations.as_slice()
         else {
-            if preflight.is_some() {
-                return Err(Error::invalid("preflight requires exactly one Start"));
-            }
+            Error::invalid_if(preflight.is_some(), "preflight requires exactly one Start")?;
             return self
                 .dispatch_managed_start(principal, command, caller, None, None)
                 .await;
@@ -131,11 +129,10 @@ impl TicketApplication {
             .await
             .map_err(Error::denied)?
         {
-            if !profile.supports_tool("Task") {
-                return Err(Error::denied(
-                    "Native Work requires Task in the selected worker profile",
-                ));
-            }
+            Error::deny_if(
+                !profile.supports_tool("Task"),
+                "Native Work requires Task in the selected worker profile",
+            )?;
         }
         let _permit = self
             .update_admission
@@ -306,11 +303,10 @@ impl TicketApplication {
                 false,
             )
             .map_err(Error::ScopeDenied)?;
-            if placement.is_some_and(|(expected, _, _)| expected.id != project.id) {
-                return Err(Error::denied(
-                    "Managed Work workspace belongs to another Project",
-                ));
-            }
+            Error::deny_if(
+                placement.is_some_and(|(expected, _, _)| expected.id != project.id),
+                "Managed Work workspace belongs to another Project",
+            )?;
             projects.insert(workspace.worktree.clone(), project.id);
         }
         if let [Operation::Start {
@@ -427,16 +423,14 @@ impl TicketApplication {
         let snapshot = service.published()?.1;
         self.validate_dispatch_project_context(&snapshot, spec)?;
         let target = spec.managed_root.as_ref().expect("managed dispatch");
-        if snapshot
-            .project
-            .links
-            .get(&spec.work_id)
-            .is_some_and(|project_id| project_id != &target.project_id)
-        {
-            return Err(Error::denied(
-                "managed Root Project differs from the Work Project",
-            ));
-        }
+        Error::deny_if(
+            snapshot
+                .project
+                .links
+                .get(&spec.work_id)
+                .is_some_and(|project_id| project_id != &target.project_id),
+            "managed Root Project differs from the Work Project",
+        )?;
         let workspace = spec
             .workspace
             .as_ref()
@@ -581,12 +575,12 @@ impl ManagedWorkHost {
             self.stop_unadmitted_root(&supervisor, &id, root.as_ref(), None)
                 .await?;
             let current = self.creator.store.load_runtime_control_plane(&id).await?;
-            if current.as_ref().map(|root| root.created_at)
-                != root.as_ref().map(|root| root.created_at)
-                || current.as_ref().is_some_and(|root| !matches(root))
-            {
-                return Err(Error::denied("reserved Work Root lifetime changed"));
-            }
+            Error::deny_if(
+                current.as_ref().map(|root| root.created_at)
+                    != root.as_ref().map(|root| root.created_at)
+                    || current.as_ref().is_some_and(|root| !matches(root)),
+                "reserved Work Root lifetime changed",
+            )?;
             return managed_work::confirm_unadmitted_stop(service, key, spec);
         };
         let admission = intent
@@ -622,11 +616,10 @@ impl ManagedWorkHost {
             )
             .await
             .map_err(Error::unavailable)?;
-        if !result.success {
-            return Err(Error::unavailable(
-                "managed Work exact cancellation unconfirmed",
-            ));
-        }
+        Error::unavailable_if(
+            !result.success,
+            "managed Work exact cancellation unconfirmed",
+        )?;
         Ok(())
     }
 

@@ -119,11 +119,10 @@ impl ModelCatalogService {
             .registry
             .get(provider_name)
             .ok_or(ModelDiscoveryError::ProviderNotFound)?;
-        let provider_display_name = self
-            .registry
-            .get_metadata(provider_name)
-            .map(|meta| meta.display_name)
-            .unwrap_or_else(|| display_name_for_provider(provider_name));
+        let provider_display_name = self.registry.get_metadata(provider_name).map_or_else(
+            || display_name_for_provider(provider_name),
+            |meta| meta.display_name,
+        );
 
         let info_list = provider
             .list_model_info()
@@ -207,7 +206,8 @@ pub struct ProviderFetchResult {
     pub error_code: Option<&'static str>,
 }
 
-fn display_name_for_provider(id: &str) -> String {
+/// Default display name for a provider without an explicit label.
+pub fn display_name_for_provider(id: &str) -> String {
     match id {
         "openai" => "OpenAI".to_string(),
         "anthropic" => "Anthropic".to_string(),

@@ -9,9 +9,8 @@
 use regex::Regex;
 use std::sync::LazyLock;
 
-use crate::runtime::runner::tool_execution::output_compressor::filters;
-use crate::runtime::runner::tool_execution::output_compressor::CompressionResult;
-use crate::runtime::runner::tool_execution::output_compressor::CompressionTier;
+use super::filters;
+use super::CompressionResult;
 
 /// Minimum result length (chars) before compression kicks in.
 const MIN_COMPRESS_LEN: usize = 6_000;
@@ -39,43 +38,17 @@ static BREADCRUMB_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 // ── Public Entry Point ─────────────────────────────────────────────────────
 
-pub(crate) fn compress(raw_result: &str, tier: CompressionTier) -> CompressionResult {
-    let _ = tier;
-    if raw_result.len() < MIN_COMPRESS_LEN {
-        return CompressionResult {
-            compressed: raw_result.to_string(),
-            was_compressed: false,
-        };
-    }
-
-    // Stage 1: Strip web noise lines
-    let stripped = strip_noise_lines(raw_result);
-
-    // Stage 2: Collapse consecutive blank lines
-    let collapsed = filters::collapse_blank_lines(&stripped);
-
-    // Stage 3: Collapse long runs of short lines (nav menus)
-    let nav_cleaned = collapse_short_line_runs(&collapsed);
-
-    // Stage 4: Cap total lines
-    let (capped, was_capped) = filters::cap_lines(&nav_cleaned, MAX_LINES);
-
-    let was_compressed = was_capped
-        || nav_cleaned.len() < collapsed.len()
-        || collapsed.len() < stripped.len()
-        || stripped.len() < raw_result.len();
-
-    if !was_compressed {
-        return CompressionResult {
-            compressed: raw_result.to_string(),
-            was_compressed: false,
-        };
-    }
-
-    CompressionResult {
-        compressed: capped,
-        was_compressed: true,
-    }
+pub(crate) fn compress(raw: &str) -> CompressionResult {
+    super::compress_text(
+        raw,
+        MIN_COMPRESS_LEN,
+        MAX_LINES,
+        &[
+            strip_noise_lines,
+            filters::collapse_blank_lines,
+            collapse_short_line_runs,
+        ],
+    )
 }
 
 // ── Noise Stripping ──────────────────────────────────────────────────────────
@@ -208,7 +181,7 @@ mod tests {
             "This is the actual important documentation content that spans a much longer line.\n";
         for count in [5, MAX_SHORT_LINE_RUN, MAX_SHORT_LINE_RUN + 1, 20] {
             let menu: String = (0..count).map(|i| format!("Item {i}\n")).collect();
-            let result = compress(&pad(&format!("{menu}{content}")), CompressionTier::Standard);
+            let result = compress(&pad(&format!("{menu}{content}")));
             assert!(result.compressed.ends_with(content));
             if count <= MAX_SHORT_LINE_RUN {
                 assert_eq!(result.compressed, format!("{menu}{content}"));
@@ -236,7 +209,7 @@ mod tests {
             noise[..2].join("\n"),
             noise[2..].join("\n")
         );
-        let result = compress(&pad(&input), CompressionTier::Standard);
+        let result = compress(&pad(&input));
         assert!(result.was_compressed);
         assert!(result.compressed.starts_with(
             "API endpoint documentation\nCritical error handling guide\nTroubleshooting\n"
@@ -250,7 +223,7 @@ mod tests {
     #[test]
     fn only_noise_lines() {
         let input = "Cookie Policy - We use cookies\n".repeat(200);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert!(!result.compressed.contains("Cookie Policy"));
         assert!(result.compressed.contains("200 web noise"));
@@ -261,7 +234,7 @@ mod tests {
         let markdown = "# API Documentation\n\n## Authentication\n\nUse Bearer tokens for authentication.\n\n```bash\ncurl -H \"Authorization: Bearer TOKEN\" https://api.example.com\n```";
         let unicode = "日本語のコンテンツ\n中文内容\n한국어 콘텐츠\nEmoji: 🎉🚀";
         let input = pad(&format!("{markdown}\n\n\n\n\n{unicode}"));
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         assert_eq!(result.compressed, format!("{markdown}\n\n\n{unicode}\n"));
     }

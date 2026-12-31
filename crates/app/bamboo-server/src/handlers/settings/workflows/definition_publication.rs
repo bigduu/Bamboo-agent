@@ -10,11 +10,12 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use DefinitionPublicationError::Conflict;
 
+use bamboo_domain::sha256_hex as sha256;
 use bamboo_domain::WorkflowRunDefinition;
 use bamboo_skills::clone_publication::{clone_marker_name, std_file_identity};
 use cap_std::fs::{Dir as CapDir, File as CapFile, Metadata, OpenOptions as CapOpenOptions};
-use sha2::{Digest, Sha256};
 
 use super::clone_publication::{
     cap_node_identity, cap_regular_file_has_single_link, ensure_cap_file_is_still_named,
@@ -73,12 +74,12 @@ pub(super) struct DefinitionReplacement<'a> {
     pub skill: Option<&'a [u8]>,
 }
 
-fn sha256(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+pub(super) fn is_safe_definition_id(id: &str) -> bool {
+    super::is_safe_workflow_name(id) && !id.starts_with('.') && !id.ends_with('.')
 }
 
 fn validate_id(id: &str) -> Result<(), DefinitionPublicationError> {
-    if !super::validation::is_safe_workflow_name(id) || id.starts_with('.') || id.ends_with('.') {
+    if !is_safe_definition_id(id) {
         return Err(DefinitionPublicationError::Invalid(
             "Workflow definition id is not a safe directory name",
         ));
@@ -129,12 +130,9 @@ fn validate_authored_skill(id: &str, bytes: &[u8]) -> Result<(), DefinitionPubli
         .strip_prefix("---\n")
         .and_then(|text| text.split_once("\n---\n"))
         .map(|(frontmatter, _)| frontmatter)
-        .ok_or(DefinitionPublicationError::Conflict(
-            "Workflow is not an authored definition bundle",
-        ))?;
-    let metadata: serde_yaml::Value = serde_yaml::from_str(frontmatter).map_err(|_| {
-        DefinitionPublicationError::Conflict("Workflow authored Skill metadata is malformed")
-    })?;
+        .ok_or(Conflict("Workflow is not an authored definition bundle"))?;
+    let metadata: serde_yaml::Value = serde_yaml::from_str(frontmatter)
+        .map_err(|_| Conflict("Workflow authored Skill metadata is malformed"))?;
     if metadata.get("name").and_then(serde_yaml::Value::as_str) != Some(id)
         || metadata
             .get("metadata")
@@ -142,9 +140,7 @@ fn validate_authored_skill(id: &str, bytes: &[u8]) -> Result<(), DefinitionPubli
             .and_then(serde_yaml::Value::as_u64)
             != Some(1)
     {
-        return Err(DefinitionPublicationError::Conflict(
-            "Workflow is not an authored definition bundle",
-        ));
+        return Err(Conflict("Workflow is not an authored definition bundle"));
     }
     // The legacy workflow filename allowlist is intentionally broader than
     // canonical Skill discovery. Reuse its parser so an authored bundle can
@@ -186,9 +182,7 @@ impl Authority {
         // as every handle-relative descendant used for a mutation.
         let named = std::fs::symlink_metadata(&self.path)?;
         if named.file_type().is_symlink() || !named.is_dir() {
-            return Err(DefinitionPublicationError::Conflict(
-                "Workflow definition root changed while in use",
-            ));
+            return Err(Conflict("Workflow definition root changed while in use"));
         }
         #[cfg(unix)]
         let root_matches = {
@@ -207,9 +201,7 @@ impl Authority {
         #[cfg(not(any(unix, windows)))]
         let root_matches = false;
         if !root_matches {
-            return Err(DefinitionPublicationError::Conflict(
-                "Workflow definition root authority was replaced",
-            ));
+            return Err(Conflict("Workflow definition root authority was replaced"));
         }
         ensure_open_child_is_still_named(
             &self.root.trusted_root,
@@ -227,9 +219,7 @@ impl Authority {
             || !cap_regular_file_has_single_link(&lock)
             || Some(cap_node_identity(&lock)) != std_file_identity(&self.lock)
         {
-            return Err(DefinitionPublicationError::Conflict(
-                "Workflow publication lock authority was replaced",
-            ));
+            return Err(Conflict("Workflow publication lock authority was replaced"));
         }
         Ok(())
     }
@@ -238,9 +228,7 @@ impl Authority {
         match self.root.skills_dir.symlink_metadata(clone_marker_name(id)) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
-            Ok(_) => Err(DefinitionPublicationError::Conflict(
-                "Workflow id belongs to a clone publication",
-            )),
+            Ok(_) => Err(Conflict("Workflow id belongs to a clone publication")),
         }
     }
 
@@ -252,6 +240,66 @@ impl Authority {
         self.ensure_named()?;
         self.reject_clone_marker(id)?;
         ensure_open_child_is_still_named(&self.root.skills_dir, Path::new(id), bundle)?;
+        Ok(())
+    }
+
+    fn exchange_and_sync(
+        &self,
+        staged: &str,
+        destination: &CapDir,
+        name: &str,
+        uncertain: &'static str,
+        _fault: PublicationFault,
+        #[cfg(test)] (_before, _after): (&CapDir, &CapDir),
+    ) -> Result<(), DefinitionPublicationError> {
+        #[cfg(test)]
+        if matches!(_fault, PublicationFault::BeforeRename) {
+            return Err(injected_failure());
+        }
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        if let PublicationFault::BeforeRenameHook(hook) = &_fault {
+            hook(&self.transaction, _before);
+        }
+        // The outside editor need not take our lock. Preserve whichever entry is
+        // actually displaced, then verify it was the checked original. Ordinary
+        // rename would unlink an editor's replacement in this last-check window.
+        // Never fall back to rename or swap back over a later visible version.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let exchanged = {
+            use std::os::fd::AsFd;
+            rustix::fs::renameat_with(
+                self.transaction.as_fd(),
+                Path::new(staged),
+                destination.as_fd(),
+                Path::new(name),
+                rustix::fs::RenameFlags::EXCHANGE,
+            )
+            .is_ok()
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let exchanged = {
+            let _ = (staged, name);
+            false
+        };
+        #[cfg(test)]
+        if exchanged && matches!(_fault, PublicationFault::AfterRename) {
+            return Err(DefinitionPublicationError::PublicationUncertain(
+                "Workflow update committed but durability could not be confirmed",
+            ));
+        }
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        if exchanged {
+            if let PublicationFault::AfterRenameHook(hook) = &_fault {
+                hook(&self.transaction, _after);
+            }
+        }
+        // Attempt both barriers even if exchange reported an error or displaced
+        // an unexpected entry. Retain every entry on all uncertainty paths.
+        let published_sync = sync_cap_directory(destination);
+        let retained_sync = sync_cap_directory(&self.transaction);
+        if !exchanged || published_sync.is_err() || retained_sync.is_err() {
+            return Err(DefinitionPublicationError::PublicationUncertain(uncertain));
+        }
         Ok(())
     }
 }
@@ -297,7 +345,7 @@ fn read_file(
         || !cap_regular_file_has_single_link(&before)
         || before.len() > limit as u64
     {
-        return Err(DefinitionPublicationError::Conflict(
+        return Err(Conflict(
             "Workflow definition resource must be a bounded, unlinked regular file",
         ));
     }
@@ -307,7 +355,7 @@ fn read_file(
         || !cap_regular_file_has_single_link(&opened)
         || cap_node_identity(&before) != cap_node_identity(&opened)
     {
-        return Err(DefinitionPublicationError::Conflict(
+        return Err(Conflict(
             "Workflow definition resource changed while opening",
         ));
     }
@@ -323,7 +371,7 @@ fn read_file(
         || !cap_regular_file_has_single_link(&after)
         || after.modified()? != before.modified()?
     {
-        return Err(DefinitionPublicationError::Conflict(
+        return Err(Conflict(
             "Workflow definition resource changed while reading",
         ));
     }
@@ -392,7 +440,7 @@ fn ensure_file_unchanged(
         || named.modified()? != expected.modified()?
         || permissions_changed
     {
-        return Err(DefinitionPublicationError::Conflict(
+        return Err(Conflict(
             "Workflow definition file authority changed before publication",
         ));
     }
@@ -409,7 +457,7 @@ fn create_file(
     let mut file = parent.open_with(name, &options)?;
     let initial = file.metadata()?;
     if !initial.is_file() || !cap_regular_file_has_single_link(&initial) {
-        return Err(DefinitionPublicationError::Conflict(
+        return Err(Conflict(
             "Workflow definition temporary file is not exclusively owned",
         ));
     }
@@ -420,7 +468,7 @@ fn create_file(
         || !cap_regular_file_has_single_link(&after)
         || after.len() != bytes.len() as u64
     {
-        return Err(DefinitionPublicationError::Conflict(
+        return Err(Conflict(
             "Workflow definition temporary file changed while writing",
         ));
     }
@@ -481,7 +529,7 @@ fn stage_bundle(
     };
     let snapshot = read_bundle(id, &dir)?;
     if snapshot.bytes != definition || snapshot.skill_bytes != skill {
-        return Err(DefinitionPublicationError::Conflict(
+        return Err(Conflict(
             "Workflow definition stage differs from requested bytes",
         ));
     }
@@ -519,14 +567,10 @@ fn create_definition_with_fault(
     }
     let authority = Authority::open(trusted_root)?;
     authority.reject_clone_marker(id)?;
-    match authority.root.skills_dir.symlink_metadata(id) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-        Ok(_) => {
-            return Err(DefinitionPublicationError::Conflict(
-                "Workflow already exists",
-            ))
-        }
+    if bamboo_domain::io_error::optional_io(authority.root.skills_dir.symlink_metadata(id))?
+        .is_some()
+    {
+        return Err(Conflict("Workflow already exists"));
     }
     let StagedBundle {
         name: stage_name,
@@ -555,9 +599,7 @@ fn create_definition_with_fault(
         true,
     ) {
         if error.kind() == std::io::ErrorKind::AlreadyExists {
-            return Err(DefinitionPublicationError::Conflict(
-                "Workflow already exists",
-            ));
+            return Err(Conflict("Workflow already exists"));
         }
         // Some filesystems may report an error after completing a rename.
         return Err(DefinitionPublicationError::PublicationUncertain(
@@ -635,35 +677,6 @@ pub(super) fn require_update_support() -> Result<(), DefinitionPublicationError>
     }
 }
 
-fn exchange_entry(
-    transaction: &CapDir,
-    temporary_name: &str,
-    destination: &CapDir,
-    destination_name: &str,
-) -> std::io::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        use std::os::fd::AsFd;
-
-        rustix::fs::renameat_with(
-            transaction.as_fd(),
-            Path::new(temporary_name),
-            destination.as_fd(),
-            Path::new(destination_name),
-            rustix::fs::RenameFlags::EXCHANGE,
-        )
-        .map_err(std::io::Error::from)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (transaction, temporary_name, destination, destination_name);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Workflow definition exchange is unavailable on this platform",
-        ))
-    }
-}
-
 fn update_definition_with_fault(
     trusted_root: &Path,
     id: &str,
@@ -695,7 +708,7 @@ fn update_definition_with_fault(
         || current.revision != expected_revision
         || current.skill_digest != expected_skill_digest
     {
-        return Err(DefinitionPublicationError::Conflict(
+        return Err(Conflict(
             "Workflow definition changed; reload before updating",
         ));
     }
@@ -718,7 +731,7 @@ fn update_definition_with_fault(
     )?;
     if staged_bytes != bytes || cap_node_identity(&temporary) != cap_node_identity(&staged_metadata)
     {
-        return Err(DefinitionPublicationError::Conflict(
+        return Err(Conflict(
             "Workflow definition replacement changed while staged",
         ));
     }
@@ -731,53 +744,21 @@ fn update_definition_with_fault(
         || cap_node_identity(&old_metadata) != cap_node_identity(&opened.files.definition)
         || cap_node_identity(&skill_metadata) != cap_node_identity(&opened.files.skill)
     {
-        return Err(DefinitionPublicationError::Conflict(
-            "Workflow definition bundle changed during update",
-        ));
+        return Err(Conflict("Workflow definition bundle changed during update"));
     }
     authority.ensure_bundle_named(id, &bundle)?;
     ensure_file_unchanged(&bundle, DEFINITION_FILE, &old_metadata)?;
     ensure_file_unchanged(&bundle, SKILL_FILE, &skill_metadata)?;
     ensure_file_unchanged(&authority.transaction, &temporary_name, &temporary)?;
-    #[cfg(test)]
-    if matches!(_fault, PublicationFault::BeforeRename) {
-        return Err(injected_failure());
-    }
-    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-    if let PublicationFault::BeforeRenameHook(hook) = &_fault {
-        hook(&authority.transaction, &bundle);
-    }
-    // The outside editor need not take our lock. Preserve whichever entry is
-    // actually displaced, then verify it was the checked original. Ordinary
-    // rename would unlink an editor's replacement in this last-check window.
-    // Never fall back to rename or swap back over a later visible version.
-    let exchanged = exchange_entry(
-        &authority.transaction,
+    authority.exchange_and_sync(
         &temporary_name,
         &bundle,
         DEFINITION_FILE,
-    );
-    #[cfg(test)]
-    if exchanged.is_ok() && matches!(_fault, PublicationFault::AfterRename) {
-        return Err(DefinitionPublicationError::PublicationUncertain(
-            "Workflow update committed but durability could not be confirmed",
-        ));
-    }
-    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-    if exchanged.is_ok() {
-        if let PublicationFault::AfterRenameHook(hook) = &_fault {
-            hook(&authority.transaction, &bundle);
-        }
-    }
-    // Attempt both barriers even if exchange reported an error or displaced
-    // an unexpected entry. Retain every entry on all uncertainty paths.
-    let published_sync = sync_cap_directory(&bundle);
-    let retained_sync = sync_cap_directory(&authority.transaction);
-    if exchanged.is_err() || published_sync.is_err() || retained_sync.is_err() {
-        return Err(DefinitionPublicationError::PublicationUncertain(
-            "Workflow update publication or durability could not be confirmed; reload before retrying",
-        ));
-    }
+        "Workflow update publication or durability could not be confirmed; reload before retrying",
+        _fault,
+        #[cfg(test)]
+        (&bundle, &bundle),
+    )?;
     let confirmed = (|| -> Result<(), DefinitionPublicationError> {
         authority.ensure_bundle_named(id, &bundle)?;
         let (retained_bytes, _) = read_file(
@@ -786,7 +767,7 @@ fn update_definition_with_fault(
             MAX_DEFINITION_BYTES,
         )?;
         if retained_bytes != old_bytes {
-            return Err(DefinitionPublicationError::Conflict(
+            return Err(Conflict(
                 "Workflow update displaced different definition bytes",
             ));
         }
@@ -794,7 +775,7 @@ fn update_definition_with_fault(
         let (published_bytes, _) = read_file(&bundle, DEFINITION_FILE, MAX_DEFINITION_BYTES)?;
         let (published_skill, _) = read_file(&bundle, SKILL_FILE, MAX_SKILL_BYTES)?;
         if published_bytes != bytes || published_skill != current.skill_bytes {
-            return Err(DefinitionPublicationError::Conflict(
+            return Err(Conflict(
                 "Workflow update target or immutable metadata changed after exchange",
             ));
         }
@@ -825,7 +806,7 @@ fn require_generated_pair(dir: &CapDir) -> Result<(), DefinitionPublicationError
     for entry in dir.entries()? {
         let name = entry?.file_name();
         if name != SKILL_FILE && name != DEFINITION_FILE {
-            return Err(DefinitionPublicationError::Conflict(
+            return Err(Conflict(
                 "Workflow description updates require a bundle without additional resources",
             ));
         }
@@ -850,9 +831,7 @@ fn verify_pair(dir: &CapDir, expected: &OpenedBundle) -> Result<(), DefinitionPu
         ),
     ] {
         if read_file(dir, name, limit)?.0 != *bytes {
-            return Err(DefinitionPublicationError::Conflict(
-                "Workflow definition bundle changed during update",
-            ));
+            return Err(Conflict("Workflow definition bundle changed during update"));
         }
         ensure_file_unchanged(dir, name, metadata)?;
     }
@@ -883,7 +862,7 @@ fn preserve_pair_permissions(
     ] {
         let file = open_file_nofollow(&stage.dir, Path::new(name))?;
         if cap_node_identity(&file.metadata()?) != cap_node_identity(staged) {
-            return Err(DefinitionPublicationError::Conflict(
+            return Err(Conflict(
                 "Workflow definition stage changed before permissions could be preserved",
             ));
         }
@@ -920,39 +899,15 @@ fn exchange_bundle(
     verify_pair(&stage.dir, &stage.contents)?;
     authority.ensure_bundle_named(id, bundle)?;
     ensure_open_child_is_still_named(&authority.transaction, Path::new(&stage.name), &stage.dir)?;
-    #[cfg(test)]
-    if matches!(_fault, PublicationFault::BeforeRename) {
-        return Err(injected_failure());
-    }
-    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-    if let PublicationFault::BeforeRenameHook(hook) = &_fault {
-        hook(&authority.transaction, bundle);
-    }
-    let exchanged = exchange_entry(
-        &authority.transaction,
+    authority.exchange_and_sync(
         &stage.name,
         &authority.root.skills_dir,
         id,
-    );
-    #[cfg(test)]
-    if exchanged.is_ok() && matches!(_fault, PublicationFault::AfterRename) {
-        return Err(DefinitionPublicationError::PublicationUncertain(
-            "Workflow update committed but durability could not be confirmed",
-        ));
-    }
-    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-    if exchanged.is_ok() {
-        if let PublicationFault::AfterRenameHook(hook) = &_fault {
-            hook(&authority.transaction, &stage.dir);
-        }
-    }
-    let published_sync = sync_cap_directory(&authority.root.skills_dir);
-    let retained_sync = sync_cap_directory(&authority.transaction);
-    if exchanged.is_err() || published_sync.is_err() || retained_sync.is_err() {
-        return Err(DefinitionPublicationError::PublicationUncertain(
-            "Workflow bundle publication or durability could not be confirmed; reload before retrying",
-        ));
-    }
+        "Workflow bundle publication or durability could not be confirmed; reload before retrying",
+        _fault,
+        #[cfg(test)]
+        (bundle, &stage.dir),
+    )?;
     // Both names remain available even if an outside writer raced the exchange.
     // Verify the exact retained and published directories without swapping back.
     let confirmed = (|| -> Result<(), DefinitionPublicationError> {

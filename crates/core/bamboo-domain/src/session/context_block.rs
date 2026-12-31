@@ -32,6 +32,17 @@ impl ContextBlock {
         }
     }
 
+    /// Tool guidance rebuilt for the current round, outside the stable frame.
+    pub fn round_tool_guide(title: impl Into<String>, content: impl Into<String>) -> Self {
+        Self::new(
+            ContextBlockType::ToolGuide,
+            ContextBlockPriority::High,
+            ContextBlockStability::RoundDynamic,
+            title,
+            content,
+        )
+    }
+
     pub fn with_metadata(mut self, metadata: Option<serde_json::Value>) -> Self {
         self.metadata = metadata;
         self
@@ -70,112 +81,65 @@ Host-provided context.\n\n\
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ContextBlockType {
-    /// System base identity / persona (the `base` system block).
-    Base,
-    /// Framework-invariant operating directives folded on top of base.
-    CoreDirectives,
-    /// Authoritative identity of the Session currently executing the model.
-    ///
-    /// This is model-visible, but never an authorization input: runtime tools
-    /// must continue to scope access from their host-provided execution context.
-    SessionIdentity,
-    /// Explicit, root-only delegation guidance selected for this Session.
-    RootOrchestration,
-    Workspace,
-    /// Per-round Project-shared resource inventory. Project identity itself is
-    /// carried by the stable Project marker in the system prompt.
-    ProjectResources,
-    InstructionOverlay,
-    ToolGuide,
-    SkillContext,
-    WorkflowRuntime,
-    ConversationSummary,
-    /// Source-linked user revisions, projected independently of model summaries.
-    UserConstraints,
-    /// Non-semantic marker that exact older Session messages exist outside the
-    /// active provider transcript and are available through self-history tools.
-    HistoryBoundary,
-    TaskSnapshot,
-    ExternalMemory,
-    MemoryRecall,
-    PlanModeState,
-    PlanRuntimeState,
-    /// Per-round session-goal block (placed in the volatile tail so a goal
-    /// change never invalidates the cached prefix).
-    GoalState,
-    /// Context injected by session lifecycle hooks for the current run.
-    AgentHookContext,
-    EnvSnapshot,
-    RecoverySnapshot,
-}
-
-impl ContextBlockType {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Base => "base",
-            Self::CoreDirectives => "core_directives",
-            Self::SessionIdentity => "session_identity",
-            Self::RootOrchestration => "root_orchestration",
-            Self::Workspace => "workspace",
-            Self::ProjectResources => "project_resources",
-            Self::InstructionOverlay => "instruction_overlay",
-            Self::ToolGuide => "tool_guide",
-            Self::SkillContext => "skill_context",
-            Self::WorkflowRuntime => "workflow_runtime",
-            Self::ConversationSummary => "conversation_summary",
-            Self::UserConstraints => "user_constraints",
-            Self::HistoryBoundary => "history_boundary",
-            Self::TaskSnapshot => "task_snapshot",
-            Self::ExternalMemory => "external_memory",
-            Self::MemoryRecall => "memory_recall",
-            Self::PlanModeState => "plan_mode_state",
-            Self::PlanRuntimeState => "plan_runtime_state",
-            Self::GoalState => "goal_state",
-            Self::AgentHookContext => "agent_hook_context",
-            Self::EnvSnapshot => "env_snapshot",
-            Self::RecoverySnapshot => "recovery_snapshot",
-        }
+crate::wire_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    pub enum ContextBlockType {
+        /// System base identity / persona (the `base` system block).
+        Base => "base",
+        /// Framework-invariant operating directives folded on top of base.
+        CoreDirectives => "core_directives",
+        /// Authoritative identity of the Session currently executing the model.
+        ///
+        /// This is model-visible, but never an authorization input: runtime tools
+        /// must continue to scope access from their host-provided execution context.
+        SessionIdentity => "session_identity",
+        /// Explicit, root-only delegation guidance selected for this Session.
+        RootOrchestration => "root_orchestration",
+        Workspace => "workspace",
+        /// Per-round Project-shared resource inventory. Project identity itself is
+        /// carried by the stable Project marker in the system prompt.
+        ProjectResources => "project_resources",
+        InstructionOverlay => "instruction_overlay",
+        ToolGuide => "tool_guide",
+        SkillContext => "skill_context",
+        WorkflowRuntime => "workflow_runtime",
+        ConversationSummary => "conversation_summary",
+        /// Source-linked user revisions, projected independently of model summaries.
+        UserConstraints => "user_constraints",
+        /// Non-semantic marker that exact older Session messages exist outside the
+        /// active provider transcript and are available through self-history tools.
+        HistoryBoundary => "history_boundary",
+        TaskSnapshot => "task_snapshot",
+        ExternalMemory => "external_memory",
+        MemoryRecall => "memory_recall",
+        PlanModeState => "plan_mode_state",
+        PlanRuntimeState => "plan_runtime_state",
+        /// Per-round session-goal block (placed in the volatile tail so a goal
+        /// change never invalidates the cached prefix).
+        GoalState => "goal_state",
+        /// Context injected by session lifecycle hooks for the current run.
+        AgentHookContext => "agent_hook_context",
+        EnvSnapshot => "env_snapshot",
+        RecoverySnapshot => "recovery_snapshot",
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ContextBlockPriority {
-    Critical,
-    High,
-    Medium,
-    Low,
-}
-
-impl ContextBlockPriority {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Critical => "critical",
-            Self::High => "high",
-            Self::Medium => "medium",
-            Self::Low => "low",
-        }
+crate::wire_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    pub enum ContextBlockPriority {
+        Critical => "critical",
+        High => "high",
+        Medium => "medium",
+        Low => "low",
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ContextBlockStability {
-    Stable,
-    SessionStable,
-    RoundDynamic,
-}
-
-impl ContextBlockStability {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Stable => "stable",
-            Self::SessionStable => "session_stable",
-            Self::RoundDynamic => "round_dynamic",
-        }
+crate::wire_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum ContextBlockStability {
+        Stable => "stable",
+        SessionStable => "session_stable",
+        RoundDynamic => "round_dynamic",
     }
 }
 

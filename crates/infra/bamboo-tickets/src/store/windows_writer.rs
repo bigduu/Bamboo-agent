@@ -3,40 +3,28 @@ use std::{
     ffi::OsStr,
     fs::File,
     io::{self, ErrorKind},
-    mem::size_of,
-    os::windows::{
-        ffi::OsStrExt,
-        io::{AsRawHandle, FromRawHandle},
-    },
+    os::windows::io::{AsRawHandle, FromRawHandle},
     path::{Component, Path, PathBuf, Prefix},
     ptr,
 };
 
+use bamboo_domain::windows_path::{
+    check_disk_entry, file_id_info, literal_component, standard_info, DiskEntryError, RelativeOpen,
+    RelativeOpenError,
+};
 use fs2::FileExt;
 use windows_sys::{
-    Wdk::{
-        Foundation::OBJECT_ATTRIBUTES,
-        Storage::FileSystem::{
-            NtCreateFile, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
-            FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_DISPOSITION,
-        },
-    },
+    Wdk::Storage::FileSystem::{FILE_OPEN, FILE_OPEN_IF, NTCREATEFILE_CREATE_DISPOSITION},
     Win32::{
-        Foundation::{
-            RtlNtStatusToDosError, HANDLE, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE,
-            OBJ_DONT_REPARSE, UNICODE_STRING,
-        },
+        Foundation::{INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE},
         Storage::FileSystem::{
-            CreateFileW, FileAttributeTagInfo, FileIdInfo, FileStandardInfo, GetDriveTypeW,
-            GetFileInformationByHandleEx, GetFileType, GetFinalPathNameByHandleW,
-            GetVolumeInformationByHandleW, QueryDosDeviceW, FILE_ATTRIBUTE_DEVICE,
-            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-            FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_NAME_NORMALIZED,
-            FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
-            FILE_TRAVERSE, FILE_TYPE_DISK, OPEN_EXISTING, SYNCHRONIZE, VOLUME_NAME_DOS,
+            CreateFileW, GetDriveTypeW, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
+            QueryDosDeviceW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, OPEN_EXISTING, SYNCHRONIZE,
+            VOLUME_NAME_DOS,
         },
-        System::{WindowsProgramming::DRIVE_FIXED, IO::IO_STATUS_BLOCK},
+        System::WindowsProgramming::DRIVE_FIXED,
     },
 };
 
@@ -93,43 +81,19 @@ fn invalid_entry(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
 }
 
-// Each call supplies the output type corresponding to its information class.
-fn file_info<T: Default>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> io::Result<T> {
-    let mut output = T::default();
-    // SAFETY: the file owns a live handle and the output buffer is valid for the selected class.
-    let result = unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            class,
-            (&mut output as *mut T).cast(),
-            size_of::<T>() as u32,
-        )
-    };
-    if result == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(output)
-}
-
 fn entry_identity(file: &File, directory: bool) -> io::Result<FileIdentity> {
-    // SAFETY: the file owns a live handle.
-    if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
-        return Err(invalid_entry("Windows Ticket scope requires a disk object"));
-    }
-    let attrs = file_info::<FILE_ATTRIBUTE_TAG_INFO>(file, FileAttributeTagInfo)?;
-    let flags = attrs.FileAttributes;
-    if flags & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        || (flags & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
-    {
-        return Err(invalid_entry(
-            "Windows Ticket scope requires a plain filesystem entry",
-        ));
-    }
+    check_disk_entry(file, directory).map_err(|err| match err {
+        DiskEntryError::NotDisk => invalid_entry("Windows Ticket scope requires a disk object"),
+        DiskEntryError::NotPlain => {
+            invalid_entry("Windows Ticket scope requires a plain filesystem entry")
+        }
+        DiskEntryError::Query(err) => err,
+    })?;
     handle_identity(file)
 }
 
 fn handle_identity(file: &File) -> io::Result<FileIdentity> {
-    let id = file_info::<FILE_ID_INFO>(file, FileIdInfo)?;
+    let id = file_id_info(file)?;
     Ok(FileIdentity {
         volume_serial: id.VolumeSerialNumber,
         file_id: id.FileId.Identifier,
@@ -154,71 +118,26 @@ fn open_relative_shared(
     disposition: NTCREATEFILE_CREATE_DISPOSITION,
     sharing: u32,
 ) -> io::Result<File> {
-    let name_units: Vec<u16> = component.encode_wide().collect();
-    if name_units.is_empty()
-        || name_units == [u16::from(b'.')]
-        || name_units == [u16::from(b'.'), u16::from(b'.')]
-        || name_units
-            .iter()
-            .any(|&unit| matches!(unit, 0 | 0x2f | 0x3a | 0x5c))
-    {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "expected a literal scope name",
-        ));
+    let units = literal_component(component)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "expected a literal scope name"))?;
+    RelativeOpen {
+        access,
+        disposition,
+        sharing,
+        object_flags: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        file_attributes: 0,
+        backup_intent: false,
     }
-    let length = name_units
-        .len()
-        .checked_mul(size_of::<u16>())
-        .and_then(|length| u16::try_from(length).ok())
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "scope name is too long"))?;
-    let name = UNICODE_STRING {
-        Length: length,
-        MaximumLength: length,
-        Buffer: name_units.as_ptr().cast_mut(),
-    };
-    let attrs = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: parent.as_raw_handle(),
-        ObjectName: &name,
-        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
-        SecurityDescriptor: ptr::null(),
-        SecurityQualityOfService: ptr::null(),
-    };
-    let kind = if directory {
-        FILE_DIRECTORY_FILE
-    } else {
-        FILE_NON_DIRECTORY_FILE
-    };
-    let mut handle: HANDLE = ptr::null_mut();
-    let mut io_status = IO_STATUS_BLOCK::default();
-    // SAFETY: the live parent handle and all buffers outlive this synchronous operation.
-    let status = unsafe {
-        NtCreateFile(
-            &mut handle,
-            access,
-            &attrs,
-            &mut io_status,
-            ptr::null(),
-            0,
-            sharing,
-            disposition,
-            FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | kind,
-            ptr::null(),
-            0,
-        )
-    };
-    if status < 0 {
-        // SAFETY: the status is the value returned by NtCreateFile.
-        return Err(io::Error::from_raw_os_error(
-            unsafe { RtlNtStatusToDosError(status) } as i32,
-        ));
-    }
-    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-        return Err(invalid_entry("relative scope open did not return a handle"));
-    }
-    // SAFETY: a successful NtCreateFile returns a newly owned handle.
-    Ok(unsafe { File::from_raw_handle(handle) })
+    .open(parent, units, directory)
+    .map_err(|err| match err {
+        RelativeOpenError::InvalidName => {
+            io::Error::new(ErrorKind::InvalidInput, "scope name is too long")
+        }
+        RelativeOpenError::InvalidHandle => {
+            invalid_entry("relative scope open did not return a handle")
+        }
+        _ => err.into(),
+    })
 }
 
 fn open_drive(disk: u8) -> io::Result<File> {
@@ -381,7 +300,7 @@ impl WindowsScope {
 
     fn observe_file(&self, file: &File) -> io::Result<FileObservation> {
         let identity = entry_identity(file, false)?;
-        let info = file_info::<FILE_STANDARD_INFO>(file, FileStandardInfo)?;
+        let info = standard_info(file)?;
         if info.Directory != 0
             || info.DeletePending != 0
             || identity.volume_serial != self.identity().volume_serial

@@ -9,6 +9,7 @@ mod selection;
 #[cfg(test)]
 mod tests;
 
+use bamboo_domain::json_size;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -181,20 +182,15 @@ impl fmt::Debug for ShareBundle {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct ShareSelection {
-    #[serde(default)]
     pub providers: BTreeSet<String>,
-    #[serde(default)]
     pub provider_api_keys: BTreeSet<String>,
-    #[serde(default)]
     pub provider_base_urls: BTreeSet<String>,
-    #[serde(default)]
     pub scenarios: BTreeSet<ShareScenario>,
-    #[serde(default)]
     pub subagent_models: BTreeSet<String>,
     /// Key = selected variable name. Value = include its value explicitly.
-    #[serde(default, deserialize_with = "unique_map")]
+    #[serde(deserialize_with = "unique_map")]
     pub env: BTreeMap<String, bool>,
 }
 
@@ -369,11 +365,7 @@ impl ShareBundle {
                 return Err(ShareError::Limit);
             }
         }
-        if serde_json::to_vec(self)
-            .map_err(|_| ShareError::Invalid)?
-            .len()
-            > MAX_SHARE_BUNDLE_BYTES
-        {
+        if json_size::measure(self).map_err(|_| ShareError::Invalid)? > MAX_SHARE_BUNDLE_BYTES {
             return Err(ShareError::Limit);
         }
         Ok(())

@@ -7,6 +7,7 @@ mod write_scope;
 use bamboo_domain::is_terminal_child_status;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
+use ChildSessionError::Execution;
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -17,17 +18,17 @@ use tokio::time::{sleep, Duration, Instant};
 use crate::app_state::{AgentRunner, AgentStatus};
 use bamboo_agent_core::storage::Storage;
 use bamboo_agent_core::{AgentEvent, Session, SessionKind};
-use bamboo_domain::session::runtime_state::{AgentRuntimeState, ChildWaitPolicy};
+use bamboo_domain::session::runtime_state::ChildWaitPolicy;
 use bamboo_domain::{
     ActorSnapshotLimits, ActorSnapshotPort, ActorSnapshotPrincipal, ChildSteeringInput,
-    ChildSteeringRecord, PublicLocalTaskState, SessionInboxAdministrationPrincipal,
+    ChildSteeringRecord, PublicLocalTaskState, ResultContext, SessionInboxAdministrationPrincipal,
     SessionInboxLimits, SessionInboxPort,
 };
 use bamboo_engine::execution::spawn::{SpawnJob, SpawnScheduler};
 use bamboo_engine::session_app::child_session::{
-    apply_child_session_update, ChildRunnerInfo, ChildSessionEntry, ChildSessionError,
-    ChildSessionMessageDelivery, ChildSessionPort, ChildSessionUpdate, DeleteChildResult,
-    ResidentIdleAssignment, SubagentResolutionPort,
+    apply_child_draft_message, apply_child_session_update, ChildRunnerInfo, ChildSessionEntry,
+    ChildSessionError, ChildSessionMessageDelivery, ChildSessionPort, ChildSessionUpdate,
+    DeleteChildResult, ResidentIdleAssignment, SubagentResolutionPort,
 };
 use bamboo_llm::Config;
 use bamboo_storage::{LockedSessionStore, SessionIndexEntry, SessionStoreV2};
@@ -104,56 +105,32 @@ pub(crate) struct ParentWaitSlot {
     pending: parking_lot::Mutex<Vec<(String, Option<String>)>>,
 }
 
-const AGENT_RUNTIME_STATE_METADATA_KEY: &str = "agent.runtime.state";
-
-fn read_runtime_state(session: &Session) -> AgentRuntimeState {
-    session
-        .agent_runtime_state
-        .clone()
-        .or_else(|| {
-            session
-                .metadata
-                .get(AGENT_RUNTIME_STATE_METADATA_KEY)
-                .and_then(|raw| serde_json::from_str::<AgentRuntimeState>(raw).ok())
-        })
-        .unwrap_or_else(|| AgentRuntimeState::new(format!("{}-wait", session.id)))
-}
-
-fn write_runtime_state(session: &mut Session, runtime_state: &AgentRuntimeState) {
-    session.agent_runtime_state = Some(runtime_state.clone());
-    if let Ok(serialized) = serde_json::to_string(runtime_state) {
-        session
-            .metadata
-            .insert(AGENT_RUNTIME_STATE_METADATA_KEY.to_string(), serialized);
+fn check_direct_child(
+    child: &Session,
+    parent_id: &str,
+    child_id: &str,
+) -> Result<(), ChildSessionError> {
+    if child.kind != SessionKind::Child {
+        return Err(ChildSessionError::NotChildSession(child_id.to_owned()));
     }
+    if child.parent_session_id.as_deref() != Some(parent_id) {
+        return Err(ChildSessionError::NotChildOfParent {
+            child_id: child_id.to_owned(),
+            parent_id: parent_id.to_owned(),
+        });
+    }
+    Ok(())
 }
 
 impl ChildSessionAdapter {
     fn scheduler(&self) -> Result<Arc<SpawnScheduler>, ChildSessionError> {
         self.scheduler
             .acquire()
-            .ok_or_else(|| ChildSessionError::Execution("Child scheduler is unavailable".into()))
+            .ok_or_else(|| Execution("Child scheduler is unavailable".into()))
     }
 
     /// Carry a live Host check through durable launch preparation and scheduler
     /// capacity waits. The scheduler checks it inside the actual queue commit.
-    pub(crate) async fn admit_child_run_checked(
-        &self,
-        parent: &Session,
-        child: &Session,
-        gate: Option<&bamboo_domain::AdmissionGate>,
-        admission_check: Option<&bamboo_engine::execution::spawn::QueueAdmissionCheck>,
-    ) -> Result<bamboo_domain::AdmissionCommit<()>, ChildSessionError> {
-        self.admit_child_run_revalidated(
-            parent,
-            child,
-            gate,
-            admission_check,
-            Box::pin(async { Ok(()) }),
-        )
-        .await
-    }
-
     pub(crate) async fn admit_child_run_revalidated(
         &self,
         parent: &Session,
@@ -167,7 +144,7 @@ impl ChildSessionAdapter {
         let reservation = match scheduler
             .reserve_queue_capacity(gate)
             .await
-            .map_err(ChildSessionError::Execution)?
+            .map_err(Execution)?
         {
             bamboo_domain::AdmissionCommit::Committed(reservation) => reservation,
             bamboo_domain::AdmissionCommit::AlreadyCommitted => {
@@ -205,7 +182,7 @@ impl ChildSessionAdapter {
                 preflight,
             )
             .await
-            .map_err(ChildSessionError::Execution)
+            .map_err(Execution)
     }
 
     fn validate_configured_child_model(
@@ -266,14 +243,12 @@ impl ChildSessionAdapter {
             child.model.clone()
         };
         if model.trim().is_empty() {
-            return Err(ChildSessionError::Execution(
+            return Err(Execution(
                 "child model is empty and parent model is unavailable".to_string(),
             ));
         }
         let disabled_tools = child
-            .metadata
-            .get("disabled_tools")
-            .and_then(|raw| serde_json::from_str::<std::collections::BTreeSet<String>>(raw).ok())
+            .metadata_json::<std::collections::BTreeSet<String>>("disabled_tools")
             .filter(|set| !set.is_empty())
             .map(|set| set.into_iter().collect::<Vec<String>>());
         Ok(SpawnJob {
@@ -302,7 +277,7 @@ impl ChildSessionAdapter {
                 Some(child.child_launch_generation()),
             )
             .await
-            .map_err(ChildSessionError::Execution)
+            .map_err(Execution)
     }
 
     pub(crate) async fn workflow_child_stop_confirmed(&self, child: &Session) -> bool {
@@ -334,9 +309,7 @@ impl ChildSessionAdapter {
             .storage
             .load_session(id)
             .await
-            .map_err(|_| {
-                ChildSessionError::Execution("Workflow child stop readback unavailable".into())
-            })?
+            .map_err(|_| Execution("Workflow child stop readback unavailable".into()))?
             .ok_or_else(|| ChildSessionError::NotFound(id.into()))?;
         // A local task can leave a truthful error while its physical stop is
         // still unknown. Registry terminality or an expired lease alone must
@@ -356,10 +329,7 @@ impl ChildSessionAdapter {
         {
             return Err(ChildSessionError::StopUnconfirmed);
         }
-        if child
-            .metadata
-            .get(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY)
-            .is_some_and(|v| v == "true")
+        if child.raw_metadata(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY) == Some("true")
             && !admission.is_some_and(|gate| gate.is_cancelled())
             && !self.workflow_child_stop_confirmed(&child).await
         {
@@ -404,7 +374,7 @@ impl ChildSessionAdapter {
             .and_then(|entry| entry.activation)
             .is_some_and(|activation| activation.matches_fence(expected));
             if !compatible {
-                return Err(ChildSessionError::Execution(
+                return Err(Execution(
                     "Child steering predecessor Actor attempt changed".into(),
                 ));
             }
@@ -418,7 +388,7 @@ impl ChildSessionAdapter {
                 runner.map(|runner| runner.run_id.as_str())
                     != Some(record.predecessor_run_id.as_str())
             }) {
-                return Err(ChildSessionError::Execution(
+                return Err(Execution(
                     "Child steering predecessor is no longer the live run".into(),
                 ));
             }
@@ -468,14 +438,14 @@ impl ChildSessionAdapter {
                 },
             )
             .await
-            .map_err(|error| ChildSessionError::Execution(error.to_string()))?;
+            .map_err_text(Execution)?;
         if changed {
-            return Err(ChildSessionError::Execution(
+            return Err(Execution(
                 "Child steering predecessor generation changed".into(),
             ));
         }
         if saved.is_none() {
-            return Err(ChildSessionError::Execution(
+            return Err(Execution(
                 "child session disappeared during cancellation".into(),
             ));
         }
@@ -520,18 +490,67 @@ impl ChildSessionAdapter {
         }
     }
 
-    /// Shared tail of the two child-save methods: map the persist error and
-    /// refresh the in-memory cache. The two public methods differ ONLY in which
-    /// persistence call they make (adopting vs authoritative); everything after
-    /// is identical, so it lives here to stay in lockstep. #540.
+    fn publish_draft_workspace(&self, child: &Session) {
+        if let Some(workspace) = child.workspace.as_deref() {
+            let source = child
+                .metadata
+                .get(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
+                .map_or("child_draft", String::as_str);
+            self.publish_child_workspace(&child.id, workspace.into(), source);
+        }
+    }
+
+    /// A queued launch and a SessionInbox reservation use different locks.
+    /// Hold both the launch guard and the runner registry read guard until
+    /// the latest-session change is durable and visible in the cache.
+    async fn mutate_direct_child(
+        &self,
+        parent_id: &str,
+        child_id: &str,
+        active_error: Option<&'static str>,
+        context: &'static str,
+        mutate: impl FnOnce(&mut Session) -> Result<(), ChildSessionError> + Send,
+    ) -> Result<Session, ChildSessionError> {
+        let scheduler = self.scheduler()?;
+        let _launch_guard = scheduler.lock_child_launch(child_id).await;
+        let runners = self.agent_runners.read().await;
+        let saved = self
+            .persistence
+            .mutate_runtime_session_and_publish(
+                child_id,
+                || None,
+                |latest| {
+                    check_direct_child(latest, parent_id, child_id)?;
+                    if let Some(reason) = active_error {
+                        if runners.get(child_id).is_some_and(|runner| {
+                            matches!(runner.status, AgentStatus::Pending | AgentStatus::Running)
+                        }) || latest.recoverable_child_launch_generation().is_some()
+                            || matches!(
+                                latest.last_run_status().as_deref(),
+                                Some("running" | "suspended")
+                            )
+                        {
+                            return Err(ChildSessionError::InvalidArguments(reason.into()));
+                        }
+                    }
+                    mutate(latest)
+                },
+                |saved| {
+                    self.sessions_cache.publish(saved.clone());
+                },
+            )
+            .await
+            .map_err_context(context, Execution)??;
+        saved.ok_or_else(|| ChildSessionError::NotFound(child_id.to_owned()))
+    }
+
+    /// Publish only after the chosen persistence mode succeeds. See #540.
     fn finish_child_save(
         &self,
         child: &Session,
         saved: std::io::Result<()>,
     ) -> Result<(), ChildSessionError> {
-        saved.map_err(|error| {
-            ChildSessionError::Execution(format!("failed to save child session: {error}"))
-        })?;
+        saved.map_err_context("failed to save child session", Execution)?;
         self.sessions_cache.publish(child.clone());
         Ok(())
     }
@@ -552,20 +571,12 @@ impl ChildSessionAdapter {
                 .session_store
                 .session_has_canonical_cleanup_evidence(child_id)
                 .await
-                .map_err(|error| {
-                    ChildSessionError::Execution(format!(
-                        "child cleanup state unavailable: {error}"
-                    ))
-                })?;
+                .map_err_context("child cleanup state unavailable", Execution)?;
             if !canonical
                 && !browser
                     .has_cleanup_evidence(child_id)
                     .await
-                    .map_err(|error| {
-                        ChildSessionError::Execution(format!(
-                            "child browser state unavailable: {error}"
-                        ))
-                    })?
+                    .map_err_context("child browser state unavailable", Execution)?
             {
                 return Ok(DeleteChildResult {
                     deleted: false,
@@ -598,16 +609,12 @@ impl ChildSessionAdapter {
                 .session_store
                 .session_is_canonically_absent(child_id)
                 .await
-                .map_err(|error| {
-                    ChildSessionError::Execution(format!(
-                        "child canonical cleanup state uncertain: {error}"
-                    ))
-                })?;
+                .map_err_context("child canonical cleanup state uncertain", Execution)?;
             if !absent {
                 // Legacy/index-only deletion and partial failure cannot evict
                 // a surviving canonical Child or erase its site state.
                 if let Some(error) = storage_failure {
-                    return Err(ChildSessionError::Execution(format!(
+                    return Err(Execution(format!(
                         "failed to delete child session: {error}"
                     )));
                 }
@@ -620,7 +627,7 @@ impl ChildSessionAdapter {
                 browser_failure = Some(error.to_string());
             }
         } else if let Some(error) = &storage_failure {
-            return Err(ChildSessionError::Execution(format!(
+            return Err(Execution(format!(
                 "failed to delete child session: {error}"
             )));
         }
@@ -644,13 +651,13 @@ impl ChildSessionAdapter {
         }
 
         if let Some(error) = storage_failure {
-            return Err(ChildSessionError::Execution(format!(
+            return Err(Execution(format!(
                 "failed to delete child session {child_id}: {error}; browser cleanup: {}",
                 browser_failure.as_deref().unwrap_or("complete")
             )));
         }
         if let Some(error) = browser_failure {
-            return Err(ChildSessionError::Execution(format!("child {child_id} storage deleted; browser cleanup incomplete: {error}; retry cleanup by this Session ID")));
+            return Err(Execution(format!("child {child_id} storage deleted; browser cleanup incomplete: {error}; retry cleanup by this Session ID")));
         }
         Ok(DeleteChildResult {
             deleted,
@@ -714,8 +721,7 @@ impl ChildSessionAdapter {
                 Ok(None) => continue,
                 Err(error) => {
                     tracing::warn!(child_id = %entry.id, %error, "failed to load pending child launch");
-                    first_error
-                        .get_or_insert_with(|| ChildSessionError::Execution(error.to_string()));
+                    first_error.get_or_insert_with(|| Execution(error.to_string()));
                     continue;
                 }
             };
@@ -742,8 +748,7 @@ impl ChildSessionAdapter {
                 }
                 Err(error) => {
                     tracing::warn!(child_id = %child.id, parent_id, %error, "failed to load parent for pending child launch");
-                    first_error
-                        .get_or_insert_with(|| ChildSessionError::Execution(error.to_string()));
+                    first_error.get_or_insert_with(|| Execution(error.to_string()));
                     continue;
                 }
             };
@@ -773,9 +778,7 @@ impl ChildSessionAdapter {
             if already_enqueued {
                 continue;
             }
-            let admission = self
-                .admit_child_run_checked(&parent, &child, None, None)
-                .await;
+            let admission = self.admit_child_run(&parent, &child, None).await;
             match admission {
                 Ok(bamboo_domain::AdmissionCommit::Committed(())) => enqueued += 1,
                 Ok(bamboo_domain::AdmissionCommit::AlreadyCommitted) => {}
@@ -803,11 +806,9 @@ impl ChildSessionAdapter {
         self.persistence
             .ensure_child_auto_run_launch_intent(child)
             .await
-            .map_err(|error| ChildSessionError::Execution(error.to_string()))?
+            .map_err_text(Execution)?
             .ok_or_else(|| {
-                ChildSessionError::Execution(
-                    "child launch is no longer the current pending generation".into(),
-                )
+                Execution("child launch is no longer the current pending generation".into())
             })
     }
 
@@ -926,40 +927,38 @@ impl ChildSessionAdapter {
             .lock()
             .retain(|(pending_child_id, _)| pending_child_id != child_session_id);
 
-        let child_session_id = child_session_id.to_string();
-        let publish_cache = self.sessions_cache.clone();
         let updated = self
             .persistence
             .update_runtime_config_and_publish(
                 parent_session_id,
-                move |parent| {
-                    let mut runtime_state = read_runtime_state(parent);
-                    let mut clear_wait = false;
-                    let mut changed = false;
-                    if let Some(wait) = runtime_state.waiting_for_children.as_mut() {
-                        let previous_len = wait.child_session_ids.len();
-                        wait.child_session_ids.retain(|id| id != &child_session_id);
-                        wait.provisional_deliveries.remove(&child_session_id);
-                        changed = wait.child_session_ids.len() != previous_len;
-                        clear_wait = wait.child_session_ids.is_empty();
+                |parent| {
+                    let Some(state) = parent.runtime_state() else {
+                        return;
+                    };
+                    let mut state = state.into_owned();
+                    let Some(wait) = state.waiting_for_children.as_mut() else {
+                        return;
+                    };
+                    let count = wait.child_session_ids.len();
+                    wait.child_session_ids.retain(|id| id != child_session_id);
+                    if count == wait.child_session_ids.len() {
+                        return;
                     }
-                    if changed {
-                        if clear_wait {
-                            runtime_state.waiting_for_children = None;
-                            if parent
-                                .metadata
-                                .get("runtime.suspend_reason")
-                                .is_some_and(|reason| reason == "waiting_for_children")
-                            {
-                                parent.metadata.remove("runtime.suspend_reason");
-                            }
+                    wait.provisional_deliveries.remove(child_session_id);
+                    if wait.child_session_ids.is_empty() {
+                        state.waiting_for_children = None;
+                        if parent.raw_metadata("runtime.suspend_reason")
+                            == Some("waiting_for_children")
+                        {
+                            parent.metadata.remove("runtime.suspend_reason");
                         }
-                        write_runtime_state(parent, &runtime_state);
-                        parent.updated_at = Utc::now();
                     }
+                    parent.agent_runtime_state = Some(state);
+                    parent.sync_runtime_state_mirror();
+                    parent.updated_at = Utc::now();
                 },
-                move |saved| {
-                    publish_cache.publish(saved.clone());
+                |saved| {
+                    self.sessions_cache.publish(saved.clone());
                 },
             )
             .await;
@@ -967,9 +966,8 @@ impl ChildSessionAdapter {
         self.parent_wait_slots
             .remove_if(parent_session_id, |_, slot| slot.pending.lock().is_empty());
 
-        let updated = updated.map_err(|error| {
-            ChildSessionError::Execution(format!("failed to roll back parent wait state: {error}"))
-        })?;
+        let updated =
+            updated.map_err_context("failed to roll back parent wait state", Execution)?;
 
         if updated.is_none() {
             return Err(ChildSessionError::NotFound(parent_session_id.to_string()));
@@ -1110,10 +1108,7 @@ impl ChildSessionAdapter {
 
                     let messages = current.messages.clone();
                     let transcript = current.provider_transcript.clone();
-                    let admission = current
-                        .runtime_metadata
-                        .as_ref()
-                        .and_then(|metadata| metadata.session_inbox_admission.clone());
+                    let admission = current.session_inbox_admission().cloned();
                     *current = saved.clone();
                     current
                         .runtime_metadata
@@ -1129,10 +1124,7 @@ impl ChildSessionAdapter {
                 snapshot
                     .runtime_metadata
                     .get_or_insert_with(Default::default)
-                    .session_inbox_admission = history
-                    .runtime_metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.session_inbox_admission.clone());
+                    .session_inbox_admission = history.session_inbox_admission().cloned();
                 cache.publish(snapshot);
             }
         })
@@ -1151,7 +1143,7 @@ impl ChildSessionAdapter {
             .load_session(parent_session_id)
             .await
             .map_err(|error| {
-                ChildSessionError::Execution(format!(
+                Execution(format!(
                     "failed to load parent session {parent_session_id}: {error}"
                 ))
             })?
@@ -1169,9 +1161,7 @@ impl ChildSessionAdapter {
                 self.parent_wait_publisher(&parent),
             )
             .await
-            .map_err(|error| {
-                ChildSessionError::Execution(format!("failed to save parent wait state: {error}"))
-            })?;
+            .map_err_context("failed to save parent wait state", Execution)?;
         Ok(count)
     }
 
@@ -1189,9 +1179,7 @@ impl ChildSessionAdapter {
             .await?;
         self.validate_child_model(&child).await?;
         let messenger = self.session_messenger.as_ref().ok_or_else(|| {
-            ChildSessionError::Execution(
-                "logical SessionMessenger is not configured for this runtime".to_string(),
-            )
+            Execution("logical SessionMessenger is not configured for this runtime".to_string())
         })?;
         let id = idempotency_key.map_or_else(bamboo_domain::SessionMessageId::new, |key| {
             bamboo_domain::SessionMessageId::stable(
@@ -1223,7 +1211,7 @@ impl ChildSessionAdapter {
             let (admission, replayed_legacy_delivery) = messenger
                 .admit_background_child_chat(envelope, gate)
                 .await
-                .map_err(|error| ChildSessionError::Execution(error.to_string()))?;
+                .map_err_text(Execution)?;
             (
                 messenger.activate_prepared(&admission).await,
                 replayed_legacy_delivery,
@@ -1247,21 +1235,21 @@ impl ChildSessionAdapter {
                 delivery: receipt,
                 error: source.to_string(),
             },
-            Err(error) => return Err(ChildSessionError::Execution(error.to_string())),
+            Err(error) => return Err(Execution(error.to_string())),
         };
         Ok((delivery, replayed_legacy_delivery))
     }
 }
 
-fn map_index_entry_to_child_entry(entry: &SessionIndexEntry) -> ChildSessionEntry {
+fn map_index_entry_to_child_entry(entry: SessionIndexEntry) -> ChildSessionEntry {
     ChildSessionEntry {
-        child_session_id: entry.id.clone(),
-        title: entry.title.clone(),
+        child_session_id: entry.id,
+        title: entry.title,
         pinned: entry.pinned,
         message_count: entry.message_count,
         updated_at: entry.updated_at.to_rfc3339(),
-        last_run_status: entry.last_run_status.clone(),
-        last_run_error: entry.last_run_error.clone(),
+        last_run_status: entry.last_run_status,
+        last_run_error: entry.last_run_error,
     }
 }
 
@@ -1299,12 +1287,10 @@ impl bamboo_engine::GuardianSpawner for ChildSessionAdapter {
         disabled_tools: Option<std::collections::BTreeSet<String>>,
     ) -> Result<String, String> {
         // Keep the scheduler alive across validation and durable reviewer creation.
-        let _scheduler = self.scheduler().map_err(|error| error.to_string())?;
+        let _scheduler = self.scheduler().stringify_err()?;
         let persisted_parent_workspace = parent_session.workspace_path_meta();
         let parent_workspace_is_project_default = parent_session
-            .metadata
-            .get(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
-            .map(String::as_str)
+            .raw_metadata(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
             == Some(bamboo_engine::project_context::WorkspaceSource::ProjectDefault.as_str());
         let workspace_source = if parent_workspace_is_project_default
             || (persisted_parent_workspace.is_none()
@@ -1317,10 +1303,7 @@ impl bamboo_engine::GuardianSpawner for ChildSessionAdapter {
         {
             bamboo_engine::project_context::WorkspaceSource::ProjectDefault
         } else {
-            match parent_session
-                .metadata
-                .get(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
-                .map(String::as_str)
+            match parent_session.raw_metadata(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
             {
                 Some("project_default") => {
                     bamboo_engine::project_context::WorkspaceSource::ProjectDefault
@@ -1358,7 +1341,7 @@ impl bamboo_engine::GuardianSpawner for ChildSessionAdapter {
         bamboo_engine::session_app::child_session::create_child_action(self, input)
             .await
             .map(|result| result.child_session_id)
-            .map_err(|error| error.to_string())
+            .stringify_err()
     }
 }
 
@@ -1389,11 +1372,9 @@ impl ChildSessionPort for ChildSessionAdapter {
         if name == bamboo_domain::session::tool_authority::TICKET_CREATOR_ROLE
             && !self.config.read().await.features.ticket_mutation
         {
-            return Err(ChildSessionError::Execution(
-                "Project Ticket creation is disabled".into(),
-            ));
+            return Err(Execution("Project Ticket creation is disabled".into()));
         }
-        let invalid = || ChildSessionError::Execution("named_profile_catalog_unavailable".into());
+        let invalid = || Execution("named_profile_catalog_unavailable".into());
         // Reuse this adapter's actual data home and durable authority. A worker
         // embedding without ProjectStore has no supported profile producer.
         let Some(projects) = self.project_store.clone() else {
@@ -1405,8 +1386,7 @@ impl ChildSessionPort for ChildSessionAdapter {
             .await
             .map_err(|_| invalid())?
             .ok_or_else(invalid)?;
-        if durable.id != parent.id
-            || durable.created_at != parent.created_at
+        if !durable.same_birth(parent)
             || bamboo_engine::project_context::ProjectContextResolver::session_project_identity(
                 &durable,
             ) != bamboo_engine::project_context::ProjectContextResolver::session_project_identity(
@@ -1448,9 +1428,7 @@ impl ChildSessionPort for ChildSessionAdapter {
             return if rows.is_empty() {
                 Ok(None)
             } else {
-                Err(ChildSessionError::Execution(
-                    "named_profile_not_selectable".into(),
-                ))
+                Err(Execution("named_profile_not_selectable".into()))
             };
         };
         let identity = selected.identity.as_ref().unwrap();
@@ -1474,7 +1452,7 @@ impl ChildSessionPort for ChildSessionAdapter {
         self.scheduler()?
             .validate_required_child_context_route(runtime_metadata, subagent_type)
             .await
-            .map_err(ChildSessionError::Execution)
+            .map_err(Execution)
     }
 
     async fn supports_assignment_brief(&self, child: &Session) -> bool {
@@ -1530,7 +1508,7 @@ impl ChildSessionPort for ChildSessionAdapter {
             Some(requested_workspace),
             &self.workspace_resolver,
         )
-        .map_err(|error| ChildSessionError::InvalidArguments(error.to_string()))?
+        .map_err_text(ChildSessionError::InvalidArguments)?
         .ok_or_else(|| {
             ChildSessionError::InvalidArguments(
                 "child workspace must be a non-empty path".to_string(),
@@ -1547,9 +1525,7 @@ impl ChildSessionPort for ChildSessionAdapter {
             .load_session(root_session_id)
             .await
             .map_err(|error| {
-                ChildSessionError::Execution(format!(
-                    "failed to load session {root_session_id}: {error}"
-                ))
+                Execution(format!("failed to load session {root_session_id}: {error}"))
             })?
         else {
             return Err(ChildSessionError::NotFound(root_session_id.to_string()));
@@ -1579,11 +1555,7 @@ impl ChildSessionPort for ChildSessionAdapter {
         self.storage
             .load_session(caller_id)
             .await
-            .map_err(|error| {
-                ChildSessionError::Execution(format!(
-                    "failed to load tree caller {caller_id}: {error}"
-                ))
-            })?
+            .map_err(|error| Execution(format!("failed to load tree caller {caller_id}: {error}")))?
             .ok_or_else(|| ChildSessionError::NotFound(caller_id.to_string()))
     }
 
@@ -1597,7 +1569,7 @@ impl ChildSessionPort for ChildSessionAdapter {
             .load_session(child_session_id)
             .await
             .map_err(|error| {
-                ChildSessionError::Execution(format!(
+                Execution(format!(
                     "failed to load child session {child_session_id}: {error}"
                 ))
             })?
@@ -1605,19 +1577,7 @@ impl ChildSessionPort for ChildSessionAdapter {
             return Err(ChildSessionError::NotFound(child_session_id.to_string()));
         };
 
-        if child.kind != SessionKind::Child {
-            return Err(ChildSessionError::NotChildSession(
-                child_session_id.to_string(),
-            ));
-        }
-
-        if child.parent_session_id.as_deref() != Some(parent_session_id) {
-            return Err(ChildSessionError::NotChildOfParent {
-                child_id: child_session_id.to_string(),
-                parent_id: parent_session_id.to_string(),
-            });
-        }
-
+        check_direct_child(&child, parent_session_id, child_session_id)?;
         Ok(child)
     }
 
@@ -1707,10 +1667,7 @@ impl ChildSessionPort for ChildSessionAdapter {
 
     async fn is_child_stop_unconfirmed(&self, child: &Session) -> bool {
         if !matches!(
-            child
-                .metadata
-                .get("runtime.local_task.state")
-                .map(String::as_str),
+            child.raw_metadata("runtime.local_task.state"),
             Some("running" | "stop_unconfirmed")
         ) {
             return false;
@@ -1847,24 +1804,28 @@ impl ChildSessionPort for ChildSessionAdapter {
             .storage
             .load_session(&child.id)
             .await
-            .map_err(|_| ChildSessionError::Execution("diagnostic session unavailable".into()))?
+            .map_err(|_| Execution("diagnostic session unavailable".into()))?
             .ok_or_else(|| ChildSessionError::NotFound(child.id.clone()))?;
         if current.created_at != child.created_at
             || current.parent_session_id != child.parent_session_id
             || current.root_session_id != child.root_session_id
         {
-            return Err(ChildSessionError::Execution(
+            return Err(Execution(
                 "diagnostic session changed during inspection".into(),
             ));
         }
-        let wait = read_runtime_state(child).waiting_for_children.map(|wait| {
-            json!({
-                "child_count": wait.child_session_ids.len(),
-                "policy": wait.wait_for.as_str(),
-                "registered_at": wait.registered_at,
-                "timeout_at": wait.timeout_at,
-            })
-        });
+        let wait = child
+            .runtime_state()
+            .as_deref()
+            .and_then(|state| state.waiting_for_children.as_ref())
+            .map(|wait| {
+                json!({
+                    "child_count": wait.child_session_ids.len(),
+                    "policy": wait.wait_for.as_str(),
+                    "registered_at": wait.registered_at,
+                    "timeout_at": wait.timeout_at,
+                })
+            });
         let question = bamboo_domain::ParentQuestion::for_orphan_pending(child);
         let question = if let Some(question) = question {
             json!({"status": "pending", "id": question.id, "deadline": question.deadline})
@@ -1926,27 +1887,25 @@ impl ChildSessionPort for ChildSessionAdapter {
     ) -> Result<(), ChildSessionError> {
         // A marker only selects a strict request check. The actual replacement
         // owner, provenance and complete Already prefix are rechecked by runner/Storage.
-        if child.messages.iter().any(|m| {
-            m.metadata
-                .as_ref()
-                .is_some_and(|v| v.get("_bamboo_owned_input_checkpoint").is_some())
-        }) {
+        if child
+            .messages
+            .iter()
+            .any(|m| m.metadata_value("_bamboo_owned_input_checkpoint").is_some())
+        {
             if reset != Some(false)
                 || child.parent_session_id.as_deref() != Some(parent.id.as_str())
             {
                 return Err(ChildSessionError::InvalidArguments("Checkpointed Actor input recovery requires SubAgent.run(reset_to_last_user=false); history is preserved".into()));
             }
             let current = self.load_child_for_parent(&parent.id, &child.id).await?;
-            let messages = |session: &Session| {
-                serde_json::to_value(&session.messages)
-                    .map_err(|e| ChildSessionError::Execution(e.to_string()))
-            };
+            let messages =
+                |session: &Session| serde_json::to_value(&session.messages).map_err_text(Execution);
             if messages(&current)? != messages(child)?
                 || current.created_at != child.created_at
                 || current.root_session_id != child.root_session_id
                 || current.project_id_meta() != child.project_id_meta()
             {
-                return Err(ChildSessionError::Execution(
+                return Err(Execution(
                     "Actor recovery snapshot changed; reload before retry".into(),
                 ));
             }
@@ -1956,9 +1915,9 @@ impl ChildSessionPort for ChildSessionAdapter {
             );
             let backlog = bamboo_domain::SessionInboxPort::inspect(&inbox, &child.id)
                 .await
-                .map_err(|e| ChildSessionError::Execution(e.to_string()))?;
+                .map_err_text(Execution)?;
             if backlog.pending != 0 || backlog.claimed != 1 || !backlog.activation_pending() {
-                return Err(ChildSessionError::Execution("Actor recovery requires one eligible unconfirmed claim; no new input is queued".into()));
+                return Err(Execution("Actor recovery requires one eligible unconfirmed claim; no new input is queued".into()));
             }
         }
         Ok(())
@@ -1989,28 +1948,22 @@ impl ChildSessionPort for ChildSessionAdapter {
             .await
             .map_err(|error| {
                 if admission.is_committed() {
-                    ChildSessionError::Execution(format!(
+                    Execution(format!(
                         "idle Child draft {} was published; retry the same call to confirm it: {error}",
                         call.child_id()
                     ))
                 } else if error.kind() == std::io::ErrorKind::AlreadyExists {
                     ChildSessionError::InvalidArguments(error.to_string())
                 } else {
-                    ChildSessionError::Execution(error.to_string())
+                    Execution(error.to_string())
                 }
             })?;
         if let Some(child) = child
             .as_ref()
             .filter(|child| initial.is_some() || !self.sessions_cache.contains_key(&child.id))
         {
-            if let Some(workspace) = child.workspace.as_deref() {
-                let source = child
-                    .metadata
-                    .get(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
-                    .map_or("child_draft", String::as_str);
-                self.publish_child_workspace(&child.id, workspace.into(), source);
-            }
-            self.finish_child_save(child, Ok(()))?;
+            self.publish_draft_workspace(child);
+            self.sessions_cache.publish(child.clone());
         }
         Ok(child)
     }
@@ -2022,61 +1975,23 @@ impl ChildSessionPort for ChildSessionAdapter {
         update: ChildSessionUpdate,
     ) -> Result<(Session, usize), ChildSessionError> {
         let config = self.config.read().await.clone();
-        // A queued worker holds this guard through its eligibility check and
-        // runner reservation. Keep it until the latest-session mutation is
-        // committed, so update cannot validate an idle snapshot and then race
-        // an activation of that same generation.
-        let scheduler = self.scheduler()?;
-        let _launch_guard = scheduler.lock_child_launch(child_id).await;
-        // Keep the runner registry read guard through the durable commit.
-        // SessionInbox reservations do not use the scheduler launch lock, but
-        // they must acquire this registry's write lock before activation.
-        let runners = self.agent_runners.read().await;
-        let runner_active = runners.get(child_id).is_some_and(|runner| {
-            matches!(runner.status, AgentStatus::Pending | AgentStatus::Running)
-        });
-        let execution_change = update.changes_execution();
-        let mut messages_removed = 0usize;
+        let mut messages_removed = 0;
+        let active_error = update.changes_execution().then_some(
+            "child generation is active; use send_message for live correction, or cancel and retry to replace its assignment or model",
+        );
         let saved = self
-            .persistence
-            .mutate_runtime_session_and_publish(
+            .mutate_direct_child(
+                parent_id,
                 child_id,
-                || None,
+                active_error,
+                "failed to update child session",
                 |latest| {
-                    if latest.kind != SessionKind::Child {
-                        return Err(ChildSessionError::NotChildSession(child_id.to_string()));
-                    }
-                    if latest.parent_session_id.as_deref() != Some(parent_id) {
-                        return Err(ChildSessionError::NotChildOfParent {
-                            child_id: child_id.to_string(),
-                            parent_id: parent_id.to_string(),
-                        });
-                    }
-                    if execution_change
-                        && (runner_active
-                            || latest.recoverable_child_launch_generation().is_some()
-                            || matches!(latest.last_run_status().as_deref(), Some("running" | "suspended")))
-                    {
-                        return Err(ChildSessionError::InvalidArguments(
-                            "child generation is active; use send_message for live correction, or cancel and retry to replace its assignment or model".into(),
-                        ));
-                    }
                     messages_removed = apply_child_session_update(latest, update)?;
-                    Self::validate_configured_child_model(&config, latest)?;
-                    Ok(())
-                },
-                |saved| {
-                    self.sessions_cache.publish(saved.clone());
+                    Self::validate_configured_child_model(&config, latest)
                 },
             )
-            .await
-            .map_err(|error| {
-                ChildSessionError::Execution(format!("failed to update child session: {error}"))
-            })??;
-        drop(runners);
-        saved
-            .map(|saved| (saved, messages_removed))
-            .ok_or_else(|| ChildSessionError::NotFound(child_id.to_string()))
+            .await?;
+        Ok((saved, messages_removed))
     }
 
     async fn recorded_resident_idle_assignment_target(
@@ -2090,7 +2005,7 @@ impl ChildSessionPort for ChildSessionAdapter {
                 if error.kind() == std::io::ErrorKind::AlreadyExists {
                     ChildSessionError::InvalidArguments(error.to_string())
                 } else {
-                    ChildSessionError::Execution(error.to_string())
+                    Execution(error.to_string())
                 }
             })
     }
@@ -2138,7 +2053,7 @@ impl ChildSessionPort for ChildSessionAdapter {
                 .await
                 .map_err(|error| match error.downcast::<ChildSessionError>() {
                     Ok(error) => error,
-                    Err(error) if admission.is_committed() => ChildSessionError::Execution(format!(
+                    Err(error) if admission.is_committed() => Execution(format!(
                         "idle resident assignment was published; retry the same call to confirm it: {error}"
                     )),
                     Err(error)
@@ -2146,22 +2061,15 @@ impl ChildSessionPort for ChildSessionAdapter {
                     {
                         ChildSessionError::InvalidArguments(error.to_string())
                     }
-                    Err(error) => ChildSessionError::Execution(error.to_string()),
+                    Err(error) => Execution(error.to_string()),
                 })?;
             if let Some(child) = saved.as_ref() {
-                adapter.finish_child_save(child, Ok(()))?;
-                if let Some(workspace) = child.workspace.as_deref() {
-                    let source = child
-                        .metadata
-                        .get(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
-                        .map_or("child_draft", String::as_str);
-                    adapter.publish_child_workspace(&child.id, workspace.into(), source);
-                }
+                adapter.sessions_cache.publish(child.clone());
+                adapter.publish_draft_workspace(child);
             }
             Ok(saved)
         })
-        .await
-        .map_err(|error| ChildSessionError::Execution(format!("resident assignment owner failed: {error}")))?
+        .await.map_err_context("resident assignment owner failed", Execution)?
     }
 
     async fn append_draft_child_message(
@@ -2170,7 +2078,14 @@ impl ChildSessionPort for ChildSessionAdapter {
         child_id: &str,
         message: &str,
     ) -> Result<Session, ChildSessionError> {
-        self.append_child_draft(parent_id, child_id, message).await
+        self.mutate_direct_child(
+            parent_id,
+            child_id,
+            Some("child generation is active; use send_message for live correction"),
+            "failed to append draft child message",
+            |latest| apply_child_draft_message(latest, message),
+        )
+        .await
     }
 
     async fn append_interrupted_child_draft(
@@ -2243,8 +2158,8 @@ impl ChildSessionPort for ChildSessionAdapter {
                 |latest| {
                     latest.workspace = Some(workspace_value.clone());
                     latest.set_workspace_path_meta(&workspace_value);
-                    latest.metadata.insert(
-                        bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY.to_string(),
+                    latest.set_raw_metadata(
+                        bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY,
                         source_value,
                     );
                     latest
@@ -2257,11 +2172,7 @@ impl ChildSessionPort for ChildSessionAdapter {
                 },
             )
             .await
-            .map_err(|error| {
-                ChildSessionError::Execution(format!(
-                    "failed to atomically re-seed resident child: {error}"
-                ))
-            })?
+            .map_err_context("failed to atomically re-seed resident child", Execution)?
             .ok_or_else(|| ChildSessionError::NotFound(child_id.clone()))?;
         *child = saved;
         self.publish_child_workspace(
@@ -2347,7 +2258,7 @@ impl ChildSessionPort for ChildSessionAdapter {
                 entry.kind == SessionKind::Child
                     && entry.parent_session_id.as_deref() == Some(parent_session_id)
             })
-            .map(|entry| map_index_entry_to_child_entry(&entry))
+            .map(map_index_entry_to_child_entry)
             .collect()
     }
 
@@ -2357,7 +2268,7 @@ impl ChildSessionPort for ChildSessionAdapter {
         let entries = self.session_store.list_index_entries().await;
         if entries.len() > bamboo_engine::session_app::child_session::owned_tree::INDEX_SNAPSHOT_CAP
         {
-            return Err(ChildSessionError::Execution(
+            return Err(Execution(
                 "tree candidate index exceeds its observation limit".into(),
             ));
         }
@@ -2382,19 +2293,18 @@ impl ChildSessionPort for ChildSessionAdapter {
         // Scan the index for a child in this root tree tagged with the resident
         // name. Prefer the most recently updated if (defensively) more than one
         // exists. Index-backed: no session.json loads.
-        let mut best: Option<(String, chrono::DateTime<chrono::Utc>)> = None;
-        for entry in self.session_store.list_index_entries().await {
-            if entry.kind == SessionKind::Child
-                && entry.root_session_id == root_session_id
-                && entry.resident_name.as_deref() == Some(name)
-            {
-                match &best {
-                    Some((_, ts)) if *ts >= entry.updated_at => {}
-                    _ => best = Some((entry.id.clone(), entry.updated_at)),
-                }
-            }
-        }
-        best.map(|(id, _)| id)
+        // min_by_key keeps the first entry in an equal timestamp tie.
+        self.session_store
+            .list_index_entries()
+            .await
+            .into_iter()
+            .filter(|entry| {
+                entry.kind == SessionKind::Child
+                    && entry.root_session_id == root_session_id
+                    && entry.resident_name.as_deref() == Some(name)
+            })
+            .min_by_key(|entry| std::cmp::Reverse(entry.updated_at))
+            .map(|entry| entry.id)
     }
 
     async fn enqueue_child_run(
@@ -2407,11 +2317,9 @@ impl ChildSessionPort for ChildSessionAdapter {
         // step so the model can spawn several children without each one
         // suspending it — see `register_parent_wait_for_child` /
         // `register_parent_wait_for_children` and the `SubAgent.wait` action.
-        let admission = self
-            .admit_child_run_checked(parent, child, None, None)
-            .await?;
+        let admission = self.admit_child_run(parent, child, None).await?;
         match admission {
-            bamboo_domain::AdmissionCommit::Cancelled => Err(ChildSessionError::Execution(
+            bamboo_domain::AdmissionCommit::Cancelled => Err(Execution(
                 "child launch generation was cancelled before activation".into(),
             )),
             bamboo_domain::AdmissionCommit::Committed(())
@@ -2425,7 +2333,7 @@ impl ChildSessionPort for ChildSessionAdapter {
         child: &Session,
         gate: Option<&bamboo_domain::AdmissionGate>,
     ) -> Result<bamboo_domain::AdmissionCommit<()>, ChildSessionError> {
-        self.admit_child_run_checked(parent, child, gate, None)
+        self.admit_child_run_revalidated(parent, child, gate, None, Box::pin(async { Ok(()) }))
             .await
     }
 
@@ -2460,7 +2368,7 @@ impl ChildSessionPort for ChildSessionAdapter {
         let child = child_id.to_string();
         tokio::spawn(async move { adapter.delete_child_session_owned(&parent, &child).await })
             .await
-            .map_err(|_| ChildSessionError::Execution("child cleanup interrupted".into()))?
+            .map_err(|_| Execution("child cleanup interrupted".into()))?
     }
 
     async fn get_child_runner_info(&self, child_id: &str) -> Option<ChildRunnerInfo> {
@@ -2504,11 +2412,7 @@ impl ChildSessionPort for ChildSessionAdapter {
                 self.parent_wait_publisher(parent),
             )
             .await
-            .map_err(|error| {
-                ChildSessionError::Execution(format!(
-                    "failed to register parent delivery wait: {error}"
-                ))
-            })
+            .map_err_context("failed to register parent delivery wait", Execution)
     }
 
     async fn update_parent_delivery_wait(
@@ -2527,11 +2431,7 @@ impl ChildSessionPort for ChildSessionAdapter {
                 self.parent_wait_publisher(parent),
             )
             .await
-            .map_err(|error| {
-                ChildSessionError::Execution(format!(
-                    "failed to update parent delivery wait: {error}"
-                ))
-            })
+            .map_err_context("failed to update parent delivery wait", Execution)
     }
 
     async fn rollback_parent_wait_for_child(

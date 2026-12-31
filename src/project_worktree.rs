@@ -1,5 +1,6 @@
 //! Project-scoped Git worktree lifecycle.
 
+use bamboo_domain::ResultContext;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -41,7 +42,7 @@ async fn git_output(project: &Path, args: &[&str]) -> Result<std::process::Outpu
         .args(args)
         .output()
         .await
-        .map_err(|error| format!("run git: {error}"))
+        .error_context("run git")
 }
 
 pub async fn git_project_root(workspace: &Path) -> Result<PathBuf, String> {
@@ -126,7 +127,7 @@ async fn create_with_heartbeat_interval(
     let name = validate_name(name)?;
     let project_root = git_project_root(workspace).await?;
     bamboo_config::paths::ensure_project_runtime_dirs(&project_root)
-        .map_err(|error| format!("prepare project .bamboo directory: {error}"))?;
+        .error_context("prepare project .bamboo directory")?;
     // Best-effort startup housekeeping. A failure to inspect stale siblings
     // must not prevent creating an unrelated fresh worktree.
     if let Err(error) = gc_orphans(&project_root, WORKTREE_RETENTION).await {

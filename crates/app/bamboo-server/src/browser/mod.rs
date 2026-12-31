@@ -21,6 +21,7 @@ mod platform_mode_tests;
 mod profile;
 mod shared;
 mod storage;
+pub(crate) use shared::valid_handle;
 pub use shared::BrowserProfileMode;
 #[cfg(test)]
 mod reset_tests;
@@ -85,6 +86,9 @@ json.dumps = _fixture_encode
     [ADAPTER, &script].join("\n")
 }
 
+use bamboo_domain::io_error::invalid_data;
+use bamboo_domain::JsonFields;
+use bamboo_domain::ResultContext;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -137,6 +141,114 @@ pub struct BrowserFrame {
     pub viewport_width: u32,
     pub viewport_height: u32,
     pub jpeg: Arc<[u8]>,
+}
+
+// One stream per owner, in either a dedicated or a shared host. Routing
+// and owner checks happen before a host message reaches this stream.
+struct FrameStream {
+    latest: watch::Sender<Option<Arc<BrowserFrame>>>,
+    epoch: AtomicU64,
+    active_tab: Mutex<Option<String>>,
+}
+
+impl FrameStream {
+    fn new() -> Self {
+        Self {
+            latest: watch::channel(None).0,
+            epoch: AtomicU64::new(0),
+            active_tab: Mutex::new(None),
+        }
+    }
+
+    fn close(&self) {
+        self.latest.send_replace(None);
+        *self.active_tab.lock().unwrap() = None;
+    }
+
+    fn reset(&self, alive: &AtomicBool, message: &Value) {
+        if !alive.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(epoch) = message.u64_field("page_epoch") else {
+            return;
+        };
+        if epoch < self.epoch.load(Ordering::Acquire) {
+            return;
+        }
+        self.epoch.store(epoch, Ordering::Release);
+        *self.active_tab.lock().unwrap() = message.str_field("active_tab_id").map(str::to_owned);
+        self.latest.send_replace(None);
+    }
+
+    fn accept(&self, alive: &AtomicBool, message: &Value) {
+        if !alive.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(frame) = self.decode(message) else {
+            return;
+        };
+        self.epoch.store(frame.page_epoch, Ordering::Release);
+        self.latest.send_replace(Some(Arc::new(frame)));
+    }
+
+    fn decode(&self, message: &Value) -> Option<BrowserFrame> {
+        let tab_id = message.str_field("active_tab_id")?;
+        let page_epoch = message.u64_field("page_epoch")?;
+        if self.active_tab.lock().unwrap().as_deref() != Some(tab_id)
+            || page_epoch < self.epoch.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        Some(BrowserFrame {
+            tab_id: tab_id.to_owned(),
+            page_epoch,
+            frame_seq: message.u64_field("frame_seq")?,
+            viewport_width: message.u64_field("viewport_width")?.try_into().ok()?,
+            viewport_height: message.u64_field("viewport_height")?.try_into().ok()?,
+            jpeg: base64::engine::general_purpose::STANDARD
+                .decode(message.str_field("data")?)
+                .ok()?
+                .into(),
+        })
+    }
+}
+
+// Only a request that actually waited renews the lease here. Each owner
+// retains its own liveness checks and error on host exit.
+async fn frame_after(
+    mut frames: watch::Receiver<Option<Arc<BrowserFrame>>>,
+    after: u64,
+    wait_ms: u64,
+    alive: &AtomicBool,
+    after_wait: impl FnOnce() -> Result<(), BrowserError>,
+) -> Result<Option<Arc<BrowserFrame>>, BrowserError> {
+    let newer = |current: &Option<Arc<BrowserFrame>>| {
+        current
+            .as_ref()
+            .filter(|frame| frame.frame_seq > after)
+            .cloned()
+    };
+    let current = newer(&frames.borrow_and_update());
+    if current.is_some() || wait_ms == 0 {
+        return Ok(current);
+    }
+    let waiting = async {
+        loop {
+            frames.changed().await.ok()?;
+            if !alive.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(frame) = newer(&frames.borrow_and_update()) {
+                return Some(frame);
+            }
+        }
+    };
+    let frame = tokio::time::timeout(Duration::from_millis(wait_ms.min(25_000)), waiting)
+        .await
+        .ok()
+        .flatten();
+    after_wait()?;
+    Ok(frame)
 }
 
 #[derive(Clone, Default)]
@@ -224,9 +336,7 @@ impl BrowserLifecycle {
     fn spawn_child(&self, command: &mut Command) -> Result<Child, BrowserError> {
         let _admission = self.writer_admission.lock().unwrap();
         self.ensure_writer_admission()?;
-        command
-            .spawn()
-            .map_err(|error| BrowserError::Unavailable(error.to_string()))
+        command.spawn().map_err_text(BrowserError::Unavailable)
     }
 }
 
@@ -350,7 +460,7 @@ struct BrowserSession {
     stdin: AsyncMutex<Option<ChildStdin>>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, BrowserError>>>>,
     next_id: AtomicU64,
-    frames: watch::Sender<Option<Arc<BrowserFrame>>>,
+    frames: FrameStream,
     shutdown: watch::Sender<bool>,
     termination: AsyncMutex<()>,
     kill_issued: AtomicBool,
@@ -360,8 +470,6 @@ struct BrowserSession {
     // descendant-containment proof. The capacity finding remains open.
     clean_host_exit: AtomicBool,
     reaped: AtomicBool,
-    frame_epoch: AtomicU64,
-    active_tab_id: Mutex<Option<String>>,
     alive: AtomicBool,
     last_used: Mutex<Instant>,
 }
@@ -779,10 +887,7 @@ async fn read_host_line<R: tokio::io::AsyncRead + Unpin>(
         let end = bytes.iter().position(|byte| *byte == b'\n');
         let length = end.map_or(bytes.len(), |index| index + 1);
         if line.len().saturating_add(length) > shared::MAX_FRAME_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "browser frame too large",
-            ));
+            return Err(invalid_data("browser frame too large"));
         }
         line.extend_from_slice(&bytes[..length]);
         reader.consume(length);
@@ -810,7 +915,36 @@ fn create_host_temporary_directory(
     }
 }
 
+fn host_exited() -> BrowserError {
+    BrowserError::Unavailable("browser host exited".into())
+}
+
+fn command_error(code: Option<&str>, message: &str) -> BrowserError {
+    match code {
+        Some("stale_epoch") => BrowserError::StaleEpoch,
+        Some("stale_dialog") => BrowserError::StaleDialog,
+        Some("dialog_pending") => BrowserError::DialogPending,
+        Some("invalid_url" | "invalid_request") => BrowserError::Invalid(message.into()),
+        Some("browser_storage_unavailable") => BrowserError::Unavailable(message.into()),
+        _ => BrowserError::Failed(message.into()),
+    }
+}
+
+async fn write_request(stdin: &mut ChildStdin, line: &[u8]) -> Result<(), BrowserError> {
+    let unavailable = |error: std::io::Error| BrowserError::Unavailable(error.to_string());
+    stdin.write_all(line).await.map_err(unavailable)?;
+    stdin.write_all(b"\n").await.map_err(unavailable)?;
+    stdin.flush().await.map_err(unavailable)
+}
+
 impl BrowserSession {
+    fn require_alive(&self) -> Result<(), BrowserError> {
+        self.alive
+            .load(Ordering::Acquire)
+            .then_some(())
+            .ok_or_else(host_exited)
+    }
+
     async fn spawn(
         profile_lease: Option<profile::Lease>,
         lifecycle: &BrowserLifecycle,
@@ -984,7 +1118,6 @@ impl BrowserSession {
             .stdout
             .take()
             .ok_or_else(|| BrowserError::Unavailable("browser host stdout not available".into()))?;
-        let (frames, _) = watch::channel(None);
         let (shutdown, _) = watch::channel(false);
         let cleanup = cleanup.unwrap_or_else(|| BrowserCleanup::register(lifecycle));
         let session = Arc::new(Self {
@@ -1000,7 +1133,7 @@ impl BrowserSession {
             stdin: AsyncMutex::new(Some(stdin)),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
-            frames,
+            frames: FrameStream::new(),
             shutdown,
             termination: AsyncMutex::new(()),
             kill_issued: AtomicBool::new(false),
@@ -1008,8 +1141,6 @@ impl BrowserSession {
             close_confirmed: AtomicBool::new(false),
             clean_host_exit: AtomicBool::new(false),
             reaped: AtomicBool::new(false),
-            frame_epoch: AtomicU64::new(0),
-            active_tab_id: Mutex::new(None),
             alive: AtomicBool::new(true),
             last_used: Mutex::new(Instant::now()),
         });
@@ -1058,9 +1189,9 @@ impl BrowserSession {
             if session.protocol_v2.load(Ordering::Acquire) {
                 // Only the initial unscoped runtime_state reply is legal until
                 // the router is installed. Handshake never admits a chat.
-                let generation = message.get("host_generation").and_then(Value::as_str);
-                if message.get("version").and_then(Value::as_u64) != Some(2)
-                    || message.get("id").and_then(Value::as_u64) != Some(1)
+                let generation = message.str_field("host_generation");
+                if message.u64_field("version") != Some(2)
+                    || message.u64_field("id") != Some(1)
                     || !generation.is_some_and(shared::valid_handle)
                     || message.get("scope_id").is_some()
                     || message.get("scope_generation").is_some()
@@ -1072,38 +1203,24 @@ impl BrowserSession {
                 }
                 *session.handshake_generation.lock().unwrap() = generation.map(str::to_owned);
             }
-            if message.get("event").and_then(Value::as_str) == Some("frame") {
-                session.accept_frame(&message);
+            if message.str_field("event") == Some("frame") {
+                session.frames.accept(&session.alive, &message);
                 continue;
             }
-            if message.get("event").and_then(Value::as_str) == Some("frame_reset") {
-                session.accept_frame_reset(&message);
+            if message.str_field("event") == Some("frame_reset") {
+                session.frames.reset(&session.alive, &message);
                 continue;
             }
-            let Some(id) = message.get("id").and_then(Value::as_u64) else {
+            let Some(id) = message.u64_field("id") else {
                 continue;
             };
             let sender = session.pending.lock().unwrap().remove(&id);
             if let Some(sender) = sender {
-                let result = if message.get("ok").and_then(Value::as_bool) == Some(true) {
+                let result = if message.bool_field("ok") == Some(true) {
                     Ok(message.get("result").cloned().unwrap_or(Value::Null))
                 } else {
-                    let error = message
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown error");
-                    Err(match message.get("code").and_then(Value::as_str) {
-                        Some("stale_epoch") => BrowserError::StaleEpoch,
-                        Some("stale_dialog") => BrowserError::StaleDialog,
-                        Some("dialog_pending") => BrowserError::DialogPending,
-                        Some("invalid_url" | "invalid_request") => {
-                            BrowserError::Invalid(error.to_string())
-                        }
-                        Some("browser_storage_unavailable") => {
-                            BrowserError::Unavailable(error.to_string())
-                        }
-                        _ => BrowserError::Failed(error.to_string()),
-                    })
+                    let error = message.str_field("error").unwrap_or("unknown error");
+                    Err(command_error(message.str_field("code"), error))
                 };
                 let _ = sender.send(result);
             }
@@ -1111,73 +1228,6 @@ impl BrowserSession {
         if let Some(session) = weak.upgrade() {
             session.terminate("browser host exited").await;
         }
-    }
-
-    fn accept_frame(&self, value: &Value) {
-        if !self.alive.load(Ordering::Acquire) {
-            return;
-        }
-        let Some(tab_id) = value.get("active_tab_id").and_then(Value::as_str) else {
-            return;
-        };
-        if self.active_tab_id.lock().unwrap().as_deref() != Some(tab_id) {
-            return;
-        }
-        let Some(data) = value.get("data").and_then(Value::as_str) else {
-            return;
-        };
-        let Ok(jpeg) = base64::engine::general_purpose::STANDARD.decode(data) else {
-            return;
-        };
-        let Some(page_epoch) = value.get("page_epoch").and_then(Value::as_u64) else {
-            return;
-        };
-        if page_epoch < self.frame_epoch.load(Ordering::Acquire) {
-            return;
-        }
-        let Some(frame_seq) = value.get("frame_seq").and_then(Value::as_u64) else {
-            return;
-        };
-        let Some(viewport_width) = value.get("viewport_width").and_then(Value::as_u64) else {
-            return;
-        };
-        let Some(viewport_height) = value.get("viewport_height").and_then(Value::as_u64) else {
-            return;
-        };
-        let Ok(viewport_width) = u32::try_from(viewport_width) else {
-            return;
-        };
-        let Ok(viewport_height) = u32::try_from(viewport_height) else {
-            return;
-        };
-        self.frame_epoch.store(page_epoch, Ordering::Release);
-        self.frames.send_replace(Some(Arc::new(BrowserFrame {
-            tab_id: tab_id.to_string(),
-            page_epoch,
-            frame_seq,
-            viewport_width,
-            viewport_height,
-            jpeg: jpeg.into(),
-        })));
-    }
-
-    fn accept_frame_reset(&self, value: &Value) {
-        if !self.alive.load(Ordering::Acquire) {
-            return;
-        }
-        let Some(page_epoch) = value.get("page_epoch").and_then(Value::as_u64) else {
-            return;
-        };
-        if page_epoch < self.frame_epoch.load(Ordering::Acquire) {
-            return;
-        }
-        self.frame_epoch.store(page_epoch, Ordering::Release);
-        let tab_id = value
-            .get("active_tab_id")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        *self.active_tab_id.lock().unwrap() = tab_id;
-        self.frames.send_replace(None);
     }
 
     fn touch(&self) {
@@ -1197,8 +1247,7 @@ impl BrowserSession {
         if let Some(router) = router {
             router.fail_all(reason);
         }
-        self.frames.send_replace(None);
-        *self.active_tab_id.lock().unwrap() = None;
+        self.frames.close();
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
         for (_, sender) in pending {
             let _ = sender.send(Err(BrowserError::Unavailable(reason.into())));
@@ -1415,55 +1464,33 @@ impl BrowserSession {
         args: Value,
         deadline: Duration,
     ) -> Result<Value, BrowserError> {
-        if !self.alive.load(Ordering::Acquire) {
-            return Err(BrowserError::Unavailable("browser host exited".into()));
-        }
+        self.require_alive()?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut request = json!({"id": id, "action": action, "args": args});
         if self.protocol_v2.load(Ordering::Acquire) {
             request["version"] = json!(2);
         }
-        let line = serde_json::to_vec(&request)
-            .map_err(|error| BrowserError::Invalid(error.to_string()))?;
+        let line = serde_json::to_vec(&request).map_err_text(BrowserError::Invalid)?;
         let (sender, receiver) = oneshot::channel();
         let mut shutdown = self.shutdown.subscribe();
         {
             let mut pending = self.pending.lock().unwrap();
-            if !self.alive.load(Ordering::Acquire) {
-                return Err(BrowserError::Unavailable("browser host exited".into()));
-            }
+            self.require_alive()?;
             pending.insert(id, sender);
         }
         let _pending_guard = BrowserPendingCallGuard { session: self, id };
         let exchange = async {
             let mut owned_stdin = self.stdin.lock().await;
-            if !self.alive.load(Ordering::Acquire) {
-                return Err(BrowserError::Unavailable("browser host exited".into()));
-            }
-            let stdin = owned_stdin
-                .as_mut()
-                .ok_or_else(|| BrowserError::Unavailable("browser host exited".into()))?;
-            stdin
-                .write_all(&line)
-                .await
-                .map_err(|error| BrowserError::Unavailable(error.to_string()))?;
-            stdin
-                .write_all(b"\n")
-                .await
-                .map_err(|error| BrowserError::Unavailable(error.to_string()))?;
-            stdin
-                .flush()
-                .await
-                .map_err(|error| BrowserError::Unavailable(error.to_string()))?;
+            self.require_alive()?;
+            let stdin = owned_stdin.as_mut().ok_or_else(host_exited)?;
+            write_request(stdin, &line).await?;
             drop(owned_stdin);
-            receiver
-                .await
-                .map_err(|_| BrowserError::Unavailable("browser host exited".into()))?
+            receiver.await.map_err(|_| host_exited())?
         };
         let result = tokio::select! {
             biased;
             outcome = tokio::time::timeout(deadline, exchange) => outcome,
-            _ = shutdown.changed() => return Err(BrowserError::Unavailable("browser host exited".into())),
+            _ = shutdown.changed() => return Err(host_exited()),
         };
         match result {
             Ok(Ok(value)) => Ok(value),
@@ -1536,6 +1563,36 @@ impl BrowserManager {
         }
     }
 
+    // Caller holds the opens write gate and has stopped isolated sessions.
+    // Fence all old Arcs before waiting for any one Chromium checkpoint.
+    async fn drain_sessions(
+        &self,
+        reason: &'static str,
+        operation: &'static str,
+    ) -> (Vec<Arc<BrowserSession>>, Vec<Arc<BrowserCleanup>>) {
+        let mut sessions: Vec<_> = std::mem::take(&mut *self.sessions.lock().await)
+            .into_values()
+            .collect();
+        let core = self.shared.drain().await;
+        let owners = self.lifecycle.owners.lock().unwrap().clone();
+        let attached = owners
+            .iter()
+            .filter_map(|owner| owner.session.lock().unwrap().upgrade());
+        for session in core.into_iter().chain(attached) {
+            if !sessions.iter().any(|known| Arc::ptr_eq(known, &session)) {
+                sessions.push(session);
+            }
+        }
+        for session in &sessions {
+            if let Err(error) = session.begin_retirement(reason) {
+                tracing::warn!(%error, "browser {operation} could not mark its profile");
+                session.mark_dead(reason);
+                session.signal_stop();
+            }
+        }
+        (sessions, owners)
+    }
+
     /// Drain owners and fence admission through a canonical reset. This does
     /// not permanently shut down the manager or destroy still-live history.
     pub(crate) async fn reset_profiles(&self) -> Result<BrowserResetGuard<'_>, BrowserError> {
@@ -1552,29 +1609,9 @@ impl BrowserManager {
             ));
         }
         self.stop_isolated(None).await?;
-        let mut sessions: Vec<_> = std::mem::take(&mut *self.sessions.lock().await)
-            .into_values()
-            .collect();
-        if let Some(core) = self.shared.drain().await {
-            if !sessions.iter().any(|known| Arc::ptr_eq(known, &core)) {
-                sessions.push(core);
-            }
-        }
-        let owners = self.lifecycle.owners.lock().unwrap().clone();
-        for owner in &owners {
-            if let Some(session) = owner.session.lock().unwrap().upgrade() {
-                if !sessions.iter().any(|known| Arc::ptr_eq(known, &session)) {
-                    sessions.push(session);
-                }
-            }
-        }
-        for session in &sessions {
-            if let Err(error) = session.begin_retirement("browser history resetting") {
-                tracing::warn!(%error, "browser reset could not mark its profile");
-                session.mark_dead("browser history resetting");
-                session.signal_stop();
-            }
-        }
+        let (sessions, owners) = self
+            .drain_sessions("browser history resetting", "reset")
+            .await;
         // Poll every stop before waiting for any one host's close deadline.
         // join_all keeps draining the remaining hosts even if one close fails.
         let mut close_error = None;
@@ -1621,31 +1658,9 @@ impl BrowserManager {
         if let Err(error) = self.stop_isolated(None).await {
             tracing::warn!(%error, "isolated browser shutdown unconfirmed");
         }
-        let mut sessions: Vec<_> = std::mem::take(&mut *self.sessions.lock().await)
-            .into_values()
-            .collect();
-        if let Some(core) = self.shared.drain().await {
-            if !sessions.iter().any(|known| Arc::ptr_eq(known, &core)) {
-                sessions.push(core);
-            }
-        }
-        let owners = self.lifecycle.owners.lock().unwrap().clone();
-        for owner in &owners {
-            let session = owner.session.lock().unwrap().upgrade();
-            if let Some(session) = session {
-                if !sessions.iter().any(|known| Arc::ptr_eq(known, &session)) {
-                    sessions.push(session);
-                }
-            }
-        }
-        // Fence all old Arcs before waiting for any one Chromium checkpoint.
-        for session in &sessions {
-            if let Err(error) = session.begin_retirement("browser manager shutting down") {
-                tracing::warn!(%error, "browser shutdown could not mark its profile");
-                session.mark_dead("browser manager shutting down");
-                session.signal_stop();
-            }
-        }
+        let (sessions, owners) = self
+            .drain_sessions("browser manager shutting down", "shutdown")
+            .await;
         // Poll every stop before waiting for any one host's close deadline.
         // join_all keeps draining the remaining hosts even if one close fails.
         let mut unsettled = Vec::new();
@@ -1753,7 +1768,7 @@ impl BrowserManager {
     }
 
     pub async fn open(&self, session_id: &str) -> Result<Value, BrowserError> {
-        self.open_in_epoch(session_id, self.open_epoch()).await
+        self.open_with_mode(session_id, None).await
     }
 
     pub async fn open_with_mode(
@@ -1763,14 +1778,6 @@ impl BrowserManager {
     ) -> Result<Value, BrowserError> {
         self.open_with_mode_in_epoch(session_id, self.open_epoch(), mode)
             .await
-    }
-
-    pub(crate) async fn open_in_epoch(
-        &self,
-        session_id: &str,
-        epoch: u64,
-    ) -> Result<Value, BrowserError> {
-        self.open_with_mode_in_epoch(session_id, epoch, None).await
     }
 
     pub(crate) async fn open_with_mode_in_epoch(
@@ -2179,42 +2186,13 @@ impl BrowserManager {
             session.touch();
             session
         };
-        let mut receiver = session.frames.subscribe();
-        if !session.alive.load(Ordering::Acquire) {
-            return Err(BrowserError::Unavailable("browser host exited".into()));
-        }
-        if let Some(frame) = receiver.borrow_and_update().clone() {
-            if frame.frame_seq > after {
-                return Ok(Some(frame));
-            }
-        }
-        if wait_ms == 0 {
-            return Ok(None);
-        }
-        let waiting = async {
-            loop {
-                if receiver.changed().await.is_err() {
-                    return None;
-                }
-                if !session.alive.load(Ordering::Acquire) {
-                    return None;
-                }
-                if let Some(frame) = receiver.borrow_and_update().clone() {
-                    if frame.frame_seq > after {
-                        return Some(frame);
-                    }
-                }
-            }
-        };
-        let frame = tokio::time::timeout(Duration::from_millis(wait_ms.min(25_000)), waiting)
-            .await
-            .ok()
-            .flatten();
-        session.touch();
-        if !session.alive.load(Ordering::Acquire) {
-            return Err(BrowserError::Unavailable("browser host exited".into()));
-        }
-        Ok(frame)
+        let receiver = session.frames.latest.subscribe();
+        session.require_alive()?;
+        frame_after(receiver, after, wait_ms, &session.alive, || {
+            session.touch();
+            session.require_alive()
+        })
+        .await
     }
 }
 
@@ -2291,7 +2269,6 @@ mod tests {
         let mut child = command.spawn().unwrap();
         let process_group = child.id().and_then(|id| i32::try_from(id).ok());
         let stdin = child.stdin.take().unwrap();
-        let (frames, _) = watch::channel(None);
         let (shutdown, _) = watch::channel(!alive);
         Arc::new(BrowserSession {
             protocol_v2: AtomicBool::new(false),
@@ -2312,7 +2289,7 @@ mod tests {
             stdin: AsyncMutex::new(Some(stdin)),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
-            frames,
+            frames: FrameStream::new(),
             shutdown,
             termination: AsyncMutex::new(()),
             kill_issued: AtomicBool::new(false),
@@ -2320,8 +2297,6 @@ mod tests {
             close_confirmed: AtomicBool::new(false),
             clean_host_exit: AtomicBool::new(false),
             reaped: AtomicBool::new(false),
-            frame_epoch: AtomicU64::new(0),
-            active_tab_id: Mutex::new(None),
             alive: AtomicBool::new(alive),
             last_used: Mutex::new(Instant::now() - idle_for),
         })
@@ -3009,7 +2984,7 @@ mod tests {
         let reopened = browser.open("hung-chat").await.unwrap();
         let new_epoch = reopened["page_epoch"].as_u64().unwrap();
         assert_ne!(new_epoch, initial_epoch);
-        let last_old_epoch = old_host.frame_epoch.load(Ordering::Acquire);
+        let last_old_epoch = old_host.frames.epoch.load(Ordering::Acquire);
         if last_old_epoch != 0 {
             assert_ne!(new_epoch, last_old_epoch);
         }
@@ -3137,23 +3112,53 @@ mod tests {
                 "data":base64::engine::general_purpose::STANDARD.encode([1, 2, 3]),
             })
         };
-        session.accept_frame_reset(&json!({"active_tab_id":"first","page_epoch":17}));
-        session.accept_frame(&frame("first", 17, 1));
-        assert_eq!(session.frames.borrow().as_ref().unwrap().tab_id, "first");
+        session.frames.reset(
+            &session.alive,
+            &json!({"active_tab_id":"first","page_epoch":17}),
+        );
+        session
+            .frames
+            .accept(&session.alive, &frame("first", 17, 1));
+        assert_eq!(
+            session.frames.latest.borrow().as_ref().unwrap().tab_id,
+            "first"
+        );
 
-        session.accept_frame_reset(&json!({"active_tab_id":"second","page_epoch":18}));
-        assert!(session.frames.borrow().is_none());
-        session.accept_frame(&frame("first", 17, 2));
-        session.accept_frame(&frame("second", 17, 3));
-        assert!(session.frames.borrow().is_none());
-        session.accept_frame(&frame("second", 18, 4));
-        assert_eq!(session.frames.borrow().as_ref().unwrap().tab_id, "second");
+        session.frames.reset(
+            &session.alive,
+            &json!({"active_tab_id":"second","page_epoch":18}),
+        );
+        assert!(session.frames.latest.borrow().is_none());
+        session
+            .frames
+            .accept(&session.alive, &frame("first", 17, 2));
+        session
+            .frames
+            .accept(&session.alive, &frame("second", 17, 3));
+        assert!(session.frames.latest.borrow().is_none());
+        session
+            .frames
+            .accept(&session.alive, &frame("second", 18, 4));
+        assert_eq!(
+            session.frames.latest.borrow().as_ref().unwrap().tab_id,
+            "second"
+        );
 
-        session.accept_frame_reset(&json!({"active_tab_id":"second","page_epoch":19}));
-        session.accept_frame(&frame("second", 18, 5));
-        assert!(session.frames.borrow().is_none());
-        session.accept_frame(&frame("second", 19, 6));
-        assert_eq!(session.frames.borrow().as_ref().unwrap().page_epoch, 19);
+        session.frames.reset(
+            &session.alive,
+            &json!({"active_tab_id":"second","page_epoch":19}),
+        );
+        session
+            .frames
+            .accept(&session.alive, &frame("second", 18, 5));
+        assert!(session.frames.latest.borrow().is_none());
+        session
+            .frames
+            .accept(&session.alive, &frame("second", 19, 6));
+        assert_eq!(
+            session.frames.latest.borrow().as_ref().unwrap().page_epoch,
+            19
+        );
     }
 
     #[tokio::test]

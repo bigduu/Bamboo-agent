@@ -1,5 +1,6 @@
 //! Bounded projection of child-reported content. No reported reference is read.
 pub(super) use bamboo_domain::is_lowercase_hex_64 as lowercase_sha256;
+use bamboo_domain::json_size;
 use bamboo_domain::{ChildContextBinding, Message, MessagePhase, Session};
 use serde::{
     de::{self, MapAccess, SeqAccess, Visitor},
@@ -17,7 +18,7 @@ pub fn unavailable_child_result(view: &str, reason: &str) -> Value {
 
 /// Measure the complete serialized wrapper, including JSON escaping.
 pub(crate) fn fits_child_result_budget(value: &impl Serialize) -> bool {
-    serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= MAX_CHILD_RESULT_BYTES)
+    json_size::fits(value, MAX_CHILD_RESULT_BYTES)
 }
 
 /// Identity fields shared by inspection and sealed completion projection.
@@ -230,7 +231,7 @@ pub(in crate::session_app) fn coordinator_read_count(
         || [parent, child].into_iter().any(|s| {
             !s.authority_identity.is_ordinary()
                 || s.is_project_manager_session()
-                || s.metadata.get("spawned_by").map(String::as_str) != Some("SubAgent")
+                || s.raw_metadata("spawned_by") != Some("SubAgent")
                 || s.metadata.contains_key("lifecycle")
                 || s.metadata
                     .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY)
@@ -516,7 +517,6 @@ fn scalar_read_reply(parent: &Session, child: &Session, message: &Message) -> bo
 /// repeats parent, binding, project and finality checks against the store.
 fn recovery_cursor(child: &Session, message: &Message, identity: &Value) -> String {
     use crate::runtime::execution::ChildCompletionSource;
-    use sha2::{Digest, Sha256};
     let key = (
         "child-result-v1",
         &identity["parent_session_id"],
@@ -529,17 +529,14 @@ fn recovery_cursor(child: &Session, message: &Message, identity: &Value) -> Stri
         &message.content,
         ChildCompletionSource::replay_record_fingerprint(child),
     );
-    hex::encode(Sha256::digest(
-        serde_json::to_vec(&key).expect("result cursor serializes"),
-    ))
+    bamboo_domain::sha256_hex(&serde_json::to_vec(&key).expect("result cursor serializes"))
 }
 
 /// Attach only host observations. Hash the original UTF-8 bytes, before
 /// decoding JSON, extracting excerpts or escaping the provider message.
 fn with_result_identity(mut result: Value, child: &Session, message: &Message) -> Value {
-    use sha2::{Digest, Sha256};
     if result["available"] == true {
-        result["result_sha256"] = json!(hex::encode(Sha256::digest(message.content.as_bytes())));
+        result["result_sha256"] = json!(bamboo_domain::sha256_hex(message.content.as_bytes()));
         result["child_status"] = json!(child.last_run_status());
     }
     result

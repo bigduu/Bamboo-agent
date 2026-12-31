@@ -3,6 +3,7 @@ use super::turns::PreparedAnthropicTurn;
 use crate::cache::{
     AnthropicHistoryCache, CacheTtl, PromptCachePlan, MAX_ANTHROPIC_CACHE_BREAKPOINTS,
 };
+use bamboo_domain::JsonFields;
 use bamboo_domain::{CapabilityLoadingMode, ProviderProtocol, ProviderTranscriptGroup, Role};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -39,11 +40,7 @@ pub(super) fn place_breakpoints(
     if plan.cache_tools && !(pin_history_prefix && system_cached) {
         if let Some(last_tool) = tools_json.iter_mut().rev().find_map(|tool| {
             let object = tool.as_object_mut()?;
-            (!object
-                .get("defer_loading")
-                .and_then(Value::as_bool)
-                .unwrap_or(false))
-            .then_some(object)
+            (!object.bool_field("defer_loading").unwrap_or(false)).then_some(object)
         }) {
             last_tool.insert("cache_control".to_string(), cache_control_value(ttl));
             budget -= 1;

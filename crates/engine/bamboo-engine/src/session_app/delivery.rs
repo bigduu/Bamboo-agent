@@ -40,9 +40,7 @@ async fn git(dir: &Path, args: &[&str]) -> Option<String> {
 
 pub(crate) async fn binding(session: &Session) -> Binding {
     let Some(receipt) = session
-        .metadata
-        .get(DELIVERY)
-        .and_then(|raw| serde_json::from_str::<WaitReceipt>(raw).ok())
+        .metadata_json::<WaitReceipt>(DELIVERY)
         .filter(|r| r.satisfied && r.request.delivery && validate(&r.request).is_ok())
     else {
         return Binding::Unavailable;

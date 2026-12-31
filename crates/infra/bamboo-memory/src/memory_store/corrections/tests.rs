@@ -1,6 +1,7 @@
 use super::*;
 use crate::memory_store::{ExposedLesson, LessonExposure, SectionId};
 use bamboo_domain::{Message, ProjectId};
+use sha2::{Digest, Sha256};
 
 fn host(tmp: &tempfile::TempDir) -> MemoryStore {
     MemoryStore::new(tmp.path().join("jiandu"))

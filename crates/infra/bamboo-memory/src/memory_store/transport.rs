@@ -1,6 +1,10 @@
 //! One private pipe per store, shared by all its Project and Section views.
 //! A partial exchange always drops its pipe. Optional prompt reads can
 //! finish one frame after their caller leaves. Writes remain caller-owned.
+use bamboo_domain::io_error::{
+    invalid_data, invalid_input, not_found, permission_denied, timed_out, would_block,
+};
+use bamboo_domain::JsonFields;
 use std::{io, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
 use bamboo_config::{
@@ -65,10 +69,7 @@ struct Catalog {
 }
 
 fn refused() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "Jiandu plugin is not trusted or its installation is invalid",
-    )
+    permission_denied("Jiandu plugin is not trusted or its installation is invalid")
 }
 
 impl std::fmt::Debug for Client {
@@ -208,10 +209,7 @@ impl Client {
             .get_unique("jiandu")
             .map_err(io::Error::other)?
             .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "Jiandu plugin is not installed or installation is pending",
-                )
+                not_found("Jiandu plugin is not installed or installation is pending")
             })?;
         let dynamic = receipt::Release::signed(entry);
         let release = dynamic.as_ref().unwrap_or(release);
@@ -226,7 +224,7 @@ impl Client {
         )
         .await?;
         if let Some(reason) = receipt::memory_path_reason(&self.root, &entry.plugin_dir).await {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
+            return Err(permission_denied(reason));
         }
         Ok(Installation::Registry(Box::new(entry.clone())))
     }
@@ -302,10 +300,7 @@ impl Client {
         })?;
         frame.push(b'\n');
         if frame.len() as u64 > LIMIT {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Jiandu request exceeds 32 MiB",
-            ));
+            return Err(invalid_input("Jiandu request exceeds 32 MiB"));
         }
         Ok(frame)
     }
@@ -363,10 +358,7 @@ impl Client {
             .read_until(b'\n', &mut response)
             .await?;
         if response.last() != Some(&b'\n') {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated or oversized Jiandu response",
-            ));
+            return Err(invalid_data("truncated or oversized Jiandu response"));
         }
         let value: Value = serde_json::from_slice(&response)?;
         *slot = Some(pipe);
@@ -482,7 +474,7 @@ impl Client {
             Self::exchange(&mut slot, &frame).await
         })
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Jiandu plugin timed out"))??;
+        .map_err(|_| timed_out("Jiandu plugin timed out"))??;
         Self::decode(reply)
     }
 
@@ -497,7 +489,7 @@ impl Client {
             .pipe
             .clone()
             .try_lock_owned()
-            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "Jiandu is busy"))?;
+            .map_err(|_| would_block("Jiandu is busy"))?;
         let query = query.to_owned();
         let Catalog { release } = serde_json::from_str(OFFICIAL_JIANDU_JSON)?;
         let client = self.clone();
@@ -544,9 +536,9 @@ impl Client {
             if let Some(result) = fields.remove("ok") {
                 return Ok(serde_json::from_value(result)?);
             }
-            if let Some(message) = fields.get("error").and_then(Value::as_str) {
+            if let Some(message) = fields.str_field("error") {
                 use io::ErrorKind::*;
-                let kind = match fields.get("kind").and_then(Value::as_str) {
+                let kind = match fields.str_field("kind") {
                     Some("InvalidInput") => InvalidInput,
                     Some("InvalidData") => InvalidData,
                     Some("NotFound") => NotFound,
@@ -559,10 +551,7 @@ impl Client {
                 return Err(io::Error::new(kind, message.to_owned()));
             }
         }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid Jiandu reply",
-        ))
+        Err(invalid_data("invalid Jiandu reply"))
     }
 }
 

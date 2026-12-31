@@ -28,21 +28,18 @@ use crate::session::context_block::{
 /// `{"ttl":"1h"}`). Kept provider-neutral in the domain; the LLM layer renders
 /// it into each provider's native format (Anthropic honors it; OpenAI ignores).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CacheControl {
-    #[serde(rename = "type", default = "default_cache_type")]
+    #[serde(rename = "type")]
     pub cache_type: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ttl: Option<String>,
-}
-
-fn default_cache_type() -> String {
-    "ephemeral".to_string()
 }
 
 impl Default for CacheControl {
     fn default() -> Self {
         Self {
-            cache_type: default_cache_type(),
+            cache_type: "ephemeral".to_string(),
             ttl: None,
         }
     }
@@ -58,8 +55,8 @@ impl CacheControl {
     /// cache TTL.
     pub fn ephemeral_with_ttl(ttl: impl Into<String>) -> Self {
         Self {
-            cache_type: default_cache_type(),
             ttl: Some(ttl.into()),
+            ..Self::default()
         }
     }
 }

@@ -12,8 +12,7 @@ use bamboo_domain::HumanInputMark;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-/// Upper bound for one directory page. Mirrors `MAX_DIRECTORY_PAGE_SIZE` in
-/// session_inspector::discovery.
+/// Upper bound shared by the Supervisor directory and authorized Session lists.
 pub const MAX_DIRECTORY_PAGE_SIZE: usize = 20;
 /// Upper bound for a lexical query filter, in bytes.
 pub const MAX_DIRECTORY_QUERY_BYTES: usize = 128;
@@ -29,25 +28,60 @@ pub struct SupervisorDirectoryRequest {
 
 impl SupervisorDirectoryRequest {
     pub fn validate(&self) -> Result<(), ToolError> {
-        if self
-            .limit
-            .is_some_and(|limit| !(1..=MAX_DIRECTORY_PAGE_SIZE).contains(&limit))
-        {
-            return Err(invalid("directory limit must be between 1 and 20"));
-        }
-        if self
-            .query
-            .as_ref()
-            .is_some_and(|query| query.len() > MAX_DIRECTORY_QUERY_BYTES)
-            || self
-                .cursor
-                .as_ref()
-                .is_some_and(|cursor| cursor.len() > MAX_DIRECTORY_CURSOR_BYTES)
-        {
-            return Err(invalid("directory query or cursor exceeds its bound"));
-        }
-        Ok(())
+        check_bounds(self.query.as_deref(), self.limit, self.cursor.as_deref())
+            .map_err(|message| invalid(&format!("directory {message}")))
     }
+}
+
+pub(crate) fn check_bounds(
+    query: Option<&str>,
+    limit: Option<usize>,
+    cursor: Option<&str>,
+) -> Result<(), &'static str> {
+    if limit.is_some_and(|limit| !(1..=MAX_DIRECTORY_PAGE_SIZE).contains(&limit)) {
+        return Err("limit must be between 1 and 20");
+    }
+    if query.is_some_and(|query| query.len() > MAX_DIRECTORY_QUERY_BYTES)
+        || cursor.is_some_and(|cursor| cursor.len() > MAX_DIRECTORY_CURSOR_BYTES)
+    {
+        return Err("query or cursor exceeds its bound");
+    }
+    Ok(())
+}
+
+/// Normalize only after validation, which limits the original byte lengths.
+pub fn directory_query(query: Option<&str>, limit: Option<usize>) -> (Option<String>, usize) {
+    (
+        query
+            .and_then(bamboo_domain::trim_nonempty)
+            .map(str::to_lowercase),
+        limit.unwrap_or(MAX_DIRECTORY_PAGE_SIZE),
+    )
+}
+
+/// Consume an authorized list sorted by Session ID. A cursor must still be a
+/// member of that exact list. Each port checks and encodes its own scope.
+pub fn directory_page<T>(
+    mut entries: Vec<T>,
+    after: Option<&str>,
+    limit: usize,
+    id: impl Fn(&T) -> &str,
+) -> Option<(Vec<T>, Option<String>)> {
+    if !(1..=MAX_DIRECTORY_PAGE_SIZE).contains(&limit) {
+        return None;
+    }
+    let start = if let Some(after) = after {
+        let end = entries.partition_point(|entry| id(entry) <= after);
+        if end == 0 || id(&entries[end - 1]) != after {
+            return None;
+        }
+        end
+    } else {
+        0
+    };
+    let end = (start + limit).min(entries.len());
+    let next = (end < entries.len()).then(|| id(&entries[end - 1]).to_owned());
+    Some((entries.drain(start..end).collect(), next))
 }
 
 /// Where a directory entry came from. The Host records `SupervisorCreated`

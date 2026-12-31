@@ -135,138 +135,36 @@ impl MetricsWrite {
 
 impl MetricsMutation {
     pub(crate) async fn apply<S: MetricsStorage + ?Sized>(self, storage: &S) -> MetricsResult<()> {
-        match self {
-            Self::SessionStarted {
-                session_id,
-                model,
-                started_at,
-            } => {
-                storage
-                    .upsert_session_start(&session_id, &model, started_at)
-                    .await
-            }
-            Self::SessionMessageCount {
-                session_id,
-                message_count,
-                updated_at,
-            } => {
-                storage
-                    .update_session_message_count(&session_id, message_count, updated_at)
-                    .await
-            }
-            Self::SessionCompleted {
-                session_id,
-                status,
-                completed_at,
-            } => {
-                storage
-                    .complete_session(&session_id, status, completed_at)
-                    .await
-            }
-            Self::RoundStarted {
-                round_id,
-                session_id,
-                model,
-                started_at,
-            } => {
-                storage
-                    .insert_round_start(&round_id, &session_id, &model, started_at)
-                    .await
-            }
-            Self::RoundCompleted {
-                round_id,
-                completed_at,
-                status,
-                usage,
-                prompt_cached_tool_outputs,
-                prompt_cached_tool_tokens_saved,
-                error,
-            } => {
-                storage
-                    .complete_round(
-                        &round_id,
-                        completed_at,
-                        status,
-                        usage,
-                        prompt_cached_tool_outputs,
-                        prompt_cached_tool_tokens_saved,
-                        error,
-                    )
-                    .await
-            }
-            Self::ModelCallPrefixCache(usage) => {
-                storage.record_model_call_prefix_cache(usage).await
-            }
-            Self::ToolDecision {
-                round_id,
-                tool_call_id,
-                decision,
-            } => {
-                storage
-                    .record_tool_decision(&round_id, &tool_call_id, decision)
-                    .await
-            }
-            Self::ToolStarted {
-                tool_call_id,
-                round_id,
-                session_id,
-                tool_name,
-                started_at,
-            } => {
-                storage
-                    .insert_tool_start(
-                        &tool_call_id,
-                        &round_id,
-                        &session_id,
-                        &tool_name,
-                        started_at,
-                    )
-                    .await
-            }
-            Self::ToolCompleted {
-                tool_call_id,
-                completion,
-            } => storage.complete_tool_call(&tool_call_id, completion).await,
-            Self::ExecuteSyncMismatch {
-                reason,
-                occurred_at,
-            } => {
-                storage
-                    .increment_execute_sync_mismatch(&reason, occurred_at)
-                    .await
-            }
-            Self::ForwardStarted {
-                forward_id,
-                endpoint,
-                model,
-                is_stream,
-                started_at,
-            } => {
-                storage
-                    .insert_forward_start(&forward_id, &endpoint, &model, is_stream, started_at)
-                    .await
-            }
-            Self::ForwardCompleted {
-                forward_id,
-                completed_at,
-                status_code,
-                status,
-                usage,
-                token_details,
-                error,
-            } => {
-                storage
-                    .complete_forward(
-                        &forward_id,
-                        completed_at,
-                        status_code,
-                        status,
-                        usage,
-                        token_details,
-                        error,
-                    )
-                    .await
-            }
+        // Destructure the owned mutation and call its storage method in the
+        // same field order. Only the leading string arguments are borrowed.
+        macro_rules! dispatch {
+            ($($kind:ident($(&$key:ident,)+ $($value:ident),+ $(,)?) => $write:ident),+ $(,)?) => {
+                match self {
+                    $(Self::$kind { $($key,)+ $($value),+ } => {
+                        storage.$write($(&$key,)+ $($value),+).await
+                    },)+
+                    Self::ModelCallPrefixCache(usage) => storage.record_model_call_prefix_cache(usage).await,
+                }
+            };
+        }
+
+        dispatch! {
+            SessionStarted(&session_id, &model, started_at) => upsert_session_start,
+            SessionMessageCount(&session_id, message_count, updated_at) => update_session_message_count,
+            SessionCompleted(&session_id, status, completed_at) => complete_session,
+            RoundStarted(&round_id, &session_id, &model, started_at) => insert_round_start,
+            RoundCompleted(
+                &round_id, completed_at, status, usage, prompt_cached_tool_outputs,
+                prompt_cached_tool_tokens_saved, error,
+            ) => complete_round,
+            ToolDecision(&round_id, &tool_call_id, decision) => record_tool_decision,
+            ToolStarted(&tool_call_id, &round_id, &session_id, &tool_name, started_at) => insert_tool_start,
+            ToolCompleted(&tool_call_id, completion) => complete_tool_call,
+            ExecuteSyncMismatch(&reason, occurred_at) => increment_execute_sync_mismatch,
+            ForwardStarted(&forward_id, &endpoint, &model, is_stream, started_at) => insert_forward_start,
+            ForwardCompleted(
+                &forward_id, completed_at, status_code, status, usage, token_details, error,
+            ) => complete_forward,
         }
     }
 }

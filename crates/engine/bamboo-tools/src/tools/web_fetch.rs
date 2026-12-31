@@ -1,5 +1,6 @@
 use async_trait::async_trait;
-use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome};
+use bamboo_domain::ResultContext;
 use futures::StreamExt;
 use regex::Regex;
 use serde::Deserialize;
@@ -188,17 +189,11 @@ impl Default for WebFetchTool {
 
 #[async_trait]
 impl Tool for WebFetchTool {
-    fn name(&self) -> &str {
-        "WebFetch"
-    }
-
-    fn description(&self) -> &str {
-        "Fetch an HTTP(S) URL and return a cleaned text excerpt plus metadata. The `prompt` field is caller context only; this tool does not run an extra model."
-    }
-
-    fn classify(&self, _args: &serde_json::Value) -> ToolClass {
-        ToolClass::READONLY_PARALLEL.promotable()
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "WebFetch",
+        "Fetch an HTTP(S) URL and return a cleaned text excerpt plus metadata. The `prompt` field is caller context only; this tool does not run an extra model.",
+        ToolClass::READONLY_PARALLEL.promotable(),
+    );
 
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -225,10 +220,10 @@ impl Tool for WebFetchTool {
         _ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
         let parsed: WebFetchArgs = serde_json::from_value(args)
-            .map_err(|e| ToolError::InvalidArguments(format!("Invalid WebFetch args: {}", e)))?;
+            .map_err_context("Invalid WebFetch args", ToolError::InvalidArguments)?;
         let url = parsed.url.trim();
-        let mut current_url = url::Url::parse(url)
-            .map_err(|e| ToolError::InvalidArguments(format!("Invalid URL: {}", e)))?;
+        let mut current_url =
+            url::Url::parse(url).map_err_context("Invalid URL", ToolError::InvalidArguments)?;
 
         // Follow redirects manually: reqwest's auto-follow would re-resolve and
         // connect to the redirect target WITHOUT re-running the SSRF guard, so
@@ -240,11 +235,10 @@ impl Tool for WebFetchTool {
             let mut hop_count = 0usize;
             loop {
                 let scheme = current_url.scheme();
-                if scheme != "http" && scheme != "https" {
-                    return Err(ToolError::invalid_arguments(
-                        "Only http/https URLs are allowed",
-                    ));
-                }
+                ToolError::invalid_if(
+                    scheme != "http" && scheme != "https",
+                    "Only http/https URLs are allowed",
+                )?;
 
                 let (host, addrs) = Self::validate_and_resolve(&current_url).await?;
 
@@ -256,15 +250,13 @@ impl Tool for WebFetchTool {
                     // so the guard and the socket use the same IP (no rebind).
                     .resolve_to_addrs(&host, &addrs)
                     .build()
-                    .map_err(|e| {
-                        ToolError::Execution(format!("Failed to build HTTP client: {}", e))
-                    })?;
+                    .map_err_context("Failed to build HTTP client", ToolError::Execution)?;
 
                 let resp = client
                     .get(current_url.clone())
                     .send()
                     .await
-                    .map_err(|e| ToolError::Execution(format!("Failed to fetch URL: {}", e)))?;
+                    .map_err_context("Failed to fetch URL", ToolError::Execution)?;
 
                 if resp.status().is_redirection() {
                     let location = resp
@@ -272,9 +264,9 @@ impl Tool for WebFetchTool {
                         .get(reqwest::header::LOCATION)
                         .and_then(|value| value.to_str().ok());
                     if let Some(location) = location {
-                        let next = current_url.join(location).map_err(|e| {
-                            ToolError::Execution(format!("Invalid redirect Location: {}", e))
-                        })?;
+                        let next = current_url
+                            .join(location)
+                            .map_err_context("Invalid redirect Location", ToolError::Execution)?;
                         if current_url == next {
                             return Ok(resp); // self-redirect; stop to avoid a loop
                         }
@@ -301,9 +293,8 @@ impl Tool for WebFetchTool {
         let mut bytes = Vec::with_capacity(64 * 1024);
         let mut response_truncated = false;
         while let Some(chunk_result) = stream.next().await {
-            let chunk = chunk_result.map_err(|e| {
-                ToolError::Execution(format!("Failed reading response body: {}", e))
-            })?;
+            let chunk = chunk_result
+                .map_err_context("Failed reading response body", ToolError::Execution)?;
             if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
                 let remaining = MAX_RESPONSE_BYTES.saturating_sub(bytes.len());
                 if remaining > 0 {
@@ -320,19 +311,17 @@ impl Tool for WebFetchTool {
         let text = Self::strip_html(&body)?;
         let excerpt: String = text.chars().take(20_000).collect();
 
-        Ok(ToolOutcome::Completed(
-            ToolResult::text(
-                true,
-                json!({
-                    "url": parsed.url,
-                    "status": status,
-                    "prompt": parsed.prompt,
-                    "content": excerpt,
-                    "response_truncated": response_truncated,
-                })
-                .to_string(),
-            )
-            .with_display_preference("Collapsible"),
+        Ok(ToolOutcome::text_with_display(
+            true,
+            json!({
+                "url": parsed.url,
+                "status": status,
+                "prompt": parsed.prompt,
+                "content": excerpt,
+                "response_truncated": response_truncated,
+            })
+            .to_string(),
+            "Collapsible",
         ))
     }
 }

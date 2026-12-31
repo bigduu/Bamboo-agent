@@ -49,59 +49,124 @@ struct McpConfigLegacyDisk {
     servers: Vec<McpServerConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct McpServerConfigFlatDisk {
-    id: String,
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
     enabled: Option<bool>,
-    #[serde(default)]
     disabled: bool,
 
     // stdio (mainstream) shape
-    #[serde(default)]
     command: Option<String>,
-    #[serde(default)]
     args: Vec<String>,
-    #[serde(default)]
     cwd: Option<String>,
-    #[serde(default)]
     env: HashMap<String, String>,
-    #[serde(default)]
     env_encrypted: HashMap<String, String>,
-    #[serde(default)]
     env_credential_refs: HashMap<String, String>,
-    #[serde(default)]
     startup_timeout_ms: Option<u64>,
 
     // remote HTTP shape
-    #[serde(default)]
     url: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_headers")]
+    #[serde(deserialize_with = "deserialize_headers")]
     headers: Vec<HeaderConfig>,
-    #[serde(default)]
     headers_encrypted: HashMap<String, String>,
-    #[serde(default)]
     header_credential_refs: HashMap<String, String>,
-    #[serde(default)]
     connect_timeout_ms: Option<u64>,
-    #[serde(default)]
     transport_kind: Option<String>,
 
     // Bamboo extras (optional)
-    #[serde(default)]
     request_timeout_ms: Option<u64>,
-    #[serde(default)]
     healthcheck_interval_ms: Option<u64>,
-    #[serde(default)]
     reconnect: Option<ReconnectConfig>,
-    #[serde(default)]
     allowed_tools: Vec<String>,
-    #[serde(default)]
     denied_tools: Vec<String>,
-    #[serde(default)]
     task_tools: Vec<String>,
+}
+
+/// Strict flat input for a single server. Only disk documents accept maps
+/// for HTTP headers and the separate credential-reference fields.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MainstreamServerRequest {
+    /// Server id (required for POST; ignored for PUT where path param wins)
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+
+    /// Mainstream config often uses `disabled`; we also accept `enabled`.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub disabled: bool,
+
+    // stdio transport
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub env_encrypted: HashMap<String, String>,
+    #[serde(default)]
+    pub startup_timeout_ms: Option<u64>,
+
+    // Streamable HTTP transport
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: Vec<HeaderConfig>,
+    #[serde(default)]
+    pub connect_timeout_ms: Option<u64>,
+
+    #[serde(default)]
+    pub transport_kind: Option<String>,
+
+    // Bamboo extras
+    #[serde(default)]
+    pub request_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub healthcheck_interval_ms: Option<u64>,
+    #[serde(default)]
+    pub reconnect: Option<ReconnectConfig>,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub denied_tools: Vec<String>,
+    #[serde(default)]
+    pub task_tools: Vec<String>,
+}
+
+impl MainstreamServerRequest {
+    pub fn into_internal(self, id_override: Option<String>) -> Result<McpServerConfig, String> {
+        McpServerConfigFlatDisk {
+            name: self.name,
+            enabled: self.enabled,
+            disabled: self.disabled,
+            command: self.command,
+            args: self.args,
+            cwd: self.cwd,
+            env: self.env,
+            env_encrypted: self.env_encrypted,
+            env_credential_refs: HashMap::new(),
+            startup_timeout_ms: self.startup_timeout_ms,
+            url: self.url,
+            headers: self.headers,
+            headers_encrypted: HashMap::new(),
+            header_credential_refs: HashMap::new(),
+            connect_timeout_ms: self.connect_timeout_ms,
+            transport_kind: self.transport_kind,
+            request_timeout_ms: self.request_timeout_ms,
+            healthcheck_interval_ms: self.healthcheck_interval_ms,
+            reconnect: self.reconnect,
+            allowed_tools: self.allowed_tools,
+            denied_tools: self.denied_tools,
+            task_tools: self.task_tools,
+        }
+        .into_internal(id_override.unwrap_or(self.id))
+    }
 }
 
 fn deserialize_headers<'de, D>(deserializer: D) -> Result<Vec<HeaderConfig>, D::Error>
@@ -140,7 +205,7 @@ where
 }
 
 impl McpServerConfigFlatDisk {
-    fn into_internal(self) -> Result<McpServerConfig, String> {
+    fn into_internal(self, id: String) -> Result<McpServerConfig, String> {
         if self
             .transport_kind
             .as_deref()
@@ -198,7 +263,7 @@ impl McpServerConfigFlatDisk {
         };
 
         Ok(McpServerConfig {
-            id: self.id,
+            id,
             name: self.name,
             enabled,
             transport,
@@ -217,34 +282,30 @@ fn merge_header_secrets(
     encrypted: HashMap<String, String>,
     credential_refs: HashMap<String, String>,
 ) -> Vec<HeaderConfig> {
-    for (name, value_encrypted) in encrypted {
-        if let Some(header) = headers.iter_mut().find(|header| header.name == name) {
-            header.value_encrypted = Some(value_encrypted);
-        } else {
-            headers.push(HeaderConfig {
-                name,
-                value: String::new(),
-                value_encrypted: Some(value_encrypted),
-                credential_ref: None,
-            });
+    // Match the first occurrence, preserving caller order and duplicate names.
+    fn header(headers: &mut Vec<HeaderConfig>, name: String) -> &mut HeaderConfig {
+        if let Some(index) = headers.iter().position(|h| h.name == name) {
+            return &mut headers[index];
         }
+        let index = headers.len();
+        headers.push(HeaderConfig {
+            name,
+            value: String::new(),
+            value_encrypted: None,
+            credential_ref: None,
+        });
+        &mut headers[index]
     }
-    for (name, credential_ref) in credential_refs {
-        if let Some(header) = headers.iter_mut().find(|header| header.name == name) {
-            header.credential_ref = Some(credential_ref);
-        } else {
-            headers.push(HeaderConfig {
-                name,
-                value: String::new(),
-                value_encrypted: None,
-                credential_ref: Some(credential_ref),
-            });
-        }
+    for (name, value) in encrypted {
+        header(&mut headers, name).value_encrypted = Some(value);
+    }
+    for (name, reference) in credential_refs {
+        header(&mut headers, name).credential_ref = Some(reference);
     }
     headers
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Default, Serialize)]
 struct McpServerDiskOut {
     // Claude Desktop / mainstream MCP config convention:
     // - The server id is the map key under `mcpServers`.
@@ -293,10 +354,7 @@ struct McpServerDiskOut {
     denied_tools: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     task_tools: Vec<String>,
-
     // Supported transports are serialized inline (command/url) for mainstream MCP configurations.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    transport: Option<TransportConfig>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -308,26 +366,13 @@ impl From<&McpServerConfig> for McpServerDiskOut {
         let mut out = Self {
             disabled: !server.enabled,
             name: server.name.clone(),
-            command: None,
-            args: Vec::new(),
-            cwd: None,
-            env: HashMap::new(),
-            env_encrypted: HashMap::new(),
-            env_credential_refs: HashMap::new(),
-            startup_timeout_ms: None,
-            url: None,
-            headers: HashMap::new(),
-            headers_encrypted: HashMap::new(),
-            header_credential_refs: HashMap::new(),
-            transport_kind: None,
-            connect_timeout_ms: None,
             request_timeout_ms: server.request_timeout_ms,
             healthcheck_interval_ms: server.healthcheck_interval_ms,
             reconnect: server.reconnect.clone(),
             allowed_tools: server.allowed_tools.clone(),
             denied_tools: server.denied_tools.clone(),
             task_tools: server.task_tools.clone(),
-            transport: None,
+            ..Self::default()
         };
 
         match &server.transport {
@@ -349,35 +394,22 @@ impl From<&McpServerConfig> for McpServerDiskOut {
             }
             TransportConfig::StreamableHttp(config) => {
                 out.url = Some(config.url.clone());
-                out.headers = config
-                    .headers
-                    .iter()
-                    .filter(|header| {
-                        !header.name.trim().is_empty()
-                            && (header.value_encrypted.is_none() || !header.value.is_empty())
-                    })
-                    .map(|header| (header.name.clone(), header.value.clone()))
-                    .collect();
-                out.headers_encrypted = config
-                    .headers
-                    .iter()
-                    .filter_map(|header| {
-                        header
-                            .value_encrypted
-                            .as_ref()
-                            .map(|value| (header.name.clone(), value.clone()))
-                    })
-                    .collect();
-                out.header_credential_refs = config
-                    .headers
-                    .iter()
-                    .filter_map(|header| {
-                        header
-                            .credential_ref
-                            .as_ref()
-                            .map(|value| (header.name.clone(), value.clone()))
-                    })
-                    .collect();
+                for header in &config.headers {
+                    if !header.name.trim().is_empty()
+                        && (header.value_encrypted.is_none() || !header.value.is_empty())
+                    {
+                        out.headers
+                            .insert(header.name.clone(), header.value.clone());
+                    }
+                    if let Some(value) = &header.value_encrypted {
+                        out.headers_encrypted
+                            .insert(header.name.clone(), value.clone());
+                    }
+                    if let Some(reference) = &header.credential_ref {
+                        out.header_credential_refs
+                            .insert(header.name.clone(), reference.clone());
+                    }
+                }
                 out.transport_kind = Some("streamable_http".to_string());
                 out.connect_timeout_ms = Some(config.connect_timeout_ms);
             }
@@ -419,23 +451,21 @@ impl<'de> Deserialize<'de> for McpConfig {
         }
 
         // Mainstream map format: { "<server_id>": { ... }, ... }
-        let Some(obj) = value.as_object() else {
+        let Value::Object(obj) = value else {
             return Err(de::Error::custom(
                 "MCP config must be an object (legacy {version,servers} or a server map)",
             ));
         };
 
         let mut servers = Vec::with_capacity(obj.len());
-        for (id, raw_entry) in obj.iter() {
-            let mut entry = raw_entry.clone();
+        for (id, mut entry) in obj {
             let entry_obj = entry
                 .as_object_mut()
                 .ok_or_else(|| de::Error::custom("MCP server entry must be an object"))?;
-            // Inject id from the map key.
-            entry_obj.insert("id".to_string(), Value::String(id.clone()));
-
-            // Accept either our internal full shape or the mainstream flattened shape.
-            if entry.get("transport").is_some() {
+            // The map key is authoritative for both disk formats. Only the
+            // old nested transport needs the ID inside its JSON object.
+            if entry_obj.contains_key("transport") {
+                entry_obj.insert("id".to_owned(), Value::String(id));
                 servers.push(
                     serde_json::from_value::<McpServerConfig>(entry).map_err(de::Error::custom)?,
                 );
@@ -444,7 +474,7 @@ impl<'de> Deserialize<'de> for McpConfig {
 
             let flat: McpServerConfigFlatDisk =
                 serde_json::from_value(entry).map_err(de::Error::custom)?;
-            let server = flat.into_internal().map_err(de::Error::custom)?;
+            let server = flat.into_internal(id).map_err(de::Error::custom)?;
             servers.push(server);
         }
 
@@ -584,17 +614,14 @@ pub struct HeaderConfig {
 
 /// Reconnection configuration
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ReconnectConfig {
-    #[serde(default = "default_true")]
     pub enabled: bool,
     /// Initial backoff in milliseconds
-    #[serde(default = "default_initial_backoff")]
     pub initial_backoff_ms: u64,
     /// Maximum backoff in milliseconds
-    #[serde(default = "default_max_backoff")]
     pub max_backoff_ms: u64,
     /// Maximum reconnection attempts (0 = unlimited)
-    #[serde(default)]
     pub max_attempts: u32,
 }
 
@@ -607,14 +634,6 @@ impl Default for ReconnectConfig {
             max_attempts: 0,
         }
     }
-}
-
-fn default_initial_backoff() -> u64 {
-    1000
-}
-
-fn default_max_backoff() -> u64 {
-    30000
 }
 
 #[cfg(test)]

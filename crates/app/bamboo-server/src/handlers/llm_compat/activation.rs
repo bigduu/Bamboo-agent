@@ -1,5 +1,6 @@
 //! Protocol-neutral receipt activation glue over the existing Native HTTP port.
 //! No vendor transcript, independent claim, cache or lifecycle controller.
+use crate::handlers::no_store;
 use std::sync::{Arc, OnceLock};
 
 use crate::{
@@ -9,7 +10,7 @@ use crate::{
 use actix_web::{
     body::to_bytes,
     http::{header, header::HeaderMap, StatusCode},
-    web, HttpRequest, HttpResponse, HttpResponseBuilder, ResponseError,
+    web, FromRequest, HttpRequest, HttpResponse, HttpResponseBuilder, ResponseError,
 };
 use bamboo_engine::runtime::execution::visible_messages::VisibleMessageStream;
 use serde_json::Value;
@@ -106,6 +107,49 @@ pub(crate) async fn format_admission_error(
     head.set_body(body.to_string()).map_into_boxed_body()
 }
 
+pub(crate) type RequestFuture<T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, actix_web::Error>>>>;
+
+/// Preserve Actix's JSON limits, media type checks and configured error handlers.
+/// Only activation requests override the protocol's 400 response.
+pub(crate) fn json<T: serde::de::DeserializeOwned + 'static, R: 'static>(
+    http: &HttpRequest,
+    payload: &mut actix_web::dev::Payload,
+    wrap: impl FnOnce(T) -> R + 'static,
+    invalid: Option<fn() -> HttpResponse>,
+) -> RequestFuture<R> {
+    let parsed = web::Json::<T>::from_request(http, payload);
+    Box::pin(async move {
+        match (parsed.await, invalid) {
+            (Ok(body), _) => Ok(wrap(body.into_inner())),
+            (Err(error), Some(render))
+                if error.as_response_error().status_code() == StatusCode::BAD_REQUEST =>
+            {
+                Err(actix_web::error::InternalError::from_response(error, render()).into())
+            }
+            (Err(error), _) => Err(error),
+        }
+    })
+}
+
+pub(crate) fn invalid_completion(render: VendorErrorBody, message: &str) -> HttpResponse {
+    HttpResponse::BadRequest()
+        .insert_header((header::CACHE_CONTROL, "no-store"))
+        .json(render(
+            StatusCode::BAD_REQUEST,
+            Some("unsupported_bamboo_activation_body"),
+            message,
+        ))
+}
+
+pub(crate) fn invalid_body(message: &str) -> HttpResponse {
+    error(
+        StatusCode::BAD_REQUEST,
+        "unsupported_bamboo_activation_body",
+        message,
+    )
+}
+
 pub(crate) fn requested(http: &HttpRequest) -> bool {
     [MODE, SESSION, SELECTORS[0], SELECTORS[1], SELECTORS[2]]
         .iter()
@@ -130,13 +174,6 @@ pub(crate) fn unsupported() -> HttpResponse {
         "Receipt activation is not supported by this endpoint",
     )
 }
-fn no_store(mut response: HttpResponse) -> HttpResponse {
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    response
-}
 fn session_id(http: &HttpRequest, mode: ActivationMode) -> Option<String> {
     if http.headers().get_all(MODE).count() != 1
         || http.headers().get(MODE)?.to_str().ok()? != mode.header_value()
@@ -158,10 +195,7 @@ fn session_id(http: &HttpRequest, mode: ActivationMode) -> Option<String> {
 }
 
 pub(crate) async fn activate(state: web::Data<AppState>, http: HttpRequest) -> HttpResponse {
-    let run = match activate_exact(state, http, ActivationMode::Receipt).await {
-        Ok(run) => run,
-        Err(response) => return *response,
-    };
+    let run = crate::error::or_respond!(direct: activate_exact(state, http, ActivationMode::Receipt).await);
     let id = &run.session_id;
     let run_id = &run.run_id;
     run.response(StatusCode::ACCEPTED).json(serde_json::json!({
@@ -202,26 +236,11 @@ async fn activate_exact(
             tickets::TicketHttpError::from(reason).error_response(),
         )));
     }
-    let request = execute::ExecuteRequest {
-        model: None,
-        provider: None,
-        model_ref: None,
-        skill_mode: None,
-        reasoning_effort: None,
-        client_sync: None,
-        no_human_approver: false,
-        run_budget: None,
-        upstream_retry: None,
-        live_bootstrap_resume: false,
-        resume_interrupted: false,
-    };
-    // Keep Native validation, the single execute idempotency namespace and
-    // actual selected Root reservation/claim/Ready/spawn exactly authoritative.
     let activation = Box::pin(execute::handler(
         state,
         http,
         web::Path::from(id.clone()),
-        web::Json(request),
+        web::Json(execute::ExecuteRequest::default()),
     ));
     let (response, live_output) = match mode {
         ActivationMode::Receipt => (activation.await, None),

@@ -9,8 +9,7 @@
 //! Image validation uses the routed provider before spawning. Native Root
 //! admission may already hold the exact reservation that reaches this path.
 
-use actix_web::{web, HttpResponse};
-use std::collections::BTreeSet;
+use actix_web::HttpResponse;
 use tokio::sync::mpsc;
 
 use super::response::{
@@ -20,25 +19,25 @@ use super::response::{
 use super::{build_sync_info_from_session, ExecuteOrigin};
 use crate::app_state::AppState;
 use crate::handlers::agent::execute::runtime::{
-    reserve_runner, spawn_event_forwarder_with_root_actor, RunnerReservation, SpawnAgentExecution,
+    reserve_runner, spawn_agent_execution, spawn_event_forwarder_with_root_actor,
+    RunnerReservation, SpawnAgentExecution,
 };
+use bamboo_engine::execution::SessionExecutionReservation;
 use bamboo_engine::model_areas::resolve_global_area_models;
 use bamboo_engine::model_config_helper::{
     resolve_gold_config, resolve_provider_routing_key, GOLD_CONFIG_METADATA_KEY,
 };
 use bamboo_engine::session_app::provider_model::{persist_model_ref, session_effective_model_ref};
-use bamboo_engine::session_app::types::ExecutionConfigSnapshot;
 use bamboo_engine::ImageFallbackConfig;
 use bamboo_llm::Config;
 
-/// The fields the engine's `ExecutePreparationOutcome::Ready` carries.
+/// Inputs for the handoff from prepared session to running agent.
 pub(super) struct ReadyExecution<'a> {
     pub session: bamboo_agent_core::Session,
-    pub startup_guard: &'a mut crate::handlers::agent::events::ExecuteStartupGuard,
-    pub admission_reservation:
-        &'a mut Option<bamboo_engine::execution::SessionExecutionReservation>,
-    /// Durable message id owned by the pending execute handoff, if any.
-    pub startup_turn_id: Option<String>,
+    pub startup: super::PendingStartup<'a>,
+    pub provider_name: String,
+    pub config_snapshot: &'a Config,
+    pub image_fallback: Option<ImageFallbackConfig>,
     pub untrusted_inputs: Option<bamboo_engine::config::UntrustedExecutionInputs>,
     pub generate_title: bool,
     pub origin: ExecuteOrigin<'a>,
@@ -61,137 +60,68 @@ pub(super) struct ReadyExecution<'a> {
     pub live_bootstrap_resume: bool,
 }
 
-pub(super) struct ExecuteReadyContext<'a> {
-    pub state: &'a web::Data<AppState>,
-    pub session_id: &'a str,
-    pub ready: ReadyExecution<'a>,
-    pub config: &'a ExecutionConfigSnapshot,
-    pub config_snapshot: &'a Config,
-    pub image_fallback: Option<ImageFallbackConfig>,
-    pub disabled_tools: Vec<String>,
-    pub disabled_skill_ids: Vec<String>,
-}
-
-/// Reserve the runner, persist, and spawn the agent loop for a ready session.
-pub(super) async fn handle_execute_ready(context: ExecuteReadyContext<'_>) -> HttpResponse {
-    let ExecuteReadyContext {
-        state,
-        session_id,
-        ready,
-        config,
-        config_snapshot,
-        image_fallback,
-        disabled_tools,
-        disabled_skill_ids,
-    } = context;
-    let mut session = ready.session;
-
+/// Bind the selected target before checking vision support. A Schedule
+/// always re-admits its saved pair, even when primary-chat routing is off.
+fn route_ready_session(
+    state: &AppState,
+    config: &Config,
+    session: &mut bamboo_agent_core::Session,
+) -> Result<Option<bamboo_llm::provider_registry::ProviderWithOrigin>, String> {
+    let routing_failure = |error: bamboo_llm::LLMError| format!("provider routing failed: {error}");
+    if let Some(target) =
+        bamboo_engine::session_app::provider_model::schedule_bound_model_ref(session)?
+    {
+        let selected = bamboo_engine::model_config_helper::try_resolve_primary_model(
+            config,
+            &state.provider_registry,
+            &target,
+        )
+        .map_err(routing_failure)?;
+        persist_model_ref(session, &selected.target);
+        return Ok(Some((selected.provider, selected.managed_origin)));
+    }
+    if session.metadata.contains_key("created_by_schedule_id") {
+        return Err("Scheduled session has no provider/model target".to_string());
+    }
     // Old sessions and compatibility clients may still persist a built-in
     // provider type (for example `openai`) while the registry is keyed by a
     // custom instance id. Canonicalize before reserving or saving the run, and
     // require the exact target to be live. An unresolved explicit/session
     // target must never fall through to the process-wide default provider.
-    let scheduled_target =
-        match bamboo_engine::session_app::provider_model::schedule_bound_model_ref(&session) {
-            Ok(target) => target,
-            Err(error) => {
-                super::fail_reserved_pending_startup(
-                    state,
-                    session_id,
-                    ready.startup_turn_id.as_deref(),
-                    &error,
-                    ready.admission_reservation,
-                    &mut *ready.startup_guard,
-                )
-                .await;
-                return bad_request_error_response(error);
-            }
-        };
-    if session.metadata.contains_key("created_by_schedule_id") && scheduled_target.is_none() {
-        let error = "Scheduled session has no provider/model target";
-        super::fail_reserved_pending_startup(
-            state,
-            session_id,
-            ready.startup_turn_id.as_deref(),
-            error,
-            ready.admission_reservation,
-            &mut *ready.startup_guard,
-        )
-        .await;
-        return bad_request_error_response(error.to_string());
-    }
-    let selected_override = if let Some(target) = scheduled_target {
-        // Re-admit a persisted Schedule pair against the current config and
-        // registry generation, even when the primary-chat flag is disabled.
-        match bamboo_engine::model_config_helper::try_resolve_primary_model(
-            config_snapshot,
-            &state.provider_registry,
-            &target,
-        ) {
-            Ok(selected) => {
-                persist_model_ref(&mut session, &selected.target);
-                (Some(selected.provider), selected.managed_origin)
-            }
-            Err(error) => {
-                let detail = format!("provider routing failed: {error}");
-                super::fail_reserved_pending_startup(
-                    state,
-                    session_id,
-                    ready.startup_turn_id.as_deref(),
-                    &detail,
-                    ready.admission_reservation,
-                    &mut *ready.startup_guard,
-                )
-                .await;
-                return bad_request_error_response(detail);
-            }
-        }
-    } else if let Some(mut model_ref) = session_effective_model_ref(&session) {
-        let routing_key = match resolve_provider_routing_key(
-            config_snapshot,
-            &model_ref.provider,
-            &state.provider_registry,
-        ) {
-            Ok(routing_key) => routing_key,
-            Err(error) => {
-                let detail = format!("provider routing failed: {error}");
-                super::fail_reserved_pending_startup(
-                    state,
-                    session_id,
-                    ready.startup_turn_id.as_deref(),
-                    &detail,
-                    ready.admission_reservation,
-                    &mut *ready.startup_guard,
-                )
-                .await;
-                return bad_request_error_response(detail);
-            }
-        };
-        model_ref.provider = routing_key;
-        persist_model_ref(&mut session, &model_ref);
-        match state.provider_router.route_with_origin(&model_ref) {
-            Ok((provider, managed_registry)) => (Some(provider), managed_registry),
-            Err(error) => {
-                let detail = format!("provider routing failed: {error}");
-                super::fail_reserved_pending_startup(
-                    state,
-                    session_id,
-                    ready.startup_turn_id.as_deref(),
-                    &detail,
-                    ready.admission_reservation,
-                    &mut *ready.startup_guard,
-                )
-                .await;
-                return bad_request_error_response(detail);
-            }
-        }
-    } else {
-        (None, None)
+    let Some(mut model_ref) = session_effective_model_ref(session) else {
+        return Ok(None);
     };
-    let (provider_override, provider_override_managed_registry) = selected_override;
+    model_ref.provider =
+        resolve_provider_routing_key(config, &model_ref.provider, &state.provider_registry)
+            .map_err(routing_failure)?;
+    persist_model_ref(session, &model_ref);
+    state
+        .provider_router
+        .route_with_origin(&model_ref)
+        .map(Some)
+        .map_err(routing_failure)
+}
+
+/// Reserve the runner, persist, and spawn the agent loop for a ready session.
+pub(super) async fn handle_execute_ready(ready: ReadyExecution<'_>) -> HttpResponse {
+    let mut startup = ready.startup;
+    let state = startup.state;
+    let session_id = startup.session_id;
+    let config_snapshot = ready.config_snapshot;
+    let image_fallback = ready.image_fallback;
+    let mut session = ready.session;
+    let mut reject = async |detail: String| {
+        startup.fail(&detail).await;
+        bad_request_error_response(detail)
+    };
+    let (provider_override, provider_override_managed_registry) =
+        match route_ready_session(state, config_snapshot, &mut session) {
+            Ok(Some((provider, origin))) => (Some(provider), origin),
+            Ok(None) => (None, None),
+            Err(error) => return reject(error).await,
+        };
     let selected_provider_name = session_effective_model_ref(&session)
-        .map(|target| target.provider)
-        .unwrap_or_else(|| config.provider_name.clone());
+        .map_or_else(|| ready.provider_name.clone(), |target| target.provider);
     // Capture at selection, before any live config can be observed by runtime.
     // Failure is retained as absent evidence and rejected only if the legacy
     // same-account image conversion actually needs the source.
@@ -228,16 +158,7 @@ pub(super) async fn handle_execute_ready(context: ExecuteReadyContext<'_>) -> Ht
         &ready.effective_model,
         vision_override,
     ) {
-        super::fail_reserved_pending_startup(
-            state,
-            session_id,
-            ready.startup_turn_id.as_deref(),
-            &error,
-            ready.admission_reservation,
-            &mut *ready.startup_guard,
-        )
-        .await;
-        return bad_request_error_response(error);
+        return reject(error).await;
     }
 
     // A non-Vision main receives references, never image payloads. Fail with
@@ -253,25 +174,13 @@ pub(super) async fn handle_execute_ready(context: ExecuteReadyContext<'_>) -> Ht
             })
         })
     {
-        let active_provider = session_effective_model_ref(&session)
-            .map(|model_ref| model_ref.provider)
-            .unwrap_or_else(|| config.provider_name.clone());
         if let Err(error) =
             bamboo_engine::model_config_helper::validate_image_reference_vision_config(
                 config_snapshot,
-                &active_provider,
+                &selected_provider_name,
             )
         {
-            super::fail_reserved_pending_startup(
-                state,
-                session_id,
-                ready.startup_turn_id.as_deref(),
-                &error,
-                ready.admission_reservation,
-                &mut *ready.startup_guard,
-            )
-            .await;
-            return bad_request_error_response(error);
+            return reject(error).await;
         }
     }
 
@@ -288,7 +197,7 @@ pub(super) async fn handle_execute_ready(context: ExecuteReadyContext<'_>) -> Ht
 
     // ---- Reserve runner ----
     let session_tx = state.get_session_event_sender(session_id).await;
-    let reservation = match ready.admission_reservation.take() {
+    let reservation = match startup.reservation.take() {
         Some(reservation) => RunnerReservation::Started(reservation),
         None => reserve_runner(state.get_ref(), session_id, &session_tx).await,
     };
@@ -359,15 +268,7 @@ pub(super) async fn handle_execute_ready(context: ExecuteReadyContext<'_>) -> Ht
         }),
         Err(error) => {
             execution_reservation.abandon().await;
-            super::fail_reserved_pending_startup(
-                state,
-                session_id,
-                ready.startup_turn_id.as_deref(),
-                &error.to_string(),
-                ready.admission_reservation,
-                ready.startup_guard,
-            )
-            .await;
+            startup.fail(&error.to_string()).await;
             return HttpResponse::ServiceUnavailable().json(serde_json::json!({
                 "status": "rejected", "session_id": session_id,
                 "error": crate::error::error_value(error.to_string())
@@ -464,18 +365,12 @@ pub(super) async fn handle_execute_ready(context: ExecuteReadyContext<'_>) -> Ht
         }
     };
     if let Err(error) = saved {
-        execution_reservation
-            .fail_child_host_startup(&error.to_string())
-            .await;
-        execution_reservation.abandon().await;
         rollback_startup(
-            state,
-            session_id,
+            &mut startup,
+            execution_reservation,
             &startup_expected,
             &run_id,
-            ready.startup_turn_id.as_deref(),
             &error.to_string(),
-            ready.startup_guard,
         )
         .await;
         if bamboo_domain::SessionAuthorityConflict::is_cause_of(&error) {
@@ -505,18 +400,12 @@ pub(super) async fn handle_execute_ready(context: ExecuteReadyContext<'_>) -> Ht
         }
         Ok(None) => {}
         Err(error) => {
-            execution_reservation
-                .fail_child_host_startup(&error.to_string())
-                .await;
-            execution_reservation.abandon().await;
             rollback_startup(
-                state,
-                session_id,
+                &mut startup,
+                execution_reservation,
                 &startup_expected,
                 &run_id,
-                ready.startup_turn_id.as_deref(),
                 &error.to_string(),
-                ready.startup_guard,
             )
             .await;
             return internal_server_error_response("Selected run output binding rejected");
@@ -526,11 +415,9 @@ pub(super) async fn handle_execute_ready(context: ExecuteReadyContext<'_>) -> Ht
     if ready.generate_title && !session.title_generated {
         crate::title_gen::spawn_title_generation(state.clone().into_inner(), session_id.to_owned());
     }
-    let disabled_tools: BTreeSet<String> = disabled_tools.into_iter().collect();
-    let disabled_skill_ids: BTreeSet<String> = disabled_skill_ids.into_iter().collect();
     let resolved_provider_name = session_effective_model_ref(&session)
         .map(|model_ref| model_ref.provider)
-        .unwrap_or_else(|| config.provider_name.clone());
+        .unwrap_or(ready.provider_name);
     let resolved_provider_type = bamboo_engine::model_config_helper::resolve_provider_type(
         config_snapshot,
         &resolved_provider_name,
@@ -554,18 +441,13 @@ pub(super) async fn handle_execute_ready(context: ExecuteReadyContext<'_>) -> Ht
         ready.effective_model,
         ready.model_source,
         ready
-            .effective_reasoning_effort
-            .map(bamboo_domain::reasoning::ReasoningEffort::as_str)
-            .unwrap_or("none"),
+            .effective_reasoning_effort.map_or("none", bamboo_domain::reasoning::ReasoningEffort::as_str),
         ready.reasoning_source
     );
 
     let gold_config = resolve_gold_config(
         config_snapshot,
-        session
-            .metadata
-            .get(GOLD_CONFIG_METADATA_KEY)
-            .map(String::as_str),
+        session.raw_metadata(GOLD_CONFIG_METADATA_KEY),
     );
 
     // Create mpsc channel for agent loop.
@@ -586,7 +468,7 @@ pub(super) async fn handle_execute_ready(context: ExecuteReadyContext<'_>) -> Ht
         resolved_provider_type,
         areas,
     );
-    SpawnAgentExecution {
+    spawn_agent_execution(SpawnAgentExecution {
         state: state.clone(),
         session_id: session_id.to_string(),
         session,
@@ -599,35 +481,34 @@ pub(super) async fn handle_execute_ready(context: ExecuteReadyContext<'_>) -> Ht
         model_roster,
         reasoning_effort: ready.effective_reasoning_effort,
         reasoning_effort_source: ready.reasoning_source.to_string(),
-        disabled_tools,
-        disabled_skill_ids,
+        disabled_tools: config_snapshot.disabled_tool_references(),
+        disabled_skill_ids: config_snapshot.disabled_skill_ids(),
         mpsc_tx,
         history_commit_barrier,
         image_fallback,
         gold_config,
-        app_data_dir: Some(state.app_data_dir.clone()),
         run_budget: ready.run_budget,
-    }
-    .spawn_with_native_inputs_and_retry(
-        ready.untrusted_inputs.or(kickoff),
+        inputs: ready.untrusted_inputs.or(kickoff),
         native_binding,
-        ready.upstream_retry,
-        ready.live_bootstrap_resume,
-        ready.origin.is_http(),
-    );
-
+        upstream_retry: ready.upstream_retry,
+        live_bootstrap_resume: ready.live_bootstrap_resume,
+        image_fallback_from_config: true,
+        reconsider_title_after_reply: ready.origin.is_http(),
+    });
     started_response(ready.origin, session_id, sync_info, run_id)
 }
 
 async fn rollback_startup(
-    state: &web::Data<AppState>,
-    session_id: &str,
+    startup: &mut super::PendingStartup<'_>,
+    mut reservation: SessionExecutionReservation,
     expected: &bamboo_domain::Session,
     run_id: &str,
-    expected_turn_id: Option<&str>,
     detail: &str,
-    startup_guard: &mut crate::handlers::agent::events::ExecuteStartupGuard,
 ) {
+    reservation.fail_child_host_startup(detail).await;
+    reservation.abandon().await;
+    let state = startup.state;
+    let session_id = startup.session_id;
     // Remove only our reservation. A concurrent retry may already have replaced
     // it, and must not be disturbed.
     let mut runners = state.agent_runners.write().await;
@@ -648,19 +529,7 @@ async fn rollback_startup(
         return;
     }
 
-    let Some(expected_turn_id) = expected_turn_id else {
-        return;
-    };
-    crate::handlers::agent::events::transition_startup_failure_if_owned(
-        state,
-        session_id,
-        crate::handlers::agent::events::StartupFailureTarget::WorkId {
-            work_id: expected_turn_id,
-            startup_guard,
-        },
-        detail,
-    )
-    .await;
+    super::fail_pending_startup(state, session_id, startup.turn_id, detail, startup.guard).await;
 }
 
 /// #74: re-derive the "no interactive human approver" posture for a

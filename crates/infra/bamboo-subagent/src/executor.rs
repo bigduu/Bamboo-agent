@@ -5,10 +5,13 @@
 //! [`EchoExecutor`] is a dependency-free stand-in used by the demo worker and tests.
 
 use async_trait::async_trait;
+use bamboo_domain::json_size;
+use serde_json::Value;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio_util::sync::CancellationToken;
 
@@ -43,8 +46,8 @@ pub enum HostRequestKind {
 /// back to the host over the run's WS and awaits the reply.
 pub struct HostRequest {
     pub kind: HostRequestKind,
-    pub body: serde_json::Value,
-    pub reply: oneshot::Sender<serde_json::Value>,
+    pub body: Value,
+    pub reply: oneshot::Sender<Value>,
 }
 
 /// Only a cursor-based recovery read may carry a large, complete text reply.
@@ -58,7 +61,7 @@ pub struct SubAgentReplyBudget {
 impl SubAgentReplyBudget {
     const ORDINARY: usize = 16 * 1024;
 
-    pub fn for_request(args: &serde_json::Value) -> Self {
+    pub fn for_request(args: &Value) -> Self {
         let recovery = args["intent"] == "inspect"
             && args["target"]
                 .as_str()
@@ -67,7 +70,7 @@ impl SubAgentReplyBudget {
                 .as_str()
                 .map(str::trim)
                 .filter(|message| message.len() <= 4096)
-                .and_then(|message| serde_json::from_str::<serde_json::Value>(message).ok())
+                .and_then(|message| serde_json::from_str::<Value>(message).ok())
                 .is_some_and(|query| {
                     query["view"] == "full_result"
                         && query["message_id"].is_null()
@@ -83,7 +86,7 @@ impl SubAgentReplyBudget {
 
     fn is_complete_text(&self, content: &str) -> bool {
         self.recovery
-            && serde_json::from_str::<serde_json::Value>(content).is_ok_and(|view| {
+            && serde_json::from_str::<Value>(content).is_ok_and(|view| {
                 view["view"] == "full_result"
                     && view["available"] == true
                     && view["truncated"] == false
@@ -96,28 +99,29 @@ impl SubAgentReplyBudget {
 
     pub fn allows_result(&self, result: &bamboo_domain::ToolResult) -> bool {
         result.images.is_empty()
-            && serde_json::to_vec(result).is_ok_and(|bytes| {
-                bytes.len() <= Self::ORDINARY
-                    || (bytes.len() <= bamboo_domain::FULL_RESULT_WIRE_BYTES
-                        && result.success
-                        && self.is_complete_text(&result.result))
-            })
+            && json_size::measure_up_to(result, bamboo_domain::FULL_RESULT_WIRE_BYTES).is_ok_and(
+                |bytes| {
+                    bytes <= Self::ORDINARY
+                        || (result.success && self.is_complete_text(&result.result))
+                },
+            )
     }
 
-    pub fn allows_reply(&self, reply: &serde_json::Value) -> bool {
+    pub fn allows_reply(&self, reply: &Value) -> bool {
         // The recovery allowance includes exactly the {"result":...} wrapper.
         // Errors and other operations keep the original total envelope limit.
         const WRAPPER: usize = r#"{"result":}"#.len();
-        serde_json::to_vec(reply).is_ok_and(|bytes| {
-            bytes.len() <= Self::ORDINARY
-                || (bytes.len() <= bamboo_domain::FULL_RESULT_WIRE_BYTES + WRAPPER
-                    && reply.as_object().is_some_and(|fields| fields.len() == 1)
-                    && reply["result"]["success"] == true
-                    && reply["result"].get("images").is_none()
-                    && reply["result"]["result"]
-                        .as_str()
-                        .is_some_and(|content| self.is_complete_text(content)))
-        })
+        json_size::measure_up_to(reply, bamboo_domain::FULL_RESULT_WIRE_BYTES + WRAPPER).is_ok_and(
+            |bytes| {
+                bytes <= Self::ORDINARY
+                    || (reply.as_object().is_some_and(|fields| fields.len() == 1)
+                        && reply["result"]["success"] == true
+                        && reply["result"].get("images").is_none()
+                        && reply["result"]["result"]
+                            .as_str()
+                            .is_some_and(|content| self.is_complete_text(content)))
+            },
+        )
     }
 }
 
@@ -152,20 +156,17 @@ impl HostBridge {
     /// Proxy one gated-tool approval to the host and await the decision JSON
     /// (`{"approved": bool}`). The worker's permission flow blocks on this so the
     /// human decides on the parent (Phase 2).
-    pub async fn approval_call(
-        &self,
-        body: serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
+    pub async fn approval_call(&self, body: Value) -> Result<Value, String> {
         self.call(HostRequestKind::Approval, body).await
     }
 
     /// Request one bounded read from the canonical Host for the active logical
     /// Child. Caller identity is never accepted from the Worker payload.
-    pub async fn owned_tree_call(&self, cursor: Option<&str>) -> Result<serde_json::Value, String> {
+    pub async fn owned_tree_call(&self, cursor: Option<&str>) -> Result<Value, String> {
         const MAX_CURSOR_BYTES: usize = 128;
         const MAX_RESULT_BYTES: usize = 8192;
         const MAX_CALLS_PER_RUN: usize = 16;
-        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+        const TIMEOUT: Duration = Duration::from_secs(10);
         if cursor.is_some_and(|cursor| cursor.is_empty() || cursor.len() > MAX_CURSOR_BYTES) {
             return Err("invalid owned tree cursor".into());
         }
@@ -189,15 +190,15 @@ impl HostBridge {
             .get("page")
             .filter(|page| !page.is_null())
             .ok_or_else(|| "owned tree inspection rejected".to_string())?;
-        if serde_json::to_vec(page).map_or(true, |bytes| bytes.len() > MAX_RESULT_BYTES) {
+        if !json_size::fits(page, MAX_RESULT_BYTES) {
             return Err("owned tree observation exceeds its limit".into());
         }
         Ok(page.clone())
     }
 
     /// Request a bounded canonical listing using only the current Run's identity.
-    pub async fn list_peer_targets(&self) -> Result<serde_json::Value, String> {
-        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+    pub async fn list_peer_targets(&self) -> Result<Value, String> {
+        const TIMEOUT: Duration = Duration::from_secs(12);
         let _permit = tokio::time::timeout(TIMEOUT, self.tree_permits.acquire())
             .await
             .map_err(|_| "peer listing timed out")?
@@ -207,7 +208,7 @@ impl HostBridge {
         }
         let reply = tokio::time::timeout(
             TIMEOUT,
-            self.call(HostRequestKind::PeerTargets, serde_json::Value::Null),
+            self.call(HostRequestKind::PeerTargets, Value::Null),
         )
         .await
         .map_err(|_| "peer listing timed out")??;
@@ -215,9 +216,7 @@ impl HostBridge {
             .get("listing")
             .filter(|listing| !listing.is_null())
             .ok_or_else(|| "canonical peer listing unavailable".to_owned())?;
-        if serde_json::to_vec(listing).map_or(true, |bytes| {
-            bytes.len() > bamboo_domain::MAX_SESSION_PEER_TARGET_RESULT_BYTES
-        }) {
+        if !json_size::fits(listing, bamboo_domain::MAX_SESSION_PEER_TARGET_RESULT_BYTES) {
             return Err("peer listing exceeds its limit".into());
         }
         Ok(listing.clone())
@@ -227,7 +226,7 @@ impl HostBridge {
         &self,
         request: RemotePeerSendRequest,
     ) -> Result<RemotePeerSendReceipt, String> {
-        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+        const TIMEOUT: Duration = Duration::from_secs(15);
         request.validate()?;
         let _permit = tokio::time::timeout(TIMEOUT, self.subagent_permits.acquire())
             .await
@@ -249,27 +248,23 @@ impl HostBridge {
 
     /// Route a nested Child's logical operation to its canonical Host. The
     /// Worker sends arguments and a transcript call id, never caller authority.
-    pub async fn subagent_call(
-        &self,
-        args: serde_json::Value,
-        tool_call_id: &str,
-    ) -> Result<serde_json::Value, String> {
+    pub async fn subagent_call(&self, args: Value, tool_call_id: &str) -> Result<Value, String> {
         self.subagent_call_with_assistant(args, tool_call_id, None)
             .await
     }
 
     pub async fn subagent_call_with_assistant(
         &self,
-        args: serde_json::Value,
+        args: Value,
         tool_call_id: &str,
         assistant_message_id: Option<&bamboo_domain::SessionMessageId>,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<Value, String> {
         const MAX_ARGS_BYTES: usize = 64 * 1024;
         const MAX_CALLS_PER_RUN: usize = 64;
-        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+        const TIMEOUT: Duration = Duration::from_secs(30);
         if tool_call_id.is_empty()
             || tool_call_id.len() > 128
-            || serde_json::to_vec(&args).map_or(true, |bytes| bytes.len() > MAX_ARGS_BYTES)
+            || !json_size::fits(&args, MAX_ARGS_BYTES)
         {
             return Err("invalid canonical SubAgent request".into());
         }
@@ -291,7 +286,7 @@ impl HostBridge {
         if !budget.allows_reply(&reply) {
             return Err("canonical SubAgent result exceeds its limit".into());
         }
-        if let Some(error) = reply.get("error").and_then(serde_json::Value::as_str) {
+        if let Some(error) = reply.get("error").and_then(Value::as_str) {
             return Err(error.to_owned());
         }
         reply
@@ -300,11 +295,7 @@ impl HostBridge {
             .ok_or_else(|| "canonical SubAgent operation rejected".into())
     }
 
-    async fn call(
-        &self,
-        kind: HostRequestKind,
-        body: serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
+    async fn call(&self, kind: HostRequestKind, body: Value) -> Result<Value, String> {
         let (reply, rx) = oneshot::channel();
         self.req_tx
             .send(HostRequest { kind, body, reply })
@@ -317,7 +308,7 @@ impl HostBridge {
 /// Sink an executor emits events into; the transport forwards each as a `ChildFrame::Event`.
 #[derive(Clone)]
 pub struct EventSink {
-    tx: mpsc::Sender<serde_json::Value>,
+    tx: mpsc::Sender<Value>,
     control_tx: Option<mpsc::Sender<ExecutorControl>>,
     host: Option<HostBridge>,
 }
@@ -327,7 +318,7 @@ impl EventSink {
     pub const CONTROL_CAPACITY: usize = 32;
 
     /// Create a sink + the receiver the transport pumps to the wire.
-    pub fn channel() -> (Self, mpsc::Receiver<serde_json::Value>) {
+    pub fn channel() -> (Self, mpsc::Receiver<Value>) {
         let (tx, rx) = mpsc::channel(Self::EVENT_CAPACITY);
         (
             EventSink {
@@ -339,11 +330,8 @@ impl EventSink {
         )
     }
     /// Create a sink with a control channel for protocol-level confirmations.
-    pub fn channel_with_control() -> (
-        Self,
-        mpsc::Receiver<serde_json::Value>,
-        mpsc::Receiver<ExecutorControl>,
-    ) {
+    pub fn channel_with_control() -> (Self, mpsc::Receiver<Value>, mpsc::Receiver<ExecutorControl>)
+    {
         let (tx, rx) = mpsc::channel(Self::EVENT_CAPACITY);
         let (control_tx, control_rx) = mpsc::channel(Self::CONTROL_CAPACITY);
         (
@@ -368,7 +356,7 @@ impl EventSink {
     /// Emit one event with bounded producer backpressure. Transport QoS still
     /// decides whether a sequenced live batch can be dropped; durable events
     /// cannot accumulate without bound ahead of that transport or be lost here.
-    pub async fn emit(&self, event: serde_json::Value) {
+    pub async fn emit(&self, event: Value) {
         let _ = self.tx.send(event).await;
     }
     pub async fn request_initial_release(
@@ -408,7 +396,7 @@ pub struct ChildOutcome {
     /// field until the protocol is versioned; do not build new state transfer on
     /// this payload.
     #[serde(default)]
-    pub transcript: Vec<serde_json::Value>,
+    pub transcript: Vec<Value>,
 }
 
 impl ChildOutcome {
@@ -441,7 +429,7 @@ impl ChildOutcome {
     }
     /// Compatibility constructor for the unimplemented suspend wire path.
     /// Current hosts reject `Suspended` and do not persist this transcript.
-    pub fn suspended(transcript: Vec<serde_json::Value>) -> Self {
+    pub fn suspended(transcript: Vec<Value>) -> Self {
         Self {
             status: TerminalStatus::Suspended,
             final_event_watermark: None,
@@ -526,24 +514,19 @@ impl SteerInbox {
         cancel: &CancellationToken,
         events: &EventSink,
     ) -> Result<chrono::DateTime<chrono::Utc>, String> {
-        self.wait_initial_release_bounded(
-            request,
-            cancel,
-            events,
-            std::time::Duration::from_secs(60),
-        )
-        .await
+        self.wait_initial_release_bounded(request, cancel, events, Duration::from_secs(60))
+            .await
     }
     async fn wait_initial_release_bounded(
         &mut self,
         request: &crate::proto::InitialInputReleaseRequest,
         cancel: &CancellationToken,
         events: &EventSink,
-        wait: std::time::Duration,
+        wait: Duration,
     ) -> Result<chrono::DateTime<chrono::Utc>, String> {
         let timeout = tokio::time::sleep(wait);
         tokio::pin!(timeout);
-        let mut retry = tokio::time::interval(std::time::Duration::from_secs(5));
+        let mut retry = tokio::time::interval(Duration::from_secs(5));
         retry.tick().await;
         loop {
             tokio::select! {

@@ -107,68 +107,42 @@ impl ToolEmitter {
 
     /// Emit a "begin" event.
     pub fn begin(&mut self) -> &ToolEvent {
-        let event = ToolEvent {
-            call_id: self.call_id.clone(),
-            tool_name: self.tool_name.clone(),
-            phase: ToolEventPhase::Begin,
-            elapsed_ms: None,
-            is_mutating: self.is_mutating,
-            auto_approved: self.auto_approved,
-            summary: None,
-            error: None,
-        };
-        self.events.push(event);
-        self.events.last().unwrap()
+        self.emit(ToolEventPhase::Begin, None, None)
     }
 
     /// Emit a "finished" event with an optional summary.
     pub fn finish(&mut self, summary: Option<String>) -> &ToolEvent {
-        let elapsed = self.started_at.elapsed();
-        let event = ToolEvent {
-            call_id: self.call_id.clone(),
-            tool_name: self.tool_name.clone(),
-            phase: ToolEventPhase::Finished,
-            elapsed_ms: Some(elapsed.as_millis() as u64),
-            is_mutating: self.is_mutating,
-            auto_approved: self.auto_approved,
-            summary,
-            error: None,
-        };
-        self.events.push(event);
-        self.events.last().unwrap()
+        self.emit(ToolEventPhase::Finished, summary, None)
     }
 
     /// Emit an "error" event.
     pub fn error(&mut self, error: String) -> &ToolEvent {
-        let elapsed = self.started_at.elapsed();
-        let event = ToolEvent {
-            call_id: self.call_id.clone(),
-            tool_name: self.tool_name.clone(),
-            phase: ToolEventPhase::Error,
-            elapsed_ms: Some(elapsed.as_millis() as u64),
-            is_mutating: self.is_mutating,
-            auto_approved: self.auto_approved,
-            summary: None,
-            error: Some(error),
-        };
-        self.events.push(event);
-        self.events.last().unwrap()
+        self.emit(ToolEventPhase::Error, None, Some(error))
     }
 
     /// Emit a "cancelled" event (e.g. user denied approval).
     pub fn cancelled(&mut self, reason: Option<String>) -> &ToolEvent {
-        let elapsed = self.started_at.elapsed();
-        let event = ToolEvent {
+        self.emit(ToolEventPhase::Cancelled, reason, None)
+    }
+
+    fn emit(
+        &mut self,
+        phase: ToolEventPhase,
+        summary: Option<String>,
+        error: Option<String>,
+    ) -> &ToolEvent {
+        let elapsed_ms =
+            (phase != ToolEventPhase::Begin).then(|| self.elapsed().as_millis() as u64);
+        self.events.push(ToolEvent {
             call_id: self.call_id.clone(),
             tool_name: self.tool_name.clone(),
-            phase: ToolEventPhase::Cancelled,
-            elapsed_ms: Some(elapsed.as_millis() as u64),
+            phase,
+            elapsed_ms,
             is_mutating: self.is_mutating,
             auto_approved: self.auto_approved,
-            summary: reason,
-            error: None,
-        };
-        self.events.push(event);
+            summary,
+            error,
+        });
         self.events.last().unwrap()
     }
 

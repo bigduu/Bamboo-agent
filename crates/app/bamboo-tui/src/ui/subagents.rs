@@ -1,5 +1,7 @@
+use super::layout::centered_rect;
+use crate::text::styled_line;
 use chrono::{DateTime, Utc};
-use ratatui::layout::{Margin, Rect};
+use ratatui::layout::Margin;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
@@ -59,10 +61,10 @@ fn tree_lines<'a>(
     footer: &'a [String; 2],
 ) -> (Vec<Line<'a>>, Vec<(usize, String)>) {
     let compact = width < 76;
-    let selected_path = tree
-        .selected_id()
-        .map(|id| tree.breadcrumb(id).join(" › "))
-        .unwrap_or_else(|| "loading".to_string());
+    let selected_path = tree.selected_id().map_or_else(
+        || "loading".to_string(),
+        |id| tree.breadcrumb(id).join(" › "),
+    );
     let active_path = tree.breadcrumb(&tree.active_session_id).join(" › ");
     let mut lines = vec![Line::from(vec![
         Span::styled(" Session graph ", crate::theme::bold(colors::brand())),
@@ -99,16 +101,15 @@ fn tree_lines<'a>(
         )));
     }
     if let Some(error) = &tree.error {
-        lines.push(Line::from(Span::styled(
+        lines.push(styled_line(
             format!(" ! {}", truncate(error, width.saturating_sub(3))),
             colors::error(),
-        )));
+        ));
     }
 
     let detail_rows = tree
         .selected_node()
-        .map(|node| 4 + usize::from(compact || node.error().is_some()))
-        .unwrap_or(1);
+        .map_or(1, |node| 4 + usize::from(compact || node.error().is_some()));
     let fixed_rows = lines.len() + detail_rows + footer.len() + 1;
     // Reserve both overflow indicators. Otherwise a long tree can push the
     // selected details or keyboard footer below the viewport by two rows.
@@ -121,10 +122,7 @@ fn tree_lines<'a>(
     }
     let end = (start + list_capacity).min(total);
     if start > 0 {
-        lines.push(Line::from(Span::styled(
-            format!(" ↑ {start} hidden"),
-            colors::subtle(),
-        )));
+        lines.push(styled_line(format!(" ↑ {start} hidden"), colors::subtle()));
     }
     let mut session_rows = Vec::new();
     for (index, row) in tree
@@ -150,10 +148,10 @@ fn tree_lines<'a>(
         ));
     }
     if end < total {
-        lines.push(Line::from(Span::styled(
+        lines.push(styled_line(
             format!(" ↓ {} hidden", total - end),
             colors::subtle(),
-        )));
+        ));
     }
 
     lines.push(Line::raw(""));
@@ -171,10 +169,10 @@ fn tree_lines<'a>(
     }
 
     for footer in footer {
-        lines.push(Line::from(Span::styled(
+        lines.push(styled_line(
             format!(" {}", truncate(footer, width.saturating_sub(1))),
             colors::subtle(),
-        )));
+        ));
     }
     (lines, session_rows)
 }
@@ -266,8 +264,7 @@ fn selected_details<'a>(
     };
     let updated = node
         .last_update()
-        .map(|at| relative_age(now, at))
-        .unwrap_or_else(|| "update unknown".to_string());
+        .map_or_else(|| "update unknown".to_string(), |at| relative_age(now, at));
     let round = node
         .round_count
         .map(|round| format!("round {round}"))
@@ -314,10 +311,10 @@ fn selected_details<'a>(
         lines.push(Line::raw(format!(" Activity: {round} · {updated}")));
     }
     if let Some(error) = node.error() {
-        lines.push(Line::from(Span::styled(
+        lines.push(styled_line(
             format!(" Error: {}", truncate(error, width.saturating_sub(8))),
             colors::error(),
-        )));
+        ));
     } else if compact {
         lines.push(Line::raw(""));
     }
@@ -358,18 +355,6 @@ fn status_color(status: SubagentTreeStatus) -> ratatui::style::Color {
         SubagentTreeStatus::Error => colors::error(),
         SubagentTreeStatus::Idle => colors::subtle(),
     }
-}
-
-fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
-    let width = (area.width as u32 * percent_x as u32 / 100) as u16;
-    let x = area.width.saturating_sub(width) / 2;
-    let y = area.height.saturating_sub(height) / 2;
-    Rect::new(
-        area.x + x,
-        area.y + y,
-        width.min(area.width),
-        height.min(area.height),
-    )
 }
 
 use crate::text::truncate_cells as truncate;

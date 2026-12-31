@@ -189,10 +189,7 @@ fn message_parts(message: &Message) -> Vec<PartType> {
 }
 
 fn image_part(url: &str) -> Option<PartType> {
-    let url = url.trim();
-    if url.is_empty() {
-        return None;
-    }
+    let url = bamboo_domain::trim_nonempty(url)?;
     if let Some((mime_type, data)) = parse_data_url_base64(url) {
         return Some(PartType {
             inline_data: Some(BlobType { mime_type, data }),

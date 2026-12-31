@@ -1,42 +1,9 @@
 //! In-memory selection precedes the migration lock. Read section authority
 //! and retained references only after recovery and before any staged writes.
 use super::*;
-use crate::config_store::invalid_config;
+use crate::config_store::{invalid_config, invalid_if, RequiredConfig};
 use crate::credential_store::PreparedProviderCredentialUpdate;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Domains {
-    pub(super) proxy_only: bool,
-    pub(super) env_only: bool,
-    pub(super) notification_only: bool,
-    pub(super) cluster_only: bool,
-    pub(super) connect_only: bool,
-    pub(super) access_only: bool,
-    pub(super) mcp_only: bool,
-}
-
-impl Domains {
-    pub(super) fn config_changed(
-        self,
-        current: &[u8],
-        candidate: &[u8],
-    ) -> ConfigStoreResult<bool> {
-        use ExactTransactionScope::*;
-        let mut changed = false;
-        for (enabled, scope) in [
-            (self.env_only, EnvVars),
-            (self.notification_only, Notifications),
-            (self.cluster_only, ClusterFabric),
-            (self.connect_only, Connect),
-            (self.access_only, AccessControl),
-        ] {
-            if enabled {
-                changed |= scope.legacy_data_changed(current, candidate)?;
-            }
-        }
-        Ok(changed)
-    }
-}
+use bamboo_domain::JsonFields;
 
 pub(super) struct SectionPreflight {
     pub(super) exact_scope: Option<ExactTransactionScope>,
@@ -44,137 +11,98 @@ pub(super) struct SectionPreflight {
     pub(super) provider_instance_deletion: Option<String>,
 }
 
-impl ExactChanges<'_> {
-    pub(super) fn classify(self) -> ConfigStoreResult<Domains> {
-        let Self {
-            provider_intents,
-            provider_instance_intents,
-            env_intents,
-            notification_transaction,
-            notification_intents,
-            cluster_transaction,
-            connect_transaction,
-            access_transaction,
-            reset_scope,
-            mcp_transaction,
-            ..
-        } = self;
-        let reset_is = |scope| reset_scope.is_some_and(|(reset, _)| reset == scope);
-        let proxy_only = (provider_intents.len() == 1
-            && provider_intents.contains("__proxy_auth")
-            && provider_instance_intents.is_empty())
-            || reset_is(ExactTransactionScope::ProxyAuth);
+impl<'a> ExactChanges<'a> {
+    pub(super) fn environment(names: &'a BTreeSet<String>, revision: u64) -> Self {
+        if names.is_empty() {
+            // Historically an empty environment edit carried no section intent.
+            Self::Providers {
+                provider_intents: names,
+                provider_instance_intents: names,
+                base: None,
+            }
+        } else {
+            Self::EnvVars(names, revision)
+        }
+    }
 
-        let no_providers = provider_intents.is_empty() && provider_instance_intents.is_empty();
-        let env_only =
-            no_providers && (!env_intents.is_empty() || reset_is(ExactTransactionScope::EnvVars));
-        let standalone = no_providers && env_intents.is_empty();
-        let cluster = cluster_transaction.is_some();
-        let connect = connect_transaction.is_some();
-        let access = access_transaction.is_some();
-        // A reset may select a domain without a credential intent. Keep
-        // notification metadata and the standalone MCP path distinct.
-        let selected = [notification_transaction, cluster, connect, access]
-            .into_iter()
-            .filter(|active| *active)
-            .count();
-        let exclusive = |active: bool, scope| {
-            standalone && ((active && selected == 1) || (selected == 0 && reset_is(scope)))
-        };
-        let notification_only = exclusive(
-            notification_transaction,
-            ExactTransactionScope::Notifications,
-        );
-        let cluster_only = exclusive(cluster, ExactTransactionScope::ClusterFabric);
-        let connect_only = exclusive(connect, ExactTransactionScope::Connect);
-        let access_only = exclusive(access, ExactTransactionScope::AccessControl);
-        let mcp_only = standalone && mcp_transaction.is_some() && selected == 0;
-        if !env_intents.is_empty() && !env_only {
-            return Err(invalid_config(
-                "env credentials must be updated in their own transaction",
-            ));
+    pub(super) fn scope(self) -> ExactTransactionScope {
+        use ExactTransactionScope::*;
+        match self {
+            // A raw provider request can name the reserved legacy marker, but
+            // a Providers revision cannot authorize a ProxyAuth transaction.
+            Self::Providers {
+                provider_intents,
+                provider_instance_intents,
+                ..
+            } if provider_instance_intents.is_empty()
+                && provider_intents.len() == 1
+                && provider_intents.contains("__proxy_auth") =>
+            {
+                ProxyAuth
+            }
+            Self::Providers { .. } => Providers,
+            Self::Mcp(..) => Mcp,
+            Self::ProxyAuth(_) => ProxyAuth,
+            Self::EnvVars(..) => EnvVars,
+            Self::Notifications { .. } => Notifications,
+            Self::Cluster(..) => ClusterFabric,
+            Self::Connect(..) => Connect,
+            Self::Access { .. } => AccessControl,
+            Self::Reset(scope, _) => scope,
         }
-        if !notification_intents.is_empty() && !notification_only {
-            return Err(invalid_config(
-                "notification credentials must be updated in their own transaction",
-            ));
-        }
-        if cluster_transaction.is_some() && !cluster_only {
-            return Err(invalid_config(
-                "cluster credentials must be updated in their own transaction",
-            ));
-        }
-        if connect_transaction.is_some() && !connect_only {
-            return Err(invalid_config(
-                "connect credentials must be updated in their own transaction",
-            ));
-        }
-        if access_transaction.is_some() && !access_only {
-            return Err(invalid_config(
-                "access-control credentials must be updated in their own transaction",
-            ));
-        }
+    }
 
-        Ok(Domains {
-            proxy_only,
-            env_only,
-            notification_only,
-            cluster_only,
-            connect_only,
-            access_only,
-            mcp_only,
-        })
+    fn client_revision(self) -> Option<u64> {
+        match self {
+            Self::Providers { base, .. } => base
+                .filter(|_| self.scope() == ExactTransactionScope::Providers)
+                .map(ProviderTransactionBase::revision),
+            Self::ProxyAuth(revision)
+            | Self::EnvVars(_, revision)
+            | Self::Notifications { revision, .. }
+            | Self::Cluster(_, revision)
+            | Self::Connect(_, revision)
+            | Self::Access { revision, .. }
+            | Self::Mcp(_, revision)
+            | Self::Reset(_, revision) => Some(revision),
+        }
+    }
+
+    pub(super) fn check_legacy_revision(self, actual: u64) -> ConfigStoreResult<()> {
+        if matches!(self, Self::Reset(..))
+            || matches!(
+                self.scope(),
+                ExactTransactionScope::Providers
+                    | ExactTransactionScope::Mcp
+                    | ExactTransactionScope::ClusterFabric
+            )
+        {
+            return Ok(());
+        }
+        let expected = self
+            .client_revision()
+            .required("proxy auth credential revision precondition is required")?;
+        if expected != actual {
+            return Err(ConfigStoreError::Conflict { expected, actual });
+        }
+        Ok(())
     }
 
     pub(super) fn check_section(
         self,
         data_dir: &Path,
         config: &crate::Config,
-        domains: Domains,
     ) -> ConfigStoreResult<SectionPreflight> {
-        let Domains {
-            proxy_only,
-            env_only,
-            notification_only,
-            cluster_only,
-            connect_only,
-            access_only,
-            mcp_only,
-        } = domains;
-        let Self {
-            provider_intents,
-            provider_instance_intents,
-            provider_base,
-            reset_scope,
-            ..
-        } = self;
         if crate::modular_authority_boundary_present(data_dir)? {
-            if !crate::has_completed_section_layout_marker(data_dir)? {
-                return Err(invalid_config("modular configuration authority evidence is incomplete; credential mutation is forbidden"));
-            }
-            if !crate::section_layout_is_active(data_dir)? {
-                return Err(invalid_config("completed modular configuration requires legacy-root reconciliation before credential mutation"));
-            }
+            invalid_if(!crate::has_completed_section_layout_marker(data_dir)?, "modular configuration authority evidence is incomplete; credential mutation is forbidden")?;
+            invalid_if(!crate::section_layout_is_active(data_dir)?, "completed modular configuration requires legacy-root reconciliation before credential mutation")?;
         }
 
-        let exact_scope = if let Some((scope, _)) = reset_scope {
+        let scope = self.scope();
+        let exact_scope = if scope != ExactTransactionScope::Providers
+            || crate::section_layout_is_active(data_dir)?
+        {
             Some(scope)
-        } else if proxy_only {
-            Some(ExactTransactionScope::ProxyAuth)
-        } else if env_only {
-            Some(ExactTransactionScope::EnvVars)
-        } else if notification_only {
-            Some(ExactTransactionScope::Notifications)
-        } else if connect_only {
-            Some(ExactTransactionScope::Connect)
-        } else if access_only {
-            Some(ExactTransactionScope::AccessControl)
-        } else if cluster_only {
-            Some(ExactTransactionScope::ClusterFabric)
-        } else if mcp_only {
-            Some(ExactTransactionScope::Mcp)
-        } else if crate::section_layout_is_active(data_dir)? {
-            Some(ExactTransactionScope::Providers)
         } else {
             None
         };
@@ -185,23 +113,29 @@ impl ExactChanges<'_> {
         } else {
             None
         };
-        if let Some(section) = active_section
-            .as_ref()
-            .filter(|_| exact_scope == Some(ExactTransactionScope::Providers))
-        {
+        if let (
+            Some(section),
+            Self::Providers {
+                provider_intents,
+                provider_instance_intents,
+                ..
+            },
+        ) = (
+            active_section
+                .as_ref()
+                .filter(|_| scope == ExactTransactionScope::Providers),
+            self,
+        ) {
             let old: Value = serde_json::from_slice(&section.legacy_root)?;
             let guard = |before: &Value, kind: &str, url: Option<&str>| {
-                if (before["credential_ref"].is_string() || before["api_key_from_env"] == true)
-                    && (before["provider_type"]
-                        .as_str()
-                        .is_some_and(|old| old != kind)
-                        || !crate::same_provider_origin(before["base_url"].as_str(), url))
-                {
-                    return Err(invalid_config(
-                        "Changing provider origin requires a new API key",
-                    ));
-                }
-                Ok(())
+                invalid_if(
+                    (before["credential_ref"].is_string() || before["api_key_from_env"] == true)
+                        && (before["provider_type"]
+                            .as_str()
+                            .is_some_and(|old| old != kind)
+                            || !crate::same_provider_origin(before["base_url"].as_str(), url)),
+                    "Changing provider origin requires a new API key",
+                )
             };
             for (id, instance) in &config.provider_instances {
                 if !provider_instance_intents.contains(id) {
@@ -213,50 +147,46 @@ impl ExactChanges<'_> {
                 }
             }
             let providers = serde_json::to_value(config.providers())?;
-            for kind in ["openai", "anthropic", "gemini", "bodhi"] {
+            for kind in crate::provider_instance::PROVIDER_ALIASES {
                 if !provider_intents.contains(kind) && providers[kind].is_object() {
                     guard(&old[kind], kind, providers[kind]["base_url"].as_str())?;
                 }
             }
         }
-        let provider_instance_deletion = if let Some(ProviderTransactionBase::InstanceDeletion(
-            base,
-        )) = provider_base
+        let provider_instance_deletion = if let Self::Providers {
+            base: Some(ProviderTransactionBase::InstanceDeletion(base)),
+            ..
+        } = self
         {
             let section = active_section
                 .as_ref()
                 .filter(|_| exact_scope == Some(ExactTransactionScope::Providers))
-                .ok_or_else(|| invalid_config("durable Providers section is unavailable"))?;
+                .required("durable Providers section is unavailable")?;
             if section.original != base.original {
                 return Err(ConfigStoreError::Conflict {
                     expected: base.revision,
                     actual: section.expected_revision,
                 });
             }
-            if !base
-                .providers
-                .provider_instances
-                .contains_key(&base.instance_id)
-                || config.provider_instances.contains_key(&base.instance_id)
-            {
-                return Err(invalid_config(
-                    "provider deletion candidate must remove the selected instance",
-                ));
-            }
-            if base.providers.defaults != config.defaults
+            invalid_if(
+                !base
+                    .providers
+                    .provider_instances
+                    .contains_key(&base.instance_id)
+                    || config.provider_instances.contains_key(&base.instance_id),
+                "provider deletion candidate must remove the selected instance",
+            )?;
+            invalid_if(base.providers.defaults != config.defaults
                 || config.default_provider_instance.as_deref() == Some(base.instance_id.as_str())
                 || config.defaults.as_ref().is_some_and(|defaults| {
                     !crate::model_default_reference_paths(defaults, &base.instance_id).is_empty()
-                })
-            {
-                return Err(invalid_config("provider deletion must preserve model defaults and remove the instance from routing"));
-            }
+                }), "provider deletion must preserve model defaults and remove the instance from routing")?;
             Some(base.instance_id.clone())
         } else {
             None
         };
 
-        let client_section_revision = self.client_revision(exact_scope);
+        let client_section_revision = self.client_revision();
         if let Some(section) = active_section.as_ref() {
             if let Some(expected) = client_section_revision {
                 if section.expected_revision != expected {
@@ -279,87 +209,24 @@ impl ExactChanges<'_> {
         })
     }
 
-    fn client_revision(self, exact_scope: Option<ExactTransactionScope>) -> Option<u64> {
-        let Self {
-            provider_base,
-            mcp_transaction,
-            proxy_expected_revision,
-            env_expected_revision,
-            notification_expected_revision,
-            connect_transaction,
-            access_transaction,
-            cluster_transaction,
-            reset_scope,
-            ..
-        } = self;
-        match exact_scope {
-            Some(ExactTransactionScope::Providers) => {
-                provider_base.map(ProviderTransactionBase::revision)
-            }
-            Some(ExactTransactionScope::Mcp) => {
-                mcp_transaction.map(|(_, expected_revision)| expected_revision)
-            }
-            Some(ExactTransactionScope::ProxyAuth) => proxy_expected_revision,
-            Some(ExactTransactionScope::EnvVars) => env_expected_revision,
-            Some(ExactTransactionScope::Notifications) => notification_expected_revision,
-            Some(ExactTransactionScope::Connect) => {
-                connect_transaction.map(|(_, expected_revision)| expected_revision)
-            }
-            Some(ExactTransactionScope::AccessControl) => {
-                access_transaction.map(|(_, _, expected_revision)| expected_revision)
-            }
-            Some(ExactTransactionScope::ClusterFabric) => {
-                cluster_transaction.map(|(_, expected_revision)| expected_revision)
-            }
-            None => None,
-        }
-        .or_else(|| reset_scope.map(|(_, expected_revision)| expected_revision))
-    }
-
     pub(super) fn prepare_document(
         self,
         data_dir: &Path,
         config: &mut crate::Config,
-        domains: Domains,
         exact_scope: Option<ExactTransactionScope>,
         domain_original: &[u8],
         config_original: &[u8],
     ) -> ConfigStoreResult<(CredentialStore, Option<PreparedProviderCredentialUpdate>)> {
-        let Domains {
-            env_only,
-            notification_only,
-            cluster_only,
-            connect_only,
-            access_only,
-            mcp_only,
-            ..
-        } = domains;
-        let Self {
-            reset_scope,
-            env_intents,
-            notification_intents,
-            notification_reset,
-            cluster_transaction,
-            connect_transaction,
-            access_transaction,
-            mcp_transaction,
-            provider_intents,
-            provider_instance_intents,
-            ..
-        } = self;
-        let reset_is = |scope| reset_scope.is_some_and(|(reset, _)| reset == scope);
-        if access_only
-            && !reset_is(ExactTransactionScope::AccessControl)
-            && access_repair_required_from_document(domain_original)?
-            && !config
-                .access_control
-                .as_ref()
-                .is_some_and(|access| access.repair_required)
-        {
-            return Err(invalid_config(
-                "access-control repair state is server-owned and requires an explicit reset",
-            ));
-        }
+        let scope = self.scope();
+        invalid_if(
+            matches!(self, Self::Access { .. })
+                && access_repair_required_from_document(domain_original)?
+                && !config
+                    .access_control
+                    .as_ref()
+                    .is_some_and(|access| access.repair_required),
+            "access-control repair state is server-owned and requires an explicit reset",
+        )?;
 
         let provider_source = if exact_scope == Some(ExactTransactionScope::Providers) {
             domain_original
@@ -368,36 +235,35 @@ impl ExactChanges<'_> {
         };
         let persisted_instance_refs = provider_instance_refs_from_document(provider_source)?;
         let persisted_provider_refs = provider_refs_from_document(provider_source)?;
-        let persisted_mcp_refs = if mcp_only {
+        let persisted_mcp_refs = if scope == ExactTransactionScope::Mcp {
             mcp_refs_from_document(domain_original)?
         } else {
             BTreeSet::new()
         };
         let persisted_env_refs = env_refs_from_document(domain_original)?;
         let persisted_notification_refs = notification_refs_from_document(domain_original)?;
-        let persisted_connect_refs = if connect_only {
+        let persisted_connect_refs = if scope == ExactTransactionScope::Connect {
             connect_refs_from_document(domain_original)?
         } else {
             BTreeMap::new()
         };
-        let persisted_access_refs = if access_only {
+        let persisted_access_refs = if scope == ExactTransactionScope::AccessControl {
             access_refs_from_document(domain_original)?
         } else {
             crate::credential_store::PersistedAccessCredentialRefs::default()
         };
-        let persisted_cluster_refs = if cluster_only {
+        let persisted_cluster_refs = if scope == ExactTransactionScope::ClusterFabric {
             cluster_node_refs_from_document(domain_original)?
         } else {
             BTreeMap::new()
         };
-        let reset_refs = if let Some((scope, _)) = reset_scope {
+        let reset_refs = if let Self::Reset(scope, _) = self {
             let mut references = BTreeSet::new();
             match scope {
                 ExactTransactionScope::ProxyAuth => {
                     let root: Value = serde_json::from_slice(domain_original)?;
                     let reference = root
-                        .get("proxy_auth_credential_ref")
-                        .and_then(Value::as_str)
+                        .str_field("proxy_auth_credential_ref")
                         .map(|value| CredentialRef::parse(value.to_string()))
                         .transpose()?
                         .unwrap_or(credential_ref("proxy", "default", "auth")?);
@@ -434,14 +300,14 @@ impl ExactChanges<'_> {
         } else {
             BTreeSet::new()
         };
-        if env_only {
+        if let Self::EnvVars(env_intents, _) = self {
             for name in env_intents {
                 if let Some(reference) = persisted_env_refs.get(name) {
                     ensure_env_ref_exclusive(data_dir, reference.as_str(), name)?;
                 }
             }
         }
-        if notification_only {
+        if scope == ExactTransactionScope::Notifications {
             for channel in ["ntfy", "bark"] {
                 let configured = if channel == "ntfy" {
                     config.notifications.ntfy.configured
@@ -449,7 +315,7 @@ impl ExactChanges<'_> {
                     config.notifications.bark.configured
                 };
                 if !persisted_notification_refs.contains_key(channel)
-                    && !notification_intents.contains(channel)
+                    && !matches!(self,Self::Notifications {intents,..} if intents.contains(channel))
                     && !configured
                 {
                     continue;
@@ -470,7 +336,7 @@ impl ExactChanges<'_> {
                 ensure_notification_ref_exclusive(data_dir, reference.as_str(), channel)?;
             }
         }
-        if let Some((node_intents, _)) = cluster_transaction {
+        if let Self::Cluster(node_intents, _) = self {
             let mut refs = BTreeSet::new();
             for node_id in node_intents.keys() {
                 refs.insert(crate::cluster_password_credential_ref(node_id)?);
@@ -482,7 +348,7 @@ impl ExactChanges<'_> {
             }
             ensure_cluster_refs_are_safe(data_dir, &refs, &[])?;
         }
-        if connect_only {
+        if scope == ExactTransactionScope::Connect {
             for (id, (token_ref, app_secret_ref)) in &persisted_connect_refs {
                 if let Some(reference) = token_ref {
                     ensure_connect_ref_exclusive(data_dir, reference.as_str(), id, "token")?;
@@ -492,7 +358,12 @@ impl ExactChanges<'_> {
                 }
             }
         }
-        if let Some((password_intent, device_intents, _)) = access_transaction {
+        if let Self::Access {
+            password: password_intent,
+            devices: device_intents,
+            ..
+        } = self
+        {
             if let Some(reference) = persisted_access_refs.password.as_ref() {
                 ensure_access_ref_exclusive(data_dir, reference.as_str(), None)?;
             } else if password_intent {
@@ -512,44 +383,81 @@ impl ExactChanges<'_> {
             }
         }
         let store = CredentialStore::open(data_dir);
-        let prepared = if reset_scope.is_some() {
-            Some(store.prepare_clear_owned_references(config, &reset_refs)?)
-        } else if env_only {
-            store.prepare_env_var_intents(config, env_intents, &persisted_env_refs)?
-        } else if notification_only {
-            store.prepare_notification_intents(
+        let prepared = match self {
+            Self::Reset(..) => Some(store.prepare_clear_owned_references(config, &reset_refs)?),
+            Self::EnvVars(intents, _) => {
+                store.prepare_env_var_intents(config, intents, &persisted_env_refs)?
+            }
+            Self::Notifications { intents, reset, .. } => store.prepare_notification_intents(
                 config,
-                notification_intents,
+                intents,
                 &persisted_notification_refs,
-                notification_reset,
-            )?
-        } else if let Some((node_intents, _)) = cluster_transaction {
-            store.prepare_cluster_node_intents(config, node_intents, &persisted_cluster_refs)?
-        } else if let Some((connect_intents, _)) = connect_transaction {
-            store.prepare_connect_intents(config, connect_intents, &persisted_connect_refs)?
-        } else if let Some((password_intent, device_intents, _)) = access_transaction {
-            store.prepare_access_control_intents(
+                reset,
+            )?,
+            Self::Cluster(intents, _) => {
+                store.prepare_cluster_node_intents(config, intents, &persisted_cluster_refs)?
+            }
+            Self::Connect(intents, _) => {
+                store.prepare_connect_intents(config, intents, &persisted_connect_refs)?
+            }
+            Self::Access {
+                password, devices, ..
+            } => store.prepare_access_control_intents(
                 config,
-                password_intent,
-                device_intents,
+                password,
+                devices,
                 &persisted_access_refs,
-            )?
-        } else if let Some((intents, _)) = mcp_transaction {
-            if intents.is_empty() {
+            )?,
+            Self::Mcp(intents, _) if intents.is_empty() => {
                 Some(store.prepare_clear_owned_references(config, &persisted_mcp_refs)?)
-            } else {
+            }
+            Self::Mcp(intents, _) => {
                 store.prepare_mcp_intents(config, intents, &persisted_mcp_refs)?
             }
-        } else {
-            store.prepare_provider_api_key_intents(
+            Self::ProxyAuth(_) => store.prepare_provider_api_key_intents(
+                config,
+                &BTreeSet::from(["__proxy_auth".to_string()]),
+                &persisted_provider_refs,
+                &BTreeSet::new(),
+                &persisted_instance_refs,
+            )?,
+            Self::Providers {
+                provider_intents,
+                provider_instance_intents,
+                ..
+            } => store.prepare_provider_api_key_intents(
                 config,
                 provider_intents,
                 &persisted_provider_refs,
                 provider_instance_intents,
                 &persisted_instance_refs,
-            )?
+            )?,
         };
-
         Ok((store, prepared))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_edit_and_a_reserved_marker_keep_their_original_revision_domains() {
+        let empty = BTreeSet::new();
+        let environment = ExactChanges::environment(&empty, 4);
+        assert_eq!(environment.scope(), ExactTransactionScope::Providers);
+        assert_eq!(environment.client_revision(), None);
+
+        let marker = BTreeSet::from(["__proxy_auth".to_owned()]);
+        let raw = ExactChanges::Providers {
+            provider_intents: &marker,
+            provider_instance_intents: &empty,
+            base: Some(ProviderTransactionBase::Revision(4)),
+        };
+        assert_eq!(raw.scope(), ExactTransactionScope::ProxyAuth);
+        assert_eq!(raw.client_revision(), None);
+        assert!(raw.check_legacy_revision(4).is_err());
+        assert!(ExactChanges::ProxyAuth(4).check_legacy_revision(4).is_ok());
+        assert!(ExactChanges::ProxyAuth(4).check_legacy_revision(3).is_err());
     }
 }

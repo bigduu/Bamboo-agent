@@ -203,12 +203,14 @@ impl PromptIR {
             .iter()
             .any(|segment| segment.role == SegmentRole::ModelTranscript)
         {
-            return self.model_transcript_tail().to_vec();
+            return self
+                .continuation_tail(SegmentRole::ModelTranscript)
+                .to_vec();
         }
         let mut out = Vec::new();
         out.extend_from_slice(self.run(SegmentRole::SystemRemainder));
         out.extend_from_slice(self.run(SegmentRole::DynamicContext));
-        out.extend_from_slice(self.conversation_tail());
+        out.extend_from_slice(self.continuation_tail(SegmentRole::Conversation));
         out.extend_from_slice(self.run(SegmentRole::VolatileTail));
         out
     }
@@ -243,42 +245,17 @@ impl PromptIR {
         options
     }
 
-    /// New conversation since the last committed assistant turn (the delta of the
-    /// `Conversation` run). Reproduces the legacy `rposition(Role::Assistant)`
-    /// semantics, pinned by id so the engine commits the boundary instead of
-    /// re-scanning.
-    fn conversation_tail(&self) -> &[Message] {
-        let conversation = self.run(SegmentRole::Conversation);
-        match self
-            .continuation
+    /// Use the last matching id in this run. If compression lost the boundary
+    /// or no messages follow it, send the whole run as in the legacy path.
+    fn continuation_tail(&self, role: SegmentRole) -> &[Message] {
+        let messages = self.run(role);
+        self.continuation
             .as_ref()
-            .and_then(|continuation| continuation.last_committed_assistant_id.as_deref())
-        {
-            Some(id) => match conversation.iter().rposition(|message| message.id == id) {
-                // New turns exist after the boundary → send exactly those.
-                Some(index) if index + 1 < conversation.len() => &conversation[index + 1..],
-                // Nothing new after the boundary, OR the boundary churned away
-                // (compression / id wipe) → fail open to the whole conversation,
-                // matching the legacy `continuation_messages` None fallback.
-                _ => conversation,
-            },
-            None => conversation,
-        }
-    }
-
-    fn model_transcript_tail(&self) -> &[Message] {
-        let transcript = self.run(SegmentRole::ModelTranscript);
-        match self
-            .continuation
-            .as_ref()
-            .and_then(|continuation| continuation.last_committed_assistant_id.as_deref())
-        {
-            Some(id) => match transcript.iter().rposition(|message| message.id == id) {
-                Some(index) if index + 1 < transcript.len() => &transcript[index + 1..],
-                _ => transcript,
-            },
-            None => transcript,
-        }
+            .and_then(|state| state.last_committed_assistant_id.as_deref())
+            .and_then(|id| messages.iter().rposition(|message| message.id == id))
+            .map(|index| &messages[index + 1..])
+            .filter(|tail| !tail.is_empty())
+            .unwrap_or(messages)
     }
 }
 

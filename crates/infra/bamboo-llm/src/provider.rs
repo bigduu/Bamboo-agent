@@ -383,6 +383,61 @@ impl RequestToolSelection {
     }
 }
 
+/// A decorator can inherit model and tool metadata without handing callers
+/// a dispatch handle. Dispatch, routing, admission and queue identity remain
+/// separate, explicit decisions on each decorator.
+#[doc(hidden)]
+pub struct InheritedMetadata<'a>(&'a dyn LLMProvider);
+
+impl<'a> InheritedMetadata<'a> {
+    pub fn new(source: &'a dyn LLMProvider) -> Self {
+        Self(source)
+    }
+}
+
+// Only for immutable wrappers that dispatch every chat and IR request to
+// the same handle and model. A route guard supplies its own status methods.
+// Queue snapshots and allocation identity remain independent of this edge.
+macro_rules! forward_fixed_delegate {
+    ($field:ident) => {
+        fn inherited_metadata(&self) -> Option<$crate::provider::InheritedMetadata<'_>> {
+            Some($crate::provider::InheritedMetadata::new(
+                self.$field.as_ref(),
+            ))
+        }
+        fn masking_activity(&self) -> $crate::masking::Activity {
+            self.$field.masking_activity()
+        }
+        fn holds_unchecked_media(&self) -> bool {
+            self.$field.holds_unchecked_media()
+        }
+        fn fixed_gold_policy_delegate(&self) -> Option<std::sync::Arc<dyn $crate::LLMProvider>> {
+            Some(self.$field.clone())
+        }
+    };
+    ($field:ident, route_and_status) => {
+        $crate::provider::forward_fixed_delegate!($field);
+        fn local_dispatch_refused(&self) -> bool {
+            self.$field.local_dispatch_refused()
+        }
+        fn queued_route_identity(&self) -> $crate::provider::QueuedRouteIdentity {
+            $crate::provider::queued_identity_for(&self.$field)
+        }
+        fn known_pre_dispatch_error(&self) -> Option<$crate::provider::LLMError> {
+            self.$field.known_pre_dispatch_error()
+        }
+    };
+}
+pub(crate) use forward_fixed_delegate;
+
+/// Process-local key for resource budgets. This does not identify a dispatch route.
+#[doc(hidden)]
+pub fn allocation_identity_for(provider: &Arc<dyn LLMProvider>) -> usize {
+    provider
+        .resource_allocation_identity()
+        .unwrap_or(Arc::as_ptr(provider) as *const () as usize)
+}
+
 /// Trait for LLM provider implementations
 ///
 /// This trait defines the interface that all LLM providers must implement
@@ -412,6 +467,14 @@ impl RequestToolSelection {
 /// ```
 #[async_trait]
 pub trait LLMProvider: Send + Sync {
+    /// Opt in to forwarding the model catalog, vision override, and tool
+    /// selection/projection defaults. Override an individual method when it
+    /// needs a routing guard. Custom providers keep their existing defaults.
+    #[doc(hidden)]
+    fn inherited_metadata(&self) -> Option<InheritedMetadata<'_>> {
+        None
+    }
+
     /// Aggregate counts for this provider instance. Never return source values
     /// or placeholders. Custom providers without masking have no activity.
     fn masking_activity(&self) -> crate::masking::Activity {
@@ -515,7 +578,10 @@ pub trait LLMProvider: Send + Sync {
 
     /// Explicit per-model policy, used to distinguish a user's override from
     /// their separately configured legacy image fallback. None is default-on.
-    async fn vision_support_override(&self, _model: &str) -> Option<bool> {
+    async fn vision_support_override(&self, model: &str) -> Option<bool> {
+        if let Some(source) = self.inherited_metadata() {
+            return source.0.vision_support_override(model).await;
+        }
         None
     }
 
@@ -523,6 +589,9 @@ pub trait LLMProvider: Send + Sync {
     /// client round before the model can use a deferred tool? Hosted search
     /// can discover and use it within one response.
     async fn uses_client_tool_search(&self) -> bool {
+        if let Some(source) = self.inherited_metadata() {
+            return source.0.uses_client_tool_search().await;
+        }
         false
     }
 
@@ -532,15 +601,21 @@ pub trait LLMProvider: Send + Sync {
     /// The default preserves the catalog supplied to existing custom Rust adapters.
     async fn capability_loading_mode(
         &self,
-        _model: &str,
-        _required_tool: Option<&str>,
+        model: &str,
+        required_tool: Option<&str>,
     ) -> CapabilityLoadingMode {
+        if let Some(source) = self.inherited_metadata() {
+            return source.0.capability_loading_mode(model, required_tool).await;
+        }
         CapabilityLoadingMode::LegacyFullCatalog
     }
 
     /// Resolve the generation endpoint's configured tool choice before the
     /// agent projects the role's eligible catalog for this request.
-    async fn request_tool_selection(&self, _model: &str) -> Result<RequestToolSelection> {
+    async fn request_tool_selection(&self, model: &str) -> Result<RequestToolSelection> {
+        if let Some(source) = self.inherited_metadata() {
+            return source.0.request_tool_selection(model).await;
+        }
         Ok(RequestToolSelection::Automatic)
     }
 
@@ -551,11 +626,17 @@ pub trait LLMProvider: Send + Sync {
     /// this when their schema shape or deferred-loading protocol differs.
     async fn provider_visible_tool_footprint(
         &self,
-        _ir: &PromptIR,
+        ir: &PromptIR,
         tools: &[ToolSchema],
-        _model: &str,
-        _required_tool: Option<&str>,
+        model: &str,
+        required_tool: Option<&str>,
     ) -> Result<ProviderVisibleToolFootprint> {
+        if let Some(source) = self.inherited_metadata() {
+            return source
+                .0
+                .provider_visible_tool_footprint(ir, tools, model, required_tool)
+                .await;
+        }
         if tools.is_empty() {
             return Ok(ProviderVisibleToolFootprint::default());
         }
@@ -664,7 +745,9 @@ pub trait LLMProvider: Send + Sync {
     /// Returns a list of model identifiers that can be used with `chat_stream`.
     /// Default implementation returns an empty list.
     async fn list_models(&self) -> Result<Vec<String>> {
-        // Default implementation returns empty list
+        if let Some(source) = self.inherited_metadata() {
+            return source.0.list_models().await;
+        }
         Ok(vec![])
     }
 
@@ -673,6 +756,9 @@ pub trait LLMProvider: Send + Sync {
     /// Default implementation preserves backward compatibility by adapting
     /// `list_models()` output into metadata entries without limits.
     async fn list_model_info(&self) -> Result<Vec<ProviderModelInfo>> {
+        if let Some(source) = self.inherited_metadata() {
+            return source.0.list_model_info().await;
+        }
         Ok(self
             .list_models()
             .await?
@@ -684,6 +770,9 @@ pub trait LLMProvider: Send + Sync {
     /// Look up limits for a model selected for an actual request. Routing
     /// guards must check the selected model before delegating the lookup.
     async fn model_info_for_request(&self, model: &str) -> Result<Option<ProviderModelInfo>> {
+        if let Some(source) = self.inherited_metadata() {
+            return source.0.model_info_for_request(model).await;
+        }
         if let Some(error) = self.known_pre_dispatch_error() {
             return Err(error);
         }

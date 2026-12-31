@@ -4,6 +4,7 @@ use super::super::{continuity, stream_execution, token_budget};
 use super::*;
 use crate::runtime::context_compaction::BackgroundMessageSummaries;
 use bamboo_compression::CompressionCandidatePlan;
+use bamboo_domain::ResultContext;
 use std::ops::ControlFlow::Break;
 
 mod admission;
@@ -227,13 +228,10 @@ struct Generated<'a> {
     deadline: Option<tokio::time::Instant>,
 }
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn maybe_apply_summary_context_compression_with_budget(
+pub(super) async fn apply_summary_compression(
     session: &mut Session,
-    config: &AgentLoopConfig,
-    model_name: &str,
+    projection: RequestProjection<'_>,
     session_id: &str,
-    tool_schemas: &[ToolSchema],
-    llm: &Arc<dyn LLMProvider>,
     budget: &TokenBudget,
     event_tx: Option<&mpsc::Sender<AgentEvent>>,
     phase_label: &str,
@@ -242,6 +240,12 @@ pub(super) async fn maybe_apply_summary_context_compression_with_budget(
     cancel_token: Option<&CancellationToken>,
     round_deadline: &RoundSummaryDeadline,
 ) -> Result<bool, AgentError> {
+    let RequestProjection {
+        config,
+        model_name,
+        tool_schemas,
+        llm,
+    } = projection;
     if cancel_token.is_some_and(CancellationToken::is_cancelled) {
         return Err(AgentError::Cancelled);
     }
@@ -280,16 +284,7 @@ pub(super) async fn maybe_apply_summary_context_compression_with_budget(
     // All strategies admit maintenance against the same complete request.
     // This pure preflight includes schemas/native content without paid image
     // transforms; reported exposure remains a conservative stale-usage floor.
-    let preflight = retrieval_window_preflight(
-        session,
-        config,
-        model_name,
-        tool_schemas,
-        llm,
-        budget,
-        &counter,
-    )
-    .await?;
+    let preflight = retrieval_window_preflight(session, projection, budget, &counter).await?;
     let user_command = matches!(forced_trigger_type, Some(CompressionTriggerType::Manual));
     let background_jobs = config
         .background_message_summaries
@@ -386,9 +381,7 @@ pub(super) async fn maybe_apply_summary_context_compression_with_budget(
         .as_ref()
         .is_some_and(|fallback| fallback.mode == crate::ImageFallbackMode::Vision)
         && session
-            .messages
-            .iter()
-            .filter(|message| !message.compressed)
+            .uncompressed_messages()
             .any(transforms::has_image_parts);
     if prepared_output.is_none()
         && legacy_vision_images
@@ -481,18 +474,16 @@ pub(super) async fn maybe_apply_summary_context_compression_with_budget(
     let mut rebuilt;
     let mut destination = None;
     let session = if rebuild {
-        rebuilt = session.reopened_compaction_history().map_err(|reason| {
-            AgentError::Budget(format!("Cannot rebuild summary safely: {reason}"))
-        })?;
+        rebuilt = session
+            .reopened_compaction_history()
+            .map_err_context("Cannot rebuild summary safely", AgentError::Budget)?;
         destination = Some(session);
         &mut *rebuilt
     } else {
         session
     };
     let active_non_system_count = session
-        .messages
-        .iter()
-        .filter(|message| !message.compressed)
+        .uncompressed_messages()
         .filter(|message| !matches!(message.role, Role::System))
         .count();
     if !message_summary && active_non_system_count < 3 {

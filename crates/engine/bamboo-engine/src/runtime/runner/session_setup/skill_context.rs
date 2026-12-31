@@ -1,156 +1,29 @@
 use crate::runtime::config::AgentLoopConfig;
 use bamboo_agent_core::Session;
+use bamboo_domain::ResultContext;
 use bamboo_skills::runtime_metadata::validate_pinned_activation_metadata;
+use bamboo_skills::SessionSkillScope;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-#[derive(Debug, Clone)]
-enum SkillResourceScope {
-    Project {
-        project_id: bamboo_domain::ProjectId,
-        project_home: PathBuf,
-        workspace: Option<PathBuf>,
-    },
-    Legacy {
-        workspace: Option<PathBuf>,
-    },
-}
-
-impl SkillResourceScope {
-    async fn resolve(config: &AgentLoopConfig, session: &Session) -> Result<Self, String> {
-        let workspace = session.workspace_path_meta().map(PathBuf::from);
-        let Some(resolver) = config.project_context_resolver.as_deref() else {
-            return Ok(Self::Legacy { workspace });
-        };
-        match resolver.resolve(session, workspace.as_deref()).await {
-            Ok(Some(context)) => Ok(Self::Project {
-                project_id: context.project.id,
-                project_home: context.project.home,
-                workspace: context.workspace,
-            }),
-            Ok(None) => Ok(Self::Legacy { workspace }),
-            Err(error) => Err(format!(
-                "Failed to resolve Project workflow resources: {error}"
-            )),
+async fn resolve_skill_scope(
+    config: &AgentLoopConfig,
+    session: &Session,
+) -> Result<SessionSkillScope, String> {
+    let workspace = session.workspace_path_meta().map(PathBuf::from);
+    if let Some(resolver) = config.project_context_resolver.as_deref() {
+        if let Some(context) = resolver
+            .resolve(session, workspace.as_deref())
+            .await
+            .error_context("Failed to resolve Project workflow resources")?
+        {
+            return Ok(context.into());
         }
     }
-
-    fn workspace(&self) -> Option<&Path> {
-        match self {
-            Self::Project { workspace, .. } | Self::Legacy { workspace } => workspace.as_deref(),
-        }
-    }
-
-    async fn store(
-        &self,
-        skill_manager: &bamboo_skills::SkillManager,
-    ) -> bamboo_skills::SkillResult<std::sync::Arc<bamboo_skills::SkillStore>> {
-        match self {
-            Self::Project {
-                project_id,
-                project_home,
-                workspace,
-            } => {
-                skill_manager
-                    .store_for_project_workspace(project_id, project_home, workspace.as_deref())
-                    .await
-            }
-            Self::Legacy { workspace } => {
-                skill_manager
-                    .store_for_workspace(workspace.as_deref())
-                    .await
-            }
-        }
-    }
-
-    async fn pinned_activation(
-        &self,
-        skill_manager: &bamboo_skills::SkillManager,
-        activation_id: &str,
-    ) -> bamboo_skills::SkillResult<Option<bamboo_skills::SkillActivationSelection>> {
-        match self {
-            Self::Project {
-                project_id,
-                project_home,
-                workspace,
-            } => {
-                skill_manager
-                    .pinned_activation_for_project_workspace(
-                        project_id,
-                        project_home,
-                        workspace.as_deref(),
-                        activation_id,
-                    )
-                    .await
-            }
-            Self::Legacy { workspace } => {
-                skill_manager
-                    .pinned_activation_for_workspace(activation_id, workspace.as_deref())
-                    .await
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn resolve_and_pin_activation(
-        &self,
-        skill_manager: &bamboo_skills::SkillManager,
-        activation_id: &str,
-        disabled_skill_ids: &BTreeSet<String>,
-        selected_skill_ids: Option<&[String]>,
-        selected_skill_mode: Option<&str>,
-        request_hint: Option<&str>,
-        max_context_tokens: usize,
-    ) -> bamboo_skills::SkillResult<bamboo_skills::SkillActivationSelection> {
-        match self {
-            Self::Project {
-                project_id,
-                project_home,
-                workspace,
-            } => {
-                skill_manager
-                    .resolve_and_pin_activation_in_project_workspace_with_mode_and_budget(
-                        project_id,
-                        project_home,
-                        workspace.as_deref(),
-                        activation_id,
-                        disabled_skill_ids,
-                        selected_skill_ids,
-                        selected_skill_mode,
-                        request_hint,
-                        max_context_tokens,
-                    )
-                    .await
-            }
-            Self::Legacy {
-                workspace: Some(workspace),
-            } => {
-                skill_manager
-                    .resolve_and_pin_activation_in_workspace_with_mode_and_budget(
-                        workspace,
-                        activation_id,
-                        disabled_skill_ids,
-                        selected_skill_ids,
-                        selected_skill_mode,
-                        request_hint,
-                        max_context_tokens,
-                    )
-                    .await
-            }
-            Self::Legacy { workspace: None } => {
-                skill_manager
-                    .resolve_and_pin_activation_for_request_with_mode_and_budget(
-                        activation_id,
-                        disabled_skill_ids,
-                        selected_skill_ids,
-                        selected_skill_mode,
-                        request_hint,
-                        max_context_tokens,
-                    )
-                    .await
-            }
-        }
-    }
+    Ok(SessionSkillScope {
+        workspace,
+        project: None,
+    })
 }
 
 /// Resolve the same Project/workspace-aware catalog store used by Skill
@@ -162,12 +35,12 @@ pub(crate) async fn resolve_skill_store_for_session(
     let Some(skill_manager) = config.skill_manager.as_deref() else {
         return Ok(None);
     };
-    let scope = SkillResourceScope::resolve(config, session).await?;
+    let scope = resolve_skill_scope(config, session).await?;
     scope
         .store(skill_manager)
         .await
         .map(Some)
-        .map_err(|error| format!("Failed to resolve capability discovery store: {error}"))
+        .error_context("Failed to resolve capability discovery store")
 }
 
 #[derive(Debug, Clone, Default)]
@@ -208,8 +81,8 @@ pub(super) async fn load_skill_context(
     _must_resume_pinned_activation: bool,
 ) -> Result<SkillContextLoadResult, String> {
     if let Some(skill_manager) = config.skill_manager.as_ref() {
-        let resource_scope = SkillResourceScope::resolve(config, session).await?;
-        let workspace = resource_scope.workspace();
+        let resource_scope = resolve_skill_scope(config, session).await?;
+        let workspace = resource_scope.workspace.as_deref();
         let retained_selection_source = session
             .metadata
             .get(bamboo_skills::runtime_metadata::SKILL_RUNTIME_SELECTION_SOURCE_KEY)
@@ -221,18 +94,18 @@ pub(super) async fn load_skill_context(
         let mut retained_activation = resource_scope
             .pinned_activation(skill_manager, session_id)
             .await
-            .map_err(|error| format!("Failed to inspect retained workflow activation: {error}"))?;
+            .error_context("Failed to inspect retained workflow activation")?;
         let persisted_selection_requires_snapshot = retained_selection_source.as_deref()
             == Some("explicit")
             && session
-                .metadata
-                .get(bamboo_skills::runtime_metadata::SKILL_RUNTIME_SELECTED_SKILL_REVISIONS_KEY)
-                .and_then(|raw| serde_json::from_str::<BTreeMap<String, u64>>(raw).ok())
+                .metadata_json::<BTreeMap<String, u64>>(
+                    bamboo_skills::runtime_metadata::SKILL_RUNTIME_SELECTED_SKILL_REVISIONS_KEY,
+                )
                 .is_some_and(|revisions| !revisions.is_empty());
         let has_active_workflow = session
-            .metadata
-            .get(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY)
-            .and_then(|raw| serde_json::from_str::<bamboo_skills::ActiveWorkflow>(raw).ok())
+            .metadata_json::<bamboo_skills::ActiveWorkflow>(
+                bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY,
+            )
             .is_some_and(|active| active.status == bamboo_skills::WorkflowActivationStatus::Active);
         // A chat-boundary explicit pin is durable authority even before the
         // first execute starts. Restore it after a process restart regardless
@@ -300,9 +173,7 @@ pub(super) async fn load_skill_context(
             retained_activation = resource_scope
                 .pinned_activation(skill_manager, session_id)
                 .await
-                .map_err(|error| {
-                    format!("Failed to inspect restored workflow activation: {error}")
-                })?;
+                .error_context("Failed to inspect restored workflow activation")?;
         }
         if let Some(retained) = retained_activation.as_ref() {
             let requested_mode = config
@@ -317,8 +188,7 @@ pub(super) async fn load_skill_context(
             {
                 let requested = requested_ids
                     .iter()
-                    .map(|id| id.trim())
-                    .filter(|id| !id.is_empty())
+                    .filter_map(|id| bamboo_domain::trim_nonempty(id))
                     .collect::<BTreeSet<_>>();
                 let pinned = retained
                     .descriptor
@@ -345,11 +215,10 @@ pub(super) async fn load_skill_context(
             }
         }
         let continues_retained_activation = retained_activation.is_some();
-        let max_context_tokens = config
-            .token_budget
-            .as_ref()
-            .map(|budget| budget.max_context_tokens as usize)
-            .unwrap_or(bamboo_skills::DEFAULT_WORKFLOW_CATALOG_CONTEXT_TOKENS);
+        let max_context_tokens = config.token_budget.as_ref().map_or(
+            bamboo_skills::DEFAULT_WORKFLOW_CATALOG_CONTEXT_TOKENS,
+            |budget| budget.max_context_tokens as usize,
+        );
         let activation = if let Some(activation) = retained_activation {
             Some(activation)
         } else {
@@ -437,11 +306,9 @@ pub(super) async fn load_skill_context(
             }
             activation.catalog_diagnostic.clone()
         });
-        if let Some(selection) = session
-            .metadata
-            .get(bamboo_skills::WORKFLOW_SELECTION_METADATA_KEY)
-            .and_then(|raw| serde_json::from_str::<bamboo_skills::WorkflowSelection>(raw).ok())
-        {
+        if let Some(selection) = session.metadata_json::<bamboo_skills::WorkflowSelection>(
+            bamboo_skills::WORKFLOW_SELECTION_METADATA_KEY,
+        ) {
             let Some(entry) = catalog_entries
                 .iter()
                 .find(|entry| entry.id == selection.id)
@@ -563,9 +430,10 @@ pub(super) async fn load_skill_context(
         // Explicit selection needs its snapshot before the first tool call.
         let durable_snapshot =
             if activation.is_some() && selection_source.as_deref() == Some("explicit") {
-                let store = resource_scope.store(skill_manager).await.map_err(|error| {
-                    format!("Failed to resolve workflow snapshot store: {error}")
-                })?;
+                let store = resource_scope
+                    .store(skill_manager)
+                    .await
+                    .error_context("Failed to resolve workflow snapshot store")?;
                 store.export_activation_snapshot(session_id).await
             } else {
                 durable_active.map(|durable| durable.snapshot)

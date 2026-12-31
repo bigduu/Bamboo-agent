@@ -1,8 +1,9 @@
 use super::*;
 use bamboo_domain::{
     SessionChildOutcome, SessionMessageContent, SessionMessageId, SessionMessageKind,
-    SessionProviderMessage, ToolCall,
+    SessionMessageSource, SessionProviderMessage, ToolCall,
 };
+use sha2::{Digest, Sha256};
 
 fn tool_receipt(call: &str, result: Value) -> Message {
     let mut msg = Message::tool_result(call, result.to_string());

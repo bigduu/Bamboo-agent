@@ -128,8 +128,8 @@ async fn checkpoint(
         )
     };
     let mut candidate = current.clone();
-    candidate.metadata.insert(
-        GOLD_CONFIG_METADATA_KEY.into(),
+    candidate.set_raw_metadata(
+        GOLD_CONFIG_METADATA_KEY,
         serde_json::to_string(&goal).map_err(|error| failed(id, error))?,
     );
     candidate.metadata_version = candidate.metadata_version.saturating_add(1);
@@ -178,10 +178,7 @@ fn replay(session: &Session, key: Option<&PreparedMutationIdempotency>) -> Optio
 }
 
 fn goal_json(session: &Session) -> Option<&str> {
-    session
-        .metadata
-        .get(GOLD_CONFIG_METADATA_KEY)
-        .map(String::as_str)
+    session.raw_metadata(GOLD_CONFIG_METADATA_KEY)
 }
 
 fn response(id: &str, goal: Option<GoldConfig>, should_execute: bool) -> ChatResponse {

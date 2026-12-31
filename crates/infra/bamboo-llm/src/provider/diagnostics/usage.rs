@@ -29,32 +29,11 @@ impl CompletionDiagnostics {
     pub(crate) fn observe_provider_usage_frame(&self, chunks: &[LLMChunk]) {
         let mut state = None;
         for chunk in chunks {
-            let (snapshot, replaces_snapshot) = match *chunk {
-                LLMChunk::ProviderUsageReplace(usage) => (usage.into(), true),
-                LLMChunk::ProviderUsage {
-                    input_tokens,
-                    output_tokens,
-                    total_tokens,
-                    reasoning_tokens,
-                    cache_creation_input_tokens,
-                    cache_read_input_tokens,
-                    cache_write_input_tokens,
-                } => (
-                    ProviderUsageSnapshot {
-                        input_tokens,
-                        output_tokens,
-                        total_tokens,
-                        reasoning_tokens,
-                        cache_creation_input_tokens,
-                        cache_read_input_tokens,
-                        cache_write_input_tokens,
-                    },
-                    false,
-                ),
-                _ => continue,
+            let Some(snapshot) = chunk.provider_usage_snapshot() else {
+                continue;
             };
             let state = state.get_or_insert_with(|| self.state());
-            if replaces_snapshot {
+            if matches!(chunk, LLMChunk::ProviderUsageReplace(_)) {
                 state.observed_provider_usage = Some(snapshot);
             } else {
                 state

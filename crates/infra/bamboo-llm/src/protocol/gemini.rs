@@ -25,9 +25,7 @@
 use crate::protocol::{
     parse_data_url_base64, FromProvider, ProtocolError, ProtocolResult, ToProvider,
 };
-use bamboo_domain::ToolCall;
-use bamboo_domain::ToolSchema;
-use bamboo_domain::{Message, Role};
+use bamboo_domain::{Message, MessagePart, Role, ToolCall, ToolSchema};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -410,13 +408,13 @@ impl FromProvider<GeminiContent> for Message {
         for part in content.parts {
             if let Some(text) = part.text {
                 text_parts.push(text.clone());
-                content_parts.push(bamboo_domain::MessagePart::Text { text });
+                content_parts.push(MessagePart::Text { text });
             }
 
             if let Some(inline_data) = part.inline_data {
                 if let Some(url) = inline_data_to_data_url(&inline_data) {
                     has_image_parts = true;
-                    content_parts.push(bamboo_domain::MessagePart::ImageUrl {
+                    content_parts.push(MessagePart::ImageUrl {
                         image_url: bamboo_domain::ImageUrlRef { url, detail: None },
                     });
                 }
@@ -426,7 +424,7 @@ impl FromProvider<GeminiContent> for Message {
                 let file_uri = file_data.file_uri.trim();
                 if !file_uri.is_empty() {
                     has_image_parts = true;
-                    content_parts.push(bamboo_domain::MessagePart::ImageUrl {
+                    content_parts.push(MessagePart::ImageUrl {
                         image_url: bamboo_domain::ImageUrlRef {
                             url: file_uri.to_string(),
                             detail: None,
@@ -584,9 +582,7 @@ impl ToProvider<GeminiContent> for Message {
             // already lives inside functionResponse, so do not duplicate it.
             if let Some(content_parts) = self.content_parts.as_ref() {
                 parts.extend(content_parts.iter().filter_map(|part| match part {
-                    bamboo_domain::MessagePart::ImageUrl { .. } => {
-                        message_content_part_to_gemini_part(part)
-                    }
+                    MessagePart::ImageUrl { .. } => message_content_part_to_gemini_part(part),
                     _ => None,
                 }));
             }
@@ -603,16 +599,13 @@ impl ToProvider<GeminiContent> for Message {
             Role::Tool => "user", // Already handled above, but kept for completeness
         };
 
-        let mut parts = Vec::new();
-
         // Preserve multimodal parts (text + images) when available.
-        if let Some(content_parts) = self.content_parts.as_ref() {
-            for part in content_parts {
-                if let Some(gemini_part) = message_content_part_to_gemini_part(part) {
-                    parts.push(gemini_part);
-                }
-            }
-        }
+        let mut parts: Vec<_> = self
+            .content_parts
+            .iter()
+            .flatten()
+            .filter_map(message_content_part_to_gemini_part)
+            .collect();
 
         // Fall back to text projection if there are no explicit parts.
         if parts.is_empty() && !self.content.is_empty() {
@@ -702,23 +695,18 @@ impl ToProvider<Vec<GeminiTool>> for Vec<ToolSchema> {
     }
 }
 
-fn message_content_part_to_gemini_part(part: &bamboo_domain::MessagePart) -> Option<GeminiPart> {
+fn message_content_part_to_gemini_part(part: &MessagePart) -> Option<GeminiPart> {
     match part {
-        bamboo_domain::MessagePart::Text { text } => Some(GeminiPart {
+        MessagePart::Text { text } => Some(GeminiPart {
             text: Some(text.clone()),
             ..Default::default()
         }),
-        bamboo_domain::MessagePart::ImageUrl { image_url } => {
-            image_url_to_gemini_part(&image_url.url)
-        }
+        MessagePart::ImageUrl { image_url } => image_url_to_gemini_part(&image_url.url),
     }
 }
 
 fn image_url_to_gemini_part(url: &str) -> Option<GeminiPart> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
+    let trimmed = bamboo_domain::trim_nonempty(url)?;
 
     if let Some((mime_type, data)) = parse_data_url_base64(trimmed) {
         return Some(GeminiPart {

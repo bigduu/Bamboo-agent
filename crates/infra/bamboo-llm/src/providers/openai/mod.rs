@@ -101,10 +101,7 @@ fn observe_output_limits(
 impl OpenAIProvider {
     pub(crate) const DEFAULT_BASE_URL: &'static str = "https://api.openai.com/v1";
 
-    /// Creates a new OpenAI provider with an API key.
-    pub fn new(api_key: impl Into<String>) -> Self {
-        Self::from_core(ProviderCore::new(api_key, Self::DEFAULT_BASE_URL))
-    }
+    provider_builders!();
 
     pub(crate) fn from_core(core: ProviderCore) -> Self {
         Self {
@@ -121,25 +118,6 @@ impl OpenAIProvider {
         }
     }
 
-    /// Configure keyword masking applied as a last-moment scan of every outbound
-    /// request body (see [`crate::masking`]).
-    pub fn with_masking(mut self, masking_config: KeywordMaskingConfig) -> Self {
-        self.core.masking_config = masking_config.into();
-        self
-    }
-
-    /// Sets a custom base URL (e.g., for proxies or alternative endpoints).
-    pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
-        self.core.base_url = url.into();
-        self
-    }
-
-    /// Overrides the internal HTTP client (e.g., to enable a proxy).
-    pub fn with_client(mut self, client: Client) -> Self {
-        self.core.client = client;
-        self
-    }
-
     /// Use the pinned LiteLLM message types for Chat Completions requests.
     #[cfg(feature = "litellm-wire-types")]
     pub fn with_litellm_chat_messages(mut self) -> Self {
@@ -147,7 +125,7 @@ impl OpenAIProvider {
         self
     }
 
-    /// Decode Responses SSE envelopes and function calls with the pinned types.
+    /// Decode Responses event types and function calls while retaining the original SSE payload.
     #[cfg(feature = "litellm-wire-types")]
     pub fn with_litellm_responses_events(mut self) -> Self {
         self.litellm_responses_events = true;
@@ -196,12 +174,6 @@ impl OpenAIProvider {
         self
     }
 
-    /// Configure default reasoning effort for requests sent through this provider.
-    pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
-        self.core.default_reasoning_effort = effort;
-        self
-    }
-
     /// Enable or disable Bamboo-generated GPT-5.6+ prompt-cache
     /// controls for this provider instance.
     ///
@@ -209,12 +181,6 @@ impl OpenAIProvider {
     /// compatible upstreams can continue using their implicit prompt cache.
     pub fn with_explicit_prompt_cache(mut self, enabled: bool) -> Self {
         self.explicit_prompt_cache = enabled;
-        self
-    }
-
-    /// Configure request overrides for this provider.
-    pub fn with_request_overrides(mut self, overrides: Option<RequestOverridesConfig>) -> Self {
-        self.core.request_overrides = overrides;
         self
     }
 
@@ -262,31 +228,21 @@ impl OpenAIProvider {
             log_identity(session_log_id),
             diagnostic.relation.as_str(),
             diagnostic
-                .prefix_epoch
-                .map(|epoch| epoch.to_string())
-                .unwrap_or_else(|| "none".to_string()),
+                .prefix_epoch.map_or_else(|| "none".to_string(), |epoch| epoch.to_string()),
             diagnostic.reset_reason.as_deref().unwrap_or("none"),
             diagnostic.cache_key_sha256.as_deref().unwrap_or("absent"),
             diagnostic.top_level_sha256,
             diagnostic.input_item_count,
             diagnostic
-                .previous_input_item_count
-                .map(|count| count.to_string())
-                .unwrap_or_else(|| "none".to_string()),
+                .previous_input_item_count.map_or_else(|| "none".to_string(), |count| count.to_string()),
             diagnostic
-                .first_divergent_item
-                .map(|index| index.to_string())
-                .unwrap_or_else(|| "none".to_string()),
+                .first_divergent_item.map_or_else(|| "none".to_string(), |index| index.to_string()),
             diagnostic
                 .first_divergent_type
-                .as_deref()
-                .map(log_identity)
-                .unwrap_or_else(|| "none".to_string()),
+                .as_deref().map_or_else(|| "none".to_string(), log_identity),
             diagnostic
                 .cumulative_item_sha256
-                .last()
-                .map(String::as_str)
-                .unwrap_or("empty"),
+                .last().map_or("empty", String::as_str),
         );
     }
 }

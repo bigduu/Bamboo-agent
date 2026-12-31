@@ -220,7 +220,7 @@ impl MemoryStore {
                 preview,
                 receipt
             ]);
-            let revision = format!("{:x}", Sha256::digest(binding.to_string()));
+            let revision = bamboo_domain::sha256_hex(binding.to_string().as_bytes());
             Some(EvidenceReview {
                 store: self,
                 session,

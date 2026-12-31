@@ -17,6 +17,7 @@
 //!   trust exactly the worker/broker's own cert with no OS trust-store
 //!   changes.
 
+use bamboo_domain::ResultContext;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -310,7 +311,7 @@ impl BrokerClient {
             .to_text(),
         ))
         .await
-        .map_err(|e| BrokerError::Transport(format!("send hello: {e}")))?;
+        .map_err_context("send hello", BrokerError::Transport)?;
 
         loop {
             match source.next().await {
@@ -814,15 +815,6 @@ impl BrokerClient {
     /// connection leaves the result uncertain, so callers must retain their
     /// durable Host receipt and retry the same message id after reconnect.
     pub async fn ack_confirmed(&mut self, id: MsgId) -> BrokerResult<()> {
-        self.ack_confirmed_with_timeout(id, ACK_RECEIPT_TIMEOUT)
-            .await
-    }
-
-    async fn ack_confirmed_with_timeout(
-        &mut self,
-        id: MsgId,
-        receipt_timeout: Duration,
-    ) -> BrokerResult<()> {
         #[cfg(test)]
         if self.fail_next_ack.swap(false, Ordering::SeqCst) {
             return Err(BrokerError::Transport("injected broker ack failure".into()));
@@ -856,7 +848,7 @@ impl BrokerClient {
                 }
             }
         };
-        tokio::time::timeout(receipt_timeout, result)
+        tokio::time::timeout(ACK_RECEIPT_TIMEOUT, result)
             .await
             .map_err(|_| {
                 BrokerError::Transport("timed out waiting for broker ACK receipt".into())
@@ -923,7 +915,7 @@ impl BrokerClient {
         self.sink
             .send(Message::text(frame.to_text()))
             .await
-            .map_err(|e| BrokerError::Transport(format!("ws send: {e}")))
+            .map_err_context("ws send", BrokerError::Transport)
     }
 }
 

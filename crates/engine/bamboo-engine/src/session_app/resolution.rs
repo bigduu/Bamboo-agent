@@ -45,34 +45,26 @@ pub fn resolve_resume_config_snapshot(
     // Auxiliary models are global (config-derived), never session-bound.
     let areas = resolve_global_area_models(config, &resolved_provider_name, registry);
 
+    let split =
+        |role: Option<bamboo_llm::ResolvedModel>| role.map(|m| (m.model_name, m.provider)).unzip();
+    let (background_model, background_model_provider) = split(areas.background);
+    let (summarization_model, summarization_model_provider) = split(areas.summarization);
     ResumeConfigSnapshot {
         provider_name: resolved_provider_name,
         provider_type: resolved_provider_type,
-        fast_model: areas.fast.as_ref().map(|model| model.model_name.clone()),
-        fast_model_ref: areas.fast_ref.clone(),
-        background_model: areas
-            .background
-            .as_ref()
-            .map(|model| model.model_name.clone()),
-        background_model_ref: areas.background_ref.clone(),
-        background_model_provider: areas.background.map(|model| model.provider),
-        summarization_model: areas
-            .summarization
-            .as_ref()
-            .map(|model| model.model_name.clone()),
-        summarization_model_ref: areas.summarization_ref.clone(),
-        summarization_model_provider: areas.summarization.map(|model| model.provider),
+        fast_model: areas.fast.map(|model| model.model_name),
+        fast_model_ref: areas.fast_ref,
+        background_model,
+        background_model_ref: areas.background_ref,
+        background_model_provider,
+        summarization_model,
+        summarization_model_ref: areas.summarization_ref,
+        summarization_model_provider,
         disabled_tools: config.disabled_tool_references(),
         disabled_skill_ids: config.disabled_skill_ids(),
         image_fallback: resolve_image_fallback(config).ok().flatten(),
         gold_config: gold_config_override.or_else(|| {
-            resolve_gold_config(
-                config,
-                session
-                    .metadata
-                    .get(GOLD_CONFIG_METADATA_KEY)
-                    .map(String::as_str),
-            )
+            resolve_gold_config(config, session.raw_metadata(GOLD_CONFIG_METADATA_KEY))
         }),
     }
 }

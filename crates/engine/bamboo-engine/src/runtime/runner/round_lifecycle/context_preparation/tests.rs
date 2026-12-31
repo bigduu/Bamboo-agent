@@ -1,3 +1,4 @@
+use super::RequestProjection;
 use std::collections::BTreeMap;
 
 mod dynamic_range;
@@ -172,16 +173,10 @@ async fn required_packet_optional_fit_and_final_safe_cap_guard() {
     )
     .await
     .unwrap();
-    let usage = super::super::stream_execution::project_request_usage(
-        &minimal,
-        &prepared.prepared_context,
-        &config,
-        &[],
-        "test-model",
-        &llm,
-    )
-    .await
-    .unwrap();
+    let usage = RequestProjection::new(&config, "test-model", &[], &llm)
+        .measure(&minimal, &prepared.prepared_context, None)
+        .await
+        .unwrap();
     session.token_budget = Some(TokenBudget::with_safety_margin(
         usage.input_tokens + 65,
         64,
@@ -259,16 +254,10 @@ async fn required_packet_optional_fit_and_final_safe_cap_guard() {
         "Known provider tool",
         serde_json::json!({"type":"object","properties":{"query":{"type":"string"}}}),
     )];
-    let final_usage = super::super::stream_execution::project_request_usage(
-        &session,
-        &prepared.prepared_context,
-        &config,
-        &tools,
-        "test-model",
-        &llm,
-    )
-    .await
-    .unwrap();
+    let final_usage = RequestProjection::new(&config, "test-model", &tools, &llm)
+        .measure(&session, &prepared.prepared_context, None)
+        .await
+        .unwrap();
     assert!(final_usage.tool_schema_input_tokens > 0);
     assert!(final_usage.input_tokens > prepared.budget.max_request_input_tokens());
     assert!(
@@ -373,17 +362,11 @@ async fn projected_fixture_input_tokens(
     let budget = TokenBudget::for_model(128_000);
     let prepared =
         super::all_active_prepared_context(session, &budget, &TiktokenTokenCounter::default());
-    super::super::stream_execution::project_request_usage(
-        session,
-        &prepared,
-        config,
-        tools,
-        "test-model",
-        &noop_llm(),
-    )
-    .await
-    .expect("fixture provider-visible input projection")
-    .input_tokens
+    RequestProjection::new(config, "test-model", tools, &noop_llm())
+        .measure(session, &prepared, None)
+        .await
+        .expect("fixture provider-visible input projection")
+        .input_tokens
 }
 
 #[derive(Clone)]
@@ -1991,16 +1974,10 @@ async fn projected_relocation_does_not_double_reserve_large_system_env_context()
     )
     .await
     .expect("relocating an already-fitted env block must not reserve it twice");
-    let projected = super::super::stream_execution::project_request_usage(
-        &session,
-        &prepared.prepared_context,
-        &config,
-        &[],
-        "test-model",
-        &llm,
-    )
-    .await
-    .expect("provider-visible projection");
+    let projected = RequestProjection::new(&config, "test-model", &[], &llm)
+        .measure(&session, &prepared.prepared_context, None)
+        .await
+        .expect("provider-visible projection");
 
     assert!(projected.input_tokens <= request_input_limit);
     assert!(
@@ -2073,17 +2050,11 @@ async fn projected_compression_reseed_does_not_double_reserve_large_summary() {
     )
     .expect("message-only summary fit");
     assert!(
-        super::super::stream_execution::project_request_usage(
-            &session,
-            &naive,
-            &config,
-            &[],
-            "test-model",
-            &llm,
-        )
-        .await
-        .unwrap()
-        .input_tokens
+        RequestProjection::new(&config, "test-model", &[], &llm)
+            .measure(&session, &naive, None)
+            .await
+            .unwrap()
+            .input_tokens
             > request_input_limit
     );
     let prepared = prepare_round_context(
@@ -2097,16 +2068,10 @@ async fn projected_compression_reseed_does_not_double_reserve_large_summary() {
     )
     .await
     .expect("relocating an already-fitted summary must not reserve it twice");
-    let projected = super::super::stream_execution::project_request_usage(
-        &session,
-        &prepared.prepared_context,
-        &config,
-        &[],
-        "test-model",
-        &llm,
-    )
-    .await
-    .expect("provider-visible projection");
+    let projected = RequestProjection::new(&config, "test-model", &[], &llm)
+        .measure(&session, &prepared.prepared_context, None)
+        .await
+        .expect("provider-visible projection");
 
     assert!(projected.input_tokens <= request_input_limit);
     assert_eq!(
@@ -2213,16 +2178,10 @@ async fn projected_refit_handles_over_limit_vision_transform_exactly_once() {
         "fixture must make the transformed candidate itself exceed the input limit"
     );
     let projection_llm = noop_llm();
-    let naive_projection = super::super::stream_execution::project_request_usage(
-        &session,
-        &naive,
-        &config,
-        &[],
-        "test-model",
-        &projection_llm,
-    )
-    .await
-    .expect("provider-visible naive projection");
+    let naive_projection = RequestProjection::new(&config, "test-model", &[], &projection_llm)
+        .measure(&session, &naive, None)
+        .await
+        .expect("provider-visible naive projection");
     assert!(
         naive_projection.input_tokens
             > session
@@ -2259,16 +2218,10 @@ async fn projected_refit_handles_over_limit_vision_transform_exactly_once() {
         vec!["vision-test".to_string()],
         "bounded projection refits must not repeat the paid vision transform"
     );
-    let projected = super::super::stream_execution::project_request_usage(
-        &session,
-        &prepared.prepared_context,
-        &config,
-        &[],
-        "test-model",
-        &llm,
-    )
-    .await
-    .expect("provider-visible projection");
+    let projected = RequestProjection::new(&config, "test-model", &[], &llm)
+        .measure(&session, &prepared.prepared_context, None)
+        .await
+        .expect("provider-visible projection");
     assert!(
         counter.count_messages(&prepared.prepared_context.messages) <= request_input_limit,
         "refit must bring the transformed message vector itself back under the limit"
@@ -2441,25 +2394,18 @@ async fn prepare_round_context_refits_for_provider_visible_tool_schemas() {
             < without_tools_prepared.prepared_context.messages.len(),
         "the fixed schema footprint must reserve room before fitting history"
     );
-    let projected = super::super::stream_execution::project_request_usage(
-        &with_tools,
-        &with_tools_prepared.prepared_context,
-        &config,
-        std::slice::from_ref(&tool),
-        "test-model",
-        &llm,
-    )
-    .await
-    .expect("schema-aware final projection");
+    let projected =
+        RequestProjection::new(&config, "test-model", std::slice::from_ref(&tool), &llm)
+            .measure(&with_tools, &with_tools_prepared.prepared_context, None)
+            .await
+            .expect("schema-aware final projection");
     assert!(projected.tool_schema_input_tokens > 0);
     assert!(projected.input_tokens <= with_tools_prepared.budget.max_request_input_tokens());
 }
 
 #[tokio::test]
 async fn protected_history_omission_reaches_provider_after_refit_without_history_tool() {
-    use super::super::stream_execution::{
-        execute_llm_stream, project_request_usage, LlmStreamFrame,
-    };
+    use super::super::stream_execution::{execute_llm_stream, LlmStreamFrame};
     use bamboo_compression::preparation::is_protected_history_omission_notice;
 
     let _env_lock = isolate_prompt_safe_env_cache().await;
@@ -2502,7 +2448,8 @@ async fn protected_history_omission_reaches_provider_after_refit_without_history
         .unwrap()
         .id
         .clone();
-    let projected = project_request_usage(&session, &initial, &config, &[], "test-model", &llm)
+    let projected = RequestProjection::new(&config, "test-model", &[], &llm)
+        .measure(&session, &initial, None)
         .await
         .unwrap();
     assert!(projected.input_tokens > input_limit, "{projected:?}");
@@ -3393,11 +3340,8 @@ async fn retrieval_window_second_boundary_reserves_only_incremental_marker_growt
         TokenBudget::with_safety_margin(100_000, 0, BudgetStrategy::default(), 0);
     let frame = build_retrieval_window_accounting_frame(
         &session,
-        &config,
-        "test-model",
+        RequestProjection::new(&config, "test-model", &tool_schemas, &llm),
         &session.id,
-        &tool_schemas,
-        &llm,
         &accounting_budget,
         &counter,
     )
@@ -3983,16 +3927,10 @@ async fn check_native_reclaim(adaptive: bool) {
     assert_eq!(checkpoints.lock().expect("checkpoint list lock").len(), 1);
     assert!(model_calls.lock().expect("model call lock").is_empty());
 
-    let projected = super::super::stream_execution::project_request_usage(
-        &session,
-        &prepared.prepared_context,
-        &config,
-        &tool_schemas,
-        "test-model",
-        &llm,
-    )
-    .await
-    .expect("committed request should remain projectable");
+    let projected = RequestProjection::new(&config, "test-model", &tool_schemas, &llm)
+        .measure(&session, &prepared.prepared_context, None)
+        .await
+        .expect("committed request should remain projectable");
     assert!(projected.input_tokens <= event.retrieval_target_tokens);
 }
 
@@ -4183,11 +4121,8 @@ async fn retrieval_window_keeps_intact_request_when_only_the_archive_marker_exce
     let budget = |limit| TokenBudget::with_safety_margin(limit, 0, BudgetStrategy::default(), 0);
     let frame = build_retrieval_window_accounting_frame(
         &session,
-        &config,
-        "test-model",
+        RequestProjection::new(&config, "test-model", &tools, &llm),
         id,
-        &tools,
-        &llm,
         &budget(32_000),
         &TiktokenTokenCounter::default(),
     )
@@ -4232,11 +4167,8 @@ async fn retrieval_window_marker_exception_never_bypasses_an_unfinished_exchange
     let budget = TokenBudget::with_safety_margin(16_000, 0, BudgetStrategy::default(), 0);
     let frame = build_retrieval_window_accounting_frame(
         &session,
-        &config,
-        "test-model",
+        RequestProjection::new(&config, "test-model", &tools, &llm),
         id,
-        &tools,
-        &llm,
         &budget,
         &counter,
     )
@@ -6287,11 +6219,13 @@ async fn retrieval_window_provider_overflow_archives_all_eligible_groups_without
         if !starts_below_configured_target {
             let frame = super::build_retrieval_window_accounting_frame(
                 &session,
-                &config,
-                "test-model",
+                RequestProjection::new(
+                    &config,
+                    "test-model",
+                    &[retrieval_history_tool_schema()],
+                    &llm,
+                ),
                 &session_id,
-                &[retrieval_history_tool_schema()],
-                &llm,
                 session.token_budget.as_ref().unwrap(),
                 &TiktokenTokenCounter::default(),
             )

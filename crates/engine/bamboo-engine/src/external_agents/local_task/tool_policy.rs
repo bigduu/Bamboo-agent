@@ -9,6 +9,7 @@ use bamboo_agent_core::tools::{
     HostFrameworkSessionTool, RetainedToolExecution, Tool, ToolCall, ToolError,
     ToolExecutionContext, ToolOutcome, ToolResult, ToolSchema,
 };
+use bamboo_domain::ResultContext;
 use bamboo_skills::named_agents::BuiltinDelegate;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -119,10 +120,7 @@ impl LocalChildTools {
         allowed.remove(READER);
         let brief = Binding::current(session)
             .filter(|_| !disabled_names.contains(READER) && !inner.owns_exact_tool(READER));
-        let read_only = session
-            .agent_runtime_state
-            .as_ref()
-            .is_some_and(|state| state.read_only || state.plan_mode.is_some());
+        let read_only = session.runtime_read_only_or_planning();
         if read_only {
             allowed.retain(|name| {
                 matches!(
@@ -262,9 +260,10 @@ impl LocalChildTools {
         call: &ToolCall,
         ctx: &ToolExecutionContext<'_>,
     ) -> Result<(), ToolError> {
-        if ctx.session_id != Some(self.child_id.as_str()) || ctx.tool_call_id != call.id {
-            return Err(ToolError::execution("local Child tool owner changed"));
-        }
+        ToolError::fail_if(
+            ctx.session_id != Some(self.child_id.as_str()) || ctx.tool_call_id != call.id,
+            "local Child tool owner changed",
+        )?;
         Ok(())
     }
     fn fresh_name(&self, reference: &str) -> Option<String> {
@@ -277,31 +276,25 @@ impl LocalChildTools {
         .filter(|name| self.allowed.contains(name) || self.framework.contains_key(name))
     }
     fn check_retained(&self, retained: &RetainedToolExecution) -> Result<(), ToolError> {
-        if retained.execution_name() == READER {
-            return Err(ToolError::execution(UNAVAILABLE));
-        }
-        if retained.execution_name() == "spawn_session" && !retained.contract_known() {
-            return Err(ToolError::execution(
-                "retained Child spawn owner has unknown provenance; resend explicitly",
-            ));
-        }
-        if !retained.owner_is_available(self) {
-            return Err(ToolError::execution(
-                "retained Child exact owner/instance is unavailable; resend explicitly",
-            ));
-        }
-        if SessionToolKind::from_execution_name(retained.execution_name()).is_some()
-            && !retained.framework_instance_is_available(self)
-            && !(retained.execution_name() == "spawn_session"
-                && retained.contract_known()
-                && retained.execution_contract()
-                    != Some(bamboo_agent_core::tools::FRAMEWORK_ROOT_SPAWN_CONTRACT_V1)
-                && self.legacy_allowed.contains("spawn_session"))
-        {
-            return Err(ToolError::execution(
-                "retained Child framework instance is unavailable; resend explicitly",
-            ));
-        }
+        ToolError::fail_if(retained.execution_name() == READER, UNAVAILABLE)?;
+        ToolError::fail_if(
+            retained.execution_name() == "spawn_session" && !retained.contract_known(),
+            "retained Child spawn owner has unknown provenance; resend explicitly",
+        )?;
+        ToolError::fail_if(
+            !retained.owner_is_available(self),
+            "retained Child exact owner/instance is unavailable; resend explicitly",
+        )?;
+        ToolError::fail_if(
+            SessionToolKind::from_execution_name(retained.execution_name()).is_some()
+                && !retained.framework_instance_is_available(self)
+                && !(retained.execution_name() == "spawn_session"
+                    && retained.contract_known()
+                    && retained.execution_contract()
+                        != Some(bamboo_agent_core::tools::FRAMEWORK_ROOT_SPAWN_CONTRACT_V1)
+                    && self.legacy_allowed.contains("spawn_session")),
+            "retained Child framework instance is unavailable; resend explicitly",
+        )?;
         Ok(())
     }
     fn framework_for_call(
@@ -350,9 +343,7 @@ impl LocalChildTools {
         self.store
             .publish_child_actor_runtime_event(&self.owner, Box::new(|validate| validate()))
             .await
-            .map_err(|error| {
-                ToolError::Execution(format!("local Child tool fence rejected: {error}"))
-            })
+            .map_err_context("local Child tool fence rejected", ToolError::Execution)
     }
 
     async fn read_brief(&self, ctx: &ToolExecutionContext<'_>) -> Result<ToolOutcome, ToolError> {

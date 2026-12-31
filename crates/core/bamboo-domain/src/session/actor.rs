@@ -188,6 +188,15 @@ pub struct ActorSession {
 }
 
 impl ActorSession {
+    /// Compare projected lineage only. The caller must still verify lifetimes
+    /// and any authority required for the operation.
+    pub fn is_direct_child_of(&self, parent: &Self) -> bool {
+        self.parent_actor_id.as_deref() == Some(parent.actor_id.as_str())
+            && self.root_actor_id == parent.root_actor_id
+            && self.project_id == parent.project_id
+            && parent.spawn_depth.checked_add(1) == Some(self.spawn_depth)
+    }
+
     /// Derive stable actor identity and current Project context from a saved Session.
     pub fn from_session(session: &Session) -> Result<Self, ActorDirectoryError> {
         let actor_id = session.id.as_str();

@@ -10,7 +10,7 @@ async fn existing(data: &Path) -> anyhow::Result<(TicketService, Authority)> {
     // The lifetime OS lock rejects a live Host. Run stop proof remains the
     // existing trusted Runtime's durable fact, never a CLI boolean or PID guess.
     let service = offline_service(data, &source.session)?;
-    let binding = service.published()?.1.binding;
+    let binding = service.published_binding()?;
     Ok((service, owner(binding)))
 }
 

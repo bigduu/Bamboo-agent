@@ -1,5 +1,6 @@
 mod checkpoint;
 mod workspace;
+use crate::error::or_respond;
 use actix_web::{http::StatusCode, web, HttpResponse, Result};
 pub use checkpoint::{confirm_checkpoint, preview_checkpoint, ConfirmRequest, PreviewRequest};
 
@@ -34,16 +35,15 @@ pub async fn restore_session_state(
     let restore_files = req.restore_files;
 
     if target_message_id.is_empty() {
-        return Ok(HttpResponse::BadRequest().json(serde_json::json!({
-            "error": crate::error::error_value("target_message_id is required"),
-            "session_id": session_id,
-        })));
+        return Ok(
+            HttpResponse::BadRequest().json(crate::error::session_error_body(
+                "target_message_id is required",
+                &session_id,
+            )),
+        );
     }
 
-    let mut session = match editable_session(&state, &session_id).await? {
-        Ok(session) => session,
-        Err(response) => return Ok(*response),
-    };
+    let mut session = or_respond!(editable_session(&state, &session_id).await?);
     if session
         .metadata
         .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY)

@@ -3,7 +3,7 @@ mod prepare;
 mod selected;
 mod stream;
 
-use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
+use actix_web::{web, HttpRequest, HttpResponse};
 
 use crate::{app_state::AppState, error::AppError, handlers::llm_compat::activation};
 use bamboo_llm::api::models::ChatCompletionRequest;
@@ -33,11 +33,7 @@ pub async fn chat_completions(
             } else {
                 "Receipt activation requires model=bamboo-agent, empty messages/tools and no generation or streaming options"
             };
-            return Ok(activation::error(
-                StatusCode::BAD_REQUEST,
-                "unsupported_bamboo_activation_body",
-                message,
-            ));
+            return Ok(activation::invalid_body(message));
         }
         if completion {
             return Ok(selected::complete(app_state, http, stream, include_usage).await);

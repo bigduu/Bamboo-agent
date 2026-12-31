@@ -1,6 +1,9 @@
+#[path = "src/services/frontend_archive.rs"]
+mod frontend_archive;
+
 use chrono::{DateTime, Utc};
+use frontend_archive::{invalid_data, validate_archive_path, ArchiveEntryKind, ArchivePaths};
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{self, Cursor, Read};
@@ -53,161 +56,12 @@ pub struct ValidatedFrontendPackage {
     pub zip_bytes: Vec<u8>,
 }
 
-fn invalid_data(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.into())
-}
-
 fn parse_manifest(bytes: &[u8], source: &str) -> io::Result<FrontendManifest> {
     serde_json::from_slice(bytes)
         .map_err(|error| invalid_data(format!("invalid {source}: {error}")))
 }
 
-fn is_windows_reserved_name(component: &str) -> bool {
-    let stem = component
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    let numbered_device = stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"));
-
-    matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || matches!(
-        numbered_device,
-        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
-    )
-}
-
-fn validate_archive_path(path: &str) -> io::Result<String> {
-    if path.is_empty()
-        || path.starts_with('/')
-        || path.ends_with('/')
-        || path.contains('\\')
-        || path.contains(':')
-        || path.contains('\0')
-    {
-        return Err(invalid_data(format!(
-            "frontend archive contains a non-portable path: {path:?}"
-        )));
-    }
-
-    let mut normalized = Vec::new();
-    for component in path.split('/') {
-        if component.is_empty()
-            || component == "."
-            || component == ".."
-            || component.ends_with(['.', ' '])
-            || component
-                .bytes()
-                .any(|byte| byte < b' ' || matches!(byte, b'<' | b'>' | b'"' | b'|' | b'?' | b'*'))
-            || is_windows_reserved_name(component)
-        {
-            return Err(invalid_data(format!(
-                "frontend archive contains an unsafe path: {path:?}"
-            )));
-        }
-        normalized.push(component);
-    }
-
-    Ok(normalized.join("/"))
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ArchiveEntryKind {
-    File,
-    Directory,
-}
-
-fn portable_key(path: &str) -> String {
-    path.to_lowercase()
-}
-
-fn parent_paths(path: &str) -> impl Iterator<Item = &str> {
-    path.match_indices('/').map(|(index, _)| &path[..index])
-}
-
-fn register_parent_directories(
-    path: &str,
-    entries: &HashMap<String, (String, ArchiveEntryKind)>,
-    required_directories: &mut HashMap<String, String>,
-) -> io::Result<()> {
-    for parent in parent_paths(path) {
-        let key = portable_key(parent);
-        if let Some((existing, existing_kind)) = entries.get(&key) {
-            if *existing_kind == ArchiveEntryKind::File {
-                return Err(invalid_data(format!(
-                    "frontend archive file {existing:?} conflicts with required directory {parent:?}"
-                )));
-            }
-            if existing != parent {
-                return Err(invalid_data(format!(
-                    "frontend archive directories {existing:?} and {parent:?} collide on case-insensitive filesystems"
-                )));
-            }
-        }
-        if let Some(existing) = required_directories.get(&key) {
-            if existing != parent {
-                return Err(invalid_data(format!(
-                    "frontend archive directories {existing:?} and {parent:?} collide on case-insensitive filesystems"
-                )));
-            }
-        } else {
-            required_directories.insert(key, parent.to_owned());
-        }
-    }
-    Ok(())
-}
-
-fn register_archive_entry(
-    path: &str,
-    kind: ArchiveEntryKind,
-    entries: &mut HashMap<String, (String, ArchiveEntryKind)>,
-    required_directories: &mut HashMap<String, String>,
-) -> io::Result<()> {
-    register_parent_directories(path, entries, required_directories)?;
-
-    let key = portable_key(path);
-    if kind == ArchiveEntryKind::File {
-        if let Some(required) = required_directories.get(&key) {
-            return Err(invalid_data(format!(
-                "frontend archive file {path:?} conflicts with required directory {required:?}"
-            )));
-        }
-    } else if let Some(required) = required_directories.get(&key) {
-        if required != path {
-            return Err(invalid_data(format!(
-                "frontend archive directories {required:?} and {path:?} collide on case-insensitive filesystems"
-            )));
-        }
-    }
-
-    if let Some((existing, existing_kind)) = entries.get(&key) {
-        if existing != path {
-            return Err(invalid_data(format!(
-                "frontend archive paths {existing:?} and {path:?} collide on case-insensitive filesystems"
-            )));
-        }
-        if *existing_kind != kind {
-            return Err(invalid_data(format!(
-                "frontend archive path {path:?} is both a file and a directory"
-            )));
-        }
-        if kind == ArchiveEntryKind::File {
-            return Err(invalid_data(format!(
-                "frontend archive contains duplicate path {path:?}"
-            )));
-        }
-        return Ok(());
-    }
-
-    entries.insert(key, (path.to_owned(), kind));
-    Ok(())
-}
-
-fn validate_manifest_fields(manifest: &FrontendManifest) -> io::Result<String> {
+fn validate_manifest_fields(manifest: &FrontendManifest) -> io::Result<()> {
     if manifest.schema_version != 1 {
         return Err(invalid_data(format!(
             "unsupported frontend manifest schema_version {}; expected 1",
@@ -254,7 +108,7 @@ pub fn validate_frontend_package(frontend_root: &Path) -> io::Result<ValidatedFr
         )
     })?;
     let sidecar = parse_manifest(&sidecar_bytes, "frontend sidecar manifest")?;
-    let normalized_entry = validate_manifest_fields(&sidecar)?;
+    validate_manifest_fields(&sidecar)?;
 
     let zip_bytes = fs::read(&zip_path).map_err(|error| {
         io::Error::new(
@@ -288,8 +142,7 @@ pub fn validate_frontend_package(frontend_root: &Path) -> io::Result<ValidatedFr
         ));
     }
 
-    let mut portable_paths = HashMap::new();
-    let mut required_directories = HashMap::new();
+    let mut paths = ArchivePaths::default();
     let mut contains_entry = false;
 
     for index in 0..archive.len() {
@@ -302,24 +155,18 @@ pub fn validate_frontend_package(frontend_root: &Path) -> io::Result<ValidatedFr
             .name()
             .map_err(|error| invalid_data(format!("invalid frontend zip entry name: {error}")))?
             .into_owned();
-        let path_to_validate = raw_name.strip_suffix('/').unwrap_or(&raw_name);
-        let normalized = validate_archive_path(path_to_validate)?;
+        let normalized = raw_name.strip_suffix('/').unwrap_or(&raw_name);
+        validate_archive_path(normalized)?;
         let kind = if file.is_dir() {
             ArchiveEntryKind::Directory
         } else {
             ArchiveEntryKind::File
         };
-        register_archive_entry(
-            &normalized,
-            kind,
-            &mut portable_paths,
-            &mut required_directories,
-        )?;
-
+        paths.register(normalized, kind)?;
         if kind == ArchiveEntryKind::Directory {
             continue;
         }
-        if normalized == normalized_entry {
+        if normalized == sidecar.entry {
             contains_entry = true;
         }
         io::copy(&mut file, &mut io::sink()).map_err(|error| {
@@ -327,9 +174,6 @@ pub fn validate_frontend_package(frontend_root: &Path) -> io::Result<ValidatedFr
                 "cannot read frontend archive entry {normalized:?}: {error}"
             ))
         })?;
-        if normalized == "frontend-manifest.json" {
-            continue;
-        }
     }
 
     if !contains_entry {

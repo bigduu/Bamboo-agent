@@ -36,7 +36,7 @@ fn checkpoint(rejected: &[&ToolCall]) -> (Session, AgentLoopConfig, RoundToolDis
     commit_tool_call_checkpoint(
         &mut child,
         Message::assistant("", Some(vec![call])),
-        &mut None,
+        Vec::new(),
         rejected,
     )
     .unwrap();

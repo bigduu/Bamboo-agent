@@ -14,37 +14,57 @@ pub(super) struct BashOutput<'a> {
     pub(super) stderr: String,
 }
 
-pub(super) fn unchanged(raw: &str) -> CompressionResult {
-    CompressionResult {
-        compressed: raw.to_owned(),
-        was_compressed: false,
-    }
-}
-
 pub(super) fn compress(
     raw: &str,
     plain: fn(&str) -> CompressionResult,
     handle: fn(BashOutput<'_>) -> CompressionResult,
 ) -> CompressionResult {
     if raw.len() < MIN_COMPRESS_LEN {
-        return unchanged(raw);
+        return CompressionResult::unchanged(raw);
     }
-    let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
-        return plain(raw);
+    BashOutput::parse(raw).map_or_else(|| plain(raw), handle)
+}
+
+// Light mode has no scenario threshold or line caps. An ANSI-only change
+// still counts, even if duplicate markers restore the original length.
+pub(crate) fn apply_light_compression(raw: &str) -> CompressionResult {
+    fn reduce(clean: &str) -> String {
+        filters::collapse_duplicate_lines(&filters::collapse_blank_lines(clean), 3)
+    }
+    let Some(output) = BashOutput::parse(raw) else {
+        let compressed = reduce(&filters::strip_ansi(raw));
+        return CompressionResult {
+            was_compressed: compressed.len() != raw.len(),
+            compressed,
+        };
     };
-    handle(BashOutput {
-        raw,
-        stdout: filters::strip_ansi(field(&parsed, "stdout")),
-        stderr: filters::strip_ansi(field(&parsed, "stderr")),
-        parsed,
-    })
+    let stdout = reduce(&output.stdout);
+    let stderr = reduce(&output.stderr);
+    if stdout.len() == output.stdout.len()
+        && stderr.len() == output.stderr.len()
+        && output.stdout.len() == output.original("stdout").len()
+        && output.stderr.len() == output.original("stderr").len()
+    {
+        return CompressionResult::unchanged(raw);
+    }
+    output.replace_with((stdout, stderr), |_, _| raw.to_owned())
 }
 
 fn field<'a>(parsed: &'a Value, name: &str) -> &'a str {
     parsed.get(name).and_then(Value::as_str).unwrap_or_default()
 }
 
-impl BashOutput<'_> {
+impl<'a> BashOutput<'a> {
+    fn parse(raw: &'a str) -> Option<Self> {
+        let parsed = serde_json::from_str(raw).ok()?;
+        Some(Self {
+            raw,
+            stdout: filters::strip_ansi(field(&parsed, "stdout")),
+            stderr: filters::strip_ansi(field(&parsed, "stderr")),
+            parsed,
+        })
+    }
+
     pub(super) fn original(&self, name: &str) -> &str {
         field(&self.parsed, name)
     }

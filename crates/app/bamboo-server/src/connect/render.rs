@@ -18,6 +18,7 @@
 //! (`connect::approvals`) and, once answered, calling `stream_execution`
 //! again on the resumed run's stream.
 
+use bamboo_notification::policy::truncate_chars;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -116,16 +117,6 @@ pub fn chunk_message(text: &str, limit: usize) -> Vec<String> {
         .chunks(limit.max(1))
         .map(|chunk| chunk.iter().collect())
         .collect()
-}
-
-/// Truncate `text` to at most `max` characters, appending an ellipsis when cut.
-fn truncate_chars(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max).collect();
-    out.push('…');
-    out
 }
 
 /// Keep the LAST `max` characters of `text` (a "tail-keep" truncation, as
@@ -390,8 +381,7 @@ impl StreamingRenderer {
         let now = Instant::now();
         let interval_ok = self
             .last_edit_at
-            .map(|at| now.duration_since(at) >= EDIT_MIN_INTERVAL)
-            .unwrap_or(true);
+            .is_none_or(|at| now.duration_since(at) >= EDIT_MIN_INTERVAL);
         if !interval_ok || self.chars_since_edit < EDIT_MIN_NEW_CHARS {
             return;
         }

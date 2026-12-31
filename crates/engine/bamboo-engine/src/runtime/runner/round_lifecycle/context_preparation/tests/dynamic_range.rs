@@ -1,3 +1,4 @@
+use super::super::RequestProjection;
 use super::*;
 
 #[test]
@@ -132,10 +133,7 @@ async fn shared_range_summary_trigger_includes_the_complete_provider_request() {
         config.context_management.strategy = strategy;
         let preflight = super::super::retrieval_window_preflight(
             &session,
-            &config,
-            "test-model",
-            &schemas,
-            &provider,
+            RequestProjection::new(&config, "test-model", &schemas, &provider),
             &budget,
             &counter,
         )
@@ -190,16 +188,10 @@ async fn shared_range_summary_trigger_includes_the_complete_provider_request() {
         );
         assert!(!calls.lock().unwrap().is_empty(), "strategy={strategy:?}");
         assert!(session.messages.iter().any(|message| message.compressed));
-        let projected = super::super::super::stream_execution::project_request_usage(
-            &session,
-            &prepared.prepared_context,
-            &config,
-            &schemas,
-            "test-model",
-            &provider,
-        )
-        .await
-        .unwrap();
+        let projected = RequestProjection::new(&config, "test-model", &schemas, &provider)
+            .measure(&session, &prepared.prepared_context, None)
+            .await
+            .unwrap();
         assert!(projected.input_tokens <= 25_000, "strategy={strategy:?}");
         assert!(
             session

@@ -1,3 +1,4 @@
+use crate::handlers::llm_compat::output_limit;
 use actix_web::web;
 
 use crate::{app_state::AppState, error::AppError};
@@ -26,11 +27,10 @@ pub(super) async fn prepare_chat_request(
         }
     };
     let vision_provider = if require_vision {
-        if stream || request.tools.is_some() || request.tool_choice.is_some() {
-            return Err(AppError::bad_request(
-                "Vision decisions require non-streaming requests without tools",
-            ));
-        }
+        AppError::bad_request_if(
+            stream || request.tools.is_some() || request.tool_choice.is_some(),
+            "Vision decisions require non-streaming requests without tools",
+        )?;
         let target = super::super::models::vision_target(&config_snapshot)
             .filter(|target| {
                 Some(&target.provider) == provider_name.as_ref() && target.model == resolved_model
@@ -73,11 +73,7 @@ pub(super) async fn prepare_chat_request(
         ));
     }
     let internal_tools = convert_tools(request.tools)?;
-    let max_tokens = request
-        .parameters
-        .get("max_tokens")
-        .and_then(|value| value.as_u64())
-        .map(|value| value as u32);
+    let max_tokens = output_limit(&request.parameters, "max_tokens");
     let options = forward::request_options(&request.parameters);
     let estimated_prompt_tokens = estimate_prompt_tokens(&internal_messages);
 

@@ -248,8 +248,12 @@ mod coordinator_reads {
                 let completion = typed_test_completion(&child);
                 let result = completion.source.as_ref().unwrap().result(&child, &parent);
                 let mut projection = sealed_child_report(&completion, &child, &parent).unwrap();
-                let mut envelope =
-                    child_completion_envelope(&completion, child.created_at, result, &msg);
+                let mut envelope = child_completion_envelope(
+                    &completion,
+                    child.created_at,
+                    result.as_deref(),
+                    &msg,
+                );
                 assert!(bound_typed_child_delivery(
                     &mut envelope,
                     &mut msg,

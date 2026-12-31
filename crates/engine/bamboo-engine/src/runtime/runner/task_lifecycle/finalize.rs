@@ -38,11 +38,10 @@ pub(in crate::runtime::runner) async fn finalize_task_context(
     }
 
     let version = ctx.version;
-    let task_list_title = session
-        .task_list
-        .as_ref()
-        .map(|task_list| task_list.title.clone())
-        .unwrap_or_else(|| "Agent Tasks".to_string());
+    let task_list_title = session.task_list.as_ref().map_or_else(
+        || "Agent Tasks".to_string(),
+        |task_list| task_list.title.clone(),
+    );
     session.set_task_list_version_meta(version.to_string());
     let mut task_list = ctx.into_task_list_with_title(task_list_title);
     task_list.session_id.clone_from(&session.id);

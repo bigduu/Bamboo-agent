@@ -1,5 +1,6 @@
 //! Image fallback and attachment resolution helpers for the agent loop runner.
 
+use bamboo_domain::JsonFields;
 use std::sync::Arc;
 
 use crate::runtime::config::{AgentLoopConfig, ImageFallbackConfig};
@@ -95,37 +96,6 @@ pub(crate) async fn apply_image_fallback_to_llm_messages_reusing(
     .await
 }
 
-/// Fresh ViewImage results fail atomically; a partial description is never
-/// substituted for a successful tool result.
-async fn apply_strict_image_fallback_to_llm_messages(
-    messages: &mut [Message],
-    fallback: ImageFallbackConfig,
-    attachment_reader: Option<&dyn AttachmentReader>,
-    llm: Option<&Arc<dyn LLMProvider>>,
-    focus: Option<&str>,
-    config: &AgentLoopConfig,
-) -> std::result::Result<(), AgentError> {
-    bamboo_llm::validate_tool_image_budget(messages.iter()).map_err(AgentError::LLM)?;
-    tokio::time::timeout(
-        VISION_TIMEOUT,
-        rewrite::apply_image_fallback_to_llm_messages(
-            messages,
-            fallback,
-            attachment_reader,
-            llm,
-            rewrite::VisionDescriptionOptions {
-                failure_policy: rewrite::VisionFailurePolicy::Error,
-                focus,
-                // A fresh ViewImage result has its own description request.
-                reuse: None,
-                config: Some(config),
-            },
-        ),
-    )
-    .await
-    .map_err(|_| AgentError::LLM(VISION_TIMEOUT_MESSAGE.into()))?
-}
-
 #[cfg(test)]
 mod tests;
 
@@ -193,6 +163,8 @@ async fn resolve_checked_vision_target(
     .map_err(|_| AgentError::LLM("Vision model resolution timed out. No image was sent.".into()))?
 }
 
+/// Fresh ViewImage results fail atomically; a partial description is never
+/// substituted for a successful tool result.
 pub(crate) async fn describe_tool_images(
     config: &AgentLoopConfig,
     target: &ResolvedModel,
@@ -203,30 +175,35 @@ pub(crate) async fn describe_tool_images(
     // including any authorized pre-tool rewrite.
     let focus = serde_json::from_str::<serde_json::Value>(&result.result)
         .ok()
-        .and_then(|value| {
-            value
-                .get("prompt")
-                .and_then(|value| value.as_str())
-                .map(str::to_owned)
-        });
+        .and_then(|value| value.str_field("prompt").map(str::to_owned));
     let mut messages = [Message::tool_result_with_images(
         "vision-description",
         &result.result,
         true,
         result.images.clone(),
     )];
-    apply_strict_image_fallback_to_llm_messages(
-        &mut messages,
-        ImageFallbackConfig {
-            mode: crate::runtime::config::ImageFallbackMode::Vision,
-            vision_model: Some(target.model_name.clone()),
-        },
-        None,
-        Some(&target.provider),
-        focus.as_deref(),
-        config,
+    bamboo_llm::validate_tool_image_budget(messages.iter()).map_err(AgentError::LLM)?;
+    tokio::time::timeout(
+        VISION_TIMEOUT,
+        rewrite::apply_image_fallback_to_llm_messages(
+            &mut messages,
+            ImageFallbackConfig {
+                mode: crate::runtime::config::ImageFallbackMode::Vision,
+                vision_model: Some(target.model_name.clone()),
+            },
+            None,
+            Some(&target.provider),
+            rewrite::VisionDescriptionOptions {
+                failure_policy: rewrite::VisionFailurePolicy::Error,
+                focus: focus.as_deref(),
+                // A fresh ViewImage result has its own description request.
+                reuse: None,
+                config: Some(config),
+            },
+        ),
     )
-    .await?;
+    .await
+    .map_err(|_| AgentError::LLM(VISION_TIMEOUT_MESSAGE.into()))??;
     result.result = std::mem::take(&mut messages[0].content);
     result.images.clear();
     Ok(())

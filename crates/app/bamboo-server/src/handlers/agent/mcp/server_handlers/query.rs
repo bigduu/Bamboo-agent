@@ -10,26 +10,11 @@ use super::super::api_types::{to_api_config, McpServerApiRecord, ServerListRespo
 /// # HTTP Route
 /// `GET /mcp/servers`
 pub async fn list_servers(state: web::Data<AppState>) -> impl Responder {
-    let config = state.config.read().await.clone();
+    let configured = state.config.read().await.mcp.servers.clone();
     let snapshot = state.mcp_manager.snapshot();
-    let servers: Vec<McpServerApiRecord> = config
-        .mcp
-        .servers
+    let servers = configured
         .iter()
-        .map(|server_cfg| {
-            let runtime = snapshot.server_info(&server_cfg.id).unwrap_or_default();
-            McpServerApiRecord {
-                id: server_cfg.id.clone(),
-                name: server_cfg.name.clone(),
-                enabled: server_cfg.enabled,
-                status: runtime.status.to_string(),
-                tool_count: runtime.tool_count,
-                last_error: runtime.last_error.clone(),
-                restart_count: runtime.restart_count,
-                config: to_api_config(server_cfg),
-                runtime,
-            }
-        })
+        .map(|server| server_record(server, &snapshot))
         .collect();
 
     HttpResponse::Ok().json(ServerListResponse { servers })
@@ -42,12 +27,15 @@ pub async fn list_servers(state: web::Data<AppState>) -> impl Responder {
 pub async fn get_server(state: web::Data<AppState>, path: web::Path<String>) -> impl Responder {
     let server_id = path.into_inner();
 
-    let config = state.config.read().await.clone();
-    let Some(server_cfg) = config
+    let Some(server_cfg) = state
+        .config
+        .read()
+        .await
         .mcp
         .servers
         .iter()
         .find(|server| server.id == server_id)
+        .cloned()
     else {
         return json_error(
             StatusCode::NOT_FOUND,
@@ -55,9 +43,15 @@ pub async fn get_server(state: web::Data<AppState>, path: web::Path<String>) -> 
         );
     };
 
-    let snapshot = state.mcp_manager.snapshot();
-    let runtime = snapshot.server_info(&server_id).unwrap_or_default();
-    let server_info = McpServerApiRecord {
+    HttpResponse::Ok().json(server_record(&server_cfg, &state.mcp_manager.snapshot()))
+}
+
+fn server_record(
+    server_cfg: &bamboo_mcp::McpServerConfig,
+    snapshot: &bamboo_mcp::McpRuntimeSnapshot,
+) -> McpServerApiRecord {
+    let runtime = snapshot.server_info(&server_cfg.id).unwrap_or_default();
+    McpServerApiRecord {
         id: server_cfg.id.clone(),
         name: server_cfg.name.clone(),
         enabled: server_cfg.enabled,
@@ -67,9 +61,7 @@ pub async fn get_server(state: web::Data<AppState>, path: web::Path<String>) -> 
         restart_count: runtime.restart_count,
         config: to_api_config(server_cfg),
         runtime,
-    };
-
-    HttpResponse::Ok().json(server_info)
+    }
 }
 
 #[cfg(test)]

@@ -1,19 +1,15 @@
 //! Fixed immutable view selectors are observations, never read grants.
 
 use bamboo_agent_core::tools::{ToolCtx, ToolError, ToolResult};
+use bamboo_domain::sha256_hex as digest;
 use bamboo_domain::{Session, SessionKind};
 use bamboo_storage::context_view::read_session_context_snapshot;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use super::{context_view, discovery::caller_fingerprint, host_discovery, SessionInspectorTool};
 
 fn error(message: impl std::fmt::Display) -> ToolError {
     ToolError::Execution(format!("context_view: {message}"))
-}
-
-fn digest(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
 }
 
 struct Snapshot {
@@ -256,16 +252,13 @@ pub(super) async fn read(
 ) -> Result<ToolResult, ToolError> {
     let offset = offset.unwrap_or(0);
     let limit = limit.unwrap_or(20);
-    if !matches!(file, "status" | "brief")
+    ToolError::invalid_if(!matches!(file, "status" | "brief")
         || offset > 120
         || !(1..=40).contains(&limit)
         || revision.len() != 64
         || !revision
             .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(ToolError::invalid_arguments("read_context requires an exact lowercase revision, status/brief, offset<=120 and limit1..40"));
-    }
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "read_context requires an exact lowercase revision, status/brief, offset<=120 and limit1..40")?;
     let source = authorize(tool, ctx, target_id).await?;
     let bundle = read_session_context_snapshot(
         tool.session_store.bamboo_home_dir(),

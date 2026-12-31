@@ -1,6 +1,7 @@
 //! Main-only framing. This full-buffer compatibility pass is not a compact
 //! authority grant or proof of any skipped message/native payload semantics.
 
+use bamboo_domain::JsonFields;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io::{self, Write};
@@ -90,11 +91,7 @@ impl CompactMainAuthority {
             supervised_root_outcomes_sha256: None,
             title_label: public_title(&session.title),
         };
-        if let Some(outcomes) = session
-            .runtime_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.supervised_root_outcomes.as_ref())
-        {
+        if let Some(outcomes) = session.supervised_root_outcomes() {
             authority.supervised_root_outcomes_sha256 = Some(authority.commitment(outcomes)?);
         }
         Ok(authority)
@@ -178,12 +175,10 @@ struct BoundedPayload(Vec<u8>);
 impl Write for BoundedPayload {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let len = self.0.len().checked_add(bytes.len()).ok_or_else(invalid)?;
-        if len > SECTION_CAP - FRAME_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "compact Main authority exceeds 512 KiB section budget",
-            ));
-        }
+        crate::invalid_input_if(
+            len > SECTION_CAP - FRAME_BYTES,
+            "compact Main authority exceeds 512 KiB section budget",
+        )?;
         self.0.extend_from_slice(bytes);
         Ok(bytes.len())
     }
@@ -517,14 +512,9 @@ fn get_or_unique_default<T: serde::de::DeserializeOwned + Serialize + Default>(
     };
     let value: UniqueValue = serde_json::from_str(raw.get()).map_err(|_| invalid())?;
     let typed: T = serde_json::from_value(value.0.clone()).map_err(|_| invalid())?;
-    if let Some(projects) = value.0.get("allowed_projects").and_then(Value::as_array) {
+    if let Some(projects) = value.0.array_field("allowed_projects") {
         let encoded = serde_json::to_value(&typed).map_err(|_| invalid())?;
-        if encoded
-            .get("allowed_projects")
-            .and_then(Value::as_array)
-            .map(Vec::len)
-            != Some(projects.len())
-        {
+        if encoded.array_field("allowed_projects").map(Vec::len) != Some(projects.len()) {
             return Err(invalid());
         }
     }

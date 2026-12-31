@@ -89,14 +89,11 @@ fn precondition_failed(session_id: &str, current: u64) -> HttpResponse {
 }
 
 fn metadata_revision_exhausted(session_id: &str) -> HttpResponse {
-    HttpResponse::Conflict().json(serde_json::json!({
-        "error": {
-            "type": "api_error",
-            "code": "session_metadata_revision_exhausted",
-            "message": "Session metadata revision cannot advance"
-        },
+    HttpResponse::Conflict().json(crate::error::api_error_body!(
+        "session_metadata_revision_exhausted",
+        "Session metadata revision cannot advance",
         "session_id": session_id,
-    }))
+    ))
 }
 
 // Carry the caller's revision through a mixed PATCH. Omitting If-Match stays
@@ -193,34 +190,31 @@ pub async fn patch_session(
         }
     };
     if req.thinking_mode.is_some() {
-        return Ok(HttpResponse::BadRequest().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "root_mode_operation_required",
-                "message": "Change Root thinking_mode with a recoverable mode operation before chat",
-            },
-            "session_id": session_id,
-        })));
+        return Ok(
+            HttpResponse::BadRequest().json(crate::error::api_error_body!(
+                "root_mode_operation_required",
+                "Change Root thinking_mode with a recoverable mode operation before chat",
+                "session_id": session_id,
+            )),
+        );
     }
     if req.permission_mode.is_some() && req.bypass_permissions.is_some() {
-        return Ok(HttpResponse::BadRequest().json(serde_json::json!({
-            "error": crate::error::error_value(
-                "permission_mode and bypass_permissions cannot be set together"
-            ),
-            "session_id": session_id,
-        })));
+        return Ok(
+            HttpResponse::BadRequest().json(crate::error::session_error_body(
+                "permission_mode and bypass_permissions cannot be set together",
+                &session_id,
+            )),
+        );
     }
     let request_precondition = parse_if_match(&http_req);
     if req.permission_mode.is_some() && request_precondition.is_none() {
         return Ok(HttpResponse::build(
             actix_web::http::StatusCode::PRECONDITION_REQUIRED,
         )
-        .json(serde_json::json!({
-            "error": crate::error::error_value(
-                "If-Match with the current session metadata_version is required for permission_mode changes"
-            ),
-            "session_id": session_id,
-        })));
+        .json(crate::error::session_error_body(
+            "If-Match with the current session metadata_version is required for permission_mode changes",
+            &session_id,
+        )));
     }
     let requested_permission_mode = req.permission_mode.or_else(|| {
         req.bypass_permissions.map(|enabled| {
@@ -253,12 +247,10 @@ pub async fn patch_session(
             return Ok(HttpResponse::build(
                 actix_web::http::StatusCode::PRECONDITION_REQUIRED,
             )
-            .json(serde_json::json!({
-                "error": crate::error::error_value(
-                    "If-Match with the current session metadata_version is required for Project or Workspace changes"
-                ),
-                "session_id": session_id,
-            })));
+            .json(crate::error::session_error_body(
+                "If-Match with the current session metadata_version is required for Project or Workspace changes",
+                &session_id,
+            )));
         };
         if let Some(response) = scope::apply(&state, &session_id, &req, expected_version).await? {
             return Ok(response);

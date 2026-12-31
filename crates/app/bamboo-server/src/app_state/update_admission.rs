@@ -1,3 +1,4 @@
+use bamboo_domain::io_error::{unsupported, would_block};
 use std::{
     io,
     sync::{Arc, Mutex as StdMutex},
@@ -33,10 +34,7 @@ impl UntrackedUpdateAdmission {
     pub(crate) async fn enter(&self) -> io::Result<DispatchPermit> {
         let state = self.0.clone().lock_owned().await;
         if *state == DispatchState::Closed {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Host dispatch is closed for a planned update",
-            ));
+            return Err(would_block("Host dispatch is closed for a planned update"));
         }
         Ok(DispatchPermit(state))
     }
@@ -50,12 +48,9 @@ impl UntrackedUpdateAdmission {
             .0
             .clone()
             .try_lock_owned()
-            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, busy_message))?;
+            .map_err(|_| would_block(busy_message))?;
         if *guard != DispatchState::Unused {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                unsupported_message,
-            ));
+            return Err(unsupported(unsupported_message));
         }
         Ok(DispatchHold(guard))
     }
@@ -111,10 +106,7 @@ impl TrackedUpdateAdmission {
         if state.mode != TrackedAdmissionMode::Open
             && !(state.mode == TrackedAdmissionMode::Preparing && work_is_active())
         {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Host dispatch is closed for a planned update",
-            ));
+            return Err(would_block("Host dispatch is closed for a planned update"));
         }
         state.active += 1;
         Ok(TrackedDispatch(Arc::clone(&self.0)))

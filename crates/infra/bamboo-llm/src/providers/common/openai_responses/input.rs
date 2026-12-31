@@ -202,11 +202,7 @@ fn assistant_phase_for_responses_input(message: &Message) -> Option<&'static str
         return Some(phase.as_str());
     }
 
-    if message
-        .tool_calls
-        .as_ref()
-        .is_some_and(|calls| !calls.is_empty())
-    {
+    if message.has_tool_calls() {
         return Some(MessagePhase::Commentary.as_str());
     }
 

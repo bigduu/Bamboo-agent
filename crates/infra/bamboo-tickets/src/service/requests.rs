@@ -18,7 +18,7 @@ impl Batch<'_> {
             let id = work
                 .active_assignment
                 .clone()
-                .ok_or_else(|| Error::invalid("no active assignment"))?;
+                .or_invalid("no active assignment")?;
             let a = assignment(snapshot, &id)?;
             self.authority.worker(a)?;
             active_permit(snapshot, a)?;
@@ -27,9 +27,7 @@ impl Batch<'_> {
             self.authority.supervisor()?;
             work.active_assignment.clone()
         };
-        if prompt.trim().is_empty() {
-            return Err(Error::invalid("empty request prompt"));
-        }
+        Error::invalid_if(prompt.trim().is_empty(), "empty request prompt")?;
         let kind = match action {
             Some(action) => RequestKind::Approval {
                 action: action.clone(),
@@ -73,9 +71,7 @@ impl Batch<'_> {
         if request.kind != RequestKind::Question {
             return Err(Error::invalid("question answer cannot approve an action"));
         }
-        if answer.trim().is_empty() {
-            return Err(Error::invalid("empty answer"));
-        }
+        Error::invalid_if(answer.trim().is_empty(), "empty answer")?;
         request.answer = Some(answer.to_owned());
         request.status = RequestStatus::Answered;
         request.updated_seq = seq;
@@ -84,8 +80,7 @@ impl Batch<'_> {
             a.work_id == work_id
                 && a.awaiting_request.is_some()
                 && a.process_stopped
-                && a.generation == snapshot.tickets[&work_id].generation
-                && a.contract_revision == snapshot.tickets[&work_id].contract_revision
+                && a.matches_work_revision(&snapshot.tickets[&work_id])
         });
         let unanswered = has_open_request(snapshot, &work_id);
         let work = snapshot.tickets.get_mut(&work_id).expect("work");
@@ -97,7 +92,7 @@ impl Batch<'_> {
         {
             work.state = WorkState::Ready;
             work.blocked = None;
-            touch(work, seq);
+            work.touch(seq);
         }
         Ok(())
     }
@@ -129,20 +124,14 @@ impl Batch<'_> {
             .get_mut(&request_id)
             .expect("request")
             .worker_packet_hash = Some(packet_hash.to_owned());
-        let a = snapshot
-            .assignments
-            .get_mut(assignment_id)
-            .expect("assignment");
+        let (a, work) = snapshot.revise_attempt(assignment_id)?;
         a.awaiting_request = Some(request_id);
         a.state = AssignmentState::Blocked;
-        a.touch(seq);
-        let work = snapshot.tickets.get_mut(&a.work_id).expect("work");
-        work.state = WorkState::Blocked;
-        work.blocked = Some(BlockReason {
-            reason: "awaiting a precise User answer and owned process stop".into(),
-            resume_state: WorkState::Ready,
-        });
-        touch(work, seq);
+        work.block(
+            "awaiting a precise User answer and owned process stop",
+            WorkState::Ready,
+        );
+        work.touch(seq);
         Ok(())
     }
 
@@ -157,10 +146,10 @@ impl Batch<'_> {
         self.authority.user()?;
         validate_request(snapshot, request_id, prompt_revision)?;
         let request = snapshot.requests.get_mut(request_id).expect("request");
-        if !matches!(&request.kind, RequestKind::Approval { fingerprint: actual, .. } if actual == fingerprint)
-        {
-            return Err(Error::invalid("action fingerprint mismatch"));
-        }
+        Error::invalid_if(
+            !matches!(&request.kind, RequestKind::Approval { fingerprint: actual, .. } if actual == fingerprint),
+            "action fingerprint mismatch",
+        )?;
         request.status = if approve {
             RequestStatus::Approved
         } else {
@@ -180,13 +169,13 @@ impl Batch<'_> {
         let request = snapshot
             .requests
             .get(request_id)
-            .ok_or_else(|| Error::invalid("request missing"))?;
+            .or_invalid("request missing")?;
         let a = assignment(
             snapshot,
             request
                 .assignment_id
                 .as_deref()
-                .ok_or_else(|| Error::invalid("approval has no execution binding"))?,
+                .or_invalid("approval has no execution binding")?,
         )?;
         self.authority.worker(a)?;
         active_permit(snapshot, a)?;
@@ -206,11 +195,10 @@ impl Batch<'_> {
         if request.status != RequestStatus::Approved {
             return Err(Error::invalid("action is not approved or already consumed"));
         }
-        if a.effects.contains_key(attempt_id) {
-            return Err(Error::invalid(
-                "action attempt already belongs to another approval",
-            ));
-        }
+        Error::invalid_if(
+            a.effects.contains_key(attempt_id),
+            "action attempt already belongs to another approval",
+        )?;
         let assignment_id = a.id.clone();
         let request = snapshot.requests.get_mut(request_id).expect("request");
         request.status = RequestStatus::Consumed;
@@ -247,28 +235,24 @@ impl Batch<'_> {
         let old = a
             .effects
             .get(attempt_id)
-            .ok_or_else(|| Error::invalid("action attempt was not atomically authorized"))?;
-        if attempt_id.starts_with("worker-file/")
-            || old.artifact != effect.artifact
-            || old.file_intent != effect.file_intent
-        {
-            return Err(Error::denied(
-                "Host file receipts cannot be supplied by Worker",
-            ));
-        }
+            .or_invalid("action attempt was not atomically authorized")?;
+        Error::deny_if(
+            attempt_id.starts_with("worker-file/")
+                || old.artifact != effect.artifact
+                || old.file_intent != effect.file_intent,
+            "Host file receipts cannot be supplied by Worker",
+        )?;
         if old.action_fingerprint != effect.action_fingerprint
             || !valid_effect_transition(old.state, effect.state)
             || (old.state == effect.state && old != effect)
         {
             return Err(Error::invalid("invalid effect transition"));
         }
-        if effect.state == EffectState::Succeeded
-            && effect.provider_receipt.as_deref().is_none_or(str::is_empty)
-        {
-            return Err(Error::invalid(
-                "successful effect requires provider receipt",
-            ));
-        }
+        Error::invalid_if(
+            effect.state == EffectState::Succeeded
+                && effect.provider_receipt.as_deref().is_none_or(str::is_empty),
+            "successful effect requires provider receipt",
+        )?;
         let a = snapshot
             .assignments
             .get_mut(assignment_id)

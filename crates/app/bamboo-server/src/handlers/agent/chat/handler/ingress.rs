@@ -1,5 +1,6 @@
 //! Authenticated transport admission; client references never select a role.
 use crate::error::ResponseResult;
+use bamboo_domain::JsonFields;
 
 use super::{ChatRequest, SessionCreateOperationRecord};
 use crate::{app_state::AppState, handlers::agent::tickets};
@@ -29,14 +30,11 @@ pub(super) fn has_input_references(request: &ChatRequest) -> bool {
 }
 
 pub(super) fn root_chat_mode_conflict(session_id: &str) -> HttpResponse {
-    HttpResponse::Conflict().json(serde_json::json!({
-        "error": {
-            "type": "api_error",
-            "code": "root_chat_mode_conflict",
-            "message": "The Root mode or lifetime changed before chat admission",
-        },
+    HttpResponse::Conflict().json(crate::error::api_error_body!(
+        "root_chat_mode_conflict",
+        "The Root mode or lifetime changed before chat admission",
         "session_id": session_id,
-    }))
+    ))
 }
 
 pub(super) enum ChatInputCommitError {
@@ -510,16 +508,13 @@ impl ExecuteAdmissionCheck {
                 session_id,
                 receipt,
             } => Err(HttpResponse::Conflict()
-                .json(serde_json::json!({
-                    "error": {
-                        "type": "api_error",
-                        "code": "root_chat_mode_conflict",
-                        "message": "The Root mode changed before the queued chat entered execution",
-                    },
+                .json(crate::error::api_error_body!(
+                    "root_chat_mode_conflict",
+                    "The Root mode changed before the queued chat entered execution",
                     "session_id": session_id,
                     "message_id": receipt.id,
                     "ingress_seq": receipt.generation,
-                }))
+                ))
                 .into()),
         }
     }
@@ -531,9 +526,31 @@ pub(crate) async fn admit_for_execute(
     id: &str,
 ) -> ResponseResult<Option<bamboo_engine::config::UntrustedExecutionInputs>> {
     state
-        .admit_chat_for_execute_inner(id, None)
+        .admit_chat_for_execute(id)
         .await
         .map(|admission| admission.inputs)
+}
+
+#[cfg(test)]
+impl AppState {
+    /// Keep the existing runner/startup owner and SDK checkpoint/ACK boundary.
+    pub(crate) async fn admit_chat_for_execute(
+        &self,
+        id: &str,
+    ) -> ResponseResult<ExecuteAdmission> {
+        self.admit_chat_for_execute_with_reservation(id, None).await
+    }
+
+    pub(crate) async fn admit_chat_for_execute_with_reservation(
+        &self,
+        id: &str,
+        reservation: Option<&SessionExecutionReservation>,
+    ) -> ResponseResult<ExecuteAdmission> {
+        self.check_chat_for_execute(id, reservation, false, false)
+            .await?
+            .into_admission()
+            .map(|admission| *admission)
+    }
 }
 
 impl AppState {
@@ -596,22 +613,6 @@ impl AppState {
         Ok(Some(reservation))
     }
 
-    /// Keep the existing runner/startup owner and SDK checkpoint/ACK boundary.
-    pub(crate) async fn admit_chat_for_execute(
-        &self,
-        id: &str,
-    ) -> ResponseResult<ExecuteAdmission> {
-        self.admit_chat_for_execute_with_reservation(id, None).await
-    }
-
-    pub(crate) async fn admit_chat_for_execute_with_reservation(
-        &self,
-        id: &str,
-        reservation: Option<&SessionExecutionReservation>,
-    ) -> ResponseResult<ExecuteAdmission> {
-        self.admit_chat_for_execute_inner(id, reservation).await
-    }
-
     pub(crate) async fn admit_chat_for_execute_with_http_reservation(
         &self,
         id: &str,
@@ -620,29 +621,18 @@ impl AppState {
     ) -> ResponseResult<HttpExecuteAdmission> {
         // The admission snapshot and its storage futures are large on the
         // HTTP worker's bounded stack.
-        let mut checked = Box::pin(self.check_chat_for_execute_inner(
-            id,
-            reservation.as_ref(),
-            true,
-            protect_failed_user,
-        ))
-        .await?;
+        let check = async |owner: Option<&SessionExecutionReservation>| {
+            Box::pin(self.check_chat_for_execute(id, owner, true, protect_failed_user)).await
+        };
+        let mut checked = check(reservation.as_ref()).await?;
         if let ExecuteAdmissionCheck::NeedsRootReservation { session_created_at } = checked {
             #[cfg(test)]
             self.before_http_root_reservation_retry_for_test(id).await;
-            // Reuse the existing reserve/bind protocol exactly once, retaining
-            // the acquired owner even if the second validation fails.
             *reservation = self.reserve_root_chat_for_execute(id).await?;
             if reservation.is_none() {
                 return Ok(HttpExecuteAdmission::RootReservationChanged { session_created_at });
             }
-            checked = Box::pin(self.check_chat_for_execute_inner(
-                id,
-                reservation.as_ref(),
-                true,
-                protect_failed_user,
-            ))
-            .await?;
+            checked = check(reservation.as_ref()).await?;
         }
         if matches!(checked, ExecuteAdmissionCheck::RootChatModeConflict { .. }) {
             if let Some(owner) = reservation.as_mut() {
@@ -652,18 +642,7 @@ impl AppState {
         checked.into_admission().map(HttpExecuteAdmission::Checked)
     }
 
-    async fn admit_chat_for_execute_inner(
-        &self,
-        id: &str,
-        reservation: Option<&SessionExecutionReservation>,
-    ) -> ResponseResult<ExecuteAdmission> {
-        self.check_chat_for_execute_inner(id, reservation, false, false)
-            .await?
-            .into_admission()
-            .map(|admission| *admission)
-    }
-
-    async fn check_chat_for_execute_inner(
+    async fn check_chat_for_execute(
         &self,
         id: &str,
         reservation: Option<&SessionExecutionReservation>,
@@ -974,8 +953,8 @@ fn checked_user_envelope(
         .and_then(|s| s.get("type"))
         .and_then(|s| s.as_str())
         != Some("user")
-        || proof.get("kind").and_then(|s| s.as_str()) != Some("user_input")
-        || proof.get("target_session_id").and_then(|s| s.as_str()) != Some(id)
+        || proof.str_field("kind") != Some("user_input")
+        || proof.str_field("target_session_id") != Some(id)
     {
         return None;
     }

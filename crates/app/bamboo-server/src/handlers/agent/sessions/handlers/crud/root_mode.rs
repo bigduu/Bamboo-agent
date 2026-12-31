@@ -43,17 +43,15 @@ fn operation_response(decision: RootModeOperationDecision, recovering: bool) -> 
                 };
                 return operation_error(StatusCode::CONFLICT, code, message);
             }
-            HttpResponse::Ok()
-                .insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"))
-                .json(serde_json::json!({
-                    "status": status,
-                    "operation_id": receipt.operation_id,
-                    "expected_epoch": receipt.expected_epoch,
-                    "resulting_epoch": receipt.resulting_epoch,
-                    "enabled_at_completion": receipt.enabled_at_completion,
-                    "thinking_mode_at_completion": RootThinkingMode::from_enabled(receipt.enabled_at_completion),
-                    "root_tool_authority_revision": receipt.tool_authority_revision,
-                }))
+            crate::handlers::no_store_json(serde_json::json!({
+                "status": status,
+                "operation_id": receipt.operation_id,
+                "expected_epoch": receipt.expected_epoch,
+                "resulting_epoch": receipt.resulting_epoch,
+                "enabled_at_completion": receipt.enabled_at_completion,
+                "thinking_mode_at_completion": RootThinkingMode::from_enabled(receipt.enabled_at_completion),
+                "root_tool_authority_revision": receipt.tool_authority_revision,
+            }))
         }
         RootModeOperationDecision::FencedBySuccessor {
             operation_id,
@@ -61,17 +59,15 @@ fn operation_response(decision: RootModeOperationDecision, recovering: bool) -> 
             current_epoch,
             current_enabled,
             current_tool_revision,
-        } if recovering => HttpResponse::Ok()
-            .insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"))
-            .json(serde_json::json!({
-                "status": "fenced_by_successor",
-                "operation_id": operation_id,
-                "expected_epoch": expected_epoch,
-                "current_epoch": current_epoch,
-                "current_enabled": current_enabled,
-                "current_thinking_mode": RootThinkingMode::from_enabled(current_enabled),
-                "root_tool_authority_revision": current_tool_revision,
-            })),
+        } if recovering => crate::handlers::no_store_json(serde_json::json!({
+            "status": "fenced_by_successor",
+            "operation_id": operation_id,
+            "expected_epoch": expected_epoch,
+            "current_epoch": current_epoch,
+            "current_enabled": current_enabled,
+            "current_thinking_mode": RootThinkingMode::from_enabled(current_enabled),
+            "root_tool_authority_revision": current_tool_revision,
+        })),
         RootModeOperationDecision::FencedBySuccessor { .. } => operation_error(
             StatusCode::PRECONDITION_FAILED,
             "root_mode_precondition_failed",
@@ -99,14 +95,11 @@ fn operation_response(decision: RootModeOperationDecision, recovering: bool) -> 
         ),
         RootModeOperationDecision::ChatModePinned { message_id } => HttpResponse::Conflict()
             .insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"))
-            .json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "root_chat_mode_pinned",
-                    "message": "An unfinished chat turn is using the current Root mode",
-                },
+            .json(crate::error::api_error_body!(
+                "root_chat_mode_pinned",
+                "An unfinished chat turn is using the current Root mode",
                 "message_id": message_id,
-            })),
+            )),
         RootModeOperationDecision::FutureEpoch => operation_error(
             StatusCode::PRECONDITION_FAILED,
             "root_mode_precondition_failed",

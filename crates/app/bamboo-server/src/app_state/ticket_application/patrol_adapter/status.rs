@@ -4,6 +4,7 @@ use super::{
     checkpoint_store::{self, CheckpointRead},
     patrol_error, runtime_observation,
 };
+use bamboo_domain::json_size;
 use bamboo_orchestration::patrol::{
     host, Incident, ObservationPort, Phase, Policy, Scope, StoredCheckpoint, WaitKind,
 };
@@ -189,9 +190,7 @@ impl TicketApplication {
         let (service, authority) = self.authority(Principal::Runtime).await?;
         let (commit, snapshot) = service.published()?;
         let scope = current_scope(&service, &authority, &snapshot, project, work, assignment)?;
-        if service.published()?.0 != commit {
-            return Err(Error::RevisionConflict);
-        }
+        super::require_commit(&service, &commit)?;
         let binding =
             bamboo_tickets::content_hash(&bamboo_tickets::canonical_bytes(&snapshot.binding)?);
         let root = self
@@ -206,7 +205,7 @@ impl TicketApplication {
                 .map_err(|_| Error::unavailable("Patrol status reader stopped"))?;
         // Missing/busy/corrupt results require the same fresh proof as records.
         let (fresh, authority) = self.authority(Principal::Runtime).await?;
-        if !Arc::ptr_eq(&fresh, &service) || fresh.published()?.0 != commit {
+        if !Arc::ptr_eq(&fresh, &service) || fresh.published_commit()? != commit {
             return Err(Error::RevisionConflict);
         }
         let current = host::scope_for_assignment(&fresh, &authority, project, work, assignment)
@@ -219,9 +218,7 @@ impl TicketApplication {
         {
             return Err(Error::RevisionConflict);
         }
-        if fresh.published()?.0 != commit {
-            return Err(Error::RevisionConflict);
-        }
+        super::require_commit(&fresh, &commit)?;
         let (state, checkpoint) = match read {
             CheckpointRead::Available(stored) => {
                 let (state, value) =
@@ -242,12 +239,10 @@ impl TicketApplication {
             execution_facts_revision: snapshot.execution_facts_revision(),
             checkpoint,
         };
-        if serde_json::to_vec(&response)?.len() > 8192 {
+        if json_size::measure(&response)? > 8192 {
             return Err(Error::ContextBudgetExceeded);
         }
-        if fresh.published()?.0 != response.ticket_commit {
-            return Err(Error::RevisionConflict);
-        }
+        super::require_commit(&fresh, &response.ticket_commit)?;
         Ok(response)
     }
 
@@ -263,9 +258,7 @@ impl TicketApplication {
         let (service, authority) = self.authority(Principal::Runtime).await?;
         let (commit, snapshot) = service.published()?;
         let scope = current_scope(&service, &authority, &snapshot, project, work, assignment)?;
-        if service.published()?.0 != commit {
-            return Err(Error::RevisionConflict);
-        }
+        super::require_commit(&service, &commit)?;
         let prepared = runtime_observation::prepare(self, &service, &authority, &scope).await?;
         // A prepared sample already includes the final Host proof. Recheck
         // the fallback separately because preparation can return None early.
@@ -278,9 +271,7 @@ impl TicketApplication {
         } else {
             (service, authority)
         };
-        if service.published()?.0 != commit {
-            return Err(Error::RevisionConflict);
-        }
+        super::require_commit(&service, &commit)?;
 
         let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
         let mut port = match prepared {
@@ -367,12 +358,10 @@ impl TicketApplication {
             execution_outcome_unknown: observation.execution_unknown,
             terminal_outcome,
         };
-        if serde_json::to_vec(&response)?.len() > 8192 {
+        if json_size::measure(&response)? > 8192 {
             return Err(Error::ContextBudgetExceeded);
         }
-        if service.published()?.0 != response.ticket_commit {
-            return Err(Error::RevisionConflict);
-        }
+        super::require_commit(&service, &response.ticket_commit)?;
         Ok(response)
     }
 }

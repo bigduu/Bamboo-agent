@@ -67,6 +67,7 @@ fn write_frontend_package_embed(manifest_dir: &Path, out_dir: &Path) -> io::Resu
     println!("cargo:rerun-if-env-changed={FRONTEND_BUILD_MODE_ENV}");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=frontend_build.rs");
+    println!("cargo:rerun-if-changed=src/services/frontend_archive.rs");
     if mode == FrontendBuildMode::Embedded {
         println!("cargo:rerun-if-changed={}", zip_path.display());
         println!("cargo:rerun-if-changed={}", manifest_path.display());

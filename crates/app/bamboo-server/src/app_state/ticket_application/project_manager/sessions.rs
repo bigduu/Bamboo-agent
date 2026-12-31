@@ -1,4 +1,5 @@
 use super::*;
+use bamboo_domain::SessionKind;
 use bamboo_orchestration::managed_session::project_worker::{
     agenda::{WorkerAction, WorkerAgenda},
     progress,
@@ -305,11 +306,10 @@ fn annotate_conflicts(rows: &mut [Value], writes: &[(usize, String, ObservedWrit
 
 fn session_page_size(limit: Option<usize>) -> Result<usize> {
     let limit = limit.unwrap_or(MAX_SESSION_PAGE_SIZE);
-    if !(1..=MAX_SESSION_PAGE_SIZE).contains(&limit) {
-        return Err(Error::invalid(
-            "Session page limit must be between 1 and 20",
-        ));
-    }
+    Error::invalid_if(
+        !(1..=MAX_SESSION_PAGE_SIZE).contains(&limit),
+        "Session page limit must be between 1 and 20",
+    )?;
     Ok(limit)
 }
 

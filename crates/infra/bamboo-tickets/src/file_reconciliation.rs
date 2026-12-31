@@ -62,7 +62,7 @@ pub(crate) fn write_intent(assignment: &Assignment, effect_id: &str) -> Result<F
     let effect = assignment
         .effects
         .get(effect_id)
-        .ok_or_else(|| Error::invalid("file effect missing"))?;
+        .or_invalid("file effect missing")?;
     let intent = effect
         .file_intent
         .as_ref()
@@ -70,7 +70,7 @@ pub(crate) fn write_intent(assignment: &Assignment, effect_id: &str) -> Result<F
     let runtime = assignment
         .runtime
         .as_ref()
-        .ok_or_else(|| Error::invalid("file intent lacks Runtime receipt"))?;
+        .or_invalid("file intent lacks Runtime receipt")?;
     let principal = format!(
         "worker:{}:{}:{}:{}",
         assignment.id, assignment.generation, runtime.run_id, runtime.session_id
@@ -99,9 +99,7 @@ pub(crate) fn validate_file_intents(snapshot: &Snapshot) -> Result<()> {
     for assignment in snapshot.assignments.values() {
         for (id, effect) in &assignment.effects {
             if effect.file_intent.is_some() {
-                if snapshot.schema < 4 {
-                    return Err(Error::unavailable("frozen file intent requires schema 4"));
-                }
+                Error::unavailable_if(snapshot.schema < 4, "frozen file intent requires schema 4")?;
                 write_intent(assignment, id)?;
             }
         }
@@ -120,7 +118,7 @@ impl TicketService {
         operation_id: &str,
         evidence: &str,
     ) -> Result<FileReconciliationPlan> {
-        let store = self.inner.lock().expect("store mutex");
+        let store = self.lock_store();
         let (commit, snapshot) = store.require_published("no verified snapshot")?;
         validate_authority(authority, snapshot)?;
         authority.user()?;
@@ -128,11 +126,11 @@ impl TicketService {
         let assignment = snapshot
             .assignments
             .get(assignment_id)
-            .ok_or_else(|| Error::invalid("Assignment missing"))?;
+            .or_invalid("Assignment missing")?;
         let effect = assignment
             .effects
             .get(effect_id)
-            .ok_or_else(|| Error::invalid("file effect missing"))?;
+            .or_invalid("file effect missing")?;
         let mut plan = FileReconciliationPlan {
             snapshot: commit.clone(),
             assignment_id: assignment_id.into(),
@@ -161,10 +159,7 @@ impl TicketService {
         } else if !assignment.process_stopped || assignment.state != AssignmentState::OutcomeUnknown
         {
             "a durable actual stopped Run is required"
-        } else if !matches!(
-            effect.state,
-            EffectState::Started | EffectState::OutcomeUnknown
-        ) {
+        } else if !effect.is_unresolved() {
             "file effect is already resolved"
         } else if plan.observed_sha256 != plan.intended_sha256 {
             "file bytes do not match immutable intended content; keep quarantined"
@@ -195,7 +190,7 @@ impl TicketService {
         authority: &Authority,
         request: &FileReconcileRequest,
     ) -> Result<OperationReceipt> {
-        let mut store = self.inner.lock().expect("store mutex");
+        let mut store = self.lock_store();
         let (commit, snapshot) = store.require_published("no verified snapshot")?;
         validate_authority(authority, snapshot)?;
         authority.user()?;
@@ -207,16 +202,9 @@ impl TicketService {
         if canonical.len() > 32768 {
             return Err(Error::invalid("file reconciliation request exceeds budget"));
         }
-        let hash = content_hash(&canonical);
-        if let Some(receipt) = snapshot.receipts.get(&request.operation_id) {
-            if receipt.principal != authority.identity() {
-                return Err(Error::denied("receipt subject"));
-            }
-            return if receipt.request_hash == hash {
-                Ok(receipt.clone())
-            } else {
-                Err(Error::IdempotencyConflict)
-            };
+        let input = crate::service::ReceiptInput::new(authority, &request.operation_id, canonical);
+        if let Some(receipt) = input.replay(snapshot, "receipt subject")? {
+            return Ok(receipt.clone());
         }
         let offline = verified_offline(&store);
         if store.health != Health::Writable && !offline {
@@ -231,7 +219,7 @@ impl TicketService {
         let assignment = snapshot
             .assignments
             .get(&request.assignment_id)
-            .ok_or_else(|| Error::invalid("Assignment missing"))?;
+            .or_invalid("Assignment missing")?;
         if request.expected_assignment_revision != assignment.record_revision {
             return Err(Error::RevisionConflict);
         }
@@ -244,10 +232,8 @@ impl TicketService {
         };
         let effect = &assignment.effects[&request.effect_id];
         let artifact = effect.artifact.as_ref().expect("validated artifact");
-        if !matches!(
-            effect.state,
-            EffectState::Started | EffectState::OutcomeUnknown
-        ) || effect.action_fingerprint != request.expected_request_hash
+        if !effect.is_unresolved()
+            || effect.action_fingerprint != request.expected_request_hash
             || artifact.sha256 != request.intended_sha256
         {
             return Err(Error::invalid("file effect identity changed"));
@@ -276,12 +262,8 @@ impl TicketService {
         effect.state = EffectState::Succeeded;
         // This states observed bytes, not exactly-once physical execution.
         effect.provider_receipt = Some(format!("local-file-observed:{}", artifact.sha256));
-        a.record_revision += 1;
-        a.updated_seq = next.seq;
-        let released = !a
-            .effects
-            .values()
-            .any(|e| matches!(e.state, EffectState::Started | EffectState::OutcomeUnknown));
+        a.touch(next.seq);
+        let released = !a.has_unresolved_effects();
         if released {
             let work = next.tickets.get_mut(&a.work_id).expect("Work");
             a.state = if work.state == WorkState::Cancelled {
@@ -292,15 +274,13 @@ impl TicketService {
             if work.active_assignment.as_deref() == Some(a.id.as_str()) {
                 work.active_assignment = None;
                 if work.state != WorkState::Cancelled {
-                    work.state = WorkState::Blocked;
                     work.paused = true;
-                    work.blocked = Some(BlockReason {
-                        reason: "file effects reconciled; explicit retry required".into(),
-                        resume_state: WorkState::Ready,
-                    });
+                    work.block(
+                        "file effects reconciled; explicit retry required",
+                        WorkState::Ready,
+                    );
                 }
-                work.record_revision += 1;
-                work.updated_seq = next.seq;
+                work.touch(next.seq);
             }
         }
         next.receipts.insert(
@@ -317,21 +297,15 @@ impl TicketService {
                 ]),
             },
         );
-        let receipt = OperationReceipt {
-            operation_id: request.operation_id.clone(),
-            principal: authority.identity(),
-            request_hash: hash,
-            canonical_request: String::from_utf8(canonical).expect("JSON UTF-8"),
-            committed_seq: next.seq,
-            ids: BTreeMap::from([
+        let receipt = input.record(
+            &mut next,
+            BTreeMap::from([
                 ("assignment_id".into(), request.assignment_id.clone()),
                 ("effect_id".into(), request.effect_id.clone()),
                 ("sha256".into(), artifact.sha256),
                 ("resource_released".into(), released.to_string()),
             ]),
-        };
-        next.receipts
-            .insert(request.operation_id.clone(), receipt.clone());
+        );
         validate_snapshot(&next)?;
         // Offline inspection still denies ordinary commands and Run permits.
         // Only this exact User operation temporarily enables publication. An
@@ -339,10 +313,7 @@ impl TicketService {
         if offline {
             store.health = Health::Writable;
         }
-        #[cfg(feature = "test-utils")]
         let result = store.publish_operation(next, &request.operation_id);
-        #[cfg(not(feature = "test-utils"))]
-        let result = store.publish(next);
         if offline {
             if store.health == Health::Writable {
                 store.health = Health::ReadOnly {

@@ -1,6 +1,7 @@
 use super::super::{project_tool_history, SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY};
 use super::*;
 use bamboo_agent_core::tools::ToolCall;
+use bamboo_domain::SessionKind;
 use serde_json::json;
 
 fn call(id: &str, name: &str) -> ToolCall {

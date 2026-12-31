@@ -179,11 +179,10 @@ fn ensure_file(path: &Path) -> Result<(), WorkflowLoadError> {
 fn is_yaml_file(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
-        .map(|ext| {
+        .is_some_and(|ext| {
             let ext = ext.to_ascii_lowercase();
             ext == "yaml" || ext == "yml"
         })
-        .unwrap_or(false)
 }
 
 fn yaml_key(value: &str) -> Value {

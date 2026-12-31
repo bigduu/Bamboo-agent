@@ -3,7 +3,8 @@ use actix_web::{web, App};
 
 use bamboo_llm::api::models::{Content, ContentPart, FunctionCall, Role, ToolCall};
 
-use super::helpers::{build_completion_response, responses_input_to_chat_messages};
+use super::helpers::responses_input_to_chat_messages;
+use crate::handlers::llm_compat::completion::build_completion_response;
 
 #[test]
 fn responses_input_string_becomes_single_user_message() {

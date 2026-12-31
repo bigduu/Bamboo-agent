@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use bamboo_agent_core::tools::ToolResultFuture;
 use bamboo_agent_core::{AgentError, Session};
-use bamboo_domain::{Message, Role, SessionConversationFence, SessionKind, SessionMessageId};
+use bamboo_domain::{Message, Role, SessionConversationFence, SessionMessageId};
 use parking_lot::Mutex;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
@@ -43,8 +43,7 @@ impl McpTaskRound {
         config: &AgentLoopConfig,
         cancel: &CancellationToken,
     ) -> Option<Arc<Self>> {
-        if session.kind != SessionKind::Root
-            || !session.authority_identity.is_ordinary()
+        if !session.has_ordinary_root_authority()
             || config.effective_counted_loop().is_some()
             || config.run_deadline.is_some()
         {

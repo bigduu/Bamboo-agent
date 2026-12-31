@@ -12,7 +12,7 @@ pub use handler::handler;
 // - `Coalescer` is the exact same token-merge buffer the v1 SSE path uses; the
 //   WS forwarder reuses it rather than reimplementing coalescing.
 pub(crate) use handler::MAX_BATCH_MS;
-pub(crate) use stream::Coalescer;
+pub(crate) use stream::{is_terminal_event, Coalescer};
 pub(crate) use subscription::subscribe_with_runner_snapshot;
 // Reused by the v2 WS `agent.{sid}` forwarder to keep the channel open while
 // child sub-agents are still running (parity with the v1 SSE stream, which does

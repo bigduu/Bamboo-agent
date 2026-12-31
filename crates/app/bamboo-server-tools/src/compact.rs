@@ -1,5 +1,6 @@
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::tools::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome};
+use bamboo_domain::ResultContext;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -17,11 +18,8 @@ struct CompactContextArgs {
 
 #[async_trait]
 impl Tool for CompactContextTool {
-    fn name(&self) -> &str {
-        "compact_context"
-    }
-
-    fn description(&self) -> &str {
+    bamboo_agent_core::static_tool_metadata!(
+        "compact_context",
         "Request conversation compression using the configured summary or \
          message_summary strategy to free up context window space. \
          Use at natural task boundaries (after finishing a feature, before starting a new topic). \
@@ -31,8 +29,9 @@ impl Tool for CompactContextTool {
          Message summaries wait for the current tool batch and can archive unanswered calls \
          superseded by a newer user turn. \
          The summary strategy accepts optional focus instructions; message_summary ignores \
-         tool arguments, including custom instructions."
-    }
+         tool arguments, including custom instructions.",
+        ToolClass::MUTATING_SERIAL.promotable(),
+    );
 
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -48,18 +47,15 @@ impl Tool for CompactContextTool {
         })
     }
 
-    fn classify(&self, _args: &serde_json::Value) -> ToolClass {
-        ToolClass::MUTATING_SERIAL.promotable()
-    }
-
     async fn invoke(
         &self,
         args: serde_json::Value,
         _ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
-        let parsed: CompactContextArgs = serde_json::from_value(args.clone()).map_err(|e| {
-            ToolError::Execution(format!("invalid arguments for compact_context: {e}"))
-        })?;
+        let parsed: CompactContextArgs = serde_json::from_value(args.clone()).map_err_context(
+            "invalid arguments for compact_context",
+            ToolError::Execution,
+        )?;
 
         let instructions_note = parsed
             .instructions
@@ -68,10 +64,10 @@ impl Tool for CompactContextTool {
             .map(|i| format!(" with instructions: {i}"))
             .unwrap_or_default();
 
-        Ok(ToolOutcome::Completed(ToolResult::text(true, format!(
+        Ok(ToolOutcome::text_with_display(true, format!(
                 "Context compression requested{}. Continue the current work. A valid summary is applied at a safe request boundary.",
                 instructions_note
-            )).with_display_preference("Collapsible")))
+            ), "Collapsible"))
     }
 }
 

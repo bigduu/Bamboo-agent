@@ -1,6 +1,7 @@
+use bamboo_domain::trim_optional_string;
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Error};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, NaiveTime, Offset, Utc};
@@ -17,10 +18,6 @@ use bamboo_domain::{
     MisFirePolicy, OverlapPolicy, ProjectId, ScheduleRunConfig, ScheduleRunRecord,
     ScheduleRunStatus, ScheduleSpec, ScheduleState, ScheduleTrigger, ScheduleWindow,
 };
-
-fn other_io_error(message: impl Into<String>) -> io::Error {
-    io::Error::other(message.into())
-}
 
 async fn atomic_write_json(path: &Path, bytes: Vec<u8>) -> io::Result<()> {
     let tmp = path.with_extension(format!("json.tmp.{}", Uuid::new_v4()));
@@ -314,6 +311,11 @@ struct SchedulesIndex {
 }
 
 impl SchedulesIndex {
+    async fn persist(&self, path: &Path) -> io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| Error::other(e.to_string()))?;
+        atomic_write_json(path, bytes).await
+    }
+
     fn empty() -> Self {
         Self {
             version: 4,
@@ -423,12 +425,6 @@ pub(crate) enum ScheduleClockKind {
     Monthly,
 }
 
-fn normalize_optional_string(value: Option<String>) -> Option<String> {
-    value
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
-
 fn definition_window(definition: &ScheduleDefinitionChanges) -> ScheduleWindow {
     ScheduleWindow {
         start_at: definition.start_at,
@@ -455,7 +451,7 @@ pub(crate) fn resolve_initial_schedule_timing(
     now: DateTime<Utc>,
 ) -> io::Result<InitialScheduleTiming> {
     let trigger = normalize_trigger_for_storage(trigger, now);
-    let timezone = normalize_optional_string(timezone);
+    let timezone = trim_optional_string(timezone);
     let next_fire_at = compute_definition_next_run_at(&trigger, timezone.as_deref(), window, now)?;
     Ok(InitialScheduleTiming {
         trigger,
@@ -482,7 +478,7 @@ fn compute_definition_next_run_at(
     let engine = default_trigger_engine();
     engine
         .next_after(trigger, trigger_timezone(trigger, timezone), now, window)
-        .map_err(|error| other_io_error(format!("failed to compute initial next run: {error}")))
+        .map_err(|error| Error::other(format!("failed to compute initial next run: {error}")))
 }
 
 fn compute_patch_next_run_at(
@@ -577,7 +573,7 @@ fn normalize_loaded_schedule_entry(
 ) -> bool {
     let mut changed = false;
 
-    let normalized_timezone = normalize_optional_string(entry.timezone.clone());
+    let normalized_timezone = trim_optional_string(entry.timezone.clone());
     if entry.timezone != normalized_timezone {
         entry.timezone = normalized_timezone;
         changed = true;
@@ -630,21 +626,6 @@ fn current_due_at(entry: &ScheduleEntry) -> Option<DateTime<Utc>> {
         }
     }
     Some(due_at)
-}
-
-fn overlap_blocks_dispatch(entry: &ScheduleEntry) -> bool {
-    match entry.overlap_policy {
-        OverlapPolicy::Allow => false,
-        OverlapPolicy::Skip => entry.state.running_run_count > 0,
-        OverlapPolicy::QueueOne => entry.state.queued_run_count > 0,
-    }
-}
-
-fn apply_overlap_dispatch_limit(entry: &ScheduleEntry, dispatch_count: u32) -> u32 {
-    match entry.overlap_policy {
-        OverlapPolicy::Allow | OverlapPolicy::Skip => dispatch_count,
-        OverlapPolicy::QueueOne => dispatch_count.min(1),
-    }
 }
 
 fn compute_misfire_dispatch_count(entry: &ScheduleEntry, now: DateTime<Utc>) -> u32 {
@@ -708,7 +689,7 @@ fn compute_next_run_at_with_engine(
     engine
         .next_after(&trigger, runtime_timezone(entry, &trigger), now, &window)
         .map_err(|error| {
-            other_io_error(format!(
+            Error::other(format!(
                 "failed to compute next fire for schedule {}: {}",
                 entry.id, error
             ))
@@ -730,46 +711,31 @@ fn make_queued_run_record(
     was_catch_up: bool,
 ) -> ScheduleRunRecord {
     ScheduleRunRecord {
-        run_id: Uuid::new_v4().to_string(),
-        schedule_id: entry.id.clone(),
         terminal_marker: entry.run_config.terminal_marker.clone(),
         scheduled_for,
-        claimed_at,
-        started_at: None,
-        completed_at: None,
-        status: ScheduleRunStatus::Queued,
-        outcome_reason: None,
-        session_id: None,
-        session_created_at: None,
-        task_message_id: None,
-        workflow_run_id: None,
-        dispatch_lag_ms: None,
-        execution_duration_ms: None,
         was_catch_up,
+        ..new_run_record(
+            Uuid::new_v4().to_string(),
+            &entry.id,
+            claimed_at,
+            ScheduleRunStatus::Queued,
+        )
     }
 }
 
-fn make_fallback_run_record(
-    run_id: &str,
+fn new_run_record(
+    run_id: impl Into<String>,
     schedule_id: &str,
     now: DateTime<Utc>,
     status: ScheduleRunStatus,
 ) -> ScheduleRunRecord {
     ScheduleRunRecord {
-        run_id: run_id.to_string(),
+        run_id: run_id.into(),
         schedule_id: schedule_id.to_string(),
         scheduled_for: now,
         claimed_at: now,
         started_at: matches!(status, ScheduleRunStatus::Running).then_some(now),
-        completed_at: matches!(
-            status,
-            ScheduleRunStatus::Success
-                | ScheduleRunStatus::Failed
-                | ScheduleRunStatus::Skipped
-                | ScheduleRunStatus::Missed
-                | ScheduleRunStatus::Cancelled
-        )
-        .then_some(now),
+        completed_at: status.is_terminal().then_some(now),
         status,
         terminal_marker: None,
         outcome_reason: None,
@@ -796,17 +762,10 @@ fn scheduled_for_dispatch(
     }
 }
 
-fn update_run_record_started(
-    record: &mut ScheduleRunRecord,
-    started_at: DateTime<Utc>,
-    session_id: Option<&str>,
-) {
+fn update_run_record_started(record: &mut ScheduleRunRecord, started_at: DateTime<Utc>) {
     record.status = ScheduleRunStatus::Running;
     record.started_at = Some(started_at);
     record.dispatch_lag_ms = Some(non_negative_duration_ms(record.scheduled_for, started_at));
-    if let Some(session_id) = session_id {
-        record.session_id = Some(session_id.to_string());
-    }
 }
 
 fn update_run_record_terminal(
@@ -814,7 +773,6 @@ fn update_run_record_terminal(
     status: ScheduleRunStatus,
     completed_at: DateTime<Utc>,
     outcome_reason: Option<String>,
-    session_id: Option<&str>,
 ) {
     record.status = status;
     record.terminal_marker = None;
@@ -825,11 +783,8 @@ fn update_run_record_terminal(
     if let Some(started_at) = record.started_at {
         record.execution_duration_ms = Some(non_negative_duration_ms(started_at, completed_at));
     }
-    if let Some(outcome_reason) = normalize_optional_string(outcome_reason) {
+    if let Some(outcome_reason) = trim_optional_string(outcome_reason) {
         record.outcome_reason = Some(outcome_reason);
-    }
-    if let Some(session_id) = session_id {
-        record.session_id = Some(session_id.to_string());
     }
 }
 
@@ -888,8 +843,8 @@ impl SchedulesIndex {
         let record = self
             .run_records
             .entry(run_id.to_string())
-            .or_insert_with(|| make_fallback_run_record(run_id, schedule_id, now, status));
-        update_run_record_terminal(record, status, now, reason, None);
+            .or_insert_with(|| new_run_record(run_id, schedule_id, now, status));
+        update_run_record_terminal(record, status, now, reason);
         Ok(stopped)
     }
 
@@ -928,7 +883,6 @@ impl SchedulesIndex {
                     ScheduleRunStatus::Skipped,
                     now,
                     Some("schedule_completed".into()),
-                    None,
                 );
             }
         }
@@ -962,7 +916,7 @@ fn apply_terminal_run_status(
         }
         ScheduleRunStatus::Skipped => Ok(()),
         ScheduleRunStatus::Missed | ScheduleRunStatus::Queued | ScheduleRunStatus::Running => {
-            Err(other_io_error(format!(
+            Err(Error::other(format!(
                 "non-terminal or unsupported run status for lifecycle accounting: {:?}",
                 status
             )))
@@ -983,7 +937,7 @@ fn workflow_occurrence<'a>(
                 && record.run_id == run_id
                 && record.status == expected
         })
-        .ok_or_else(|| other_io_error("expected Workflow schedule record is unavailable"))
+        .ok_or_else(|| Error::other("expected Workflow schedule record is unavailable"))
 }
 
 #[derive(Debug, Clone)]
@@ -1009,7 +963,7 @@ impl ScheduleStore {
     pub async fn new(bamboo_home_dir: PathBuf) -> io::Result<Self> {
         let index_path = bamboo_home_dir.join("schedules.json");
 
-        let (index, needs_backfill_write) = if index_path.exists() {
+        let (index, needs_write) = if index_path.exists() {
             let raw = fs::read_to_string(&index_path).await?;
             match serde_json::from_str::<SchedulesIndex>(&raw) {
                 Ok(parsed) => normalize_loaded_index(parsed),
@@ -1029,32 +983,15 @@ impl ScheduleStore {
                             rename_err
                         );
                     }
-                    let fresh = SchedulesIndex::empty();
-                    atomic_write_json(
-                        &index_path,
-                        serde_json::to_vec_pretty(&fresh)
-                            .map_err(|e| other_io_error(e.to_string()))?,
-                    )
-                    .await?;
-                    (fresh, false)
+                    (SchedulesIndex::empty(), true)
                 }
             }
         } else {
-            let index = SchedulesIndex::empty();
-            atomic_write_json(
-                &index_path,
-                serde_json::to_vec_pretty(&index).map_err(|e| other_io_error(e.to_string()))?,
-            )
-            .await?;
-            (index, false)
+            (SchedulesIndex::empty(), true)
         };
 
-        if needs_backfill_write {
-            atomic_write_json(
-                &index_path,
-                serde_json::to_vec_pretty(&index).map_err(|e| other_io_error(e.to_string()))?,
-            )
-            .await?;
+        if needs_write {
+            index.persist(&index_path).await?;
         }
 
         // Clean up stale temp files left behind by interrupted atomic writes.
@@ -1098,11 +1035,7 @@ impl ScheduleStore {
 
     async fn persist_updated_index(&self, index: &mut SchedulesIndex) -> io::Result<()> {
         index.updated_at = Utc::now();
-        atomic_write_json(
-            &self.index_path,
-            serde_json::to_vec_pretty(index).map_err(|e| other_io_error(e.to_string()))?,
-        )
-        .await
+        index.persist(&self.index_path).await
     }
 
     pub async fn list_schedules(&self) -> Vec<ScheduleEntry> {
@@ -1172,7 +1105,7 @@ impl ScheduleStore {
         let now = Utc::now();
         self.update_monitor_index(|index| {
             if index.schedules.contains_key(&id) {
-                return Err(other_io_error("log monitor operation ID is already in use"));
+                return Err(Error::other("log monitor operation ID is already in use"));
             }
             let entry = ScheduleEntry {
                 id: id.clone(),
@@ -1214,10 +1147,10 @@ impl ScheduleStore {
                 .schedules
                 .get_mut(id)
                 .filter(|entry| entry.log_monitor.is_some())
-                .ok_or_else(|| other_io_error("log monitor is unavailable"))?;
+                .ok_or_else(|| Error::other("log monitor is unavailable"))?;
             if monitor.active && entry.log_monitor.as_ref().is_some_and(|old| !old.active) {
                 let every = interval_seconds_from_trigger(&entry.trigger)
-                    .ok_or_else(|| other_io_error("log monitor trigger changed"))?;
+                    .ok_or_else(|| Error::other("log monitor trigger changed"))?;
                 entry.state.next_fire_at = Some(Utc::now() + Duration::seconds(every as i64));
             }
             entry.log_monitor = Some(monitor);
@@ -1297,13 +1230,13 @@ impl ScheduleStore {
         } = resolve_initial_schedule_timing(
             definition
                 .trigger
-                .ok_or_else(|| other_io_error("schedule trigger is required"))?,
+                .ok_or_else(|| Error::other("schedule trigger is required"))?,
             definition.timezone,
             &window,
             now,
         )?;
         let next_fire_at = next_fire_at
-            .ok_or_else(|| other_io_error("schedule has no next run within configured window"))?;
+            .ok_or_else(|| Error::other("schedule has no next run within configured window"))?;
         let entry = ScheduleEntry {
             id: id.clone(),
             name,
@@ -1462,7 +1395,7 @@ impl ScheduleStore {
                 );
 
                 if let Some(timezone) = definition.timezone {
-                    candidate.timezone = normalize_optional_string(Some(timezone));
+                    candidate.timezone = trim_optional_string(Some(timezone));
                 }
                 if let Some(start_at) = definition.start_at {
                     candidate.start_at = Some(start_at);
@@ -1832,73 +1765,33 @@ impl ScheduleStore {
                 }
 
                 let dispatch_count = compute_misfire_dispatch_count(entry, now);
+                // A misfire is consumed even when QueueOne already has a pending run.
+                // A blocked QueueOne alone keeps its due time for a later claim.
+                let (dispatch_count, reason) = match (dispatch_count, entry.overlap_policy) {
+                    (0, _) => (0, " after misfire skip"),
+                    (_, OverlapPolicy::Skip) if entry.state.running_run_count > 0 => {
+                        (0, " after overlap skip")
+                    }
+                    (_, OverlapPolicy::QueueOne) if entry.state.queued_run_count > 0 => continue,
+                    (_, OverlapPolicy::QueueOne) => (1, ""),
+                    (count, OverlapPolicy::Allow | OverlapPolicy::Skip) => (count, ""),
+                };
+                entry.state.last_scheduled_at = Some(now);
                 if dispatch_count == 0 {
-                    entry.state.last_scheduled_at = Some(now);
                     record_missed_occurrence(entry);
-                    match compute_next_run_at_with_engine(entry, now, engine) {
-                        Ok(Some(next_fire_at)) => entry.state.next_fire_at = Some(next_fire_at),
-                        Ok(None) => {
-                            entry.state.next_fire_at = None;
+                }
+                match compute_next_run_at_with_engine(entry, now, engine) {
+                    Ok(next_fire_at) => {
+                        entry.state.next_fire_at = next_fire_at;
+                        if next_fire_at.is_none() {
                             entry.enabled = false;
                         }
-                        Err(error) => {
-                            tracing::warn!(
-                                "failed to compute next scheduled fire for {} after misfire skip: {}. falling back to legacy interval semantics",
-                                entry.id,
-                                error
-                            );
-                            let fallback = interval_seconds_from_trigger(&entry.trigger).unwrap_or(60);
-                            entry.state.next_fire_at = Some(now + Duration::seconds(fallback as i64));
-                        }
-                    }
-                    entry.updated_at = now;
-                    continue;
-                }
-
-                let blocked = overlap_blocks_dispatch(entry);
-                match entry.overlap_policy {
-                    OverlapPolicy::Skip if blocked => {
-                        entry.state.last_scheduled_at = Some(now);
-                        record_missed_occurrence(entry);
-                        match compute_next_run_at_with_engine(entry, now, engine) {
-                            Ok(Some(next_fire_at)) => entry.state.next_fire_at = Some(next_fire_at),
-                            Ok(None) => {
-                                entry.state.next_fire_at = None;
-                                entry.enabled = false;
-                            }
-                            Err(error) => {
-                                tracing::warn!(
-                                    "failed to compute next scheduled fire for {} after overlap skip: {}. falling back to legacy interval semantics",
-                                    entry.id,
-                                    error
-                                );
-                                let fallback = interval_seconds_from_trigger(&entry.trigger).unwrap_or(60);
-                                entry.state.next_fire_at = Some(now + Duration::seconds(fallback as i64));
-                            }
-                        }
-                        entry.updated_at = now;
-                        continue;
-                    }
-                    OverlapPolicy::QueueOne if blocked => {
-                        continue;
-                    }
-                    _ => {}
-                }
-
-                let dispatch_count = apply_overlap_dispatch_limit(entry, dispatch_count);
-                entry.state.last_scheduled_at = Some(now);
-                match compute_next_run_at_with_engine(entry, now, engine) {
-                    Ok(Some(next_fire_at)) => {
-                        entry.state.next_fire_at = Some(next_fire_at);
-                    }
-                    Ok(None) => {
-                        entry.state.next_fire_at = None;
-                        entry.enabled = false;
                     }
                     Err(error) => {
                         tracing::warn!(
-                            "failed to compute next scheduled fire for {}: {}. falling back to legacy interval semantics",
+                            "failed to compute next scheduled fire for {}{}: {}. falling back to legacy interval semantics",
                             entry.id,
+                            reason,
                             error
                         );
                         let fallback = interval_seconds_from_trigger(&entry.trigger).unwrap_or(60);
@@ -1963,9 +1856,9 @@ impl ScheduleStore {
                 .run_records
                 .entry(run_id.to_string())
                 .or_insert_with(|| {
-                    make_fallback_run_record(run_id, schedule_id, now, ScheduleRunStatus::Queued)
+                    new_run_record(run_id, schedule_id, now, ScheduleRunStatus::Queued)
                 });
-            update_run_record_started(record, now, None);
+            update_run_record_started(record, now);
             Ok(true)
         })
         .await
@@ -1980,13 +1873,13 @@ impl ScheduleStore {
     ) -> io::Result<bool> {
         self.update_index(|index| {
             let Some(record) = index.run_records.get_mut(run_id) else {
-                return Err(other_io_error("claimed schedule run is unavailable"));
+                return Err(Error::other("claimed schedule run is unavailable"));
             };
             if record.schedule_id != schedule_id || record.status != ScheduleRunStatus::Queued {
                 return Ok(false);
             }
             let now = Utc::now();
-            update_run_record_started(record, now, None);
+            update_run_record_started(record, now);
             if let Some(entry) = index.schedules.get_mut(schedule_id) {
                 entry.state.queued_run_count = entry.state.queued_run_count.saturating_sub(1);
                 entry.state.running_run_count = entry.state.running_run_count.saturating_add(1);
@@ -2065,7 +1958,7 @@ impl ScheduleStore {
                 None => record.workflow_run_id.is_none(),
             };
             if !correlated {
-                return Err(other_io_error("running Workflow correlation changed"));
+                return Err(Error::other("running Workflow correlation changed"));
             }
             let now = Utc::now();
             if let Some(entry) = index
@@ -2085,9 +1978,9 @@ impl ScheduleStore {
                 .values()
                 .any(|entry| entry.id == schedule_id)
             {
-                return Err(other_io_error("Workflow schedule is unavailable"));
+                return Err(Error::other("Workflow schedule is unavailable"));
             }
-            update_run_record_terminal(record, status, now, outcome_reason, None);
+            update_run_record_terminal(record, status, now, outcome_reason);
             Ok(())
         })
         .await
@@ -2106,7 +1999,7 @@ impl ScheduleStore {
                 .filter(|record| {
                     record.schedule_id == schedule_id && record.status == ScheduleRunStatus::Running
                 })
-                .ok_or_else(|| other_io_error("running schedule record is unavailable"))?;
+                .ok_or_else(|| Error::other("running schedule record is unavailable"))?;
             record.outcome_reason = Some(reason);
             Ok(())
         })
@@ -2125,7 +2018,7 @@ impl ScheduleStore {
                 .run_records
                 .entry(run_id.to_string())
                 .or_insert_with(|| {
-                    make_fallback_run_record(run_id, schedule_id, now, ScheduleRunStatus::Running)
+                    new_run_record(run_id, schedule_id, now, ScheduleRunStatus::Running)
                 });
             record.session_id = Some(session_id.to_string());
             Ok(())
@@ -2226,7 +2119,7 @@ impl ScheduleStore {
                         && record.session_id.is_none()
                         && record.workflow_run_id.is_none()
                 })
-                .ok_or_else(|| other_io_error("unbound Schedule occurrence is unavailable"))?;
+                .ok_or_else(|| Error::other("unbound Schedule occurrence is unavailable"))?;
             record.session_id = Some(session.id.clone());
             record.session_created_at = native.then_some(session.created_at);
             record.task_message_id = task_message_id;
@@ -2343,15 +2236,9 @@ impl ScheduleStore {
                 .run_records
                 .entry(run_id.to_string())
                 .or_insert_with(|| {
-                    make_fallback_run_record(run_id, schedule_id, now, ScheduleRunStatus::Queued)
+                    new_run_record(run_id, schedule_id, now, ScheduleRunStatus::Queued)
                 });
-            update_run_record_terminal(
-                record,
-                ScheduleRunStatus::Missed,
-                now,
-                outcome_reason,
-                None,
-            );
+            update_run_record_terminal(record, ScheduleRunStatus::Missed, now, outcome_reason);
             Ok(())
         })
         .await

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::error::AppError;
 use bamboo_config::config_store::AtomicFileStore;
+use bamboo_domain::sha256_hex as digest;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
@@ -56,10 +56,6 @@ struct ActivitySnapshot {
     bytes: u64,
     loaded: Instant,
     rooms: Vec<Activity>,
-}
-
-fn digest(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
 }
 
 impl Store {

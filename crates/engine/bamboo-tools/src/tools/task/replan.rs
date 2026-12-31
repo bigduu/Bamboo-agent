@@ -117,7 +117,7 @@ impl Revision {
                 }
             }
             if let Some(parent) = change.parent {
-                item.parent_id = normalize_optional_text(Some(parent));
+                item.parent_id = trim_optional_string(Some(parent));
             }
             if let Some(priority) = change.priority {
                 item.priority = priority;

@@ -3,6 +3,11 @@
 //! use these helpers so transcript rendering and atomic state writes do not
 //! drift between Claude Code and Codex.
 
+#[cfg(windows)]
+use bamboo_domain::windows_path::replace_path;
+use bamboo_domain::JsonFields;
+#[cfg(not(windows))]
+use std::fs::rename as replace_path;
 use std::future::Future;
 use std::io;
 use std::path::Path;
@@ -79,8 +84,8 @@ pub fn render_history_preamble(messages: &[Value], assignment: &str) -> Option<S
     let mut entries: Vec<(String, String)> = messages
         .iter()
         .filter_map(|message| {
-            let role = message.get("role").and_then(Value::as_str)?.to_string();
-            let content = message.get("content").and_then(Value::as_str)?;
+            let role = message.str_field("role")?.to_string();
+            let content = message.str_field("content")?;
             if content.is_empty() {
                 return None;
             }
@@ -205,55 +210,12 @@ pub async fn write_json_atomic<T: Serialize + ?Sized>(
     write_result
 }
 
-fn replace_path(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::fs::rename(from, to)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        };
-
-        let from = from
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect::<Vec<_>>();
-        let to = to
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect::<Vec<_>>();
-        // SAFETY: both vectors are stable NUL-terminated UTF-16 strings for
-        // the call duration, and MoveFileExW does not retain their pointers.
-        let result = unsafe {
-            MoveFileExW(
-                from.as_ptr(),
-                to.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if result == 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        std::fs::rename(from, to)
-    }
-}
-
 fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let head: String = text.chars().take(max_chars).collect();
-    let dropped = text.chars().count() - max_chars;
+    let Some((end, _)) = text.char_indices().nth(max_chars) else {
+        return text.to_owned();
+    };
+    let head = &text[..end];
+    let dropped = text[end..].chars().count();
     format!("{head}\n… [truncated, {dropped} more chars]")
 }
 

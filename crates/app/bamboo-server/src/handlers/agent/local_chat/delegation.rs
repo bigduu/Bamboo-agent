@@ -307,9 +307,7 @@ async fn create_parent(
     parent.updated_at = birth;
     parent.model_ref = Some(target.clone());
     parent.set_provider_name(&target.provider);
-    parent
-        .metadata
-        .insert("session.origin.v1".into(), DELEGATION_LINEAGE_ORIGIN.into());
+    parent.set_raw_metadata("session.origin.v1", DELEGATION_LINEAGE_ORIGIN);
     state.storage.save_session(&parent).await?;
     Ok(parent)
 }

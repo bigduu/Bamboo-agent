@@ -159,9 +159,7 @@ impl NativeScheduleExecution {
             injected_provider: resolved.model_is_injected,
             gold: resolved.gold_config.clone(),
         };
-        session
-            .metadata
-            .insert(POLICY_KEY.into(), serde_json::to_string(&policy)?);
+        session.set_raw_metadata(POLICY_KEY, serde_json::to_string(&policy)?);
         Ok(())
     }
 
@@ -234,7 +232,7 @@ impl NativeScheduleExecution {
                     };
                     match serde_json::to_string(&checkpoint) {
                         Ok(value) => {
-                            session.metadata.insert(CHECKPOINT_KEY.into(), value);
+                            session.set_raw_metadata(CHECKPOINT_KEY, value);
                         }
                         Err(error) => {
                             tracing::warn!(%error, "could not encode native Schedule outcome")
@@ -308,9 +306,7 @@ impl NativeScheduleExecution {
     }
 
     async fn active_record(&self, session: &Session) -> Option<ScheduleRunRecord> {
-        if session.kind != bamboo_domain::SessionKind::Root
-            || !session.authority_identity.is_ordinary()
-        {
+        if !session.has_ordinary_root_authority() {
             return None;
         }
         let schedule_id = session.metadata.get("created_by_schedule_id")?;
@@ -469,10 +465,7 @@ impl NativeScheduleExecution {
             )
             .await?;
         if let Some(stopped) = published.filter(|_| status != ScheduleRunStatus::Cancelled) {
-            let policy = session
-                .metadata
-                .get(POLICY_KEY)
-                .and_then(|raw| serde_json::from_str::<CapturedSchedulePolicy>(raw).ok());
+            let policy = session.metadata_json::<CapturedSchedulePolicy>(POLICY_KEY);
             notify_ordinary_schedule_outcome(
                 &self.context.notification_relay,
                 policy

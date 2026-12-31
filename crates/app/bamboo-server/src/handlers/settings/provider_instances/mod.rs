@@ -8,13 +8,14 @@
 //! - `POST   /bamboo/settings/provider-instances/default` — set default instance
 
 use actix_web::{web, HttpRequest, HttpResponse};
+use bamboo_domain::ResultContext;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use bamboo_config::config_crypto::LegacyCredentialError;
 use bamboo_config::{
-    ConfigStoreError, FeatureFlags, ProviderInstanceConfig, ProviderInstanceCreateReceipt,
+    Config, ConfigStoreError, FeatureFlags, ProviderInstanceConfig, ProviderInstanceCreateReceipt,
 };
 use bamboo_llm::{provider_factory::effective_litellm_wire_types, AVAILABLE_PROVIDERS};
 
@@ -97,16 +98,6 @@ pub struct SetDefaultInstanceRequest {
 
 // ─── Helpers ────────────────────────────────────────────────────────
 
-fn default_label_for_provider_type(provider_type: &str) -> String {
-    match provider_type {
-        "openai" => "OpenAI".to_string(),
-        "anthropic" => "Anthropic".to_string(),
-        "gemini" => "Gemini".to_string(),
-        "bodhi" => "Bodhi".to_string(),
-        other => other.to_string(),
-    }
-}
-
 fn instance_config_to_api(
     instance: &ProviderInstanceConfig,
     credential_configured: bool,
@@ -179,10 +170,9 @@ fn instance_to_api(
     ProviderInstanceResponse {
         id: id.to_string(),
         r#type: instance.provider_type.clone(),
-        label: instance
-            .label
-            .clone()
-            .unwrap_or_else(|| default_label_for_provider_type(&instance.provider_type)),
+        label: instance.label.clone().unwrap_or_else(|| {
+            bamboo_llm::model_catalog::display_name_for_provider(&instance.provider_type)
+        }),
         enabled: instance.enabled,
         config: instance_config_to_api(instance, credential_configured),
         experiments: effective_litellm_wire_types(instance)
@@ -213,14 +203,8 @@ fn instance_credential_configured(
 }
 
 fn validate_instance_id(id: &str) -> Result<(), AppError> {
-    if id.trim().is_empty() {
-        return Err(AppError::bad_request("instance_id must not be empty"));
-    }
-    if id.len() > 128 {
-        return Err(AppError::bad_request(
-            "instance_id must be at most 128 characters",
-        ));
-    }
+    AppError::bad_request_if(id.trim().is_empty(), "instance_id must not be empty")?;
+    AppError::bad_request_if(id.len() > 128, "instance_id must be at most 128 characters")?;
     Ok(())
 }
 
@@ -239,25 +223,23 @@ fn validate_instance_config(instance: &ProviderInstanceConfig) -> Result<(), App
     if !bamboo_llm::is_configured_provider_type(&instance.provider_type) {
         return validate_provider_type(&instance.provider_type);
     }
-    let mut config = bamboo_config::Config::default();
+    let mut config = Config::default();
     config
         .provider_instances
         .insert("instance".into(), instance.clone());
     bamboo_config::validate_runtime_model_admission(&config).map_err(AppError::BadRequest)?;
 
     if let Some(request_overrides) = &instance.request_overrides {
-        let original = serde_json::to_value(request_overrides).map_err(|error| {
-            AppError::BadRequest(format!("Invalid provider request_overrides: {error}"))
-        })?;
+        let original = serde_json::to_value(request_overrides)
+            .map_err_context("Invalid provider request_overrides", AppError::BadRequest)?;
         let mut sanitized = original.clone();
         crate::handlers::settings::bamboo_config::scrub_unsafe_request_override_literals(
             &mut sanitized,
         );
-        if sanitized != original {
-            return Err(AppError::bad_request(
-                "provider request_overrides contain literal credential material",
-            ));
-        }
+        AppError::bad_request_if(
+            sanitized != original,
+            "provider request_overrides contain literal credential material",
+        )?;
     }
 
     if let Some(value) = instance
@@ -278,16 +260,14 @@ fn validate_instance_config(instance: &ProviderInstanceConfig) -> Result<(), App
         }
     }
 
-    if instance.enabled
-        && instance.api_key.trim().is_empty()
-        && instance.api_key_encrypted.is_none()
-        && instance.credential_ref.is_none()
-        && !bamboo_config::provider_instance_api_key_from_env(instance)
-    {
-        return Err(AppError::bad_request(
-            "api_key is required for enabled providers",
-        ));
-    }
+    AppError::bad_request_if(
+        instance.enabled
+            && instance.api_key.trim().is_empty()
+            && instance.api_key_encrypted.is_none()
+            && instance.credential_ref.is_none()
+            && !bamboo_config::provider_instance_api_key_from_env(instance),
+        "api_key is required for enabled providers",
+    )?;
 
     let extra = Value::Object(
         instance
@@ -296,11 +276,10 @@ fn validate_instance_config(instance: &ProviderInstanceConfig) -> Result<(), App
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
     );
-    if !bamboo_config::provider_metadata_is_secret_free(&extra) {
-        return Err(AppError::bad_request(
-            "provider instance config contains credential material outside api_key",
-        ));
-    }
+    AppError::bad_request_if(
+        !bamboo_config::provider_metadata_is_secret_free(&extra),
+        "provider instance config contains credential material outside api_key",
+    )?;
 
     Ok(())
 }
@@ -308,11 +287,10 @@ fn validate_instance_config(instance: &ProviderInstanceConfig) -> Result<(), App
 use config_manager::assert_json_object as config_value_as_object;
 
 fn reject_magpie_management_override(config: &Map<String, Value>) -> Result<(), AppError> {
-    if config.contains_key(super::MAGPIE_MANAGEMENT_KEY) {
-        return Err(AppError::bad_request(
-            "Magpie management is server-owned; use the local Magpie settings contract",
-        ));
-    }
+    AppError::bad_request_if(
+        config.contains_key(super::MAGPIE_MANAGEMENT_KEY),
+        "Magpie management is server-owned; use the local Magpie settings contract",
+    )?;
     Ok(())
 }
 
@@ -374,7 +352,7 @@ fn build_instance_from_create(
     }
 
     let instance: ProviderInstanceConfig = serde_json::from_value(Value::Object(obj))
-        .map_err(|e| AppError::BadRequest(format!("Invalid provider instance config: {e}")))?;
+        .map_err_context("Invalid provider instance config", AppError::BadRequest)?;
     validate_instance_config(&instance)?;
     Ok(instance)
 }
@@ -535,41 +513,26 @@ fn merge_instance_update(
     );
 
     let updated: ProviderInstanceConfig = serde_json::from_value(merged)
-        .map_err(|e| AppError::BadRequest(format!("Invalid provider instance config: {e}")))?;
-    if !payload
-        .config
-        .as_ref()
-        .is_some_and(|patch| patch.get("api_key").is_some())
-        && (existing.credential_ref.is_some()
-            || !existing.api_key.is_empty()
-            || bamboo_config::provider_instance_api_key_from_env(existing))
-        && !bamboo_config::same_provider_origin(
-            existing.base_url.as_deref(),
-            updated.base_url.as_deref(),
-        )
-    {
-        return Err(AppError::bad_request(
-            "Changing provider origin requires a new API key",
-        ));
-    }
+        .map_err_context("Invalid provider instance config", AppError::BadRequest)?;
+    AppError::bad_request_if(
+        !payload
+            .config
+            .as_ref()
+            .is_some_and(|patch| patch.get("api_key").is_some())
+            && (existing.credential_ref.is_some()
+                || !existing.api_key.is_empty()
+                || bamboo_config::provider_instance_api_key_from_env(existing))
+            && !bamboo_config::same_provider_origin(
+                existing.base_url.as_deref(),
+                updated.base_url.as_deref(),
+            ),
+        "Changing provider origin requires a new API key",
+    )?;
     validate_instance_config(&updated)?;
     Ok(updated)
 }
 
-fn legacy_provider_alias_exists(config: &bamboo_config::Config, target_id: &str) -> bool {
-    match target_id {
-        "openai" => config.providers().openai.is_some(),
-        "anthropic" => config.providers().anthropic.is_some(),
-        "gemini" => config.providers().gemini.is_some(),
-        "bodhi" => config.providers().bodhi.is_some(),
-        _ => false,
-    }
-}
-
-fn validate_default_target(
-    config: &bamboo_config::Config,
-    target_id: &str,
-) -> Result<(), AppError> {
+fn validate_default_target(config: &Config, target_id: &str) -> Result<(), AppError> {
     if let Some(instance) = config.provider_instances.get(target_id) {
         if !instance.enabled {
             return Err(AppError::BadRequest(format!(
@@ -579,7 +542,7 @@ fn validate_default_target(
         return Ok(());
     }
     if !config.is_retired_provider_alias(target_id)
-        && legacy_provider_alias_exists(config, target_id)
+        && config.providers().builtin(target_id).is_some()
     {
         return Ok(());
     }
@@ -588,7 +551,7 @@ fn validate_default_target(
     )))
 }
 
-fn next_enabled_instance_id(config: &bamboo_config::Config) -> Option<String> {
+fn next_enabled_instance_id(config: &Config) -> Option<String> {
     config
         .provider_instances
         .iter()
@@ -667,14 +630,12 @@ pub async fn get_provider_create_operation(
     let digest = provider_create_operation_digest(operation_id.into_inner());
     let config = app_state.config.read().await;
     let receipt = config.providers().instance_create_receipts.get(&digest);
-    Ok(HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(receipt.map(|receipt| {
-            serde_json::json!({
-                "instance_id": receipt.instance_id,
-                "present": config.provider_instances.contains_key(&receipt.instance_id),
-            })
-        })))
+    Ok(crate::handlers::no_store_json(receipt.map(|receipt| {
+        serde_json::json!({
+            "instance_id": receipt.instance_id,
+            "present": config.provider_instances.contains_key(&receipt.instance_id),
+        })
+    })))
 }
 
 pub async fn create_provider_instance(
@@ -816,7 +777,7 @@ pub async fn update_provider_instance(
     let instance_id_for_response = instance_id.clone();
     let guarded_edit = payload_inner.base.is_some();
     let has_api_key_intent = payload_inner.normalize_key()?;
-    let update = move |config: &mut bamboo_config::Config| {
+    let update = move |config: &mut Config| {
         config.restore_saved_provider_metadata();
         let existing = config
             .provider_instances
@@ -843,44 +804,10 @@ pub async fn update_provider_instance(
         Ok(())
     };
 
-    let mut new_config = if guarded_edit {
-        let key_intents = has_api_key_intent
-            .then(|| instance_id_for_response.clone())
-            .into_iter()
-            .collect();
-        app_state
-            .edit_provider_instance(
-                update,
-                key_intents,
-                ConfigUpdateEffects {
-                    reload_provider: bamboo_config::patch::ReloadMode::Strict,
-                    reconcile_mcp: bamboo_config::patch::ReloadMode::None,
-                },
-            )
-            .await?
-    } else if has_api_key_intent {
-        app_state
-            .update_config_with_provider_credentials(
-                update,
-                std::collections::BTreeSet::new(),
-                std::collections::BTreeSet::from([instance_id_for_response.clone()]),
-                ConfigUpdateEffects {
-                    reload_provider: bamboo_config::patch::ReloadMode::Strict,
-                    reconcile_mcp: bamboo_config::patch::ReloadMode::None,
-                },
-            )
-            .await?
-    } else {
-        app_state
-            .update_provider_metadata(
-                update,
-                ConfigUpdateEffects {
-                    reload_provider: bamboo_config::patch::ReloadMode::Strict,
-                    reconcile_mcp: bamboo_config::patch::ReloadMode::None,
-                },
-            )
-            .await?
-    };
+    let key_intent = has_api_key_intent.then(|| instance_id_for_response.clone());
+    let mut new_config = app_state
+        .edit_provider_instance(update, guarded_edit, key_intent)
+        .await?;
 
     new_config.restore_saved_provider_metadata();
     let updated = new_config
@@ -952,10 +879,7 @@ pub async fn set_default_provider_instance(
                     .map_err(super::bamboo_config::map_mutation_error)?;
                 Ok(())
             },
-            ConfigUpdateEffects {
-                reload_provider: bamboo_config::patch::ReloadMode::Strict,
-                reconcile_mcp: bamboo_config::patch::ReloadMode::None,
-            },
+            ConfigUpdateEffects::REQUIRE_PROVIDER,
         )
         .await?;
 

@@ -3,11 +3,18 @@
 //! `project.json` is authoritative. `projects/index.json` is a derived cache
 //! rebuilt from manifests on startup or after every mutation.
 
+use bamboo_domain::io_error::optional_io;
+use bamboo_domain::io_error::{not_found, would_block};
+#[cfg(windows)]
+use bamboo_domain::windows_path::replace_path;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(not(windows))]
+use std::fs::rename as replace_path;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use ProjectStoreError::Validation;
 
 use bamboo_domain::{
     LegacyProjectAssignment, LegacyProjectDryRunReport, LegacyProjectMatchBasis,
@@ -166,7 +173,7 @@ fn prepare_data_dir(data_dir: PathBuf) -> ProjectStoreResult<PathBuf> {
         match std::fs::symlink_metadata(&requested) {
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                    return Err(ProjectStoreError::Validation(format!(
+                    return Err(Validation(format!(
                         "data directory component is not a plain directory: {}",
                         requested.display()
                     )));
@@ -175,7 +182,7 @@ fn prepare_data_dir(data_dir: PathBuf) -> ProjectStoreResult<PathBuf> {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let component = requested.file_name().ok_or_else(|| {
-                    ProjectStoreError::Validation(format!(
+                    Validation(format!(
                         "data directory has no creatable component: {}",
                         requested.display()
                     ))
@@ -184,9 +191,7 @@ fn prepare_data_dir(data_dir: PathBuf) -> ProjectStoreResult<PathBuf> {
                 requested = requested
                     .parent()
                     .ok_or_else(|| {
-                        ProjectStoreError::Validation(
-                            "data directory has no existing ancestor".to_string(),
-                        )
+                        Validation("data directory has no existing ancestor".to_string())
                     })?
                     .to_path_buf();
             }
@@ -201,7 +206,7 @@ fn prepare_data_dir(data_dir: PathBuf) -> ProjectStoreResult<PathBuf> {
         match std::fs::symlink_metadata(&next) {
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                    return Err(ProjectStoreError::Validation(format!(
+                    return Err(Validation(format!(
                         "data directory component is not a plain directory: {}",
                         next.display()
                     )));
@@ -217,7 +222,7 @@ fn prepare_data_dir(data_dir: PathBuf) -> ProjectStoreResult<PathBuf> {
         }
         let resolved = std::fs::canonicalize(&next)?;
         if !resolved.starts_with(&current) {
-            return Err(ProjectStoreError::Validation(format!(
+            return Err(Validation(format!(
                 "data directory component escaped its parent: {}",
                 next.display()
             )));
@@ -254,7 +259,7 @@ fn walk_confined_directory(
         .strip_prefix(trusted_base)
         .or_else(|_| directory.strip_prefix(&canonical_base))
         .map_err(|_| {
-            ProjectStoreError::Validation(format!(
+            Validation(format!(
                 "project store directory escapes trusted base: {}",
                 directory.display()
             ))
@@ -262,7 +267,7 @@ fn walk_confined_directory(
     let mut current = canonical_base.clone();
     for component in relative.components() {
         let std::path::Component::Normal(component) = component else {
-            return Err(ProjectStoreError::Validation(
+            return Err(Validation(
                 "project store directory has an invalid component".to_string(),
             ));
         };
@@ -270,7 +275,7 @@ fn walk_confined_directory(
         match std::fs::symlink_metadata(&current) {
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                    return Err(ProjectStoreError::Validation(format!(
+                    return Err(Validation(format!(
                         "project store directory component is not a plain directory: {}",
                         current.display()
                     )));
@@ -278,9 +283,7 @@ fn walk_confined_directory(
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && create_missing => {
                 let parent = current.parent().ok_or_else(|| {
-                    ProjectStoreError::Validation(
-                        "project store directory has no parent".to_string(),
-                    )
+                    Validation("project store directory has no parent".to_string())
                 })?;
                 assert_plain_directory(parent)?;
                 std::fs::create_dir(&current)?;
@@ -292,7 +295,7 @@ fn walk_confined_directory(
     }
     let resolved = std::fs::canonicalize(&current)?;
     if !resolved.starts_with(&canonical_base) {
-        return Err(ProjectStoreError::Validation(format!(
+        return Err(Validation(format!(
             "project store directory resolves outside trusted base: {}",
             resolved.display()
         )));
@@ -303,7 +306,7 @@ fn walk_confined_directory(
 pub(crate) fn assert_plain_directory(path: &Path) -> ProjectStoreResult<()> {
     let metadata = std::fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(ProjectStoreError::Validation(format!(
+        return Err(Validation(format!(
             "expected a plain directory: {}",
             path.display()
         )));
@@ -314,7 +317,7 @@ pub(crate) fn assert_plain_directory(path: &Path) -> ProjectStoreResult<()> {
 fn validate_regular_file_if_exists(path: &Path, label: &str) -> ProjectStoreResult<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => Ok(true),
-        Ok(_) => Err(ProjectStoreError::Validation(format!(
+        Ok(_) => Err(Validation(format!(
             "{label} is not a plain regular file: {}",
             path.display()
         ))),
@@ -327,11 +330,7 @@ fn validate_required_regular_file(path: &Path, label: &str) -> ProjectStoreResul
     if validate_regular_file_if_exists(path, label)? {
         Ok(())
     } else {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("{label} was not found: {}", path.display()),
-        )
-        .into())
+        Err(not_found(format!("{label} was not found: {}", path.display())).into())
     }
 }
 
@@ -412,16 +411,11 @@ impl ProjectStore {
         canonicalize_manifest_paths(&mut manifest)?;
         validate_manifest(&manifest)?;
         if manifest.revision != 1 {
-            return Err(ProjectStoreError::Validation(
+            return Err(Validation(
                 "a new project must start at revision 1".to_string(),
             ));
         }
-        let projects_dir = validate_existing_confined_directory(
-            self.paths.data_dir(),
-            &self.paths.projects_dir(),
-        )?;
-        let _registry_lock = lock_exclusive(projects_dir.join(".registry.lock"))?;
-        validate_existing_confined_directory(self.paths.data_dir(), &projects_dir)?;
+        let (projects_dir, _registry_lock) = self.lock_projects_dir(".registry.lock")?;
         let existing_projects = self.load_registry_manifests()?;
         validate_new_workspace_roots(
             &manifest.id,
@@ -447,10 +441,7 @@ impl ProjectStore {
     }
 
     pub fn get(&self, project_id: &ProjectId) -> ProjectStoreResult<ProjectManifest> {
-        let home = self.paths.project_home(project_id);
-        self.validate_project_home(project_id)?;
-        let _lock = lock_exclusive(home.join(".project.lock"))?;
-        self.validate_project_home(project_id)?;
+        let _lock = self.lock_project(project_id)?;
         self.load_manifest_locked(project_id)
     }
 
@@ -475,7 +466,7 @@ impl ProjectStore {
     }
 
     pub fn index(&self) -> ProjectStoreResult<ProjectIndex> {
-        validate_existing_confined_directory(self.paths.data_dir(), &self.paths.projects_dir())?;
+        self.checked_projects_dir()?;
         let path = self.paths.index_path();
         let bytes = read_regular_file(&path, "project index")?;
         let index: ProjectIndex = serde_json::from_slice(&bytes)?;
@@ -510,12 +501,7 @@ impl ProjectStore {
         F: FnOnce(&mut ProjectManifest) -> ProjectStoreResult<()>,
     {
         let project_path = canonicalize_project_path(project_path)?;
-        let projects_dir = validate_existing_confined_directory(
-            self.paths.data_dir(),
-            &self.paths.projects_dir(),
-        )?;
-        let _registry_lock = lock_exclusive(projects_dir.join(".registry.lock"))?;
-        validate_existing_confined_directory(self.paths.data_dir(), &projects_dir)?;
+        let (_, _registry_lock) = self.lock_projects_dir(".registry.lock")?;
 
         let current = self.get(project_id)?;
         let remaining_bindings = current
@@ -556,11 +542,8 @@ impl ProjectStore {
     where
         F: FnOnce(&mut ProjectManifest) -> ProjectStoreResult<()>,
     {
-        let home = self.paths.project_home(project_id);
-        self.validate_project_home(project_id)?;
         let updated = {
-            let _lock = lock_exclusive(home.join(".project.lock"))?;
-            self.validate_project_home(project_id)?;
+            let _lock = self.lock_project(project_id)?;
             let current = self.load_manifest_locked(project_id)?;
             if current.revision != expected_revision {
                 return Err(ProjectStoreError::Conflict {
@@ -574,14 +557,14 @@ impl ProjectStore {
                 || candidate.schema_version != current.schema_version
                 || candidate.created_at != current.created_at
             {
-                return Err(ProjectStoreError::Validation(
+                return Err(Validation(
                     "project id, schema version, and created_at are immutable".to_string(),
                 ));
             }
             if !allow_workspace_binding_change
                 && candidate.workspace_bindings != current.workspace_bindings
             {
-                return Err(ProjectStoreError::Validation(
+                return Err(Validation(
                     "workspace bindings must be changed through bind/unbind APIs".to_string(),
                 ));
             }
@@ -589,14 +572,14 @@ impl ProjectStore {
                 && (candidate.project_path != current.project_path
                     || candidate.project_path_status != current.project_path_status)
             {
-                return Err(ProjectStoreError::Validation(
+                return Err(Validation(
                     "project_path must be changed through the Project path CAS API".to_string(),
                 ));
             }
             candidate.revision = current
                 .revision
                 .checked_add(1)
-                .ok_or_else(|| ProjectStoreError::Validation("revision exhausted".to_string()))?;
+                .ok_or_else(|| Validation("revision exhausted".to_string()))?;
             candidate.updated_at = Utc::now();
             validate_manifest(&candidate)?;
             self.write_manifest_locked(&current, &candidate)?;
@@ -644,12 +627,7 @@ impl ProjectStore {
         binding: WorkspaceBinding,
     ) -> ProjectStoreResult<ProjectManifest> {
         let binding = canonicalize_binding(binding)?;
-        let projects_dir = validate_existing_confined_directory(
-            self.paths.data_dir(),
-            &self.paths.projects_dir(),
-        )?;
-        let _registry_lock = lock_exclusive(projects_dir.join(".registry.lock"))?;
-        validate_existing_confined_directory(self.paths.data_dir(), &projects_dir)?;
+        let (_, _registry_lock) = self.lock_projects_dir(".registry.lock")?;
         let existing_projects = self.load_registry_manifests()?;
         validate_new_workspace_roots(
             project_id,
@@ -664,7 +642,7 @@ impl ProjectStore {
             true,
             move |manifest| {
                 if manifest.status != ProjectStatus::Active {
-                    return Err(ProjectStoreError::Validation(
+                    return Err(Validation(
                         "cannot bind a workspace to an archived project".to_string(),
                     ));
                 }
@@ -684,12 +662,7 @@ impl ProjectStore {
     ) -> ProjectStoreResult<ProjectManifest> {
         validate_absolute_path(workspace_path, "workspace binding")?;
         let requested_path = workspace_path.to_string();
-        let projects_dir = validate_existing_confined_directory(
-            self.paths.data_dir(),
-            &self.paths.projects_dir(),
-        )?;
-        let _registry_lock = lock_exclusive(projects_dir.join(".registry.lock"))?;
-        validate_existing_confined_directory(self.paths.data_dir(), &projects_dir)?;
+        let (_, _registry_lock) = self.lock_projects_dir(".registry.lock")?;
         self.update_inner(
             project_id,
             expected_revision,
@@ -731,7 +704,7 @@ impl ProjectStore {
                     {
                         canonical_path
                     } else {
-                        return Err(ProjectStoreError::Validation(format!(
+                        return Err(Validation(format!(
                             "workspace binding was not found: {requested_path}"
                         )));
                     }
@@ -741,7 +714,7 @@ impl ProjectStore {
                     .workspace_bindings
                     .retain(|binding| binding.path != matched_path);
                 if manifest.workspace_bindings.len() == before {
-                    return Err(ProjectStoreError::Validation(format!(
+                    return Err(Validation(format!(
                         "workspace binding was not found: {requested_path}"
                     )));
                 }
@@ -756,10 +729,10 @@ impl ProjectStore {
         expected_revision: u64,
     ) -> ProjectStoreResult<ProjectManifest> {
         self.update(project_id, expected_revision, |manifest| {
-            manifest.resource_revision =
-                manifest.resource_revision.checked_add(1).ok_or_else(|| {
-                    ProjectStoreError::Validation("resource revision exhausted".to_string())
-                })?;
+            manifest.resource_revision = manifest
+                .resource_revision
+                .checked_add(1)
+                .ok_or_else(|| Validation("resource revision exhausted".to_string()))?;
             Ok(())
         })
     }
@@ -805,7 +778,7 @@ impl ProjectStore {
                 .filter(|root| candidate.starts_with(root))
             {
                 if matched_root.as_deref().is_some_and(|prev| prev != root) {
-                    return Err(ProjectStoreError::Validation(format!(
+                    return Err(Validation(format!(
                         "workspace candidate is contained by multiple project bindings: {}",
                         candidate.display()
                     )));
@@ -890,11 +863,7 @@ impl ProjectStore {
             .iter()
             .find(|binding| binding.path == canonical_path)
             .cloned()
-            .ok_or_else(|| {
-                ProjectStoreError::Validation(
-                    "workspace owner disappeared during lookup".to_string(),
-                )
-            })?;
+            .ok_or_else(|| Validation("workspace owner disappeared during lookup".to_string()))?;
         Ok(Some((project, binding)))
     }
 
@@ -944,12 +913,7 @@ impl ProjectStore {
 
     /// Rebuild the derived index from authoritative manifests.
     pub fn rebuild_index(&self) -> ProjectStoreResult<ProjectIndex> {
-        let projects_dir = validate_existing_confined_directory(
-            self.paths.data_dir(),
-            &self.paths.projects_dir(),
-        )?;
-        let _index_lock = lock_exclusive(projects_dir.join(".index.lock"))?;
-        validate_existing_confined_directory(self.paths.data_dir(), &projects_dir)?;
+        let (projects_dir, _index_lock) = self.lock_projects_dir(".index.lock")?;
         let old_revision = self.read_or_quarantine_index_revision()?;
         let mut projects = BTreeMap::new();
 
@@ -1010,11 +974,28 @@ impl ProjectStore {
         Ok(index)
     }
 
+    fn checked_projects_dir(&self) -> ProjectStoreResult<PathBuf> {
+        validate_existing_confined_directory(self.paths.data_dir(), &self.paths.projects_dir())
+    }
+
+    // A path can change while waiting for its lock. Revalidate before any access.
+    fn lock_projects_dir(&self, name: &str) -> ProjectStoreResult<(PathBuf, FileLock)> {
+        let dir = self.checked_projects_dir()?;
+        let lock = lock_exclusive(dir.join(name))?;
+        validate_existing_confined_directory(self.paths.data_dir(), &dir)?;
+        Ok((dir, lock))
+    }
+
+    fn lock_project(&self, project_id: &ProjectId) -> ProjectStoreResult<FileLock> {
+        let home = self.paths.project_home(project_id);
+        self.validate_project_home(project_id)?;
+        let lock = lock_exclusive(home.join(".project.lock"))?;
+        self.validate_project_home(project_id)?;
+        Ok(lock)
+    }
+
     fn validate_project_home(&self, project_id: &ProjectId) -> ProjectStoreResult<PathBuf> {
-        let projects_dir = validate_existing_confined_directory(
-            self.paths.data_dir(),
-            &self.paths.projects_dir(),
-        )?;
+        let projects_dir = self.checked_projects_dir()?;
         let home = self.paths.project_home(project_id);
         match validate_existing_confined_directory(&projects_dir, &home) {
             Ok(home) => Ok(home),
@@ -1029,10 +1010,7 @@ impl ProjectStore {
     /// the caller holds the registry lock. The derived index is deliberately
     /// not identity evidence for overlap enforcement.
     fn load_registry_manifests(&self) -> ProjectStoreResult<Vec<ProjectManifest>> {
-        let projects_dir = validate_existing_confined_directory(
-            self.paths.data_dir(),
-            &self.paths.projects_dir(),
-        )?;
+        let projects_dir = self.checked_projects_dir()?;
         let mut manifests = Vec::new();
         for entry in std::fs::read_dir(&projects_dir)? {
             let entry = entry?;
@@ -1110,9 +1088,7 @@ impl ProjectStore {
                         .revision
                         .max(revision_floor)
                         .checked_add(1)
-                        .ok_or_else(|| {
-                            ProjectStoreError::Validation("revision exhausted".to_string())
-                        })?;
+                        .ok_or_else(|| Validation("revision exhausted".to_string()))?;
                     candidate.updated_at = Utc::now();
                     self.write_manifest_locked(&manifest, &candidate)?;
                     tracing::warn!(
@@ -1141,7 +1117,7 @@ impl ProjectStore {
             .revision
             .max(revision_floor)
             .checked_add(1)
-            .ok_or_else(|| ProjectStoreError::Validation("revision exhausted".to_string()))?;
+            .ok_or_else(|| Validation("revision exhausted".to_string()))?;
         candidate.updated_at = Utc::now();
 
         let home = self.validate_project_home(project_id)?;
@@ -1194,7 +1170,7 @@ impl ProjectStore {
             let mut candidate = manifest.clone();
             candidate.revision = floor
                 .checked_add(1)
-                .ok_or_else(|| ProjectStoreError::Validation("revision exhausted".to_string()))?;
+                .ok_or_else(|| Validation("revision exhausted".to_string()))?;
             candidate.updated_at = Utc::now();
             self.write_manifest_locked(&manifest, &candidate)?;
             Ok(candidate)
@@ -1233,7 +1209,7 @@ impl ProjectStore {
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
             .ok_or_else(|| {
-                ProjectStoreError::Validation(format!(
+                Validation(format!(
                     "project manifest revision floor is invalid: {}",
                     path.display()
                 ))
@@ -1255,7 +1231,7 @@ impl ProjectStore {
     }
 
     fn read_or_quarantine_index_revision(&self) -> ProjectStoreResult<u64> {
-        validate_existing_confined_directory(self.paths.data_dir(), &self.paths.projects_dir())?;
+        self.checked_projects_dir()?;
         let path = self.paths.index_path();
         if !validate_regular_file_if_exists(&path, "project index")? {
             return Ok(0);
@@ -1275,7 +1251,7 @@ impl ProjectStore {
                     validate_index(&index)?;
                     Ok(index)
                 }
-                schema_version => Err(ProjectStoreError::Validation(format!(
+                schema_version => Err(Validation(format!(
                     "unsupported project index schema {schema_version}"
                 ))),
             }) {
@@ -1291,15 +1267,11 @@ impl ProjectStore {
     }
 
     fn remove_orphan_temps(&self) -> ProjectStoreResult<()> {
-        let projects_dir = validate_existing_confined_directory(
-            self.paths.data_dir(),
-            &self.paths.projects_dir(),
-        )?;
-        {
-            let _index_lock = lock_exclusive(projects_dir.join(".index.lock"))?;
-            validate_existing_confined_directory(self.paths.data_dir(), &projects_dir)?;
-            remove_temp_files_in(&projects_dir)?;
-        }
+        let projects_dir = {
+            let (dir, _index_lock) = self.lock_projects_dir(".index.lock")?;
+            remove_temp_files_in(&dir)?;
+            dir
+        };
         for entry in std::fs::read_dir(&projects_dir)? {
             let entry = entry?;
             if entry.file_type()?.is_dir() {
@@ -1356,7 +1328,7 @@ fn decode_manifest(bytes: &[u8], expected_id: &ProjectId) -> ProjectStoreResult<
         2 => Some(2),
         PROJECT_MANIFEST_SCHEMA_VERSION => None,
         schema_version => {
-            return Err(ProjectStoreError::Validation(format!(
+            return Err(Validation(format!(
                 "unsupported project manifest schema {schema_version}"
             )));
         }
@@ -1364,7 +1336,7 @@ fn decode_manifest(bytes: &[u8], expected_id: &ProjectId) -> ProjectStoreResult<
     manifest.schema_version = PROJECT_MANIFEST_SCHEMA_VERSION;
     validate_manifest(&manifest)?;
     if &manifest.id != expected_id {
-        return Err(ProjectStoreError::Validation(format!(
+        return Err(Validation(format!(
             "manifest id {} does not match directory {}",
             manifest.id, expected_id
         )));
@@ -1391,7 +1363,7 @@ fn canonicalize_project_path(project_path: &str) -> ProjectStoreResult<String> {
     let canonical = canonicalize_utf8(Path::new(project_path), "project_path")?;
     let metadata = std::fs::symlink_metadata(&canonical)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(ProjectStoreError::Validation(format!(
+        return Err(Validation(format!(
             "project_path must be a plain directory: {canonical}"
         )));
     }
@@ -1411,7 +1383,7 @@ fn validate_new_workspace_roots(
     for (index, root) in incoming_roots.iter().enumerate() {
         for other in incoming_roots.iter().skip(index + 1) {
             if workspace_paths_overlap(root, other) {
-                return Err(ProjectStoreError::Validation(format!(
+                return Err(Validation(format!(
                     "project {project_id} contains overlapping workspace roots: {root} and {other}"
                 )));
             }
@@ -1424,7 +1396,7 @@ fn validate_new_workspace_roots(
                     continue;
                 }
                 if workspace_paths_overlap(root, existing) {
-                    return Err(ProjectStoreError::Validation(format!(
+                    return Err(Validation(format!(
                         "workspace root {root} overlaps project {} root {existing}",
                         project.id
                     )));
@@ -1447,7 +1419,7 @@ fn canonicalize_binding(mut binding: WorkspaceBinding) -> ProjectStoreResult<Wor
     if let Some(supplied) = binding.git_common_dir.as_deref() {
         let supplied = canonicalize_utf8(Path::new(supplied), "git common dir")?;
         if actual_git_common_dir.as_deref() != Some(supplied.as_str()) {
-            return Err(ProjectStoreError::Validation(format!(
+            return Err(Validation(format!(
                 "supplied git common dir does not match workspace {}",
                 binding.path
             )));
@@ -1488,7 +1460,7 @@ pub fn resolve_git_common_dir(workspace: &Path) -> ProjectStoreResult<Option<Str
     let canonical = canonicalize_utf8(&path, "git common dir")?;
     let metadata = std::fs::symlink_metadata(&canonical)?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err(ProjectStoreError::Validation(
+        return Err(Validation(
             "resolved git common dir is not a plain directory".to_string(),
         ));
     }
@@ -1496,37 +1468,34 @@ pub fn resolve_git_common_dir(workspace: &Path) -> ProjectStoreResult<Option<Str
 }
 
 fn run_git_common_dir(workspace: &Path, args: &[&str]) -> ProjectStoreResult<Option<String>> {
-    let output = match Command::new("git")
-        .current_dir(workspace)
-        .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_CEILING_DIRECTORIES")
-        .output()
-    {
-        Ok(output) => output,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let Some(output) = optional_io(
+        Command::new("git")
+            .current_dir(workspace)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_CEILING_DIRECTORIES")
+            .output(),
+    )?
+    else {
+        return Ok(None);
     };
     if !output.status.success() {
         return Ok(None);
     }
-    let output = String::from_utf8(output.stdout).map_err(|_| {
-        ProjectStoreError::Validation("git common dir output is not valid UTF-8".to_string())
-    })?;
+    let output = String::from_utf8(output.stdout)
+        .map_err(|_| Validation("git common dir output is not valid UTF-8".to_string()))?;
     let output = output.trim();
     if output.is_empty() || output.contains('\0') || output.lines().count() != 1 {
-        return Err(ProjectStoreError::Validation(
-            "git common dir output is invalid".to_string(),
-        ));
+        return Err(Validation("git common dir output is invalid".to_string()));
     }
     Ok(Some(output.to_string()))
 }
 
 fn canonicalize_utf8(path: &Path, field: &str) -> ProjectStoreResult<String> {
     let canonical = std::fs::canonicalize(path).map_err(|error| {
-        ProjectStoreError::Validation(format!(
+        Validation(format!(
             "{field} could not be canonicalized ({}): {error}",
             path.display()
         ))
@@ -1534,7 +1503,7 @@ fn canonicalize_utf8(path: &Path, field: &str) -> ProjectStoreResult<String> {
     canonical
         .into_os_string()
         .into_string()
-        .map_err(|_| ProjectStoreError::Validation(format!("{field} must be valid UTF-8")))
+        .map_err(|_| Validation(format!("{field} must be valid UTF-8")))
 }
 
 /// Canonicalize an existing candidate, or canonicalize its deepest existing
@@ -1546,7 +1515,7 @@ fn canonicalize_candidate_utf8(path: &Path, field: &str) -> ProjectStoreResult<S
         return canonical
             .into_os_string()
             .into_string()
-            .map_err(|_| ProjectStoreError::Validation(format!("{field} must be valid UTF-8")));
+            .map_err(|_| Validation(format!("{field} must be valid UTF-8")));
     }
 
     let mut missing = Vec::new();
@@ -1557,12 +1526,13 @@ fn canonicalize_candidate_utf8(path: &Path, field: &str) -> ProjectStoreResult<S
                 canonical.push(component);
             }
             let canonical = lexically_clean_candidate(&canonical);
-            return canonical.into_os_string().into_string().map_err(|_| {
-                ProjectStoreError::Validation(format!("{field} must be valid UTF-8"))
-            });
+            return canonical
+                .into_os_string()
+                .into_string()
+                .map_err(|_| Validation(format!("{field} must be valid UTF-8")));
         }
         let Some(parent) = probe.parent() else {
-            return Err(ProjectStoreError::Validation(format!(
+            return Err(Validation(format!(
                 "{field} has no existing ancestor ({})",
                 path.display()
             )));
@@ -1595,22 +1565,20 @@ fn lexically_clean_candidate(path: &Path) -> PathBuf {
 
 fn validate_manifest(manifest: &ProjectManifest) -> ProjectStoreResult<()> {
     if manifest.schema_version != PROJECT_MANIFEST_SCHEMA_VERSION {
-        return Err(ProjectStoreError::Validation(format!(
+        return Err(Validation(format!(
             "unsupported project manifest schema {}",
             manifest.schema_version
         )));
     }
     if manifest.name.trim().is_empty() || manifest.name.len() > 200 {
-        return Err(ProjectStoreError::Validation(
-            "project name must be 1..=200 bytes".to_string(),
-        ));
+        return Err(Validation("project name must be 1..=200 bytes".to_string()));
     }
     if manifest
         .description
         .as_ref()
         .is_some_and(|description| description.len() > 4096)
     {
-        return Err(ProjectStoreError::Validation(
+        return Err(Validation(
             "project description exceeds 4096 bytes".to_string(),
         ));
     }
@@ -1620,7 +1588,7 @@ fn validate_manifest(manifest: &ProjectManifest) -> ProjectStoreResult<()> {
             || section.chars().count() > 80
             || section.chars().any(char::is_control)
     }) {
-        return Err(ProjectStoreError::Validation(
+        return Err(Validation(
             "project section must be 1..=80 characters without surrounding whitespace or control characters"
                 .to_string(),
         ));
@@ -1629,9 +1597,7 @@ fn validate_manifest(manifest: &ProjectManifest) -> ProjectStoreResult<()> {
         validate_project_sidebar(sidebar, manifest.section.as_deref())?;
     }
     if manifest.revision == 0 || manifest.resource_revision == 0 {
-        return Err(ProjectStoreError::Validation(
-            "project revisions must be positive".to_string(),
-        ));
+        return Err(Validation("project revisions must be positive".to_string()));
     }
     let mut paths = HashSet::new();
     if let Some(project_path) = manifest.project_path.as_deref() {
@@ -1642,12 +1608,12 @@ fn validate_manifest(manifest: &ProjectManifest) -> ProjectStoreResult<()> {
         (Some(_), ProjectPathStatus::Configured)
         | (None, ProjectPathStatus::NeedsConfiguration | ProjectPathStatus::NeedsSelection) => {}
         (Some(_), status) => {
-            return Err(ProjectStoreError::Validation(format!(
+            return Err(Validation(format!(
                 "configured project_path has incompatible status {status:?}"
             )));
         }
         (None, ProjectPathStatus::Configured) => {
-            return Err(ProjectStoreError::Validation(
+            return Err(Validation(
                 "project_path status is configured but no path is present".to_string(),
             ));
         }
@@ -1655,7 +1621,7 @@ fn validate_manifest(manifest: &ProjectManifest) -> ProjectStoreResult<()> {
     for binding in &manifest.workspace_bindings {
         validate_absolute_path(&binding.path, "workspace binding")?;
         if !paths.insert(binding.path.as_str()) {
-            return Err(ProjectStoreError::Validation(format!(
+            return Err(Validation(format!(
                 "duplicate workspace root: {}",
                 binding.path
             )));
@@ -1664,7 +1630,7 @@ fn validate_manifest(manifest: &ProjectManifest) -> ProjectStoreResult<()> {
             .workspace_roots()
             .any(|other| other != binding.path && workspace_paths_overlap(&binding.path, other))
         {
-            return Err(ProjectStoreError::Validation(format!(
+            return Err(Validation(format!(
                 "overlapping workspace root: {}",
                 binding.path
             )));
@@ -1674,7 +1640,7 @@ fn validate_manifest(manifest: &ProjectManifest) -> ProjectStoreResult<()> {
             .as_ref()
             .is_some_and(|label| label.is_empty() || label.len() > 100)
         {
-            return Err(ProjectStoreError::Validation(
+            return Err(Validation(
                 "workspace label must be 1..=100 bytes".to_string(),
             ));
         }
@@ -1703,7 +1669,7 @@ pub fn validate_project_sidebar(
             .and_then(|value| Uuid::parse_str(value).ok().map(|id| (value, id)))
             .is_some_and(|(value, id)| value == id.to_string());
         if !valid_id || !ids.insert(section.id.as_str()) {
-            return Err(ProjectStoreError::Validation(
+            return Err(Validation(
                 "sidebar section ids must be unique section:<canonical UUID> values".into(),
             ));
         }
@@ -1713,7 +1679,7 @@ pub fn validate_project_sidebar(
             || section.name.chars().any(char::is_control)
             || !names.insert(section.name.to_lowercase())
         {
-            return Err(ProjectStoreError::Validation(
+            return Err(Validation(
                 "sidebar section names must be unique, trimmed 1..=80 characters without controls"
                     .into(),
             ));
@@ -1726,15 +1692,13 @@ pub fn validate_project_sidebar(
             || session_id.contains("..")
             || session_id.chars().any(char::is_control)
         {
-            return Err(ProjectStoreError::Validation(
-                "invalid sidebar session id".into(),
-            ));
+            return Err(Validation("invalid sidebar session id".into()));
         }
         if let Some(target) = target {
             if !ids.contains(target.as_str())
                 && !(target == "legacy" && legacy_section.is_some() && !sidebar.hidden_legacy)
             {
-                return Err(ProjectStoreError::Validation(
+                return Err(Validation(
                     "sidebar assignment references an unavailable section".into(),
                 ));
             }
@@ -1745,25 +1709,21 @@ pub fn validate_project_sidebar(
 
 fn validate_absolute_path(value: &str, field: &str) -> ProjectStoreResult<()> {
     if value.is_empty() || !Path::new(value).is_absolute() {
-        return Err(ProjectStoreError::Validation(format!(
-            "{field} must be an absolute path"
-        )));
+        return Err(Validation(format!("{field} must be an absolute path")));
     }
     Ok(())
 }
 
 fn validate_index(index: &ProjectIndex) -> ProjectStoreResult<()> {
     if index.schema_version != PROJECT_INDEX_SCHEMA_VERSION {
-        return Err(ProjectStoreError::Validation(format!(
+        return Err(Validation(format!(
             "unsupported project index schema {}",
             index.schema_version
         )));
     }
     for (id, entry) in &index.projects {
         if id != &entry.id {
-            return Err(ProjectStoreError::Validation(
-                "project index key/id mismatch".to_string(),
-            ));
+            return Err(Validation("project index key/id mismatch".to_string()));
         }
     }
     Ok(())
@@ -1795,10 +1755,7 @@ fn lock_manager_admission(home: &Path, read: bool) -> ProjectStoreResult<FileLoc
                 .raw_os_error()
                 .is_some_and(|code| error.raw_os_error() == Some(code))
         {
-            std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "Project admission is busy; retry",
-            )
+            would_block("Project admission is busy; retry")
         } else {
             error
         }
@@ -1817,9 +1774,9 @@ fn lock_exclusive(path: PathBuf) -> ProjectStoreResult<FileLock> {
 }
 
 fn open_project_lock(path: &Path) -> ProjectStoreResult<File> {
-    let parent = path.parent().ok_or_else(|| {
-        ProjectStoreError::Validation("project lock has no parent directory".to_string())
-    })?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| Validation("project lock has no parent directory".to_string()))?;
     assert_plain_directory(parent)?;
     validate_regular_file_if_exists(path, "project lock")?;
     let mut options = OpenOptions::new();
@@ -1906,7 +1863,7 @@ fn validate_open_regular_file(file: &File, path: &Path, label: &str) -> ProjectS
         || !current.is_file()
         || !same_open_file(&opened, &current)
     {
-        return Err(ProjectStoreError::Validation(format!(
+        return Err(Validation(format!(
             "{label} changed during no-follow open: {}",
             path.display()
         )));
@@ -1954,49 +1911,6 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> ProjectStoreResult<()> {
     cleanup.0 = None;
     sync_directory(parent)?;
     Ok(())
-}
-
-#[cfg(windows)]
-fn replace_path(source: &Path, target: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    };
-
-    let source = source
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    let target = target
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    // SAFETY: both buffers are stable, NUL-terminated UTF-16 strings for the
-    // duration of the call. MoveFileExW does not retain their pointers.
-    let result = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            target.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if result == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
-fn replace_path(source: &Path, target: &Path) -> std::io::Result<()> {
-    std::fs::rename(source, target)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn replace_path(source: &Path, target: &Path) -> std::io::Result<()> {
-    std::fs::rename(source, target)
 }
 
 #[cfg(unix)]
@@ -2053,10 +1967,8 @@ fn remove_temp_files_in(directory: &Path) -> ProjectStoreResult<()> {
 }
 
 fn count_direct_entries(path: &Path) -> ProjectStoreResult<u64> {
-    let entries = match std::fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error.into()),
+    let Some(entries) = optional_io(std::fs::read_dir(path))? else {
+        return Ok(0);
     };
     Ok(entries.filter_map(Result::ok).count() as u64)
 }

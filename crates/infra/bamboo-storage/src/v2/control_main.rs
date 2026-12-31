@@ -324,11 +324,9 @@ fn typed_projection(session: &bamboo_domain::Session, view: ProofView) -> Option
         super::supervisor::validate_identity(session).ok()?;
         MAX_SUPERVISOR_CHECK_BYTES
     };
-    let mut control = super::recent_history::BoundedBytes::new(limit);
-    if serde_json::to_writer(&mut control, &session.clone_without_transcript()).is_err() {
-        return None;
-    }
-    Some(control.into_boxed_slice().into_vec())
+    bamboo_domain::json_size::encode(&session.clone_without_transcript(), limit)
+        .ok()
+        .map(|value| value.into_boxed_slice().into_vec())
 }
 
 // Dirty shared mappings can change without a new timestamp or vnode event.

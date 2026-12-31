@@ -1,5 +1,6 @@
 //! The Host publishes each turn in memory and flushes its staged records in order.
 
+use bamboo_domain::io_error::would_block;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::future::Future;
@@ -258,10 +259,7 @@ impl LocalChats {
                         .min_by_key(|(_, accessed)| *accessed)
                         .map(|(id, _)| id.clone());
                     let Some(oldest) = oldest else {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WouldBlock,
-                            "Local chat cache is busy",
-                        ));
+                        return Err(would_block("Local chat cache is busy"));
                     };
                     registry.chats.remove(&oldest);
                 }

@@ -2,7 +2,7 @@
 use std::sync::{Arc, OnceLock, RwLock};
 
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::tools::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome};
 use bamboo_agent_core::PromptMemoryObservability;
 use serde_json::{json, Value};
 
@@ -53,14 +53,13 @@ impl BambooDiagnosticsTool {
                     .unwrap_or_else(|_| json!({"availability":"unknown","reason":"state_unavailable"})),
             })
         };
-        let memory = sources
-            .sessions
-            .get(session_id)
-            .map(|entry| {
+        let memory = sources.sessions.get(session_id).map_or_else(
+            || json!({"availability":"unknown","reason":"session_not_cached"}),
+            |entry| {
                 let session = entry.value().read();
-                safe_memory(session.metadata.get(MEMORY_KEY).map(String::as_str))
-            })
-            .unwrap_or_else(|| json!({"availability":"unknown","reason":"session_not_cached"}));
+                safe_memory(session.raw_metadata(MEMORY_KEY))
+            },
+        );
         json!({
             "schema_version":1,
             "availability":"observed",
@@ -175,31 +174,28 @@ fn safe_memory(raw: Option<&str>) -> Value {
 
 #[async_trait]
 impl Tool for BambooDiagnosticsTool {
-    fn name(&self) -> &str {
-        "bamboo_diagnostics"
-    }
-    fn description(&self) -> &str {
-        "Read allowlisted local Bamboo configuration health/revisions and the current session's cached memory-injection status/counts and bounded content-free initial LLM request diagnostics. No active probes, file/config/credential reads, repairs or reloads. Missing evidence is unknown; cached counts do not prove a model received or used memory. Consult the version-bound bamboo-manual for interpretation. Takes no arguments."
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "bamboo_diagnostics",
+        "Read allowlisted local Bamboo configuration health/revisions and the current session's cached memory-injection status/counts and bounded content-free initial LLM request diagnostics. No active probes, file/config/credential reads, repairs or reloads. Missing evidence is unknown; cached counts do not prove a model received or used memory. Consult the version-bound bamboo-manual for interpretation. Takes no arguments.",
+        ToolClass::READONLY_PARALLEL,
+    );
+
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","properties":{},"additionalProperties":false})
     }
-    fn classify(&self, _args: &Value) -> ToolClass {
-        ToolClass::READONLY_PARALLEL
-    }
+
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
-        if !args.as_object().is_some_and(|args| args.is_empty()) {
-            return Err(ToolError::invalid_arguments(
-                "bamboo_diagnostics takes no arguments",
-            ));
-        }
+        ToolError::invalid_if(
+            !args.as_object().is_some_and(|args| args.is_empty()),
+            "bamboo_diagnostics takes no arguments",
+        )?;
         let session_id = ctx
             .session_id()
             .ok_or_else(|| ToolError::execution("bamboo_diagnostics requires a current session"))?;
-        Ok(ToolOutcome::Completed(ToolResult::text(
+        Ok(ToolOutcome::text(
             true,
             self.snapshot(session_id).await.to_string(),
-        )))
+        ))
     }
 }
 

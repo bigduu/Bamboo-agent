@@ -4,13 +4,14 @@
 //! This projector belongs to one run and only trusts a `ToolStart` from the
 //! current round to identify subsequent call-id-only events.
 
+use bamboo_domain::JsonFields;
 use std::collections::HashMap;
 
 use bamboo_domain::{AgentHookPoint, HookResult};
 use serde_json::{json, Value};
 
 use super::events::AgentEvent;
-use crate::tools::ToolResult;
+use crate::tools::{tool_start_arguments_for_display, ToolResult};
 
 #[derive(Debug, Clone)]
 enum CallIdentity {
@@ -26,24 +27,22 @@ pub struct NativeToolEventDisplay {
     round: Option<u32>,
 }
 
-fn canonical_tool_name(tool_name: &str) -> &str {
-    tool_name.trim().rsplit("::").next().unwrap_or("")
-}
-
-fn is_browser(tool_name: &str) -> bool {
-    canonical_tool_name(tool_name).eq_ignore_ascii_case("browser")
+/// Match a browser tool name after stripping its optional provider prefix.
+pub fn is_browser_tool_name(tool_name: &str) -> bool {
+    bamboo_domain::tool_name_suffix(tool_name.trim()).eq_ignore_ascii_case("browser")
 }
 
 fn is_download(arguments: &Value) -> bool {
     arguments
-        .get("action")
-        .and_then(Value::as_str)
+        .str_field("action")
         .is_some_and(|action| action.eq_ignore_ascii_case("download"))
 }
 
-fn is_known_browser_action(arguments: &Value) -> bool {
+/// Actions with a known display policy. Recognizing an action does not make
+/// its arguments or results public.
+pub fn is_known_browser_action(arguments: &Value) -> bool {
     matches!(
-        arguments.get("action").and_then(Value::as_str),
+        arguments.str_field("action"),
         Some(
             "tabs"
                 | "new_tab"
@@ -64,18 +63,11 @@ fn is_known_browser_action(arguments: &Value) -> bool {
                 | "press"
                 | "key"
                 | "scroll"
+                | "download"
                 | "screenshot"
                 | "dialog_respond"
         )
     )
-}
-
-fn safe_download_arguments(arguments: &Value) -> Value {
-    let mut display = json!({"action":"download"});
-    if let Some(epoch) = arguments.get("expected_epoch").and_then(Value::as_u64) {
-        display["expected_epoch"] = json!(epoch);
-    }
-    display
 }
 
 fn hidden_hook_result(result: HookResult, depth: usize) -> HookResult {
@@ -142,20 +134,20 @@ impl NativeToolEventDisplay {
                 }
                 // The namespace is model-supplied and can itself contain a
                 // private selector or URL. Outward browser identity is fixed.
-                let display_tool_name = if is_browser(&tool_name) {
-                    "browser".to_string()
-                } else {
-                    tool_name.clone()
-                };
-                let identity = if is_browser(&tool_name) && is_download(&arguments) {
+                let browser = is_browser_tool_name(&tool_name);
+                let identity = if browser && is_download(&arguments) {
                     CallIdentity::Download
-                } else if is_browser(&tool_name) && !is_known_browser_action(&arguments) {
+                } else if browser && !is_known_browser_action(&arguments) {
                     CallIdentity::UnknownBrowser
                 } else {
-                    CallIdentity::Other(canonical_tool_name(&tool_name).to_ascii_lowercase())
+                    CallIdentity::Other(
+                        bamboo_domain::tool_name_suffix(tool_name.trim()).to_ascii_lowercase(),
+                    )
                 };
                 let arguments = match &identity {
-                    CallIdentity::Download => safe_download_arguments(&arguments),
+                    CallIdentity::Download => {
+                        tool_start_arguments_for_display(&tool_name, &arguments)
+                    }
                     CallIdentity::UnknownBrowser => {
                         json!({"action":"browser","arguments":"[redacted]"})
                     }
@@ -164,7 +156,7 @@ impl NativeToolEventDisplay {
                 self.calls.insert(tool_call_id.clone(), identity);
                 AgentEvent::ToolStart {
                     tool_call_id,
-                    tool_name: display_tool_name,
+                    tool_name: if browser { "browser".into() } else { tool_name },
                     arguments,
                 }
             }
@@ -230,11 +222,11 @@ impl NativeToolEventDisplay {
                 let known_other = matches!(
                     self.calls.get(&tool_call_id),
                     Some(CallIdentity::Other(name))
-                        if name.eq_ignore_ascii_case(canonical_tool_name(&tool_name))
+                        if name.eq_ignore_ascii_case(bamboo_domain::tool_name_suffix(tool_name.trim()))
                 );
                 let display_tool_name = if known_other {
                     tool_name.clone()
-                } else if is_browser(&tool_name) {
+                } else if is_browser_tool_name(&tool_name) {
                     "browser".to_string()
                 } else {
                     "tool".to_string()

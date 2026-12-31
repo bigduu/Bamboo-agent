@@ -4,7 +4,7 @@
 //! (API keys, proxy auth, MCP secrets, env vars) and their re-encryption
 //! before persisting to disk.
 
-use crate::config_store::invalid_config;
+use crate::config_store::{invalid_config, invalid_if, RequiredConfig};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
@@ -120,15 +120,14 @@ pub(crate) fn encode_access_verifier(hash: &str, salt: &str) -> crate::ConfigSto
 }
 
 fn validate_access_verifier(hash: &str, salt: &str) -> crate::ConfigStoreResult<()> {
-    if hash.len() != 64
-        || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-        || salt.is_empty()
-        || !salt.len().is_multiple_of(2)
-        || !salt.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err(invalid_config("access-control verifier is invalid"));
-    }
-    Ok(())
+    invalid_if(
+        hash.len() != 64
+            || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || salt.is_empty()
+            || !salt.len().is_multiple_of(2)
+            || !salt.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "access-control verifier is invalid",
+    )
 }
 
 pub(crate) fn decode_access_verifier(
@@ -154,7 +153,7 @@ fn hydrate_header_credentials(
         let reference = crate::CredentialRef::parse(raw_reference.clone())?;
         header.value = resolver
             .resolve(&reference)?
-            .ok_or_else(|| invalid_config("referenced MCP credential is unavailable"))?
+            .required("referenced MCP credential is unavailable")?
             .expose()
             .to_string();
     }
@@ -171,11 +170,10 @@ impl crate::BrokerClientConfig {
     ) -> crate::ConfigStoreResult<()> {
         self.token_encrypted = None;
         let Some(reference) = self.credential_ref.as_ref() else {
-            if self.configured {
-                return Err(invalid_config(
-                    "configured broker credential reference is missing",
-                ));
-            }
+            invalid_if(
+                self.configured,
+                "configured broker credential reference is missing",
+            )?;
             self.token.clear();
             return Ok(());
         };
@@ -192,7 +190,146 @@ impl crate::BrokerClientConfig {
     }
 }
 
+/// Borrow a secret in place. Its durable reference and configured flag must
+/// travel with the two transient values, including during legacy migration.
+pub(crate) struct CredentialField<'a> {
+    pub(crate) key: &'static str,
+    plaintext: &'a mut Option<String>,
+    pub(crate) ciphertext: &'a mut Option<String>,
+    pub(crate) reference: &'a mut Option<crate::CredentialRef>,
+    pub(crate) configured: &'a mut bool,
+}
+
+impl CredentialField<'_> {
+    pub(crate) fn value(&self) -> Option<&str> {
+        self.plaintext
+            .as_deref()
+            .and_then(bamboo_domain::trim_nonempty)
+    }
+
+    pub(crate) fn clear_if_requested(self, intent: bool) {
+        if intent && self.value().is_none() {
+            *self.ciphertext = None;
+        }
+    }
+
+    fn decrypt_legacy(self, label: impl std::fmt::Display) {
+        if self.value().is_some() {
+            return;
+        }
+        if let Some(encrypted) = self.ciphertext.as_deref() {
+            match crate::encryption::decrypt(encrypted) {
+                Ok(value) => *self.plaintext = Some(value),
+                Err(e) => tracing::warn!("Failed to decrypt {label}: {e}"),
+            }
+        }
+    }
+
+    fn refresh_legacy(self, label: impl std::fmt::Display) -> Result<()> {
+        if self.reference.is_some() {
+            *self.ciphertext = None;
+        } else if let Some(value) = self.value() {
+            *self.ciphertext = Some(
+                crate::encryption::encrypt(value)
+                    .with_context(|| format!("Failed to encrypt {label}"))?,
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_values(self) {
+        *self.plaintext = None;
+        *self.ciphertext = None;
+    }
+}
+
+fn notification_secret_label(channel: &str) -> &'static str {
+    if channel == "ntfy" {
+        "ntfy token"
+    } else {
+        "Bark device key"
+    }
+}
+
+impl crate::NotificationsConfig {
+    pub(crate) fn credentials_mut(&mut self) -> [(&'static str, CredentialField<'_>); 2] {
+        [
+            (
+                "ntfy",
+                CredentialField {
+                    key: "token",
+                    plaintext: &mut self.ntfy.token,
+                    ciphertext: &mut self.ntfy.token_encrypted,
+                    reference: &mut self.ntfy.credential_ref,
+                    configured: &mut self.ntfy.configured,
+                },
+            ),
+            (
+                "bark",
+                CredentialField {
+                    key: "device_key",
+                    plaintext: &mut self.bark.device_key,
+                    ciphertext: &mut self.bark.device_key_encrypted,
+                    reference: &mut self.bark.credential_ref,
+                    configured: &mut self.bark.configured,
+                },
+            ),
+        ]
+    }
+}
+
+impl crate::ConnectPlatformConfig {
+    pub(crate) fn credentials_mut(&mut self) -> (&str, [CredentialField<'_>; 2]) {
+        (
+            &self.platform_type,
+            [
+                CredentialField {
+                    key: "token",
+                    plaintext: &mut self.token,
+                    ciphertext: &mut self.token_encrypted,
+                    reference: &mut self.token_credential_ref,
+                    configured: &mut self.token_configured,
+                },
+                CredentialField {
+                    key: "app_secret",
+                    plaintext: &mut self.app_secret,
+                    ciphertext: &mut self.app_secret_encrypted,
+                    reference: &mut self.app_secret_credential_ref,
+                    configured: &mut self.app_secret_configured,
+                },
+            ],
+        )
+    }
+}
+
 impl Config {
+    /// Resolve one section against the caller's immutable credential generation.
+    /// Snapshot reads never accept legacy in-memory Connect values.
+    pub(crate) fn hydrate_section_from_snapshot(
+        &mut self,
+        section: crate::SectionId,
+        snapshot: &crate::credential_store::CredentialDocumentLkg,
+    ) -> crate::ConfigStoreResult<()> {
+        use crate::SectionId;
+        match section {
+            SectionId::Core => self.hydrate_proxy_auth_from_resolver(snapshot),
+            SectionId::Providers => self.hydrate_provider_credentials_from_resolver(snapshot),
+            SectionId::Mcp => self.hydrate_mcp_credentials_from_resolver(snapshot),
+            SectionId::Env => self.hydrate_env_var_credentials_from_resolver(snapshot),
+            SectionId::Notifications => {
+                self.hydrate_notification_credentials_from_resolver(snapshot)
+            }
+            SectionId::Connect => self.hydrate_connect_credentials_from_resolver(snapshot, false),
+            SectionId::AccessControl => {
+                self.hydrate_access_control_credentials_from_resolver(snapshot)
+            }
+            SectionId::ClusterFabric => self.hydrate_cluster_credentials_from_snapshot(snapshot),
+            _ => Err(invalid_config(
+                "section does not consume runtime credentials",
+            )),
+        }
+    }
+
     // ── Proxy auth ─────────────────────────────────────────────────────
 
     fn legacy_proxy_auth_ciphertext(&self) -> Option<&str> {
@@ -274,13 +411,6 @@ impl Config {
             .map_err(anyhow::Error::from)
     }
 
-    pub(crate) fn hydrate_proxy_auth_from_snapshot(
-        &mut self,
-        snapshot: &crate::credential_store::CredentialDocumentLkg,
-    ) -> crate::ConfigStoreResult<()> {
-        self.hydrate_proxy_auth_from_resolver(snapshot)
-    }
-
     fn hydrate_proxy_auth_from_resolver(
         &mut self,
         resolver: &impl CredentialResolver,
@@ -308,22 +438,14 @@ impl Config {
         &mut self,
     ) -> Result<(), LegacyCredentialError> {
         let mut result = Ok(());
-        macro_rules! hydrate {
-            ($field:ident) => {
-                if let Some(provider) = self.providers.$field.as_mut() {
-                    if provider.credential_ref.is_none() {
-                        result = result.and(hydrate_legacy_credential(
-                            &mut provider.api_key,
-                            provider.api_key_encrypted.as_deref(),
-                        ));
-                    }
-                }
-            };
+        for key in self.providers.builtin_keys_mut() {
+            if key.reference.is_none() {
+                result = result.and(hydrate_legacy_credential(
+                    key.plaintext,
+                    key.ciphertext.as_deref(),
+                ));
+            }
         }
-        hydrate!(openai);
-        hydrate!(anthropic);
-        hydrate!(gemini);
-        hydrate!(bodhi);
         result
     }
 
@@ -358,51 +480,68 @@ impl Config {
         self.hydrate_provider_credentials_from_resolver(&store)
     }
 
-    pub(crate) fn hydrate_provider_credentials_from_snapshot(
-        &mut self,
-        snapshot: &crate::credential_store::CredentialDocumentLkg,
-    ) -> crate::ConfigStoreResult<()> {
-        self.hydrate_provider_credentials_from_resolver(snapshot)
-    }
-
     fn hydrate_provider_credentials_from_resolver(
         &mut self,
         resolver: &impl CredentialResolver,
     ) -> crate::ConfigStoreResult<()> {
-        macro_rules! hydrate {
-            ($provider:expr) => {
-                if let Some(provider) = $provider {
-                    if provider.api_key.trim().is_empty() {
-                        if let Some(reference) = provider.credential_ref.as_ref() {
-                            provider.api_key = resolver
-                                .resolve(reference)?
-                                .ok_or_else(|| {
-                                    crate::ConfigStoreError::Validation(
-                                        "referenced provider credential is unavailable".to_string(),
-                                    )
-                                })?
-                                .expose()
-                                .to_string();
-                        }
-                    }
-                }
-            };
-        }
-        hydrate!(self.providers.openai.as_mut());
-        hydrate!(self.providers.anthropic.as_mut());
-        hydrate!(self.providers.gemini.as_mut());
-        hydrate!(self.providers.bodhi.as_mut());
-        for instance in self.provider_instances.values_mut() {
-            if instance.api_key.trim().is_empty() {
-                if let Some(reference) = instance.credential_ref.as_ref() {
-                    instance.api_key = resolver
+        let hydrate = |key: &mut String,
+                       reference: Option<&crate::CredentialRef>|
+         -> crate::ConfigStoreResult<()> {
+            if key.trim().is_empty() {
+                if let Some(reference) = reference {
+                    *key = resolver
                         .resolve(reference)?
-                        .ok_or_else(|| {
-                            invalid_config("referenced provider credential is unavailable")
-                        })?
+                        .required("referenced provider credential is unavailable")?
                         .expose()
                         .to_string();
                 }
+            }
+            Ok(())
+        };
+        for key in self.providers.builtin_keys_mut() {
+            hydrate(key.plaintext, key.reference.as_ref())?;
+        }
+        for instance in self.provider_instances.values_mut() {
+            hydrate(&mut instance.api_key, instance.credential_ref.as_ref())?;
+        }
+        Ok(())
+    }
+
+    /// Refresh only keys explicitly named in the patch, in intent order.
+    /// A blank key clears old ciphertext here. An ordinary save must instead
+    /// preserve it when legacy decryption failed (#268).
+    pub fn sync_provider_api_keys_encrypted_for_patch(
+        &mut self,
+        intents: &ProviderApiKeyIntents,
+    ) -> Result<()> {
+        fn encrypted(key: &str, context: &str) -> Result<Option<String>> {
+            bamboo_domain::trim_nonempty(key)
+                .map(crate::encryption::encrypt)
+                .transpose()
+                .with_context(|| context.to_owned())
+        }
+
+        for name in &intents.providers {
+            let Some((_, Some(key))) = self
+                .providers
+                .builtin_key_slots()
+                .into_iter()
+                .find(|(alias, _)| *alias == name)
+            else {
+                continue;
+            };
+            // An explicit clear can restore an environment override in memory.
+            // Never persist that runtime-only value (#253, #373).
+            if !key.from_env {
+                *key.ciphertext = encrypted(key.plaintext, key.encryption_error)?;
+            }
+        }
+        for id in &intents.provider_instances {
+            if let Some(instance) = self.provider_instances.get_mut(id) {
+                instance.api_key_encrypted = encrypted(
+                    &instance.api_key,
+                    "Failed to encrypt provider instance api_key",
+                )?;
             }
         }
         Ok(())
@@ -413,71 +552,18 @@ impl Config {
         // `api_key_encrypted` untouched so they're never baked into config.json
         // on save (which would otherwise persist the secret even after the env
         // var is removed). (#253)
-        if let Some(openai) = self.providers.openai.as_mut() {
-            if openai.credential_ref.is_some() {
-                openai.api_key_encrypted = None;
-            } else if !openai.api_key_from_env {
-                let api_key = openai.api_key.trim();
-                // Only (re)encrypt when we actually hold a plaintext key. When the
-                // plaintext is empty because the stored ciphertext failed to
-                // decrypt at hydration (config.json moved across machines, a
-                // machine-id change, the ephemeral fallback key), DON'T null the
-                // ciphertext — that would permanently drop a working key the user
-                // never touched on the next unrelated save. #268.
-                if !api_key.is_empty() {
-                    openai.api_key_encrypted = Some(
-                        crate::encryption::encrypt(api_key)
-                            .context("Failed to encrypt OpenAI api_key")?,
-                    );
+        for key in self.providers.builtin_keys_mut() {
+            if key.reference.is_some() {
+                *key.ciphertext = None;
+            } else if !key.from_env {
+                // A missing plaintext may reflect a failed legacy decryption.
+                // Preserve the original ciphertext on unrelated saves (#268).
+                if let Some(value) = bamboo_domain::trim_nonempty(key.plaintext) {
+                    *key.ciphertext =
+                        Some(crate::encryption::encrypt(value).context(key.encryption_error)?);
                 }
             }
         }
-
-        if let Some(anthropic) = self.providers.anthropic.as_mut() {
-            if anthropic.credential_ref.is_some() {
-                anthropic.api_key_encrypted = None;
-            } else if !anthropic.api_key_from_env {
-                let api_key = anthropic.api_key.trim();
-                // Empty plaintext → preserve existing ciphertext (see OpenAI above). #268.
-                if !api_key.is_empty() {
-                    anthropic.api_key_encrypted = Some(
-                        crate::encryption::encrypt(api_key)
-                            .context("Failed to encrypt Anthropic api_key")?,
-                    );
-                }
-            }
-        }
-
-        if let Some(gemini) = self.providers.gemini.as_mut() {
-            if gemini.credential_ref.is_some() {
-                gemini.api_key_encrypted = None;
-            } else if !gemini.api_key_from_env {
-                let api_key = gemini.api_key.trim();
-                // Empty plaintext → preserve existing ciphertext (see OpenAI above). #268.
-                if !api_key.is_empty() {
-                    gemini.api_key_encrypted = Some(
-                        crate::encryption::encrypt(api_key)
-                            .context("Failed to encrypt Gemini api_key")?,
-                    );
-                }
-            }
-        }
-
-        if let Some(bodhi) = self.providers.bodhi.as_mut() {
-            if bodhi.credential_ref.is_some() {
-                bodhi.api_key_encrypted = None;
-                return Ok(());
-            }
-            let api_key = bodhi.api_key.trim();
-            // Empty plaintext → preserve existing ciphertext (see OpenAI above). #268.
-            if !api_key.is_empty() {
-                bodhi.api_key_encrypted = Some(
-                    crate::encryption::encrypt(api_key)
-                        .context("Failed to encrypt Bodhi api_key")?,
-                );
-            }
-        }
-
         Ok(())
     }
 
@@ -503,11 +589,9 @@ impl Config {
     /// `api_key_encrypted`. Used before persisting to disk.
     pub fn refresh_provider_instance_api_keys_encrypted(&mut self) -> Result<()> {
         for (id, instance) in self.provider_instances.iter_mut() {
-            if instance.credential_ref.is_some() {
-                instance.api_key_encrypted = None;
-                continue;
-            }
-            if crate::provider_instance_api_key_from_env(instance) {
+            if instance.credential_ref.is_some()
+                || crate::provider_instance_api_key_from_env(instance)
+            {
                 // Runtime environment keys are never converted into durable
                 // ciphertext. The metadata marker is enough to re-inject the
                 // standard provider env var after the next restart.
@@ -531,11 +615,9 @@ impl Config {
     /// key must use the recoverable credential transaction first.
     pub fn ensure_provider_instance_credentials_isolated(&mut self) -> Result<()> {
         for (id, instance) in &mut self.provider_instances {
-            if instance.credential_ref.is_some() {
-                instance.api_key_encrypted = None;
-                continue;
-            }
-            if crate::provider_instance_api_key_from_env(instance) {
+            if instance.credential_ref.is_some()
+                || crate::provider_instance_api_key_from_env(instance)
+            {
                 instance.api_key_encrypted = None;
                 continue;
             }
@@ -560,11 +642,8 @@ impl Config {
 
                     // Avoid borrow-checker gymnastics by iterating a cloned map.
                     for (key, encrypted) in stdio.env_encrypted.clone() {
-                        let should_hydrate = stdio
-                            .env
-                            .get(&key)
-                            .map(|v| v.trim().is_empty())
-                            .unwrap_or(true);
+                        let should_hydrate =
+                            stdio.env.get(&key).is_none_or(|v| v.trim().is_empty());
                         if !should_hydrate {
                             continue;
                         }
@@ -610,13 +689,6 @@ impl Config {
         self.hydrate_mcp_credentials_from_resolver(&store)
     }
 
-    pub(crate) fn hydrate_mcp_credentials_from_snapshot(
-        &mut self,
-        snapshot: &crate::credential_store::CredentialDocumentLkg,
-    ) -> crate::ConfigStoreResult<()> {
-        self.hydrate_mcp_credentials_from_resolver(snapshot)
-    }
-
     fn hydrate_mcp_credentials_from_resolver(
         &mut self,
         resolver: &impl CredentialResolver,
@@ -629,9 +701,9 @@ impl Config {
                             continue;
                         }
                         let reference = crate::CredentialRef::parse(raw_reference.clone())?;
-                        let secret = resolver.resolve(&reference)?.ok_or_else(|| {
-                            invalid_config("referenced MCP credential is unavailable")
-                        })?;
+                        let secret = resolver
+                            .resolve(&reference)?
+                            .required("referenced MCP credential is unavailable")?;
                         stdio.env.insert(name.clone(), secret.expose().to_string());
                     }
                 }
@@ -684,14 +756,9 @@ impl Config {
         for server in &mut self.mcp.servers {
             match &mut server.transport {
                 bamboo_domain::mcp_config::TransportConfig::Stdio(stdio) => {
-                    for name in stdio
-                        .env_credential_refs
-                        .keys()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                    {
-                        stdio.env.remove(&name);
-                        stdio.env_encrypted.remove(&name);
+                    for name in stdio.env_credential_refs.keys() {
+                        stdio.env.remove(name);
+                        stdio.env_encrypted.remove(name);
                     }
                 }
                 bamboo_domain::mcp_config::TransportConfig::StreamableHttp(config) => {
@@ -737,13 +804,6 @@ impl Config {
     ) -> crate::ConfigStoreResult<()> {
         let store = crate::CredentialStore::open(data_dir);
         self.hydrate_env_var_credentials_from_resolver(&store)
-    }
-
-    pub(crate) fn hydrate_env_var_credentials_from_snapshot(
-        &mut self,
-        snapshot: &crate::credential_store::CredentialDocumentLkg,
-    ) -> crate::ConfigStoreResult<()> {
-        self.hydrate_env_var_credentials_from_resolver(snapshot)
     }
 
     fn hydrate_env_var_credentials_from_resolver(
@@ -852,36 +912,8 @@ impl Config {
     /// credential migration can move it into the isolated store. New writes
     /// never serialize these ciphertext fields.
     pub fn hydrate_notifications_from_encrypted(&mut self) {
-        let ntfy = &mut self.notifications.ntfy;
-        if ntfy
-            .token
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-        {
-            if let Some(encrypted) = ntfy.token_encrypted.as_deref() {
-                match crate::encryption::decrypt(encrypted) {
-                    Ok(value) => ntfy.token = Some(value),
-                    Err(e) => tracing::warn!("Failed to decrypt ntfy token: {}", e),
-                }
-            }
-        }
-
-        let bark = &mut self.notifications.bark;
-        if bark
-            .device_key
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-        {
-            if let Some(encrypted) = bark.device_key_encrypted.as_deref() {
-                match crate::encryption::decrypt(encrypted) {
-                    Ok(value) => bark.device_key = Some(value),
-                    Err(e) => tracing::warn!("Failed to decrypt Bark device key: {}", e),
-                }
-            }
+        for (channel, field) in self.notifications.credentials_mut() {
+            field.decrypt_legacy(notification_secret_label(channel));
         }
     }
 
@@ -897,65 +929,42 @@ impl Config {
         self.hydrate_notification_credentials_from_resolver(&store)
     }
 
-    pub(crate) fn hydrate_notification_credentials_from_snapshot(
-        &mut self,
-        snapshot: &crate::credential_store::CredentialDocumentLkg,
-    ) -> crate::ConfigStoreResult<()> {
-        self.hydrate_notification_credentials_from_resolver(snapshot)
-    }
-
     fn hydrate_notification_credentials_from_resolver(
         &mut self,
         resolver: &impl CredentialResolver,
     ) -> crate::ConfigStoreResult<()> {
         let reference_counts = crate::credential_store::config_credential_ref_counts(self)?;
-        for reference in [
-            self.notifications.ntfy.credential_ref.as_ref(),
-            self.notifications.bark.credential_ref.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
+        let channels = self.notifications.credentials_mut();
+        // Validate both channels before publishing either value.
+        for reference in channels
+            .iter()
+            .filter_map(|(_, field)| field.reference.as_ref())
         {
-            if reference_counts.get(reference).copied() != Some(1) {
-                return Err(invalid_config(
-                    "notification credential reference is shared by another config consumer",
-                ));
-            }
+            invalid_if(
+                reference_counts.get(reference).copied() != Some(1),
+                "notification credential reference is shared by another config consumer",
+            )?;
         }
-        let ntfy = &mut self.notifications.ntfy;
-        if let Some(reference) = ntfy.credential_ref.as_ref() {
-            match resolver.resolve(reference)? {
-                Some(secret) => {
-                    ntfy.token = Some(secret.expose().to_string());
-                    ntfy.configured = true;
+        for (channel, field) in channels {
+            let name = if channel == "bark" { "Bark" } else { channel };
+            if let Some(reference) = field.reference.as_ref() {
+                match resolver.resolve(reference)? {
+                    Some(secret) => {
+                        *field.plaintext = Some(secret.expose().to_string());
+                        *field.configured = true;
+                    }
+                    None if *field.configured => {
+                        return Err(invalid_config(format!(
+                            "referenced {name} credential is unavailable"
+                        )))
+                    }
+                    None => *field.plaintext = None,
                 }
-                None if ntfy.configured => {
-                    return Err(invalid_config("referenced ntfy credential is unavailable"));
-                }
-                None => ntfy.token = None,
+            } else if *field.configured {
+                return Err(invalid_config(format!(
+                    "configured {name} credential reference is missing"
+                )));
             }
-        } else if ntfy.configured {
-            return Err(invalid_config(
-                "configured ntfy credential reference is missing",
-            ));
-        }
-
-        let bark = &mut self.notifications.bark;
-        if let Some(reference) = bark.credential_ref.as_ref() {
-            match resolver.resolve(reference)? {
-                Some(secret) => {
-                    bark.device_key = Some(secret.expose().to_string());
-                    bark.configured = true;
-                }
-                None if bark.configured => {
-                    return Err(invalid_config("referenced Bark credential is unavailable"));
-                }
-                None => bark.device_key = None,
-            }
-        } else if bark.configured {
-            return Err(invalid_config(
-                "configured Bark credential reference is missing",
-            ));
         }
         Ok(())
     }
@@ -964,41 +973,12 @@ impl Config {
     /// migration runs. New writes sanitize these fields and persist only a
     /// credential reference plus configured metadata.
     pub fn refresh_notifications_encrypted(&mut self) -> Result<()> {
-        let ntfy = &mut self.notifications.ntfy;
-        if ntfy.credential_ref.is_some() {
-            ntfy.token_encrypted = None;
-            ntfy.configured = ntfy
-                .token
-                .as_deref()
-                .is_some_and(|value| !value.trim().is_empty())
-                || ntfy.configured;
-        } else {
-            let token = ntfy.token.as_deref().unwrap_or("").trim();
-            if !token.is_empty() {
-                ntfy.token_encrypted = Some(
-                    crate::encryption::encrypt(token).context("Failed to encrypt ntfy token")?,
-                );
+        for (channel, field) in self.notifications.credentials_mut() {
+            if field.reference.is_some() {
+                *field.configured |= field.value().is_some();
             }
+            field.refresh_legacy(notification_secret_label(channel))?;
         }
-
-        let bark = &mut self.notifications.bark;
-        if bark.credential_ref.is_some() {
-            bark.device_key_encrypted = None;
-            bark.configured = bark
-                .device_key
-                .as_deref()
-                .is_some_and(|value| !value.trim().is_empty())
-                || bark.configured;
-        } else {
-            let device_key = bark.device_key.as_deref().unwrap_or("").trim();
-            if !device_key.is_empty() {
-                bark.device_key_encrypted = Some(
-                    crate::encryption::encrypt(device_key)
-                        .context("Failed to encrypt Bark device key")?,
-                );
-            }
-        }
-
         Ok(())
     }
 
@@ -1006,10 +986,9 @@ impl Config {
     /// root serialization. Only credential references and configured metadata
     /// may leave the process.
     pub fn sanitize_notifications_for_disk(&mut self) {
-        self.notifications.ntfy.token = None;
-        self.notifications.ntfy.token_encrypted = None;
-        self.notifications.bark.device_key = None;
-        self.notifications.bark.device_key_encrypted = None;
+        for (_, field) in self.notifications.credentials_mut() {
+            field.clear_values();
+        }
     }
 
     // ── bamboo-connect platform tokens (Telegram bot token, etc.) ───────
@@ -1021,42 +1000,10 @@ impl Config {
     /// they get populated after a fresh load.
     pub fn hydrate_connect_platform_tokens_from_encrypted(&mut self) {
         for platform in &mut self.connect.platforms {
-            let has_plaintext = platform
-                .token
-                .as_deref()
-                .map(str::trim)
-                .map(|value| !value.is_empty())
-                .unwrap_or(false);
-            if !has_plaintext {
-                if let Some(encrypted) = platform.token_encrypted.as_deref() {
-                    match crate::encryption::decrypt(encrypted) {
-                        Ok(value) => platform.token = Some(value),
-                        Err(e) => tracing::warn!(
-                            "Failed to decrypt connect platform '{}' token: {}",
-                            platform.platform_type,
-                            e
-                        ),
-                    }
-                }
-            }
-
-            let has_app_secret_plaintext = platform
-                .app_secret
-                .as_deref()
-                .map(str::trim)
-                .map(|value| !value.is_empty())
-                .unwrap_or(false);
-            if !has_app_secret_plaintext {
-                if let Some(encrypted) = platform.app_secret_encrypted.as_deref() {
-                    match crate::encryption::decrypt(encrypted) {
-                        Ok(value) => platform.app_secret = Some(value),
-                        Err(e) => tracing::warn!(
-                            "Failed to decrypt connect platform '{}' app_secret: {}",
-                            platform.platform_type,
-                            e
-                        ),
-                    }
-                }
+            let (platform_type, fields) = platform.credentials_mut();
+            for field in fields {
+                let key = field.key;
+                field.decrypt_legacy(format_args!("connect platform '{platform_type}' {key}"));
             }
         }
     }
@@ -1074,33 +1021,22 @@ impl Config {
         self.hydrate_connect_credentials_from_resolver(&store, allow_legacy_runtime_value)
     }
 
-    pub(crate) fn hydrate_connect_credentials_from_snapshot(
-        &mut self,
-        snapshot: &crate::credential_store::CredentialDocumentLkg,
-    ) -> crate::ConfigStoreResult<()> {
-        self.hydrate_connect_credentials_from_resolver(snapshot, false)
-    }
-
     fn hydrate_connect_credentials_from_resolver(
         &mut self,
         resolver: &impl CredentialResolver,
         allow_legacy_runtime_value: bool,
     ) -> crate::ConfigStoreResult<()> {
         for platform in &mut self.connect.platforms {
-            hydrate_optional_connect_secret(
-                resolver,
-                platform.token_credential_ref.as_ref(),
-                platform.token_configured,
-                &mut platform.token,
-                allow_legacy_runtime_value,
-            )?;
-            hydrate_optional_connect_secret(
-                resolver,
-                platform.app_secret_credential_ref.as_ref(),
-                platform.app_secret_configured,
-                &mut platform.app_secret,
-                allow_legacy_runtime_value,
-            )?;
+            let (_, fields) = platform.credentials_mut();
+            for field in fields {
+                hydrate_optional_connect_secret(
+                    resolver,
+                    field.reference.as_ref(),
+                    *field.configured,
+                    field.plaintext,
+                    allow_legacy_runtime_value,
+                )?;
+            }
             platform.token_encrypted = None;
             platform.app_secret_encrypted = None;
         }
@@ -1118,13 +1054,6 @@ impl Config {
         self.hydrate_access_control_credentials_from_resolver(&store)
     }
 
-    pub(crate) fn hydrate_access_control_credentials_from_snapshot(
-        &mut self,
-        snapshot: &crate::credential_store::CredentialDocumentLkg,
-    ) -> crate::ConfigStoreResult<()> {
-        self.hydrate_access_control_credentials_from_resolver(snapshot)
-    }
-
     fn hydrate_access_control_credentials_from_resolver(
         &mut self,
         resolver: &impl CredentialResolver,
@@ -1134,14 +1063,13 @@ impl Config {
         };
         match access.password_credential_ref.as_ref() {
             Some(reference) => {
-                if reference != &access_password_credential_ref()? || !access.password_configured {
-                    return Err(invalid_config(
-                        "access-control password credential metadata is invalid",
-                    ));
-                }
-                let secret = resolver.resolve(reference)?.ok_or_else(|| {
-                    invalid_config("access-control password verifier is unavailable")
-                })?;
+                invalid_if(
+                    reference != &access_password_credential_ref()? || !access.password_configured,
+                    "access-control password credential metadata is invalid",
+                )?;
+                let secret = resolver
+                    .resolve(reference)?
+                    .required("access-control password verifier is unavailable")?;
                 let record = decode_access_verifier(secret.expose())?;
                 access.password_hash = Some(record.hash);
                 access.password_salt = Some(record.salt);
@@ -1157,19 +1085,18 @@ impl Config {
             }
         }
         for device in &mut access.devices {
-            let reference = device.token_credential_ref.as_ref().ok_or_else(|| {
-                invalid_config("access-control device verifier metadata is incomplete")
-            })?;
-            if reference != &access_device_credential_ref(&device.device_id)?
-                || !device.token_configured
-            {
-                return Err(invalid_config(
-                    "access-control device credential metadata is invalid",
-                ));
-            }
+            let reference = device
+                .token_credential_ref
+                .as_ref()
+                .required("access-control device verifier metadata is incomplete")?;
+            invalid_if(
+                reference != &access_device_credential_ref(&device.device_id)?
+                    || !device.token_configured,
+                "access-control device credential metadata is invalid",
+            )?;
             let secret = resolver
                 .resolve(reference)?
-                .ok_or_else(|| invalid_config("access-control device verifier is unavailable"))?;
+                .required("access-control device verifier is unavailable")?;
             let record = decode_access_verifier(secret.expose())?;
             device.token_hash = record.hash;
             device.token_salt = record.salt;
@@ -1200,32 +1127,10 @@ impl Config {
     /// client never re-sent the secret keeps it).
     pub fn refresh_connect_platform_tokens_encrypted(&mut self) -> Result<()> {
         for platform in &mut self.connect.platforms {
-            if platform.token_credential_ref.is_some() {
-                platform.token_encrypted = None;
-            }
-            let token = platform.token.as_deref().unwrap_or("").trim();
-            if platform.token_credential_ref.is_none() && !token.is_empty() {
-                platform.token_encrypted =
-                    Some(crate::encryption::encrypt(token).with_context(|| {
-                        format!(
-                            "Failed to encrypt connect platform '{}' token",
-                            platform.platform_type
-                        )
-                    })?);
-            }
-
-            if platform.app_secret_credential_ref.is_some() {
-                platform.app_secret_encrypted = None;
-            }
-            let app_secret = platform.app_secret.as_deref().unwrap_or("").trim();
-            if platform.app_secret_credential_ref.is_none() && !app_secret.is_empty() {
-                platform.app_secret_encrypted =
-                    Some(crate::encryption::encrypt(app_secret).with_context(|| {
-                        format!(
-                            "Failed to encrypt connect platform '{}' app_secret",
-                            platform.platform_type
-                        )
-                    })?);
+            let (platform_type, fields) = platform.credentials_mut();
+            for field in fields {
+                let key = field.key;
+                field.refresh_legacy(format_args!("connect platform '{platform_type}' {key}"))?;
             }
         }
         Ok(())
@@ -1235,10 +1140,10 @@ impl Config {
     /// projection. Only stable refs and configured metadata remain.
     pub fn sanitize_connect_credentials_for_disk(&mut self) {
         for platform in &mut self.connect.platforms {
-            platform.token = None;
-            platform.token_encrypted = None;
-            platform.app_secret = None;
-            platform.app_secret_encrypted = None;
+            let (_, fields) = platform.credentials_mut();
+            for field in fields {
+                field.clear_values();
+            }
         }
     }
 

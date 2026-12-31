@@ -49,9 +49,8 @@ impl BambooRuntimeExecutor {
             // The runtime requires a manager; explicit empty selection prevents
             // workspace auto-selection or a retained workflow expanding this Run.
             builder = builder.selected_skill_ids(Vec::new());
-            session.metadata.insert(
-                bamboo_engine::session_app::child_session::named_profile::NATIVE_LEAF_ROLE_HINT
-                    .into(),
+            session.set_raw_metadata(
+                bamboo_engine::session_app::child_session::named_profile::NATIVE_LEAF_ROLE_HINT,
                 self.provisioned_role.clone(),
             );
         }
@@ -117,9 +116,7 @@ impl BambooRuntimeExecutor {
             // The worker store holds execution replicas for siblings and
             // descendants. Only the Host's canonical Child index may decide
             // whether this logical Child has an unfinished descendant.
-            session
-                .metadata
-                .insert("runtime.canonical_subagent_host".into(), "true".into());
+            session.set_raw_metadata("runtime.canonical_subagent_host", "true");
         }
         if let Some(tools) = ticket_file_tools {
             builder = builder.tools(tools);

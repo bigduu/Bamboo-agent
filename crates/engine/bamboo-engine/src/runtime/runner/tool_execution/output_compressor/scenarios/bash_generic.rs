@@ -7,9 +7,8 @@ mod json_rows;
 #[cfg(test)]
 mod json_rows_tests;
 
-use crate::runtime::runner::tool_execution::output_compressor::filters;
-use crate::runtime::runner::tool_execution::output_compressor::CompressionResult;
-use crate::runtime::runner::tool_execution::output_compressor::CompressionTier;
+use super::filters;
+use super::CompressionResult;
 
 use super::bash::MIN_COMPRESS_LEN;
 use super::bash::{self, BashOutput};
@@ -20,67 +19,48 @@ const MAX_STDOUT_LINES: usize = 200;
 /// Max lines for stderr in generic mode.
 const MAX_STDERR_LINES: usize = 80;
 
-pub(crate) fn compress(raw_result: &str, _tier: CompressionTier) -> CompressionResult {
+pub(crate) fn compress(raw_result: &str) -> CompressionResult {
     bash::compress(raw_result, compress_plain_text, compress_json)
 }
 
 pub(super) fn compress_json(output: BashOutput<'_>) -> CompressionResult {
     let stdout = output.original("stdout");
-    let stderr = output.original("stderr");
-    let collapsed_stdout = filters::collapse_blank_lines(&output.stdout);
-    let collapsed_stderr = filters::collapse_blank_lines(&output.stderr);
-
-    // JSON rows retain their scalar spelling and multiplicity. Only the text
-    // fallback collapses duplicate lines (stack frames, repeated log lines).
-    let tabular_stdout = (stdout.len() >= MIN_COMPRESS_LEN)
+    // Only stdout is eligible for structured rows. Preserve the original
+    // spelling and multiplicity of scalar values when that path succeeds.
+    let table = (stdout.len() >= MIN_COMPRESS_LEN)
         .then(|| json_rows::compact(stdout))
         .flatten();
-    let deduped_stdout =
-        tabular_stdout.unwrap_or_else(|| filters::collapse_duplicate_lines(&collapsed_stdout, 3));
-    let deduped_stderr = filters::collapse_duplicate_lines(&collapsed_stderr, 3);
-
-    // Stage 3: Cap lines
-    let (capped_stdout, stdout_capped) = filters::cap_lines(&deduped_stdout, MAX_STDOUT_LINES);
-    let (capped_stderr, stderr_capped) = filters::cap_lines(&deduped_stderr, MAX_STDERR_LINES);
-
-    // Stage 4: Cap bytes (safety net for extremely long lines)
-    let (final_stdout, stdout_byte_capped) =
-        filters::cap_bytes(&capped_stdout, filters::DEFAULT_MAX_BYTES);
-    let (final_stderr, stderr_byte_capped) =
-        filters::cap_bytes(&capped_stderr, filters::DEFAULT_MAX_BYTES);
-
-    let any_change = stdout_capped
-        || stderr_capped
-        || stdout_byte_capped
-        || stderr_byte_capped
-        || deduped_stdout.len() != collapsed_stdout.len()
-        || deduped_stderr.len() != collapsed_stderr.len()
-        || final_stdout.len() != stdout.len()
-        || final_stderr.len() != stderr.len();
-
-    if !any_change {
-        return bash::unchanged(output.raw);
+    let stdout = compress_stream(stdout, &output.stdout, table, MAX_STDOUT_LINES);
+    let stderr = compress_stream(
+        output.original("stderr"),
+        &output.stderr,
+        None,
+        MAX_STDERR_LINES,
+    );
+    if !stdout.was_compressed && !stderr.was_compressed {
+        return CompressionResult::unchanged(output.raw);
     }
     let raw = output.raw;
-    output.replace_with((final_stdout, final_stderr), |_, _| raw.to_owned())
+    output.replace_with((stdout.compressed, stderr.compressed), |_, _| {
+        raw.to_owned()
+    })
 }
 
 fn compress_plain_text(text: &str) -> CompressionResult {
-    let clean = filters::strip_ansi(text);
-    let collapsed = filters::collapse_blank_lines(&clean);
-    let deduped = filters::collapse_duplicate_lines(&collapsed, 3);
-    let (capped, line_capped) = filters::cap_lines(&deduped, MAX_STDOUT_LINES);
-    let (final_text, byte_capped) = filters::cap_bytes(&capped, filters::DEFAULT_MAX_BYTES);
+    compress_stream(text, &filters::strip_ansi(text), None, MAX_STDOUT_LINES)
+}
 
-    let any_change = line_capped
-        || byte_capped
-        || deduped.len() != collapsed.len()
-        || final_text.len() != text.len();
-
-    CompressionResult {
-        compressed: final_text,
-        was_compressed: any_change,
-    }
+fn compress_stream(
+    raw: &str,
+    clean: &str,
+    table: Option<String>,
+    lines: usize,
+) -> CompressionResult {
+    let collapsed = filters::collapse_blank_lines(clean);
+    let deduped = table.unwrap_or_else(|| filters::collapse_duplicate_lines(&collapsed, 3));
+    let mut result = bash::cap_text(raw, &deduped, lines);
+    result.was_compressed |= deduped.len() != collapsed.len();
+    result
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
@@ -92,7 +72,7 @@ mod tests {
 
     fn compressed(stdout: &str, stderr: &str, code: i64) -> serde_json::Value {
         let input = make_bash_json("ls -la", stdout, stderr, code);
-        let result = compress(&input, CompressionTier::Standard);
+        let result = compress(&input);
         assert!(result.was_compressed);
         let parsed: serde_json::Value = serde_json::from_str(&result.compressed).unwrap();
         assert_eq!(parsed["exit_code"], code);
@@ -104,7 +84,7 @@ mod tests {
         let frames = "    at foo::bar::baz (src/lib.rs:42)\n".repeat(100);
         let text = format!("\x1b[32mstart\x1b[0m\n\n\n\n\n{frames}end\n");
         let json = compressed(&text, &text, 0);
-        let plain = compress(&text, CompressionTier::Standard);
+        let plain = compress(&text);
         assert!(plain.was_compressed);
         for output in [
             json["stdout"].as_str().unwrap(),

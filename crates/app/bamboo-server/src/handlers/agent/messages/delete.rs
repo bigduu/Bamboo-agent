@@ -1,3 +1,4 @@
+use crate::error::or_respond;
 use actix_web::{web, HttpResponse, Result};
 
 use super::shared::{commit_message_change, editable_session, missing_message};
@@ -10,10 +11,7 @@ pub async fn delete_message(
 ) -> Result<HttpResponse> {
     let (session_id, message_id) = path.into_inner();
 
-    let mut session = match editable_session(&state, &session_id).await? {
-        Ok(session) => session,
-        Err(response) => return Ok(*response),
-    };
+    let mut session = or_respond!(editable_session(&state, &session_id).await?);
 
     let before = session.messages.len();
     session.messages.retain(|message| message.id != message_id);

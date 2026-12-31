@@ -220,12 +220,12 @@ pub fn confirm_unadmitted_stop(
         .filter(|intent| &intent.immutable_spec == spec && spec.managed_root.is_some())
         .ok_or(Error::IdempotencyConflict)?;
     let assignment = &snapshot.assignments[&intent.assignment_id];
-    if intent.receipt.is_some()
-        || intent.managed_admission.is_some()
-        || assignment.runtime.is_some()
-    {
-        return Err(Error::denied("managed Work was admitted"));
-    }
+    Error::deny_if(
+        intent.receipt.is_some()
+            || intent.managed_admission.is_some()
+            || assignment.runtime.is_some(),
+        "managed Work was admitted",
+    )?;
     if assignment.process_stopped {
         return Ok(());
     }
@@ -354,10 +354,7 @@ fn can_submit(main: &Session, message: &Message) -> bool {
         .messages
         .last()
         .is_some_and(|last| last.id == message.id)
-        && main
-            .metadata
-            .get("runtime.completion_reason")
-            .is_some_and(|v| v == "max_rounds_reached"))
+        && main.raw_metadata("runtime.completion_reason") == Some("max_rounds_reached"))
 }
 
 pub fn terminal_reply<'a>(
@@ -379,9 +376,7 @@ pub fn terminal_reply<'a>(
         })
         .ok_or_else(|| Error::denied("completed managed Work lifetime changed"))?;
     let (fact, _) = main
-        .runtime_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.supervised_root_outcomes.as_ref())
+        .supervised_root_outcomes()
         .and_then(|outcomes| {
             outcomes.unique_input_run(&SessionInboxReceipt {
                 id: admission.input.receipt_id.clone(),

@@ -1,7 +1,5 @@
-use super::super::{
-    force_overflow_context_recovery, maybe_apply_summary_context_compression_with_budget,
-    AgentError,
-};
+use super::super::RequestProjection;
+use super::super::{apply_summary_compression, force_overflow_context_recovery, AgentError};
 use super::*;
 use crate::runtime::config::AuxiliaryModelConfig;
 use bamboo_domain::{ProviderModelRef, ReasoningEffort};
@@ -958,13 +956,10 @@ async fn automatic_summary_rejected_by_the_complete_provider_request_is_not_repe
     );
 
     let budget = session.token_budget.clone().unwrap();
-    let manual = maybe_apply_summary_context_compression_with_budget(
+    let manual = apply_summary_compression(
         &mut session,
-        &config,
-        "test-model",
+        RequestProjection::new(&config, "test-model", &original_tools, &llm),
         "message-summary-1827",
-        &original_tools,
-        &llm,
         &budget,
         None,
         "manual",
@@ -1147,16 +1142,17 @@ async fn equivalent_size_task_edit_allows_a_new_summary_projection() {
             .context_management
             .apply_compression_policy(session.token_budget.clone().unwrap());
         let counter = TiktokenTokenCounter::default();
-        let preflight =
-            retrieval_window_preflight(session, config, "test-model", &[], llm, &budget, &counter)
-                .await
-                .unwrap();
+        let preflight = retrieval_window_preflight(
+            session,
+            RequestProjection::new(config, "test-model", &[], llm),
+            &budget,
+            &counter,
+        )
+        .await
+        .unwrap();
         let fixed = summary_boundary_fixed_tokens(
             session,
-            config,
-            "test-model",
-            &[],
-            llm,
+            RequestProjection::new(config, "test-model", &[], llm),
             &budget,
             &counter,
             None,
@@ -2066,13 +2062,10 @@ async fn run_message_summary_with_events(
     events: Option<&tokio::sync::mpsc::Sender<AgentEvent>>,
 ) -> Result<bool, AgentError> {
     let budget = session.token_budget.clone().unwrap();
-    maybe_apply_summary_context_compression_with_budget(
+    apply_summary_compression(
         session,
-        config,
-        "test-model",
+        RequestProjection::new(config, "test-model", &[], &noop_llm()),
         "message-summary-1827",
-        &[],
-        &noop_llm(),
         &budget,
         events,
         "pre-turn",
@@ -3742,13 +3735,10 @@ async fn rejected_summary_preserves_supervisor_links_approval_and_delivery() {
         config.context_compactions = Some(registry.clone());
         let primary: Arc<dyn LLMProvider> = Arc::new(OversizedSummaryProjection::default());
         let budget = session.token_budget.clone().unwrap();
-        let result = maybe_apply_summary_context_compression_with_budget(
+        let result = apply_summary_compression(
             &mut session,
-            &config,
-            "test-model",
+            RequestProjection::new(&config, "test-model", &[], &primary),
             SID,
-            &[],
-            &primary,
             &budget,
             None,
             "pre-turn",
@@ -3786,9 +3776,7 @@ async fn rejected_summary_preserves_supervisor_links_approval_and_delivery() {
 
 #[tokio::test]
 async fn one_turn_decision_survives_repreparation_and_concurrent_overflow() {
-    use super::super::{
-        prepare_round_context_with_summary_deadline, RecoveryAction, RoundPreparation,
-    };
+    use super::super::{prepare_dispatch_context, RecoveryAction, RoundPreparation};
     use crate::runtime::context_compaction::ContextCompactions;
     use bamboo_domain::{SessionAuthorityIdentity, DEFAULT_SUPERVISOR_SESSION_ID as SID};
     // Parallel prompt tests may publish an EnvSnapshot that puts the intact input over budget.
@@ -3826,15 +3814,12 @@ async fn one_turn_decision_survives_repreparation_and_concurrent_overflow() {
         let primary = noop_llm();
         let round = RoundPreparation::default();
         let result = {
-            let prepare = prepare_round_context_with_summary_deadline(
+            let prepare = prepare_dispatch_context(
                 &mut session,
-                &config,
-                "test-model",
+                RequestProjection::new(&config, "test-model", &[], &primary),
                 SID,
-                &[],
-                &primary,
                 Some((&tx, &cancel)),
-                &round,
+                Some(&round),
             );
             tokio::pin!(prepare);
             let choose = async {
@@ -3874,15 +3859,12 @@ async fn one_turn_decision_survives_repreparation_and_concurrent_overflow() {
             // Contract holds without any pressure history or exact memo.
             config.context_compactions = None;
             config.automatic_message_summary_no_progress.lock().take();
-            let again = prepare_round_context_with_summary_deadline(
+            let again = prepare_dispatch_context(
                 &mut session,
-                &config,
-                "test-model",
+                RequestProjection::new(&config, "test-model", &[], &primary),
                 SID,
-                &[],
-                &primary,
                 Some((&tx, &cancel)),
-                &round,
+                Some(&round),
             )
             .await
             .unwrap();

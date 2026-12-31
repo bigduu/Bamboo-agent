@@ -3,6 +3,7 @@
 //! replacement Child or adopts a failed creation merely from its role label.
 
 use super::AppState;
+use bamboo_domain::io_error::{not_found, permission_denied, unsupported};
 use bamboo_domain::{SupervisorObserverReceipt, SupervisorReference};
 use bamboo_engine::session_app::child_session::ChildSessionPort;
 use std::{collections::BTreeSet, io};
@@ -46,8 +47,7 @@ impl AppState {
         targets: BTreeSet<String>,
     ) -> io::Result<SupervisorObserverReceipt> {
         if !self.spawn_scheduler.supports_native_ticket_budget() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
+            return Err(unsupported(
                 "Observer registration requires the assembled native-only backend",
             ));
         }
@@ -62,8 +62,7 @@ impl AppState {
             )
             .await?;
         if !receipt.enabled {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
+            return Err(permission_denied(
                 "Observer registration was revoked; retry cannot re-enable it",
             ));
         }
@@ -71,17 +70,14 @@ impl AppState {
             .storage
             .load_session(&supervisor.session_id)
             .await?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Observer parent is missing"))?;
+            .ok_or_else(|| not_found("Observer parent is missing"))?;
         let child = self
             .storage
             .load_child_wait_session(&parent, child_id, true)
             .await?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Observer Child is missing"))?;
+            .ok_or_else(|| not_found("Observer Child is missing"))?;
         if !self.storage.supervisor_observer_activation(&child).await? {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Observer registration is unavailable",
-            ));
+            return Err(permission_denied("Observer registration is unavailable"));
         }
         if child.last_run_status().as_deref() == Some("pending") {
             self.supervisor_observer_creator()

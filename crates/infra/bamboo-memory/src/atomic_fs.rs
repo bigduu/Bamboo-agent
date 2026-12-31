@@ -33,8 +33,7 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn unique_temp_path(path: &Path) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let file_name = path
         .file_name()

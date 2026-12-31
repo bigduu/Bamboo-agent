@@ -98,7 +98,7 @@ impl LocalTraceStore {
         birth: DateTime<Utc>,
     ) -> CacheDiagnostics {
         let reference = session_reference(session_id).unwrap_or_default();
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = bamboo_domain::poison::recover_silently(self.inner.lock());
         let mut records = inner
             .records
             .iter()

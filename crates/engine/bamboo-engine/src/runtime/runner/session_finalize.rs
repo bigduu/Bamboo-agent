@@ -8,12 +8,6 @@ use bamboo_agent_core::{AgentEvent, Session};
 use bamboo_domain::AgentStatusState;
 use bamboo_metrics::MetricsCollector;
 
-mod completion_event;
-mod completion_metrics;
-
-use completion_event::send_complete_event_if_needed;
-use completion_metrics::record_session_resolution;
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finalize_session(
     task_context: Option<TaskLoopContext>,
@@ -36,27 +30,46 @@ pub(crate) async fn finalize_session(
     )
     .await;
 
-    send_complete_event_if_needed(event_tx, sent_complete).await;
+    if !sent_complete {
+        let _ = event_tx
+            .send(AgentEvent::Complete {
+                usage: Default::default(),
+            })
+            .await;
+    }
+    let suspended = matches!(runtime_state.status, AgentStatusState::Suspended);
+    super::metrics_lifecycle::record_session_completed_if_resolved(
+        metrics_collector,
+        session_id,
+        session.messages.len() as u32,
+        session.has_pending_question() || suspended,
+    );
 
-    record_session_resolution(metrics_collector, session_id, session, runtime_state);
-
-    if !matches!(runtime_state.status, AgentStatusState::Suspended) {
-        if let Some(skill_manager) = config.skill_manager.as_ref() {
-            let workspace = session.workspace_path_meta().map(std::path::PathBuf::from);
-            if let Err(error) = skill_manager
-                .release_activation_for_workspace(session_id, workspace.as_deref())
-                .await
-            {
-                tracing::warn!(
-                    "[{}] Failed to release completed workflow activation snapshot: {}",
-                    session_id,
-                    error
-                );
-            }
-        }
+    if !suspended {
+        release_workflow(session, session_id, config, "completed").await;
         runtime_state.status = AgentStatusState::Completed;
     }
     super::state_bridge::write_runtime_state(session, runtime_state);
+}
+
+pub(super) async fn release_workflow(
+    session: &Session,
+    session_id: &str,
+    config: &AgentLoopConfig,
+    reason: &str,
+) {
+    let Some(skill_manager) = config.skill_manager.as_ref() else {
+        return;
+    };
+    let workspace = session.workspace_path_meta().map(std::path::PathBuf::from);
+    if let Err(error) = skill_manager
+        .release_activation_for_workspace(session_id, workspace.as_deref())
+        .await
+    {
+        tracing::warn!(
+            "[{session_id}] Failed to release {reason} workflow activation snapshot: {error}"
+        );
+    }
 }
 
 #[cfg(test)]

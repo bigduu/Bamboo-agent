@@ -1,6 +1,7 @@
 //! The forwarder drains ordinary events before the terminal outcome. A
 //! direct-parent question belongs to the Host's durable projection.
 use super::*;
+use bamboo_domain::JsonFields;
 
 pub(super) fn permission_posture(session: &Session) -> Option<AgentEvent> {
     let audit = bamboo_domain::PermissionAuditSnapshot::from_metadata(&session.metadata)?;
@@ -38,8 +39,7 @@ impl QuestionBridge {
             )
             .await?;
         let request_id = receipt
-            .get("request_id")
-            .and_then(serde_json::Value::as_str)
+            .str_field("request_id")
             .ok_or("Host question checkpoint omitted its receipt")?;
         bamboo_domain::SessionMessageId::parse(request_id.to_owned())
             .map_err(|_| "Host question checkpoint receipt is invalid".to_string())?;

@@ -7,73 +7,31 @@ use super::{
     VisibleMessageIdentity,
 };
 
+#[derive(Default)]
 pub(super) struct StreamAccumulationState {
-    response_id: Option<String>,
-    visible_message: Option<VisibleMessageIdentity>,
-    content: String,
-    reasoning_content: String,
-    /// Provider-minted signature covering `reasoning_content` (#520). `None`
-    /// until a signature arrives; an empty-string invalidation marker clears it
-    /// permanently for this stream (`reasoning_signature_invalidated`).
-    reasoning_signature: Option<String>,
-    reasoning_signature_invalidated: bool,
-    token_count: usize,
+    pub(super) output: StreamHandlingOutput,
+    // Interrupted streams preserve partial fragments without finalizing calls.
     pub(super) tool_calls: ToolCallAccumulator,
-    output_tokens: u64,
-    thinking_tokens: u64,
-    cache_creation_input_tokens: u64,
-    cache_read_input_tokens: u64,
-    provider_usage: Option<ProviderUsageSnapshot>,
-    input_tokens: u64,
-    provider_transcript_items: Vec<bamboo_domain::ProviderTranscriptItem>,
+    reasoning_signature_invalidated: bool,
     non_text_protocol_output: bool,
 }
 
 impl StreamAccumulationState {
-    pub(super) fn new() -> Self {
-        Self {
-            response_id: None,
-            visible_message: None,
-            content: String::new(),
-            reasoning_content: String::new(),
-            reasoning_signature: None,
-            reasoning_signature_invalidated: false,
-            token_count: 0,
-            tool_calls: ToolCallAccumulator::new(),
-            output_tokens: 0,
-            thinking_tokens: 0,
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 0,
-            provider_usage: None,
-            input_tokens: 0,
-            provider_transcript_items: Vec::new(),
-            non_text_protocol_output: false,
-        }
-    }
-
     pub(super) fn ensure_visible_message(&mut self) -> Option<VisibleMessageIdentity> {
-        if self.visible_message.is_some() {
+        if self.output.visible_message.is_some() {
             return None;
         }
         let identity = VisibleMessageIdentity {
             message_id: Uuid::new_v4().to_string(),
             created_at: Utc::now(),
         };
-        self.visible_message = Some(identity.clone());
+        self.output.visible_message = Some(identity.clone());
         Some(identity)
     }
 
     pub(super) fn append_token(&mut self, token: &str) {
-        self.token_count += token.len();
-        self.content.push_str(token);
-    }
-
-    pub(super) fn append_reasoning_token(&mut self, token: &str) {
-        self.reasoning_content.push_str(token);
-    }
-
-    pub(super) fn reasoning(&self) -> &str {
-        &self.reasoning_content
+        self.output.token_count += token.len();
+        self.output.content.push_str(token);
     }
 
     /// Record a provider-minted reasoning signature (#520). An empty string is
@@ -82,22 +40,11 @@ impl StreamAccumulationState {
     /// accumulated reasoning text and none may be persisted.
     pub(super) fn record_reasoning_signature(&mut self, signature: String) {
         if signature.is_empty() {
-            self.reasoning_signature = None;
+            self.output.reasoning_signature = None;
             self.reasoning_signature_invalidated = true;
         } else if !self.reasoning_signature_invalidated {
-            self.reasoning_signature = Some(signature);
+            self.output.reasoning_signature = Some(signature);
         }
-    }
-
-    pub(super) fn set_response_id(&mut self, response_id: String) {
-        self.response_id = Some(response_id);
-    }
-
-    pub(super) fn push_provider_transcript_item(
-        &mut self,
-        item: bamboo_domain::ProviderTranscriptItem,
-    ) {
-        self.provider_transcript_items.push(item);
     }
 
     pub(super) fn observe_responses_event(&mut self, event_type: &str, data: &serde_json::Value) {
@@ -117,22 +64,41 @@ impl StreamAccumulationState {
         self.non_text_protocol_output |= !plain_text;
     }
 
-    pub(super) fn extend_tool_calls(
-        &mut self,
-        partial_calls: Vec<bamboo_agent_core::tools::ToolCall>,
-    ) {
-        self.tool_calls.extend(partial_calls);
+    pub(super) fn into_output(self) -> StreamHandlingOutput {
+        StreamHandlingOutput {
+            tool_calls: self.tool_calls.finalize(),
+            ..self.output
+        }
     }
 
-    /// Accumulate index-tagged tool-call fragments, routing each to its call by
-    /// provider index (the OpenAI-compatible chat-completions path). #236.
-    pub(super) fn extend_tool_calls_indexed(
-        &mut self,
-        partial_calls: Vec<(u32, bamboo_agent_core::tools::ToolCall)>,
-    ) {
-        self.tool_calls.extend_indexed(partial_calls);
+    pub(super) fn into_interrupted_output(self) -> InterruptedStreamOutput {
+        let plain_text_only = !self.output.content.is_empty()
+            && self.output.reasoning_content.is_empty()
+            && self.output.reasoning_signature.is_none()
+            && !self.reasoning_signature_invalidated
+            && self.tool_calls.parts().is_empty()
+            && self.output.provider_transcript_items.is_empty()
+            && !self.non_text_protocol_output;
+        InterruptedStreamOutput {
+            visible_message: self.output.visible_message,
+            content: self.output.content,
+            reasoning_content: self.output.reasoning_content,
+            partial_tool_calls: self
+                .tool_calls
+                .parts()
+                .iter()
+                .map(PartialToolCallSnapshot::from)
+                .collect(),
+            plain_text_only,
+            private_stream_retry: Err("interrupted"),
+            provider_usage: self.output.provider_usage,
+            input_tokens: self.output.input_tokens,
+            output_tokens: self.output.output_tokens,
+        }
     }
+}
 
+impl StreamHandlingOutput {
     pub(super) fn record_usage(&mut self, output_tokens: u64, thinking_tokens: u64) {
         let provider_usage = self.provider_usage.unwrap_or_default();
         if provider_usage.output_tokens.is_none() {
@@ -151,7 +117,7 @@ impl StreamAccumulationState {
         // message_start. Take the max rather than accumulating so a delta that
         // echoes it does not double-count.
         self.input_tokens = self.input_tokens.max(input);
-        self.normalize_provider_input_compatibility_view();
+        self.refresh_usage_counters();
     }
 
     /// Replace a provider-local cumulative snapshot, including explicit
@@ -191,13 +157,7 @@ impl StreamAccumulationState {
         {
             self.cache_read_input_tokens = 0;
         }
-        if let Some(output) = usage.output_tokens {
-            self.output_tokens = output;
-        }
-        if let Some(reasoning) = usage.reasoning_tokens {
-            self.thinking_tokens = reasoning;
-        }
-        self.normalize_provider_input_compatibility_view();
+        self.refresh_usage_counters();
     }
 
     /// Record an authoritative provider usage snapshot.
@@ -207,42 +167,11 @@ impl StreamAccumulationState {
     /// request, so addition would double-count if an upstream repeats a final
     /// frame. Omitted fields leave existing state untouched; an explicit zero
     /// remains authoritative.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn record_provider_usage(
-        &mut self,
-        input_tokens: Option<u64>,
-        output_tokens: Option<u64>,
-        total_tokens: Option<u64>,
-        reasoning_tokens: Option<u64>,
-        cache_creation_input_tokens: Option<u64>,
-        cache_read_input_tokens: Option<u64>,
-        cache_write_input_tokens: Option<u64>,
-    ) {
+    pub(super) fn record_provider_usage(&mut self, usage: ProviderUsageSnapshot) {
         self.provider_usage
             .get_or_insert_default()
-            .merge_reported(ProviderUsageSnapshot {
-                input_tokens,
-                output_tokens,
-                total_tokens,
-                reasoning_tokens,
-                cache_creation_input_tokens,
-                cache_read_input_tokens,
-                cache_write_input_tokens,
-            });
-
-        if let Some(output_tokens) = output_tokens {
-            self.output_tokens = output_tokens;
-        }
-        if let Some(reasoning_tokens) = reasoning_tokens {
-            self.thinking_tokens = reasoning_tokens;
-        }
-        if let Some(cache_creation_input_tokens) = cache_creation_input_tokens {
-            self.cache_creation_input_tokens = cache_creation_input_tokens;
-        }
-        if let Some(cache_read_input_tokens) = cache_read_input_tokens {
-            self.cache_read_input_tokens = cache_read_input_tokens;
-        }
-        self.normalize_provider_input_compatibility_view();
+            .merge_reported(usage);
+        self.refresh_usage_counters();
     }
 
     /// Normalize the historical flat counters without mutating the raw provider
@@ -255,10 +184,13 @@ impl StreamAccumulationState {
     /// clamped to the remaining total, and fresh input receives the remainder.
     /// This also handles malformed `cache > input` reports without inflating
     /// the normalized prompt beyond the provider total.
-    fn normalize_provider_input_compatibility_view(&mut self) {
+    fn refresh_usage_counters(&mut self) {
         let Some(snapshot) = self.provider_usage else {
             return;
         };
+
+        self.output_tokens = snapshot.output_tokens.unwrap_or(self.output_tokens);
+        self.thinking_tokens = snapshot.reasoning_tokens.unwrap_or(self.thinking_tokens);
 
         // Provider cache fields are independently authoritative even when the
         // provider omitted its input total. Restore them before considering
@@ -275,64 +207,9 @@ impl StreamAccumulationState {
             return;
         };
 
-        let raw_cache_read = snapshot
-            .cache_read_input_tokens
-            .unwrap_or(self.cache_read_input_tokens);
-        let normalized_cache_read = raw_cache_read.min(total_input_tokens);
-        let after_cache_read = total_input_tokens.saturating_sub(normalized_cache_read);
-
-        let raw_cache_creation = snapshot
-            .cache_creation_input_tokens
-            .unwrap_or(self.cache_creation_input_tokens);
-        let normalized_cache_creation = raw_cache_creation.min(after_cache_read);
-
-        self.cache_read_input_tokens = normalized_cache_read;
-        self.cache_creation_input_tokens = normalized_cache_creation;
-        self.input_tokens = after_cache_read.saturating_sub(normalized_cache_creation);
-    }
-
-    pub(super) fn into_output(self) -> StreamHandlingOutput {
-        StreamHandlingOutput {
-            response_id: self.response_id,
-            visible_message: self.visible_message,
-            content: self.content,
-            reasoning_content: self.reasoning_content,
-            reasoning_signature: self.reasoning_signature,
-            token_count: self.token_count,
-            tool_calls: self.tool_calls.finalize(),
-            output_tokens: self.output_tokens,
-            thinking_tokens: self.thinking_tokens,
-            cache_creation_input_tokens: self.cache_creation_input_tokens,
-            cache_read_input_tokens: self.cache_read_input_tokens,
-            provider_usage: self.provider_usage,
-            input_tokens: self.input_tokens,
-            provider_transcript_items: self.provider_transcript_items,
-        }
-    }
-
-    pub(super) fn into_interrupted_output(self) -> InterruptedStreamOutput {
-        let plain_text_only = !self.content.is_empty()
-            && self.reasoning_content.is_empty()
-            && self.reasoning_signature.is_none()
-            && !self.reasoning_signature_invalidated
-            && self.tool_calls.parts().is_empty()
-            && self.provider_transcript_items.is_empty()
-            && !self.non_text_protocol_output;
-        InterruptedStreamOutput {
-            visible_message: self.visible_message,
-            content: self.content,
-            reasoning_content: self.reasoning_content,
-            partial_tool_calls: self
-                .tool_calls
-                .parts()
-                .iter()
-                .map(PartialToolCallSnapshot::from)
-                .collect(),
-            plain_text_only,
-            private_stream_retry: Err("interrupted"),
-            provider_usage: self.provider_usage,
-            input_tokens: self.input_tokens,
-            output_tokens: self.output_tokens,
-        }
+        self.cache_read_input_tokens = self.cache_read_input_tokens.min(total_input_tokens);
+        let after_cache_read = total_input_tokens - self.cache_read_input_tokens;
+        self.cache_creation_input_tokens = self.cache_creation_input_tokens.min(after_cache_read);
+        self.input_tokens = after_cache_read - self.cache_creation_input_tokens;
     }
 }

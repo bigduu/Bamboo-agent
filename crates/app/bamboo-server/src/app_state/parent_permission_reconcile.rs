@@ -62,11 +62,7 @@ fn pending_requests(parent: &Session) -> Vec<(ParentRequest, SessionMessageEnvel
 pub(crate) fn pending_for_child(parent: &Session, child: &Session) -> Option<Vec<ParentRequest>> {
     let parent_actor = ActorSession::from_session(parent).ok()?;
     let child_actor = ActorSession::from_session(child).ok()?;
-    if child_actor.parent_actor_id.as_deref() != Some(parent.id.as_str())
-        || child_actor.root_actor_id != parent_actor.root_actor_id
-        || child_actor.project_id != parent_actor.project_id
-        || parent_actor.spawn_depth.checked_add(1) != Some(child_actor.spawn_depth)
-    {
+    if !child_actor.is_direct_child_of(&parent_actor) {
         return None;
     }
     Some(

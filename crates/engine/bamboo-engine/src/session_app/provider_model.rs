@@ -2,10 +2,7 @@ use bamboo_domain::{ProviderModelRef, Session};
 
 /// Scheduled targets and native Work assignments are bound at admission.
 pub fn supports_live_model_selection(session: &Session) -> bool {
-    session
-        .metadata
-        .get("runtime.kind")
-        .is_none_or(|kind| kind != "external")
+    session.raw_metadata("runtime.kind") != Some("external")
         && !session.metadata.contains_key("created_by_schedule_id")
         && !session
             .metadata
@@ -66,13 +63,7 @@ pub fn schedule_bound_model_ref(session: &Session) -> Result<Option<ProviderMode
             None => return Ok(None),
         },
     };
-    if target.provider.trim().is_empty()
-        || target.model.trim().is_empty()
-        || target.provider.trim() != target.provider
-        || target.model.trim() != target.model
-        || target.model == "unknown"
-        || target.model != session.model
-    {
+    if !target.has_canonical_names() || target.model == "unknown" || target.model != session.model {
         return Err("Scheduled session model and provider binding is invalid".to_string());
     }
     Ok(Some(target))

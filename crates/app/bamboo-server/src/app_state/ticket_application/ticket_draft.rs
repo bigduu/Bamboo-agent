@@ -67,10 +67,7 @@ impl bamboo_engine::session_app::child_session::ticket_creator::TicketDraftPubli
         };
         if child.project_id_meta().as_deref() != Some(project.id.as_str())
             || context.payload.parent_session_id != parent.id
-            || current
-                .agent_runtime_state
-                .as_ref()
-                .is_some_and(|state| state.read_only || state.plan_mode.is_some())
+            || current.runtime_read_only_or_planning()
         {
             return unavailable("Ticket Creator Project or permission changed".into());
         }
@@ -179,12 +176,7 @@ impl TicketApplication {
         // Keep the verified caller in scope until the draft is committed.
         let _guard = host.persistence.acquire_lock(&caller.session_id).await;
         let (project, current) = self.resolve_project_caller(caller).await?;
-        if &project.id != project_id
-            || current
-                .agent_runtime_state
-                .as_ref()
-                .is_some_and(|state| state.read_only || state.plan_mode.is_some())
-        {
+        if &project.id != project_id || current.runtime_read_only_or_planning() {
             return Err(Error::denied("Session Project changed"));
         }
         let receipt = self.update(authority.principal().clone(), &command).await?;

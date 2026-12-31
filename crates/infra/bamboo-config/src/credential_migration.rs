@@ -6,8 +6,14 @@
 //! before the commit point, and every reader recovers a committed transaction
 //! before reading any credential transaction member.
 
-use crate::config_store::invalid_config;
+use crate::config::root_mcp_mut;
+use crate::config_store::{invalid_config, invalid_if, next_revision, RequiredConfig};
+use crate::provider_instance::PROVIDER_ALIASES;
+use bamboo_domain::io_error::invalid_input;
+use bamboo_domain::io_error::optional_io;
 use bamboo_domain::is_lowercase_hex_64 as is_sha256_hex;
+use bamboo_domain::poison::recover_silently;
+use bamboo_domain::JsonFields;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
@@ -18,17 +24,18 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
+use bamboo_domain::sha256_hex as sha256;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::config_crypto::{legacy_crypto_store_error, LegacyCredentialError};
+use crate::credential_store::{credential_is_configured, ensure_active_credential_statuses};
 use crate::section_facade::SectionLayoutMembers;
 use crate::{
     credential_ref, AtomicFileStore, ConfigStoreError, ConfigStoreResult, CredentialRef,
-    CredentialStore, ProviderConfigs,
+    CredentialStore, ProviderConfigs, SectionId,
 };
 
 mod consumers;
@@ -55,23 +62,17 @@ pub(crate) const SECTION_LAYOUT_COMPLETION_FILE: &str = "config-section-layout-c
 const LOCK_FILE: &str = ".config-credential-migration.lock";
 const STAGE_PREFIX: &str = ".config-credential-stage-v1-";
 const BACKUP_PREFIX: &str = "config-credential-migration-backup-v1-";
-const PROVIDERS_FILE: &str = "providers.json";
-const MCP_FILE: &str = "mcp.json";
+const PROVIDERS_FILE: &str = SectionId::Providers.descriptor().file_name;
+const MCP_FILE: &str = SectionId::Mcp.descriptor().file_name;
 const BROKER_FILE: &str = "broker.json";
-const CREDENTIALS_FILE: &str = "credentials.json";
+const CREDENTIALS_FILE: &str = SectionId::Credentials.descriptor().file_name;
 const CONFIG_FILE: &str = "config.json";
-const CORE_FILE: &str = "core.json";
-const TOOLS_SKILLS_FILE: &str = "tools-skills.json";
-const MEMORY_FILE: &str = "memory.json";
-const SUBAGENTS_FILE: &str = "subagents.json";
-const NOTIFICATIONS_FILE: &str = "notifications.json";
-const CONNECT_FILE: &str = "connect.json";
-const CLUSTER_FABRIC_FILE: &str = "cluster-fabric.json";
-const ENV_FILE: &str = "env.json";
-const ACCESS_CONTROL_FILE: &str = "access-control.json";
-const HOOKS_FILE: &str = "hooks.json";
-const MODEL_POLICY_FILE: &str = "model-policy.json";
-const MODEL_LIMITS_FILE: &str = "model_limits.json";
+const CORE_FILE: &str = SectionId::Core.descriptor().file_name;
+const NOTIFICATIONS_FILE: &str = SectionId::Notifications.descriptor().file_name;
+const CONNECT_FILE: &str = SectionId::Connect.descriptor().file_name;
+const CLUSTER_FABRIC_FILE: &str = SectionId::ClusterFabric.descriptor().file_name;
+const ENV_FILE: &str = SectionId::Env.descriptor().file_name;
+const ACCESS_CONTROL_FILE: &str = SectionId::AccessControl.descriptor().file_name;
 const PROXY_AUTH_DOMAIN_KEYS: [&str; 5] = [
     "proxy_auth",
     "proxy_auth_encrypted",
@@ -199,6 +200,18 @@ enum ExactTransactionScope {
 }
 
 impl ExactTransactionScope {
+    /// Only split sections with a nested legacy representation need a key
+    /// and a missing-field default. Notifications already own the wrapper.
+    fn legacy_member(self) -> Option<(&'static str, Value)> {
+        match self {
+            Self::EnvVars => Some(("env_vars", Value::Array(Vec::new()))),
+            Self::Connect => Some(("connect", Value::Object(Map::new()))),
+            Self::AccessControl => Some(("access_control", Value::Null)),
+            Self::ClusterFabric => Some(("cluster_fabric", Value::Object(Map::new()))),
+            Self::Providers | Self::Mcp | Self::ProxyAuth | Self::Notifications => None,
+        }
+    }
+
     fn legacy_data_changed(self, current: &[u8], candidate: &[u8]) -> ConfigStoreResult<bool> {
         // Only env treats a missing list as empty. For document fields a missing
         // key and an explicit null must remain distinguishable.
@@ -227,32 +240,28 @@ impl ExactTransactionScope {
         Ok(before.get(key) != after.get(key))
     }
 
-    fn section_id(self) -> crate::SectionId {
+    fn section_id(self) -> SectionId {
         match self {
-            Self::Providers => crate::SectionId::Providers,
-            Self::Mcp => crate::SectionId::Mcp,
-            Self::ProxyAuth => crate::SectionId::Core,
-            Self::EnvVars => crate::SectionId::Env,
-            Self::Notifications => crate::SectionId::Notifications,
-            Self::Connect => crate::SectionId::Connect,
-            Self::AccessControl => crate::SectionId::AccessControl,
-            Self::ClusterFabric => crate::SectionId::ClusterFabric,
+            Self::Providers => SectionId::Providers,
+            Self::Mcp => SectionId::Mcp,
+            Self::ProxyAuth => SectionId::Core,
+            Self::EnvVars => SectionId::Env,
+            Self::Notifications => SectionId::Notifications,
+            Self::Connect => SectionId::Connect,
+            Self::AccessControl => SectionId::AccessControl,
+            Self::ClusterFabric => SectionId::ClusterFabric,
         }
     }
 }
 
-fn non_cluster_credential_scope(
-    section: crate::SectionId,
-) -> ConfigStoreResult<ExactTransactionScope> {
+fn non_cluster_credential_scope(section: SectionId) -> Option<ExactTransactionScope> {
     match section {
-        crate::SectionId::Core => Ok(ExactTransactionScope::ProxyAuth),
-        crate::SectionId::Env => Ok(ExactTransactionScope::EnvVars),
-        crate::SectionId::Notifications => Ok(ExactTransactionScope::Notifications),
-        crate::SectionId::Connect => Ok(ExactTransactionScope::Connect),
-        crate::SectionId::AccessControl => Ok(ExactTransactionScope::AccessControl),
-        _ => Err(invalid_config(
-            "section is not a non-cluster credential-backed domain",
-        )),
+        SectionId::Core => Some(ExactTransactionScope::ProxyAuth),
+        SectionId::Env => Some(ExactTransactionScope::EnvVars),
+        SectionId::Notifications => Some(ExactTransactionScope::Notifications),
+        SectionId::Connect => Some(ExactTransactionScope::Connect),
+        SectionId::AccessControl => Some(ExactTransactionScope::AccessControl),
+        _ => None,
     }
 }
 
@@ -323,37 +332,17 @@ fn credential_refs_for_scope(
                     }))
             })
             .collect(),
-        ExactTransactionScope::Providers => [
-            config
-                .providers()
-                .openai
-                .as_ref()
-                .and_then(|provider| provider.credential_ref.clone()),
-            config
-                .providers()
-                .anthropic
-                .as_ref()
-                .and_then(|provider| provider.credential_ref.clone()),
-            config
-                .providers()
-                .gemini
-                .as_ref()
-                .and_then(|provider| provider.credential_ref.clone()),
-            config
-                .providers()
-                .bodhi
-                .as_ref()
-                .and_then(|provider| provider.credential_ref.clone()),
-        ]
-        .into_iter()
-        .flatten()
-        .chain(
-            config
-                .provider_instances
-                .values()
-                .filter_map(|instance| instance.credential_ref.clone()),
-        )
-        .collect(),
+        ExactTransactionScope::Providers => config
+            .providers()
+            .builtins()
+            .filter_map(|(_, provider)| provider.credential_ref.cloned())
+            .chain(
+                config
+                    .provider_instances
+                    .values()
+                    .filter_map(|instance| instance.credential_ref.clone()),
+            )
+            .collect(),
         ExactTransactionScope::Mcp | ExactTransactionScope::ClusterFabric => BTreeSet::new(),
     }
 }
@@ -392,29 +381,13 @@ fn semantic_credential_statuses_for_scope(
     Ok((active_refs, statuses))
 }
 
-fn ensure_active_credential_statuses(
-    active_refs: &BTreeSet<crate::CredentialRef>,
-    statuses: &[crate::CredentialStatus],
-) -> ConfigStoreResult<()> {
-    if let Some(reference) = active_refs.iter().find(|reference| {
-        !statuses
-            .iter()
-            .any(|status| &status.credential_ref == *reference && status.configured)
-    }) {
-        return Err(invalid_config(format!(
-            "active credential '{}' is invalid; explicitly replace or clear it",
-            reference.as_str()
-        )));
-    }
-    Ok(())
-}
-
 pub(crate) fn validate_active_section_credential_values(
     config: &crate::Config,
-    section: crate::SectionId,
+    section: SectionId,
     credential_lkg: &crate::credential_store::CredentialDocumentLkg,
 ) -> ConfigStoreResult<()> {
-    let scope = non_cluster_credential_scope(section)?;
+    let scope = non_cluster_credential_scope(section)
+        .required("section is not a non-cluster credential-backed domain")?;
     let (active_refs, statuses) =
         semantic_credential_statuses_for_scope(config, scope, credential_lkg)?;
     ensure_active_credential_statuses(&active_refs, &statuses)
@@ -515,7 +488,7 @@ pub(crate) struct FacadeSourceSnapshot {
 impl FacadeSourceSnapshot {
     pub(crate) fn capture(data_dir: &Path) -> ConfigStoreResult<Self> {
         let mut files = BTreeMap::new();
-        for name in crate::section_facade::preflight_source_names() {
+        for name in preflight_source_names() {
             let state = match read_optional_target(&data_dir.join(&name))? {
                 Some(bytes) => FacadeSourceState::Regular(bytes),
                 None => FacadeSourceState::Missing,
@@ -537,6 +510,15 @@ impl FacadeSourceSnapshot {
         Ok(match self.state(name)? {
             FacadeSourceState::Missing => None,
             FacadeSourceState::Regular(bytes) => Some(bytes),
+        })
+    }
+
+    fn cleanup(&self, name: &str, candidate: Vec<u8>) -> ConfigStoreResult<PlannedLegacyCleanup> {
+        Ok(PlannedLegacyCleanup {
+            name: name.to_owned(),
+            original: self.state(name)?.clone(),
+            candidate: FacadeSourceState::Regular(candidate),
+            sensitive: true,
         })
     }
 
@@ -625,13 +607,154 @@ struct FacadeRootSecretAuthority {
     access_control: bool,
 }
 
-fn provider_document_authority(bytes: &[u8]) -> ConfigStoreResult<(BTreeSet<String>, bool)> {
-    let mut root: Value = serde_json::from_slice(bytes)?;
-    let (data, _) = section_data_mut(&mut root)?;
+/// The four revisioned inputs share the same envelope rules. Only access
+/// control uses a repair slot, specific to its primary or backup generation.
+#[derive(Clone, Copy)]
+enum CredentialSidecar<'a> {
+    Providers,
+    Mcp,
+    Connect,
+    AccessControl(&'a str),
+}
+
+impl<'a> CredentialSidecar<'a> {
+    fn in_order(access_slot: &'a str) -> [Self; 4] {
+        [
+            Self::Providers,
+            Self::Mcp,
+            Self::Connect,
+            Self::AccessControl(access_slot),
+        ]
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Providers => PROVIDERS_FILE,
+            Self::Mcp => MCP_FILE,
+            Self::Connect => CONNECT_FILE,
+            Self::AccessControl(_) => ACCESS_CONTROL_FILE,
+        }
+    }
+
+    fn plan_file(
+        self,
+        data_dir: &Path,
+        extracted: &mut Vec<ExtractedSecret>,
+        minimum_generation: u64,
+    ) -> ConfigStoreResult<Option<PlannedSection>> {
+        let Some(original) = read_optional_target(&data_dir.join(self.name()))? else {
+            return Ok(None);
+        };
+        let mut parsed = serde_json::from_slice(&original);
+        if let Self::AccessControl(slot) = self {
+            if !parsed
+                .as_mut()
+                .is_ok_and(|document| section_data_mut(document).is_ok())
+            {
+                let generation =
+                    opaque_access_control_repair_generation(data_dir, minimum_generation)?;
+                return plan_opaque_access_control_document(original, extracted, generation, slot)
+                    .map(Some);
+            }
+        }
+        self.plan(&original, parsed?, extracted, minimum_generation, None)
+    }
+
+    /// Inspect ownership on the original fields before the migration can
+    /// replace them. Keep the original bytes only when staging a change.
+    fn plan(
+        self,
+        original: &[u8],
+        mut root: Value,
+        extracted: &mut Vec<ExtractedSecret>,
+        minimum_generation: u64,
+        authority: Option<&mut FacadeRootSecretAuthority>,
+    ) -> ConfigStoreResult<Option<PlannedSection>> {
+        let (data, revision) = section_data_mut(&mut root)?;
+        if let Some(owner) = authority {
+            match self {
+                Self::Providers => {
+                    let (providers, owns_instances) = provider_document_authority(data)?;
+                    owner.providers.extend(providers);
+                    owner.provider_instances |= owns_instances;
+                }
+                Self::Mcp => {
+                    owner.mcp = true;
+                    owner.mcp_servers.extend(mcp_document_server_ids(data)?);
+                }
+                Self::Connect => owner.connect_platforms = connect_platform_ids(data)?,
+                Self::AccessControl(_) => owner.access_control = true,
+            }
+        }
+        // Connect retains the supplied generation for a plain document or
+        // exhausted counter. All other sidecars reject revision overflow.
+        let next = match self {
+            Self::Connect => revision
+                .and_then(|n| n.checked_add(1))
+                .unwrap_or(minimum_generation),
+            _ => next_revision(revision.unwrap_or(0))?,
+        };
+        let generation = next.max(minimum_generation);
+        match self {
+            Self::Providers => {
+                let object = data
+                    .as_object_mut()
+                    .required("provider section must be an object")?;
+                let mut changed =
+                    migrate_builtin_provider_credentials(object, extracted, generation)?;
+                changed |= migrate_provider_instance_credentials(object, extracted, generation)?;
+                if !changed {
+                    return Ok(None);
+                }
+                validate_provider_data(data)?;
+            }
+            Self::Mcp => {
+                if !migrate_mcp_document_data(data, extracted, generation)? {
+                    return Ok(None);
+                }
+                validate_mcp_data(data)?;
+            }
+            Self::Connect => {
+                if !migrate_connect_credentials(data, extracted, generation)? {
+                    return Ok(None);
+                }
+                let connect: crate::ConnectConfig = serde_json::from_value(data.clone())?;
+                crate::section_facade::validate_connect_isolated(&connect)
+                    .map_err(ConfigStoreError::Validation)?;
+            }
+            Self::AccessControl(slot) => {
+                if !migrate_access_control_credentials(data, extracted, generation, slot)? {
+                    return Ok(None);
+                }
+                let access: Option<crate::AccessControlConfig> =
+                    serde_json::from_value(data.clone())?;
+                invalid_if(
+                    access.is_some_and(|access| {
+                        access.devices.iter().any(|device| !device.token_configured)
+                    }),
+                    "access-control device has no token verifier",
+                )?;
+            }
+        }
+        if revision.is_some() {
+            root["revision"] = Value::Number(generation.into());
+        } else {
+            root = serde_json::json!({"schema_version": 1, "revision": generation, "data": root});
+        }
+        Ok(Some(PlannedSection {
+            name: self.name(),
+            bytes: serde_json::to_vec_pretty(&root)?,
+            original: original.to_vec(),
+            migration_generation: generation,
+        }))
+    }
+}
+
+fn provider_document_authority(data: &Value) -> ConfigStoreResult<(BTreeSet<String>, bool)> {
     let object = data
         .as_object()
-        .ok_or_else(|| invalid_config("provider section must be an object"))?;
-    let providers = ["openai", "anthropic", "gemini", "bodhi"]
+        .required("provider section must be an object")?;
+    let providers = PROVIDER_ALIASES
         .into_iter()
         .filter(|provider| object.contains_key(*provider))
         .map(str::to_string)
@@ -639,35 +762,142 @@ fn provider_document_authority(bytes: &[u8]) -> ConfigStoreResult<(BTreeSet<Stri
     Ok((providers, object.contains_key("provider_instances")))
 }
 
-fn mcp_document_server_ids(bytes: &[u8]) -> ConfigStoreResult<BTreeSet<String>> {
-    let mut root: Value = serde_json::from_slice(bytes)?;
-    let (data, _) = section_data_mut(&mut root)?;
-    if let Some(servers) = data.get("servers").and_then(Value::as_array) {
+fn mcp_document_server_ids(data: &Value) -> ConfigStoreResult<BTreeSet<String>> {
+    if let Some(servers) = data.array_field("servers") {
         return servers
             .iter()
             .map(|server| {
                 server
-                    .get("id")
-                    .and_then(Value::as_str)
+                    .str_field("id")
                     .map(str::to_string)
-                    .ok_or_else(|| invalid_config("MCP server id is missing"))
+                    .required("MCP server id is missing")
             })
             .collect();
     }
-    let servers = data
-        .as_object()
-        .ok_or_else(|| invalid_config("MCP section must be an object"))?;
+    let servers = data.as_object().required("MCP section must be an object")?;
     Ok(servers.keys().cloned().collect())
 }
 
 #[derive(Clone, Copy)]
-enum SecretDocument {
+enum SecretDocument<'a> {
     Root,
-    SidecarBackup,
+    SidecarBackup(CredentialSidecar<'a>),
 }
 
 impl FacadeRootSecretAuthority {
-    fn discard_shadowed(&self, extracted: &mut Vec<ExtractedSecret>, origin: SecretDocument) {
+    fn plan_root_cleanup(
+        &self,
+        original: &[u8],
+        access_repair_slot: &str,
+        extracted: &mut Vec<ExtractedSecret>,
+    ) -> ConfigStoreResult<Option<Vec<u8>>> {
+        let mut secrets = Vec::new();
+        let planned = plan_facade_root_document(original, &mut secrets, access_repair_slot)?;
+        let candidate =
+            self.clean_document(original, planned, SecretDocument::Root, &mut secrets)?;
+        if candidate.is_some() {
+            extracted.extend(secrets);
+        }
+        Ok(candidate)
+    }
+
+    /// Apply the same authority to document metadata and extracted secrets.
+    /// Preserve exact bytes when the document has no shadowed fields.
+    fn clean_document(
+        &self,
+        original: &[u8],
+        mut planned: Option<Vec<u8>>,
+        origin: SecretDocument<'_>,
+        secrets: &mut Vec<ExtractedSecret>,
+    ) -> ConfigStoreResult<Option<Vec<u8>>> {
+        use SecretDocument::{Root, SidecarBackup};
+        if matches!(
+            origin,
+            Root | SidecarBackup(CredentialSidecar::Providers | CredentialSidecar::Mcp)
+        ) {
+            let mut root: Value = serde_json::from_slice(planned.as_deref().unwrap_or(original))?;
+            let changed = match origin {
+                Root => self.scrub_providers(&mut root, origin)?,
+                SidecarBackup(CredentialSidecar::Providers) => {
+                    self.scrub_providers(section_data_mut(&mut root)?.0, origin)?
+                }
+                SidecarBackup(_) => self.scrub_servers(section_data_mut(&mut root)?.0, origin),
+            };
+            if changed {
+                planned = Some(serde_json::to_vec_pretty(&root)?);
+            }
+        }
+        if planned.is_some() {
+            self.discard_shadowed(secrets, origin);
+        }
+        Ok(planned)
+    }
+
+    fn scrub_providers(
+        &self,
+        data: &mut Value,
+        origin: SecretDocument<'_>,
+    ) -> ConfigStoreResult<bool> {
+        let root = matches!(origin, SecretDocument::Root);
+        let object = data.as_object_mut().required(if root {
+            "root configuration must be an object"
+        } else {
+            "provider section must be an object"
+        })?;
+        let mut changed = false;
+        let providers = if root {
+            object.object_field_mut("providers")
+        } else {
+            Some(&mut *object)
+        };
+        if let Some(providers) = providers {
+            for provider in &self.providers {
+                if let Some(config) = providers.object_field_mut(provider) {
+                    changed |= scrub_credential_metadata(config);
+                }
+            }
+        }
+        if self.provider_instances {
+            if let Some(instances) = object.object_field_mut("provider_instances") {
+                for instance in instances.values_mut().filter_map(Value::as_object_mut) {
+                    changed |= scrub_credential_metadata(instance);
+                }
+            }
+        }
+        if root && self.mcp {
+            if let Some(mcp) = root_mcp_mut(object) {
+                changed |= self.scrub_servers(mcp, origin);
+            }
+        }
+        Ok(changed)
+    }
+
+    fn shadows_server(&self, origin: SecretDocument<'_>, id: Option<&str>) -> bool {
+        match origin {
+            SecretDocument::Root => self.mcp,
+            SecretDocument::SidecarBackup(_) => id.is_some_and(|id| self.mcp_servers.contains(id)),
+        }
+    }
+
+    fn scrub_servers(&self, data: &mut Value, origin: SecretDocument<'_>) -> bool {
+        let mut changed = false;
+        if let Some(servers) = data.array_field_mut("servers") {
+            for server in servers {
+                if self.shadows_server(origin, server.str_field("id")) {
+                    changed |= scrub_mcp_credential_metadata(server);
+                }
+            }
+        } else if let Some(servers) = data.as_object_mut() {
+            for (id, server) in servers {
+                if self.shadows_server(origin, Some(id)) {
+                    changed |= scrub_mcp_credential_metadata(server);
+                }
+            }
+        }
+        changed
+    }
+
+    fn discard_shadowed(&self, extracted: &mut Vec<ExtractedSecret>, origin: SecretDocument<'_>) {
         use ExtractedSecretKind::*;
         extracted.retain(|secret| match &secret.kind {
             ProviderBuiltin(name) => !self.providers.contains(name),
@@ -676,10 +906,7 @@ impl FacadeRootSecretAuthority {
             AccessControl => !self.access_control,
             // A primary MCP document replaces the entire root section. Backups
             // can still supply servers absent from that document.
-            Mcp(server) => match origin {
-                SecretDocument::Root => !self.mcp,
-                SecretDocument::SidecarBackup => !self.mcp_servers.contains(server),
-            },
+            Mcp(server) => !self.shadows_server(origin, Some(server)),
             _ => true,
         });
     }
@@ -691,10 +918,9 @@ fn scrub_mcp_credential_metadata(value: &mut Value) -> bool {
     };
     let mut changed = object.remove("env_credential_refs").is_some()
         | object.remove("header_credential_refs").is_some();
-    if let Some(headers) = object.get_mut("headers").and_then(Value::as_array_mut) {
+    if let Some(headers) = object.array_field_mut("headers") {
         for header in headers.iter_mut().filter_map(Value::as_object_mut) {
-            changed |= header.remove("credential_ref").is_some();
-            changed |= header.remove("configured").is_some();
+            changed |= scrub_credential_metadata(header);
         }
     }
     if let Some(transport) = object.get_mut("transport") {
@@ -703,119 +929,8 @@ fn scrub_mcp_credential_metadata(value: &mut Value) -> bool {
     changed
 }
 
-fn scrub_shadowed_provider_document_metadata(
-    bytes: &mut Vec<u8>,
-    authority: &FacadeRootSecretAuthority,
-) -> ConfigStoreResult<bool> {
-    let mut root: Value = serde_json::from_slice(bytes)?;
-    let (data, _) = section_data_mut(&mut root)?;
-    let object = data
-        .as_object_mut()
-        .ok_or_else(|| invalid_config("provider section must be an object"))?;
-    let mut changed = false;
-    for provider in &authority.providers {
-        if let Some(config) = object.get_mut(provider).and_then(Value::as_object_mut) {
-            changed |= config.remove("credential_ref").is_some();
-            changed |= config.remove("configured").is_some();
-        }
-    }
-    if authority.provider_instances {
-        if let Some(instances) = object
-            .get_mut("provider_instances")
-            .and_then(Value::as_object_mut)
-        {
-            for instance in instances.values_mut().filter_map(Value::as_object_mut) {
-                changed |= instance.remove("credential_ref").is_some();
-                changed |= instance.remove("configured").is_some();
-            }
-        }
-    }
-    if changed {
-        *bytes = serde_json::to_vec_pretty(&root)?;
-    }
-    Ok(changed)
-}
-
-fn scrub_shadowed_mcp_document_metadata(
-    bytes: &mut Vec<u8>,
-    authority: &FacadeRootSecretAuthority,
-) -> ConfigStoreResult<bool> {
-    let mut root: Value = serde_json::from_slice(bytes)?;
-    let (data, _) = section_data_mut(&mut root)?;
-    let mut changed = false;
-    if let Some(servers) = data.get_mut("servers").and_then(Value::as_array_mut) {
-        for server in servers {
-            if server
-                .get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| authority.mcp_servers.contains(id))
-            {
-                changed |= scrub_mcp_credential_metadata(server);
-            }
-        }
-    } else if let Some(servers) = data.as_object_mut() {
-        for (id, server) in servers {
-            if authority.mcp_servers.contains(id) {
-                changed |= scrub_mcp_credential_metadata(server);
-            }
-        }
-    }
-    if changed {
-        *bytes = serde_json::to_vec_pretty(&root)?;
-    }
-    Ok(changed)
-}
-
-fn scrub_shadowed_root_credential_metadata(
-    bytes: &mut Vec<u8>,
-    authority: &FacadeRootSecretAuthority,
-) -> ConfigStoreResult<bool> {
-    let mut root: Value = serde_json::from_slice(bytes)?;
-    let object = root
-        .as_object_mut()
-        .ok_or_else(|| invalid_config("root configuration must be an object"))?;
-    let mut changed = false;
-    if let Some(providers) = object.get_mut("providers").and_then(Value::as_object_mut) {
-        for provider in &authority.providers {
-            if let Some(config) = providers.get_mut(provider).and_then(Value::as_object_mut) {
-                changed |= config.remove("credential_ref").is_some();
-                changed |= config.remove("configured").is_some();
-            }
-        }
-    }
-    if authority.provider_instances {
-        if let Some(instances) = object
-            .get_mut("provider_instances")
-            .and_then(Value::as_object_mut)
-        {
-            for instance in instances.values_mut().filter_map(Value::as_object_mut) {
-                changed |= instance.remove("credential_ref").is_some();
-                changed |= instance.remove("configured").is_some();
-            }
-        }
-    }
-    if authority.mcp {
-        let mcp = if object.contains_key("mcpServers") {
-            object.get_mut("mcpServers")
-        } else {
-            object.get_mut("mcp")
-        };
-        if let Some(mcp) = mcp {
-            if let Some(servers) = mcp.get_mut("servers").and_then(Value::as_array_mut) {
-                for server in servers {
-                    changed |= scrub_mcp_credential_metadata(server);
-                }
-            } else if let Some(servers) = mcp.as_object_mut() {
-                for server in servers.values_mut() {
-                    changed |= scrub_mcp_credential_metadata(server);
-                }
-            }
-        }
-    }
-    if changed {
-        *bytes = serde_json::to_vec_pretty(&root)?;
-    }
-    Ok(changed)
+fn scrub_credential_metadata(object: &mut Map<String, Value>) -> bool {
+    object.remove("credential_ref").is_some() | object.remove("configured").is_some()
 }
 
 pub(crate) fn plan_facade_compound_credentials(
@@ -829,61 +944,27 @@ pub(crate) fn plan_facade_compound_credentials(
     let mut legacy_cleanups = Vec::new();
 
     let mut primary_authority = FacadeRootSecretAuthority::default();
-    if let Some(original) = source_snapshot
-        .bytes(PROVIDERS_FILE)?
-        .map(ToOwned::to_owned)
-    {
-        let (providers, owns_instances) = provider_document_authority(&original)?;
-        primary_authority.providers = providers;
-        primary_authority.provider_instances = owns_instances;
-        if let Some(section) = plan_provider_document(original, &mut primary_extracted, 1)? {
-            source_overrides.insert(PROVIDERS_FILE.to_string(), Some(section.bytes));
+    for sidecar in CredentialSidecar::in_order("section") {
+        let name = sidecar.name();
+        let Some(original) = source_snapshot.bytes(name)? else {
+            continue;
+        };
+        if let Some(section) = sidecar.plan(
+            original,
+            serde_json::from_slice(original)?,
+            &mut primary_extracted,
+            1,
+            Some(&mut primary_authority),
+        )? {
+            source_overrides.insert(name.to_owned(), Some(section.bytes));
         }
     }
-    if let Some(original) = source_snapshot.bytes(MCP_FILE)?.map(ToOwned::to_owned) {
-        primary_authority.mcp = true;
-        primary_authority.mcp_servers = mcp_document_server_ids(&original)?;
-        if let Some(section) = plan_mcp_document(original, &mut primary_extracted, 1)? {
-            source_overrides.insert(MCP_FILE.to_string(), Some(section.bytes));
-        }
-    }
-    if let Some(original) = source_snapshot.bytes(CONNECT_FILE)?.map(ToOwned::to_owned) {
-        primary_authority.connect_platforms = connect_platform_ids(&original)?;
-        if let Some(section) = plan_connect_document(original, &mut primary_extracted, 1)? {
-            source_overrides.insert(CONNECT_FILE.to_string(), Some(section.bytes));
-        }
-    }
-    if let Some(original) = source_snapshot
-        .bytes(ACCESS_CONTROL_FILE)?
-        .map(ToOwned::to_owned)
-    {
-        primary_authority.access_control = true;
-        if let Some(section) =
-            plan_access_control_document(original, &mut primary_extracted, 1, "section")?
+    if let Some(original) = source_snapshot.bytes(CONFIG_FILE)? {
+        if let Some(candidate) =
+            primary_authority.plan_root_cleanup(original, "root", &mut primary_extracted)?
         {
-            source_overrides.insert(ACCESS_CONTROL_FILE.to_string(), Some(section.bytes));
-        }
-    }
-
-    if let Some(original) = source_snapshot.bytes(CONFIG_FILE)?.map(ToOwned::to_owned) {
-        let mut root_extracted = Vec::new();
-        let planned = plan_facade_root_document(original.clone(), &mut root_extracted, 1, "root")?;
-        let mut candidate = planned
-            .as_ref()
-            .map(|section| section.bytes.clone())
-            .unwrap_or_else(|| original.clone());
-        let metadata_changed =
-            scrub_shadowed_root_credential_metadata(&mut candidate, &primary_authority)?;
-        primary_authority.discard_shadowed(&mut root_extracted, SecretDocument::Root);
-        if planned.is_some() || metadata_changed {
-            primary_extracted.extend(root_extracted);
             source_overrides.insert(CONFIG_FILE.to_string(), Some(candidate.clone()));
-            legacy_cleanups.push(PlannedLegacyCleanup {
-                name: CONFIG_FILE.to_string(),
-                original: source_snapshot.state(CONFIG_FILE)?.clone(),
-                candidate: FacadeSourceState::Regular(candidate),
-                sensitive: true,
-            });
+            legacy_cleanups.push(source_snapshot.cleanup(CONFIG_FILE, candidate)?);
         }
     }
 
@@ -895,157 +976,60 @@ pub(crate) fn plan_facade_compound_credentials(
             {
                 primary_extracted.extend(broker_extracted);
                 source_overrides.insert(BROKER_FILE.to_string(), Some(section.bytes.clone()));
-                legacy_cleanups.push(PlannedLegacyCleanup {
-                    name: BROKER_FILE.to_string(),
-                    original: source_snapshot.state(BROKER_FILE)?.clone(),
-                    candidate: FacadeSourceState::Regular(section.bytes),
-                    sensitive: true,
-                });
+                legacy_cleanups.push(source_snapshot.cleanup(BROKER_FILE, section.bytes)?);
             }
         }
     }
 
     for suffix in BACKUP_GENERATIONS {
         let mut generation_extracted = Vec::new();
-        let providers_name = format!("{PROVIDERS_FILE}.{suffix}");
         let mut generation_authority = primary_authority.clone();
-        if let Some(original) = source_snapshot
-            .bytes(&providers_name)?
-            .map(ToOwned::to_owned)
-        {
-            if serde_json::from_slice::<Value>(&original).is_ok() {
-                let (providers, owns_instances) = provider_document_authority(&original)?;
-                generation_authority.providers.extend(providers);
-                generation_authority.provider_instances |= owns_instances;
-                let mut provider_extracted = Vec::new();
-                let planned = plan_provider_document(original.clone(), &mut provider_extracted, 1)?;
-                let mut candidate = planned
-                    .as_ref()
-                    .map(|section| section.bytes.clone())
-                    .unwrap_or_else(|| original.clone());
-                let metadata_changed =
-                    scrub_shadowed_provider_document_metadata(&mut candidate, &primary_authority)?;
-                primary_authority
-                    .discard_shadowed(&mut provider_extracted, SecretDocument::SidecarBackup);
-                if planned.is_some() || metadata_changed {
-                    generation_extracted.extend(provider_extracted);
-                    legacy_cleanups.push(PlannedLegacyCleanup {
-                        name: providers_name.clone(),
-                        original: source_snapshot.state(&providers_name)?.clone(),
-                        candidate: FacadeSourceState::Regular(candidate),
-                        sensitive: true,
-                    });
+        let repair_slot = format!("section.{suffix}");
+        for sidecar in CredentialSidecar::in_order(&repair_slot) {
+            let name = format!("{}.{suffix}", sidecar.name());
+            let Some(original) = source_snapshot.bytes(&name)? else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_slice::<Value>(original) else {
+                continue;
+            };
+            // Only providers and MCP in this generation can shadow extra root
+            // credentials. Connect backups without a platforms key are inert.
+            let authority = match sidecar {
+                CredentialSidecar::Providers | CredentialSidecar::Mcp => {
+                    Some(&mut generation_authority)
                 }
+                CredentialSidecar::Connect
+                    if value
+                        .get("platforms")
+                        .or_else(|| value.get("data")?.get("platforms"))
+                        .is_none() =>
+                {
+                    continue
+                }
+                _ => None,
+            };
+            let mut extracted = Vec::new();
+            let plan = sidecar.plan(original, value, &mut extracted, 1, authority)?;
+            if let Some(candidate) = primary_authority.clean_document(
+                original,
+                plan.map(|section| section.bytes),
+                SecretDocument::SidecarBackup(sidecar),
+                &mut extracted,
+            )? {
+                generation_extracted.extend(extracted);
+                legacy_cleanups.push(source_snapshot.cleanup(&name, candidate)?);
             }
         }
-
-        let mcp_name = format!("{MCP_FILE}.{suffix}");
-        if let Some(original) = source_snapshot.bytes(&mcp_name)?.map(ToOwned::to_owned) {
-            if serde_json::from_slice::<Value>(&original).is_ok() {
-                generation_authority.mcp = true;
-                generation_authority
-                    .mcp_servers
-                    .extend(mcp_document_server_ids(&original)?);
-                let mut mcp_extracted = Vec::new();
-                let planned = plan_mcp_document(original.clone(), &mut mcp_extracted, 1)?;
-                let mut candidate = planned
-                    .as_ref()
-                    .map(|section| section.bytes.clone())
-                    .unwrap_or_else(|| original.clone());
-                let metadata_changed =
-                    scrub_shadowed_mcp_document_metadata(&mut candidate, &primary_authority)?;
-                primary_authority
-                    .discard_shadowed(&mut mcp_extracted, SecretDocument::SidecarBackup);
-                if planned.is_some() || metadata_changed {
-                    generation_extracted.extend(mcp_extracted);
-                    legacy_cleanups.push(PlannedLegacyCleanup {
-                        name: mcp_name.clone(),
-                        original: source_snapshot.state(&mcp_name)?.clone(),
-                        candidate: FacadeSourceState::Regular(candidate),
-                        sensitive: true,
-                    });
-                }
-            }
-        }
-
-        let connect_name = format!("{CONNECT_FILE}.{suffix}");
-        if let Some(original) = source_snapshot.bytes(&connect_name)?.map(ToOwned::to_owned) {
-            if serde_json::from_slice::<Value>(&original).is_ok() {
-                let value: Value = serde_json::from_slice(&original)?;
-                let has_platforms = value
-                    .get("platforms")
-                    .or_else(|| value.get("data").and_then(|data| data.get("platforms")))
-                    .is_some();
-                if has_platforms {
-                    let mut connect_extracted = Vec::new();
-                    let planned =
-                        plan_connect_document(original.clone(), &mut connect_extracted, 1)?;
-                    primary_authority
-                        .discard_shadowed(&mut connect_extracted, SecretDocument::SidecarBackup);
-                    if let Some(section) = planned {
-                        generation_extracted.extend(connect_extracted);
-                        legacy_cleanups.push(PlannedLegacyCleanup {
-                            name: connect_name,
-                            original: source_snapshot
-                                .state(&format!("{CONNECT_FILE}.{suffix}"))?
-                                .clone(),
-                            candidate: FacadeSourceState::Regular(section.bytes),
-                            sensitive: true,
-                        });
-                    }
-                }
-            }
-        }
-
-        let access_name = format!("{ACCESS_CONTROL_FILE}.{suffix}");
-        if let Some(original) = source_snapshot.bytes(&access_name)?.map(ToOwned::to_owned) {
-            if serde_json::from_slice::<Value>(&original).is_ok() {
-                let mut access_extracted = Vec::new();
-                let planned = plan_access_control_document(
-                    original.clone(),
-                    &mut access_extracted,
-                    1,
-                    &format!("section.{suffix}"),
-                )?;
-                primary_authority
-                    .discard_shadowed(&mut access_extracted, SecretDocument::SidecarBackup);
-                if let Some(section) = planned {
-                    generation_extracted.extend(access_extracted);
-                    legacy_cleanups.push(PlannedLegacyCleanup {
-                        name: access_name.clone(),
-                        original: source_snapshot.state(&access_name)?.clone(),
-                        candidate: FacadeSourceState::Regular(section.bytes),
-                        sensitive: true,
-                    });
-                }
-            }
-        }
-
         let config_name = format!("{CONFIG_FILE}.{suffix}");
-        if let Some(original) = source_snapshot.bytes(&config_name)?.map(ToOwned::to_owned) {
-            if serde_json::from_slice::<Value>(&original).is_ok() {
-                let mut root_extracted = Vec::new();
-                let planned = plan_facade_root_document(
-                    original.clone(),
-                    &mut root_extracted,
-                    1,
+        if let Some(original) = source_snapshot.bytes(&config_name)? {
+            if serde_json::from_slice::<Value>(original).is_ok() {
+                if let Some(candidate) = generation_authority.plan_root_cleanup(
+                    original,
                     &format!("root.{suffix}"),
-                )?;
-                let mut candidate = planned
-                    .as_ref()
-                    .map(|section| section.bytes.clone())
-                    .unwrap_or_else(|| original.clone());
-                let metadata_changed =
-                    scrub_shadowed_root_credential_metadata(&mut candidate, &generation_authority)?;
-                generation_authority.discard_shadowed(&mut root_extracted, SecretDocument::Root);
-                if planned.is_some() || metadata_changed {
-                    generation_extracted.extend(root_extracted);
-                    legacy_cleanups.push(PlannedLegacyCleanup {
-                        name: config_name.clone(),
-                        original: source_snapshot.state(&config_name)?.clone(),
-                        candidate: FacadeSourceState::Regular(candidate),
-                        sensitive: true,
-                    });
+                    &mut generation_extracted,
+                )? {
+                    legacy_cleanups.push(source_snapshot.cleanup(&config_name, candidate)?);
                 }
             }
         }
@@ -1059,12 +1043,7 @@ pub(crate) fn plan_facade_compound_credentials(
                         plan_broker_document(data_dir, original, &mut broker_extracted, 1)?
                     {
                         generation_extracted.extend(broker_extracted);
-                        legacy_cleanups.push(PlannedLegacyCleanup {
-                            name: broker_name.clone(),
-                            original: source_snapshot.state(&broker_name)?.clone(),
-                            candidate: FacadeSourceState::Regular(section.bytes),
-                            sensitive: true,
-                        });
+                        legacy_cleanups.push(source_snapshot.cleanup(&broker_name, section.bytes)?);
                     }
                 }
             }
@@ -1154,34 +1133,11 @@ enum MigrationFault {
     DuringProviderDeletionSuccessor,
 }
 
-fn authoritative_section_file(scope: ExactTransactionScope) -> &'static str {
-    match scope {
-        ExactTransactionScope::Providers => PROVIDERS_FILE,
-        ExactTransactionScope::Mcp => MCP_FILE,
-        ExactTransactionScope::ProxyAuth => CORE_FILE,
-        ExactTransactionScope::EnvVars => ENV_FILE,
-        ExactTransactionScope::Notifications => NOTIFICATIONS_FILE,
-        ExactTransactionScope::Connect => CONNECT_FILE,
-        ExactTransactionScope::AccessControl => ACCESS_CONTROL_FILE,
-        ExactTransactionScope::ClusterFabric => CLUSTER_FABRIC_FILE,
-    }
-}
-
 fn exact_authority_file(manifest: &MigrationManifest) -> Option<&str> {
-    let scope = manifest.exact_scope?;
-    let section = authoritative_section_file(scope);
-    manifest
-        .files
-        .iter()
-        .any(|file| file.name == section)
-        .then_some(section)
-        .or_else(|| {
-            manifest
-                .files
-                .iter()
-                .any(|file| file.name == CONFIG_FILE)
-                .then_some(CONFIG_FILE)
-        })
+    let section = manifest.exact_scope?.section_id().descriptor().file_name;
+    [section, CONFIG_FILE]
+        .into_iter()
+        .find(|name| manifest.files.iter().any(|file| file.name == *name))
 }
 
 #[cfg(feature = "test-utils")]
@@ -1226,9 +1182,7 @@ static CLUSTER_EXACT_COMMIT_TEST_FAULTS: LazyLock<
 /// Test-only: production builds have no hook or timing branch.
 #[cfg(feature = "test-utils")]
 pub fn set_env_transaction_test_hook(hook: impl FnOnce(&Path) + Send + 'static) {
-    *ENV_TRANSACTION_TEST_HOOK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
+    *recover_silently(ENV_TRANSACTION_TEST_HOOK.lock()) = Some(Box::new(hook));
 }
 
 /// Inject one recoverable failure into the next adopted cluster exact
@@ -1238,24 +1192,18 @@ pub fn set_cluster_exact_commit_test_fault(
     data_dir: impl Into<PathBuf>,
     fault: ClusterExactCommitTestFault,
 ) {
-    CLUSTER_EXACT_COMMIT_TEST_FAULTS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(
-            data_dir.into(),
-            ClusterExactCommitTestFaultState {
-                fault,
-                cleanup_failure_observed: false,
-            },
-        );
+    recover_silently(CLUSTER_EXACT_COMMIT_TEST_FAULTS.lock()).insert(
+        data_dir.into(),
+        ClusterExactCommitTestFaultState {
+            fault,
+            cleanup_failure_observed: false,
+        },
+    );
 }
 
 #[cfg(any(test, feature = "test-utils"))]
 pub fn clear_cluster_exact_commit_test_fault(data_dir: impl AsRef<Path>) {
-    CLUSTER_EXACT_COMMIT_TEST_FAULTS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(data_dir.as_ref());
+    recover_silently(CLUSTER_EXACT_COMMIT_TEST_FAULTS.lock()).remove(data_dir.as_ref());
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -1263,9 +1211,7 @@ fn take_cluster_exact_commit_test_fault(
     data_dir: &Path,
     fault: ClusterExactCommitTestFault,
 ) -> bool {
-    let mut faults = CLUSTER_EXACT_COMMIT_TEST_FAULTS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut faults = recover_silently(CLUSTER_EXACT_COMMIT_TEST_FAULTS.lock());
     if faults
         .get(data_dir)
         .is_some_and(|state| state.fault == fault)
@@ -1279,9 +1225,7 @@ fn take_cluster_exact_commit_test_fault(
 
 #[cfg(any(test, feature = "test-utils"))]
 fn take_cluster_exact_after_manifest_test_fault(data_dir: &Path) -> bool {
-    let mut faults = CLUSTER_EXACT_COMMIT_TEST_FAULTS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut faults = recover_silently(CLUSTER_EXACT_COMMIT_TEST_FAULTS.lock());
     match faults.get(data_dir).map(|state| state.fault) {
         Some(ClusterExactCommitTestFault::AfterManifest) => {
             faults.remove(data_dir);
@@ -1297,9 +1241,7 @@ fn take_cluster_exact_after_manifest_test_fault(data_dir: &Path) -> bool {
 
 #[cfg(any(test, feature = "test-utils"))]
 fn cluster_abort_cleanup_test_fault(data_dir: &Path) -> bool {
-    let mut faults = CLUSTER_EXACT_COMMIT_TEST_FAULTS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut faults = recover_silently(CLUSTER_EXACT_COMMIT_TEST_FAULTS.lock());
     let Some(state) = faults.get_mut(data_dir) else {
         return false;
     };
@@ -1319,9 +1261,7 @@ fn cluster_abort_cleanup_test_fault(data_dir: &Path) -> bool {
 
 #[cfg(any(test, feature = "test-utils"))]
 fn cluster_abort_marker_test_fault(data_dir: &Path) -> bool {
-    CLUSTER_EXACT_COMMIT_TEST_FAULTS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    recover_silently(CLUSTER_EXACT_COMMIT_TEST_FAULTS.lock())
         .get(data_dir)
         .is_some_and(|state| {
             matches!(
@@ -1336,9 +1276,7 @@ fn cluster_abort_marker_test_fault(data_dir: &Path) -> bool {
 
 #[cfg(any(test, feature = "test-utils"))]
 fn cluster_abort_journal_marker_test_fault(data_dir: &Path) -> bool {
-    CLUSTER_EXACT_COMMIT_TEST_FAULTS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    recover_silently(CLUSTER_EXACT_COMMIT_TEST_FAULTS.lock())
         .get(data_dir)
         .is_some_and(|state| {
             matches!(
@@ -1353,9 +1291,7 @@ fn cluster_abort_journal_marker_test_fault(data_dir: &Path) -> bool {
 
 #[cfg(any(test, feature = "test-utils"))]
 fn cluster_abort_record_test_fault(data_dir: &Path) -> bool {
-    CLUSTER_EXACT_COMMIT_TEST_FAULTS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    recover_silently(CLUSTER_EXACT_COMMIT_TEST_FAULTS.lock())
         .get(data_dir)
         .is_some_and(|state| {
             state.fault == ClusterExactCommitTestFault::AbortAllMarkersRecoveryFailure
@@ -1384,18 +1320,17 @@ fn validate_completed_modular_authority(data_dir: &Path) -> ConfigStoreResult<bo
     if !crate::modular_authority_boundary_present(data_dir)? {
         return Ok(false);
     }
-    if !crate::has_completed_section_layout_marker(data_dir)? {
-        return Err(invalid_config(
-            "modular configuration authority evidence is incomplete; legacy fallback is forbidden",
-        ));
-    }
-    if !crate::section_layout_is_active(data_dir)?
-        && !crate::section_facade::completed_layout_allows_legacy_root_reconciliation(data_dir)?
-    {
-        return Err(invalid_config(
-            "completed modular configuration evidence is inconsistent",
-        ));
-    }
+    invalid_if(
+        !crate::has_completed_section_layout_marker(data_dir)?,
+        "modular configuration authority evidence is incomplete; legacy fallback is forbidden",
+    )?;
+    invalid_if(
+        !crate::section_layout_is_active(data_dir)?
+            && !crate::section_facade::completed_layout_allows_legacy_root_reconciliation(
+                data_dir,
+            )?,
+        "completed modular configuration evidence is inconsistent",
+    )?;
     crate::section_facade::validate_legacy_root_reconciliation_state(data_dir)?;
     Ok(true)
 }
@@ -1427,13 +1362,13 @@ pub(crate) fn migrate_active_provider_mcp_credentials_for_facade_locked(
 pub(crate) fn migrate_external_broker_credentials_locked(
     data_dir: &Path,
 ) -> ConfigStoreResult<CredentialMigrationOutcome> {
-    migrate_broker_locked(data_dir, None)
+    migrate_one_locked(data_dir, StandaloneSection::Broker, None)
 }
 
 pub(crate) fn migrate_access_control_credentials_for_facade_locked(
     data_dir: &Path,
 ) -> ConfigStoreResult<CredentialMigrationOutcome> {
-    migrate_access_control_locked(data_dir, None)
+    migrate_one_locked(data_dir, StandaloneSection::AccessControl, None)
 }
 
 /// Run the provider/MCP/root planner and every ownership/decryption check
@@ -1444,26 +1379,23 @@ pub(crate) fn preflight_provider_mcp_credential_migration(
 ) -> ConfigStoreResult<()> {
     let mut extracted = Vec::new();
     let mut authority = FacadeRootSecretAuthority::default();
-    let providers = match read_optional_target(&data_dir.join(PROVIDERS_FILE))? {
-        Some(original) => {
-            let (providers, owns_instances) = provider_document_authority(&original)?;
-            authority.providers = providers;
-            authority.provider_instances = owns_instances;
-            plan_provider_document(original, &mut extracted, 1)?
-        }
-        None => None,
+    let mut plan = |sidecar: CredentialSidecar<'_>| {
+        let Some(original) = read_optional_target(&data_dir.join(sidecar.name()))? else {
+            return Ok(None);
+        };
+        sidecar.plan(
+            &original,
+            serde_json::from_slice(&original)?,
+            &mut extracted,
+            1,
+            Some(&mut authority),
+        )
     };
-    let mcp = match read_optional_target(&data_dir.join(MCP_FILE))? {
-        Some(original) => {
-            authority.mcp = true;
-            authority.mcp_servers = mcp_document_server_ids(&original)?;
-            plan_mcp_document(original, &mut extracted, 1)?
-        }
-        None => None,
-    };
+    let providers = plan(CredentialSidecar::Providers)?;
+    let mcp = plan(CredentialSidecar::Mcp)?;
     let mut root_extracted = Vec::new();
     let root = match read_optional_target(&data_dir.join(CONFIG_FILE))? {
-        Some(original) => plan_facade_root_document(original, &mut root_extracted, 1, "root")?,
+        Some(original) => plan_facade_root_document(&original, &mut root_extracted, "root")?,
         None => None,
     };
     authority.discard_shadowed(&mut root_extracted, SecretDocument::Root);
@@ -1473,10 +1405,11 @@ pub(crate) fn preflight_provider_mcp_credential_migration(
         credential_snapshot.primary.as_deref(),
         credential_snapshot.backup.as_deref(),
     )?;
-    let prospective_documents = [&providers, &mcp, &root]
+    let prospective_documents = [&providers, &mcp]
         .into_iter()
         .filter_map(Option::as_ref)
         .map(|section| (section.bytes.as_slice(), section.name == CONFIG_FILE))
+        .chain(root.as_deref().map(|bytes| (bytes, true)))
         .collect::<Vec<_>>();
     ensure_legacy_env_extractions_are_safe(data_dir, &extracted, &prospective_documents)?;
     ensure_legacy_notification_extractions_are_safe(data_dir, &extracted, &prospective_documents)?;
@@ -1516,14 +1449,7 @@ pub fn migrate_cluster_credentials(
     let data_dir = data_dir.as_ref();
     if validate_completed_modular_authority(data_dir)? {
         return with_migration_lock(data_dir, || {
-            cleanup_orphan_transaction_dirs(data_dir)?;
-            let resumed = recover_committed(
-                data_dir,
-                #[cfg(test)]
-                None,
-            )?
-            .is_some();
-            discard_uncommitted(data_dir)?;
+            let resumed = recover_and_discard_locked(data_dir)?;
             Ok(CredentialMigrationOutcome {
                 migrated_credentials: 0,
                 resumed,
@@ -1683,9 +1609,7 @@ fn install_section_split_migration_locked_inner(
     )?
     .is_some();
     if crate::modular_authority_boundary_present(data_dir)? {
-        if !crate::has_completed_section_layout_marker(data_dir)? {
-            return Err(invalid_config("modular configuration authority evidence is incomplete; initial section migration is forbidden"));
-        }
+        invalid_if(!crate::has_completed_section_layout_marker(data_dir)?, "modular configuration authority evidence is incomplete; initial section migration is forbidden")?;
         if crate::section_layout_is_active(data_dir)? {
             return Ok(SectionMigrationOutcome {
                 activated: false,
@@ -1862,15 +1786,14 @@ fn validate_section_split_plan(
     plan: &crate::section_facade::SectionSplitPlan,
 ) -> ConfigStoreResult<()> {
     if let Some(compound) = plan.credential_plan.as_ref() {
-        if FacadeSourceSnapshot::capture(data_dir)? != compound.source_snapshot {
-            return Err(invalid_config(
-                "facade source changed during compound planning",
-            ));
-        }
+        invalid_if(
+            FacadeSourceSnapshot::capture(data_dir)? != compound.source_snapshot,
+            "facade source changed during compound planning",
+        )?;
     }
     let expected = crate::SECTION_DESCRIPTORS
         .iter()
-        .filter(|descriptor| descriptor.id != crate::SectionId::Credentials)
+        .filter(|descriptor| descriptor.id != SectionId::Credentials)
         .map(|descriptor| descriptor.file_name)
         .collect::<BTreeSet<_>>();
     let actual = plan
@@ -1878,24 +1801,24 @@ fn validate_section_split_plan(
         .iter()
         .map(|file| file.name)
         .collect::<BTreeSet<_>>();
-    if actual != expected || plan.files.len() != expected.len() {
-        return Err(invalid_config("section split plan is incomplete"));
-    }
+    invalid_if(
+        actual != expected || plan.files.len() != expected.len(),
+        "section split plan is incomplete",
+    )?;
     for file in &plan.files {
         let current = read_optional_target(&data_dir.join(file.name))?;
         let expected = file.original_present.then_some(file.original.as_slice());
-        if current.as_deref() != expected {
-            return Err(invalid_config(
-                "legacy configuration changed during section planning",
-            ));
-        }
+        invalid_if(
+            current.as_deref() != expected,
+            "legacy configuration changed during section planning",
+        )?;
         let envelope: Value = serde_json::from_slice(&file.candidate)?;
-        if envelope.get("schema_version").and_then(Value::as_u64) != Some(1)
-            || envelope.get("revision").and_then(Value::as_u64) != Some(file.revision)
-            || envelope.get("data").is_none()
-        {
-            return Err(invalid_config("section split candidate is invalid"));
-        }
+        invalid_if(
+            envelope.u64_field("schema_version") != Some(1)
+                || envelope.u64_field("revision") != Some(file.revision)
+                || envelope.get("data").is_none(),
+            "section split candidate is invalid",
+        )?;
     }
     let mut expected_sources = crate::SECTION_DESCRIPTORS
         .iter()
@@ -1912,20 +1835,18 @@ fn validate_section_split_plan(
         .iter()
         .map(|(name, _)| name.clone())
         .collect::<BTreeSet<_>>();
-    if actual_sources != expected_sources || plan.source_hashes.len() != expected_sources.len() {
-        return Err(invalid_config(
-            "section split source attestation is incomplete",
-        ));
-    }
+    invalid_if(
+        actual_sources != expected_sources || plan.source_hashes.len() != expected_sources.len(),
+        "section split source attestation is incomplete",
+    )?;
     let current_sources = crate::section_facade::migration_source_hashes(data_dir)?
         .into_iter()
         .collect::<BTreeMap<_, _>>();
     for (name, expected_hash) in &plan.source_hashes {
-        if expected_hash.len() != 64 || current_sources.get(name) != Some(expected_hash) {
-            return Err(invalid_config(
-                "legacy configuration changed during section planning",
-            ));
-        }
+        invalid_if(
+            expected_hash.len() != 64 || current_sources.get(name) != Some(expected_hash),
+            "legacy configuration changed during section planning",
+        )?;
     }
     Ok(())
 }
@@ -1936,11 +1857,10 @@ fn validate_section_split_plan(
 pub fn ensure_provider_mcp_migration_ready(data_dir: impl AsRef<Path>) -> ConfigStoreResult<()> {
     let path = data_dir.as_ref().join(MANIFEST_FILE);
     let Some(bytes) = read_optional_migration_file(&path)? else {
-        if read_optional_migration_file(&data_dir.as_ref().join(CLUSTER_ABORT_FILE))?.is_some() {
-            return Err(invalid_config(
-                "provider/MCP/broker credential migration is pending",
-            ));
-        }
+        invalid_if(
+            read_optional_migration_file(&data_dir.as_ref().join(CLUSTER_ABORT_FILE))?.is_some(),
+            "provider/MCP/broker credential migration is pending",
+        )?;
         return Ok(());
     };
     let manifest: MigrationManifest = serde_json::from_slice(&bytes)
@@ -1949,11 +1869,10 @@ pub fn ensure_provider_mcp_migration_ready(data_dir: impl AsRef<Path>) -> Config
         .map_err(|_| invalid_config("provider/MCP/broker credential migration is pending"))?;
     let aborting = manifest.exact_scope == Some(ExactTransactionScope::ClusterFabric)
         && matching_cluster_abort_evidence(data_dir.as_ref(), &manifest)?;
-    if aborting {
-        return Err(invalid_config(
-            "provider/MCP/broker credential migration is pending",
-        ));
-    }
+    invalid_if(
+        aborting,
+        "provider/MCP/broker credential migration is pending",
+    )?;
     if manifest.state != MigrationState::Complete {
         if manifest.migration_scope == Some(MigrationScope::ClusterFabric)
             && manifest.state == MigrationState::Pending
@@ -1985,11 +1904,10 @@ pub(crate) fn recover_pending_config_transaction(
         data_dir
     };
     if read_optional_migration_file(&data_dir.join(MANIFEST_FILE))?.is_none() {
-        if read_optional_migration_file(&data_dir.join(CLUSTER_ABORT_FILE))?.is_some() {
-            return Err(invalid_config(
-                "cluster abort recovery metadata has no committed manifest",
-            ));
-        }
+        invalid_if(
+            read_optional_migration_file(&data_dir.join(CLUSTER_ABORT_FILE))?.is_some(),
+            "cluster abort recovery metadata has no committed manifest",
+        )?;
         return Ok(false);
     }
     with_provider_mcp_migration_lock(data_dir, || {
@@ -2058,11 +1976,10 @@ pub(crate) fn recover_pending_config_transaction_for_facade(
     // read again under the lock below, so a concurrent recovery or removal is
     // still handled safely.
     if read_optional_migration_file(&data_dir.join(MANIFEST_FILE))?.is_none() {
-        if read_optional_migration_file(&data_dir.join(CLUSTER_ABORT_FILE))?.is_some() {
-            return Err(invalid_config(
-                "cluster abort recovery metadata has no committed manifest",
-            ));
-        }
+        invalid_if(
+            read_optional_migration_file(&data_dir.join(CLUSTER_ABORT_FILE))?.is_some(),
+            "cluster abort recovery metadata has no committed manifest",
+        )?;
         return Ok(FacadePendingConfigRecovery {
             recovered: false,
             initial_layout_sources: None,
@@ -2071,11 +1988,10 @@ pub(crate) fn recover_pending_config_transaction_for_facade(
     with_provider_mcp_migration_lock(data_dir, || {
         let Some(manifest_bytes) = read_optional_migration_file(&data_dir.join(MANIFEST_FILE))?
         else {
-            if read_optional_migration_file(&data_dir.join(CLUSTER_ABORT_FILE))?.is_some() {
-                return Err(invalid_config(
-                    "cluster abort recovery metadata has no committed manifest",
-                ));
-            }
+            invalid_if(
+                read_optional_migration_file(&data_dir.join(CLUSTER_ABORT_FILE))?.is_some(),
+                "cluster abort recovery metadata has no committed manifest",
+            )?;
             return Ok(FacadePendingConfigRecovery {
                 recovered: false,
                 initial_layout_sources: None,
@@ -2149,9 +2065,7 @@ pub(crate) fn with_provider_mcp_migration_lock<T>(
         .canonicalize()
         .unwrap_or_else(|_| data_dir.to_path_buf());
     let process_lock = {
-        let mut locks = PROCESS_MIGRATION_LOCKS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut locks = recover_silently(PROCESS_MIGRATION_LOCKS.lock());
         locks.retain(|_, lock| lock.strong_count() > 0);
         if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
             lock
@@ -2161,9 +2075,7 @@ pub(crate) fn with_provider_mcp_migration_lock<T>(
             lock
         }
     };
-    let _process_guard = process_lock
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _process_guard = recover_silently(process_lock.lock());
     let lock = open_migration_lock(&data_dir.join(LOCK_FILE))?;
     lock.lock()?;
     let _lock = MigrationLock(lock);
@@ -2211,19 +2123,7 @@ pub fn persist_proxy_auth_credential_transaction_at_revision(
     config: &mut crate::Config,
     expected_revision: u64,
 ) -> ConfigStoreResult<u64> {
-    persist_exact_credential_transaction_inner(
-        data_dir.as_ref(),
-        config,
-        ExactChanges {
-            provider_intents: &BTreeSet::from(["__proxy_auth".to_string()]),
-            proxy_expected_revision: Some(expected_revision),
-            ..ExactChanges::default()
-        },
-        None,
-        None,
-        #[cfg(test)]
-        None,
-    )
+    ExactChanges::ProxyAuth(expected_revision).commit(data_dir.as_ref(), config)
 }
 
 /// Persist secret env values and their metadata as one recoverable exact
@@ -2235,19 +2135,7 @@ pub fn persist_env_var_credential_transaction_at_revision(
     env_intents: &BTreeSet<String>,
     expected_revision: u64,
 ) -> ConfigStoreResult<u64> {
-    persist_exact_credential_transaction_inner(
-        data_dir.as_ref(),
-        config,
-        ExactChanges {
-            env_intents,
-            env_expected_revision: Some(expected_revision),
-            ..ExactChanges::default()
-        },
-        None,
-        None,
-        #[cfg(test)]
-        None,
-    )
+    ExactChanges::environment(env_intents, expected_revision).commit(data_dir.as_ref(), config)
 }
 
 /// Persist the complete notification metadata domain and explicitly touched
@@ -2276,21 +2164,12 @@ pub fn persist_notification_credential_transaction_at_revision_with_reset(
     reset_domain: bool,
     expected_revision: u64,
 ) -> ConfigStoreResult<u64> {
-    persist_exact_credential_transaction_inner(
-        data_dir.as_ref(),
-        config,
-        ExactChanges {
-            notification_transaction: true,
-            notification_intents: secret_intents,
-            notification_reset: reset_domain,
-            notification_expected_revision: Some(expected_revision),
-            ..ExactChanges::default()
-        },
-        None,
-        None,
-        #[cfg(test)]
-        None,
-    )
+    ExactChanges::Notifications {
+        intents: secret_intents,
+        reset: reset_domain,
+        revision: expected_revision,
+    }
+    .commit(data_dir.as_ref(), config)
 }
 
 /// Persist the complete connect platform collection and all explicitly
@@ -2304,23 +2183,11 @@ pub fn persist_connect_credential_transaction_at_revision(
     secret_intents: &crate::patch::ConnectSecretIntents,
     expected_revision: u64,
 ) -> ConfigStoreResult<u64> {
-    if !crate::section_layout_is_active(data_dir.as_ref())? {
-        return Err(invalid_config(
-            "connect credential updates require the modular configuration layout",
-        ));
-    }
-    persist_exact_credential_transaction_inner(
-        data_dir.as_ref(),
-        config,
-        ExactChanges {
-            connect_transaction: Some((secret_intents, expected_revision)),
-            ..ExactChanges::default()
-        },
-        None,
-        None,
-        #[cfg(test)]
-        None,
-    )
+    invalid_if(
+        !crate::section_layout_is_active(data_dir.as_ref())?,
+        "connect credential updates require the modular configuration layout",
+    )?;
+    ExactChanges::Connect(secret_intents, expected_revision).commit(data_dir.as_ref(), config)
 }
 
 /// Persist access-control metadata and password/device verifier records as one
@@ -2332,23 +2199,16 @@ pub fn persist_access_control_credential_transaction_at_revision(
     device_intents: &BTreeSet<String>,
     expected_revision: u64,
 ) -> ConfigStoreResult<u64> {
-    if !crate::section_layout_is_active(data_dir.as_ref())? {
-        return Err(invalid_config(
-            "access-control credential updates require the modular configuration layout",
-        ));
+    invalid_if(
+        !crate::section_layout_is_active(data_dir.as_ref())?,
+        "access-control credential updates require the modular configuration layout",
+    )?;
+    ExactChanges::Access {
+        password: password_intent,
+        devices: device_intents,
+        revision: expected_revision,
     }
-    persist_exact_credential_transaction_inner(
-        data_dir.as_ref(),
-        config,
-        ExactChanges {
-            access_transaction: Some((password_intent, device_intents, expected_revision)),
-            ..ExactChanges::default()
-        },
-        None,
-        None,
-        #[cfg(test)]
-        None,
-    )
+    .commit(data_dir.as_ref(), config)
 }
 
 /// Result of a cluster-fabric compound commit whose process-local facade
@@ -2472,7 +2332,7 @@ pub struct ExactCredentialSectionReadSnapshot {
     pub section: crate::SectionEnvelope<Value>,
     pub credential_statuses: Vec<crate::CredentialStatus>,
     pub credential_health: crate::CredentialStoreHealth,
-    section_id: crate::SectionId,
+    section_id: SectionId,
     runtime: crate::Config,
 }
 
@@ -2494,7 +2354,7 @@ impl ExactCredentialSectionReadSnapshot {
 /// [`crate::Config`]; unrelated sections cannot be observed or replaced from
 /// this value.
 pub struct CredentialSectionRuntimeSnapshot {
-    section: crate::SectionId,
+    section: SectionId,
     runtime: crate::Config,
     credential_statuses: Vec<crate::CredentialStatus>,
     credential_health: crate::CredentialStoreHealth,
@@ -2534,11 +2394,12 @@ struct ExactSectionRuntimeSnapshot {
 /// are secret-free response snapshots and may report degraded LKG health.
 pub fn read_exact_credential_section_snapshot(
     data_dir: impl AsRef<Path>,
-    section: crate::SectionId,
+    section: SectionId,
     expected_revision: Option<u64>,
 ) -> ConfigStoreResult<ExactCredentialSectionReadSnapshot> {
     let data_dir = data_dir.as_ref();
-    let scope = non_cluster_credential_scope(section)?;
+    let scope = non_cluster_credential_scope(section)
+        .required("section is not a non-cluster credential-backed domain")?;
     with_migration_lock(data_dir, || {
         recover_committed(
             data_dir,
@@ -2575,44 +2436,29 @@ pub fn read_exact_credential_section_snapshot(
                     section.descriptor().name
                 )));
             }
-            let credential_statuses = exact.runtime.credential_statuses.clone();
-            let credential_health = exact.runtime.credential_health.clone();
+            let snap = exact.runtime;
             (
-                exact.runtime.runtime,
-                credential_statuses,
-                credential_health,
+                snap.runtime,
+                snap.credential_statuses,
+                snap.credential_health,
             )
         } else {
             let (credential_lkg, _, credential_health) = store.snapshot_with_health_unchecked()?;
-            let active_refs = credential_refs_for_scope(&config, scope);
-            let credential_statuses = credential_lkg
-                .statuses_with_validation(&active_refs, |_, value| {
-                    credential_value_is_valid_for_scope(scope, value)
-                })?;
-            (config, credential_statuses, credential_health)
+            let (_, statuses) =
+                semantic_credential_statuses_for_scope(&config, scope, &credential_lkg)?;
+            (config, statuses, credential_health)
         };
-        if section == crate::SectionId::AccessControl
+        if section == SectionId::AccessControl
             && runtime.access_control.as_ref().is_some_and(|access| {
+                let missing = |reference: &CredentialRef| {
+                    !credential_is_configured(&credential_statuses, reference)
+                };
                 let password_invalid = access.password_enabled
                     && (!access.password_configured
-                        || access
-                            .password_credential_ref
-                            .as_ref()
-                            .is_none_or(|reference| {
-                                !credential_statuses.iter().any(|status| {
-                                    &status.credential_ref == reference && status.configured
-                                })
-                            }));
+                        || access.password_credential_ref.as_ref().is_none_or(missing));
                 let device_invalid = access.devices.iter().any(|device| {
                     !device.token_configured
-                        || device
-                            .token_credential_ref
-                            .as_ref()
-                            .is_none_or(|reference| {
-                                !credential_statuses.iter().any(|status| {
-                                    &status.credential_ref == reference && status.configured
-                                })
-                            })
+                        || device.token_credential_ref.as_ref().is_none_or(missing)
                 });
                 access.repair_required
                     || password_invalid
@@ -2652,43 +2498,17 @@ fn materialize_section_runtime_under_migration_lock(
     let (credential_lkg, _, credential_health) = store.snapshot_with_health_unchecked()?;
     let (active_refs, credential_statuses) =
         semantic_credential_statuses_for_scope(&runtime, scope, &credential_lkg)?;
-    let active_values_valid =
-        ensure_active_credential_statuses(&active_refs, &credential_statuses).is_ok();
-    if reject_invalid_active {
-        ensure_active_credential_statuses(&active_refs, &credential_statuses)?;
-    }
-    // A mutation base must remain repairable. If an active value decrypts but
-    // fails its domain semantics, retain only the secret-free durable
-    // metadata. Explicit replace/clear can repair it; keep/metadata is rejected
-    // against the prepared credential candidate before staging.
-    if active_values_valid {
-        match scope {
-            ExactTransactionScope::Providers => {
-                runtime.hydrate_provider_credentials_from_snapshot(&credential_lkg)?;
-            }
-            ExactTransactionScope::Mcp => {
-                runtime.hydrate_mcp_credentials_from_snapshot(&credential_lkg)?;
-            }
-            ExactTransactionScope::ProxyAuth => {
-                runtime.hydrate_proxy_auth_from_snapshot(&credential_lkg)?;
-            }
-            ExactTransactionScope::EnvVars => {
-                runtime.hydrate_env_var_credentials_from_snapshot(&credential_lkg)?;
-            }
-            ExactTransactionScope::Notifications => {
-                runtime.hydrate_notification_credentials_from_snapshot(&credential_lkg)?;
-            }
-            ExactTransactionScope::Connect => {
-                runtime.hydrate_connect_credentials_from_snapshot(&credential_lkg)?;
-            }
-            ExactTransactionScope::AccessControl => {
-                runtime.hydrate_access_control_credentials_from_snapshot(&credential_lkg)?;
-            }
-            ExactTransactionScope::ClusterFabric => {
-                return Err(invalid_config(
-                    "cluster runtime uses its dedicated transaction snapshot",
-                ));
-            }
+    match ensure_active_credential_statuses(&active_refs, &credential_statuses) {
+        Err(error) if reject_invalid_active => return Err(error),
+        // Keep a repairable, secret-free mutation base. A replace or clear may
+        // repair it. The prepared candidate must validate before staging.
+        Err(_) => {}
+        Ok(()) => {
+            invalid_if(
+                scope == ExactTransactionScope::ClusterFabric,
+                "cluster runtime uses its dedicated transaction snapshot",
+            )?;
+            runtime.hydrate_section_from_snapshot(scope.section_id(), &credential_lkg)?;
         }
     }
     runtime.apply_runtime_env_overrides();
@@ -2944,14 +2764,12 @@ fn load_live_cluster_transaction_manifest(
     };
     let manifest: MigrationManifest = serde_json::from_slice(&bytes)?;
     validate_manifest(&manifest)?;
-    if manifest.transaction_id != expected.transaction_id
-        || manifest.stage_dir != expected.stage_dir
-        || manifest.exact_scope != Some(ExactTransactionScope::ClusterFabric)
-    {
-        return Err(invalid_config(
-            "cluster transaction manifest no longer matches its commit",
-        ));
-    }
+    invalid_if(
+        manifest.transaction_id != expected.transaction_id
+            || manifest.stage_dir != expected.stage_dir
+            || manifest.exact_scope != Some(ExactTransactionScope::ClusterFabric),
+        "cluster transaction manifest no longer matches its commit",
+    )?;
     if matching_cluster_abort_evidence(data_dir, &manifest)? {
         return Ok(LiveClusterTransaction::Aborting);
     }
@@ -2963,9 +2781,7 @@ fn load_live_cluster_transaction_manifest(
             .files
             .iter()
             .find(|file| file.name == CLUSTER_FABRIC_FILE)
-            .ok_or_else(|| {
-                invalid_config("cluster transaction authority is missing from its manifest")
-            })?;
+            .required("cluster transaction authority is missing from its manifest")?;
         let current = read_target_or_empty(&data_dir.join(CLUSTER_FABRIC_FILE))?;
         if sha256(&current) != authority.sha256 {
             return Ok(LiveClusterTransaction::NotCommitted);
@@ -2981,16 +2797,13 @@ fn load_installed_cluster_candidate_for_manifest(
     if manifest.exact_scope != Some(ExactTransactionScope::ClusterFabric) {
         return Ok(None);
     }
-    let authority_name = exact_authority_file(manifest).ok_or_else(|| {
-        invalid_config("cluster transaction authority is missing from its manifest")
-    })?;
+    let authority_name = exact_authority_file(manifest)
+        .required("cluster transaction authority is missing from its manifest")?;
     let authority = manifest
         .files
         .iter()
         .find(|file| file.name == authority_name)
-        .ok_or_else(|| {
-            invalid_config("cluster transaction authority is missing from its manifest")
-        })?;
+        .required("cluster transaction authority is missing from its manifest")?;
     let current = read_target_or_empty(&data_dir.join(authority_name))?;
     if sha256(&current) != authority.sha256 {
         return Ok(None);
@@ -3090,14 +2903,13 @@ pub fn read_exact_cluster_fabric_snapshot(
         .with_raw_validator(crate::section_facade::validate_ordinary_section_raw);
         let stored = store
             .load_validated(crate::section_facade::validate_cluster_fabric)?
-            .ok_or_else(|| invalid_config("cluster section revision envelope is missing"))?;
+            .required("cluster section revision envelope is missing")?;
         let revision = stored.revision;
         if let Some(expected) = expected_revision {
-            if stored.recovered_from_backup {
-                return Err(invalid_config(
-                    "revision-bound cluster actions require a healthy primary section",
-                ));
-            }
+            invalid_if(
+                stored.recovered_from_backup,
+                "revision-bound cluster actions require a healthy primary section",
+            )?;
             if expected != revision {
                 return Err(ConfigStoreError::Conflict {
                     expected,
@@ -3150,11 +2962,10 @@ pub fn read_exact_cluster_fabric_snapshot(
             }
         }
         let credential_degraded = credential_health.status == crate::SectionStatus::Degraded;
-        if expected_revision.is_some() && credential_degraded {
-            return Err(invalid_config(
-                "revision-bound cluster actions require a healthy primary credential section",
-            ));
-        }
+        invalid_if(
+            expected_revision.is_some() && credential_degraded,
+            "revision-bound cluster actions require a healthy primary credential section",
+        )?;
         let mut config = crate::Config::default();
         config.cluster_fabric = stored.data.0;
         // GET needs only secret-free metadata and statuses, so it never
@@ -3267,7 +3078,7 @@ fn persist_cluster_with_adoption(
         if revision == expected_revision {
             if runtime_ready {
                 adoption = facade
-                    .catch_up_committed_section(crate::SectionId::ClusterFabric)
+                    .catch_up_committed_section(SectionId::ClusterFabric)
                     .map(Ok);
             }
         } else if changed {
@@ -3292,10 +3103,7 @@ fn persist_cluster_with_adoption(
         persist_exact_credential_transaction_inner(
             data_dir,
             config,
-            ExactChanges {
-                reset_scope: Some((ExactTransactionScope::ClusterFabric, expected_revision)),
-                ..ExactChanges::default()
-            },
+            ExactChanges::Reset(ExactTransactionScope::ClusterFabric, expected_revision),
             None,
             Some(&mut callback),
             #[cfg(test)]
@@ -3339,18 +3147,14 @@ fn persist_cluster_fabric_credential_transaction_inner(
     cluster_post_commit: Option<ClusterPostCommit<'_>>,
     #[cfg_attr(not(test), allow(unused_variables))] fault: Option<MigrationFault>,
 ) -> ConfigStoreResult<u64> {
-    if !crate::section_layout_is_active(data_dir)? {
-        return Err(invalid_config(
-            "cluster credential updates require the modular configuration layout",
-        ));
-    }
+    invalid_if(
+        !crate::section_layout_is_active(data_dir)?,
+        "cluster credential updates require the modular configuration layout",
+    )?;
     persist_exact_credential_transaction_inner(
         data_dir,
         config,
-        ExactChanges {
-            cluster_transaction: Some((node_intents, expected_revision)),
-            ..ExactChanges::default()
-        },
+        ExactChanges::Cluster(node_intents, expected_revision),
         None,
         cluster_post_commit,
         #[cfg(test)]
@@ -3368,25 +3172,17 @@ pub fn persist_provider_instance_credential_transaction(
     provider_intents: &BTreeSet<String>,
     provider_instance_intents: &BTreeSet<String>,
 ) -> ConfigStoreResult<()> {
-    if provider_intents.contains("__proxy_auth") {
-        return Err(invalid_config(
-            "proxy auth requires the dedicated revisioned credential transaction",
-        ));
-    }
+    invalid_if(
+        provider_intents.contains("__proxy_auth"),
+        "proxy auth requires the dedicated revisioned credential transaction",
+    )?;
 
-    persist_exact_credential_transaction_inner(
-        data_dir.as_ref(),
-        config,
-        ExactChanges {
-            provider_intents,
-            provider_instance_intents,
-            ..ExactChanges::default()
-        },
-        None,
-        None,
-        #[cfg(test)]
-        None,
-    )
+    ExactChanges::Providers {
+        provider_intents,
+        provider_instance_intents,
+        base: None,
+    }
+    .commit(data_dir.as_ref(), config)
     .map(|_| ())
 }
 
@@ -3401,20 +3197,12 @@ pub fn persist_provider_credential_transaction_at_revision(
     provider_instance_intents: &BTreeSet<String>,
     expected_revision: u64,
 ) -> ConfigStoreResult<u64> {
-    persist_exact_credential_transaction_inner(
-        data_dir.as_ref(),
-        config,
-        ExactChanges {
-            provider_intents,
-            provider_instance_intents,
-            provider_base: Some(ProviderTransactionBase::Revision(expected_revision)),
-            ..ExactChanges::default()
-        },
-        None,
-        None,
-        #[cfg(test)]
-        None,
-    )
+    ExactChanges::Providers {
+        provider_intents,
+        provider_instance_intents,
+        base: Some(ProviderTransactionBase::Revision(expected_revision)),
+    }
+    .commit(data_dir.as_ref(), config)
 }
 
 /// Reset the provider domain and its owned credentials under the provider
@@ -3427,19 +3215,12 @@ pub fn persist_provider_reset_credential_transaction_at_revision(
     provider_instance_intents: &BTreeSet<String>,
     expected_revision: u64,
 ) -> ConfigStoreResult<u64> {
-    persist_exact_credential_transaction_inner(
-        data_dir.as_ref(),
+    persist_provider_credential_transaction_at_revision(
+        data_dir,
         config,
-        ExactChanges {
-            provider_intents,
-            provider_instance_intents,
-            provider_base: Some(ProviderTransactionBase::Revision(expected_revision)),
-            ..ExactChanges::default()
-        },
-        None,
-        None,
-        #[cfg(test)]
-        None,
+        provider_intents,
+        provider_instance_intents,
+        expected_revision,
     )
 }
 
@@ -3451,18 +3232,7 @@ pub fn persist_mcp_reset_credential_transaction_at_revision(
     expected_revision: u64,
 ) -> ConfigStoreResult<u64> {
     let intents = BTreeSet::new();
-    persist_exact_credential_transaction_inner(
-        data_dir.as_ref(),
-        config,
-        ExactChanges {
-            mcp_transaction: Some((&intents, expected_revision)),
-            ..ExactChanges::default()
-        },
-        None,
-        None,
-        #[cfg(test)]
-        None,
-    )
+    ExactChanges::Mcp(&intents, expected_revision).commit(data_dir.as_ref(), config)
 }
 
 /// Persist MCP metadata and every explicitly touched environment/header
@@ -3490,18 +3260,14 @@ fn persist_mcp_credential_transaction_inner(
     expected_revision: u64,
     #[cfg_attr(not(test), allow(unused_variables))] fault: Option<MigrationFault>,
 ) -> ConfigStoreResult<u64> {
-    if !crate::section_layout_is_active(data_dir)? {
-        return Err(invalid_config(
-            "MCP credential updates require the modular configuration layout",
-        ));
-    }
+    invalid_if(
+        !crate::section_layout_is_active(data_dir)?,
+        "MCP credential updates require the modular configuration layout",
+    )?;
     persist_exact_credential_transaction_inner(
         data_dir,
         config,
-        ExactChanges {
-            mcp_transaction: Some((intents, expected_revision)),
-            ..ExactChanges::default()
-        },
+        ExactChanges::Mcp(intents, expected_revision),
         None,
         None,
         #[cfg(test)]
@@ -3516,34 +3282,16 @@ fn persist_mcp_credential_transaction_inner(
 pub fn persist_credential_backed_section_reset_at_revision(
     data_dir: impl AsRef<Path>,
     config: &mut crate::Config,
-    section: crate::SectionId,
+    section: SectionId,
     expected_revision: u64,
 ) -> ConfigStoreResult<u64> {
-    let scope = match section {
-        crate::SectionId::Core => ExactTransactionScope::ProxyAuth,
-        crate::SectionId::Notifications => ExactTransactionScope::Notifications,
-        crate::SectionId::Connect => ExactTransactionScope::Connect,
-        crate::SectionId::Env => ExactTransactionScope::EnvVars,
-        crate::SectionId::ClusterFabric => ExactTransactionScope::ClusterFabric,
-        crate::SectionId::AccessControl => ExactTransactionScope::AccessControl,
-        _ => {
-            return Err(invalid_config(
-                "section is not a credential-backed reset domain",
-            ))
-        }
+    let scope = if section == SectionId::ClusterFabric {
+        ExactTransactionScope::ClusterFabric
+    } else {
+        non_cluster_credential_scope(section)
+            .required("section is not a credential-backed reset domain")?
     };
-    persist_exact_credential_transaction_inner(
-        data_dir.as_ref(),
-        config,
-        ExactChanges {
-            reset_scope: Some((scope, expected_revision)),
-            ..ExactChanges::default()
-        },
-        None,
-        None,
-        #[cfg(test)]
-        None,
-    )
+    ExactChanges::Reset(scope, expected_revision).commit(data_dir.as_ref(), config)
 }
 
 fn require_modular_exact_adoption(data_dir: &Path) -> ConfigStoreResult<()> {
@@ -3643,26 +3391,6 @@ impl ProviderTransactionBase<'_> {
     }
 }
 
-fn persist_provider_family_with_adoption(
-    data_dir: &Path,
-    config: &mut crate::Config,
-    changes: ExactChanges<'_>,
-    facade: &crate::ConfigFacade,
-) -> ConfigStoreResult<CredentialSectionTransactionCommit> {
-    require_modular_exact_adoption(data_dir)?;
-    persist_section_transaction_with_adoption(facade, |post_commit| {
-        persist_exact_credential_transaction_inner(
-            data_dir,
-            config,
-            changes,
-            Some(post_commit),
-            None,
-            #[cfg(test)]
-            None,
-        )
-    })
-}
-
 pub fn persist_provider_instance_credential_transaction_with_adoption(
     data_dir: impl AsRef<Path>,
     config: &mut crate::Config,
@@ -3670,21 +3398,16 @@ pub fn persist_provider_instance_credential_transaction_with_adoption(
     provider_instance_intents: &BTreeSet<String>,
     facade: &crate::ConfigFacade,
 ) -> ConfigStoreResult<CredentialSectionTransactionCommit> {
-    if provider_intents.contains("__proxy_auth") {
-        return Err(invalid_config(
-            "proxy auth requires the dedicated revisioned credential transaction",
-        ));
+    invalid_if(
+        provider_intents.contains("__proxy_auth"),
+        "proxy auth requires the dedicated revisioned credential transaction",
+    )?;
+    ExactChanges::Providers {
+        provider_intents,
+        provider_instance_intents,
+        base: None,
     }
-    persist_provider_family_with_adoption(
-        data_dir.as_ref(),
-        config,
-        ExactChanges {
-            provider_intents,
-            provider_instance_intents,
-            ..ExactChanges::default()
-        },
-        facade,
-    )
+    .adopt(data_dir.as_ref(), config, facade)
 }
 
 pub fn persist_provider_credential_transaction_at_revision_with_adoption(
@@ -3695,17 +3418,12 @@ pub fn persist_provider_credential_transaction_at_revision_with_adoption(
     expected_revision: u64,
     facade: &crate::ConfigFacade,
 ) -> ConfigStoreResult<CredentialSectionTransactionCommit> {
-    persist_provider_family_with_adoption(
-        data_dir.as_ref(),
-        config,
-        ExactChanges {
-            provider_intents,
-            provider_instance_intents,
-            provider_base: Some(ProviderTransactionBase::Revision(expected_revision)),
-            ..ExactChanges::default()
-        },
-        facade,
-    )
+    ExactChanges::Providers {
+        provider_intents,
+        provider_instance_intents,
+        base: Some(ProviderTransactionBase::Revision(expected_revision)),
+    }
+    .adopt(data_dir.as_ref(), config, facade)
 }
 
 pub fn persist_provider_instance_deletion_with_adoption(
@@ -3714,35 +3432,15 @@ pub fn persist_provider_instance_deletion_with_adoption(
     base: &ProviderInstanceDeletionBase,
     facade: &crate::ConfigFacade,
 ) -> ConfigStoreResult<CredentialSectionTransactionCommit> {
-    persist_provider_family_with_adoption(
-        data_dir.as_ref(),
-        config,
-        ExactChanges {
-            provider_instance_intents: &BTreeSet::from([base.instance_id.clone()]),
-            provider_base: Some(ProviderTransactionBase::InstanceDeletion(base)),
-            ..ExactChanges::default()
-        },
-        facade,
-    )
+    ExactChanges::Providers {
+        provider_intents: &BTreeSet::new(),
+        provider_instance_intents: &BTreeSet::from([base.instance_id.clone()]),
+        base: Some(ProviderTransactionBase::InstanceDeletion(base)),
+    }
+    .adopt(data_dir.as_ref(), config, facade)
 }
 
-pub fn persist_provider_reset_credential_transaction_at_revision_with_adoption(
-    data_dir: impl AsRef<Path>,
-    config: &mut crate::Config,
-    provider_intents: &BTreeSet<String>,
-    provider_instance_intents: &BTreeSet<String>,
-    expected_revision: u64,
-    facade: &crate::ConfigFacade,
-) -> ConfigStoreResult<CredentialSectionTransactionCommit> {
-    persist_provider_credential_transaction_at_revision_with_adoption(
-        data_dir,
-        config,
-        provider_intents,
-        provider_instance_intents,
-        expected_revision,
-        facade,
-    )
-}
+pub use persist_provider_credential_transaction_at_revision_with_adoption as persist_provider_reset_credential_transaction_at_revision_with_adoption;
 
 pub fn persist_proxy_auth_credential_transaction_at_revision_with_adoption(
     data_dir: impl AsRef<Path>,
@@ -3750,16 +3448,7 @@ pub fn persist_proxy_auth_credential_transaction_at_revision_with_adoption(
     expected_revision: u64,
     facade: &crate::ConfigFacade,
 ) -> ConfigStoreResult<CredentialSectionTransactionCommit> {
-    persist_provider_family_with_adoption(
-        data_dir.as_ref(),
-        config,
-        ExactChanges {
-            provider_intents: &BTreeSet::from(["__proxy_auth".to_string()]),
-            proxy_expected_revision: Some(expected_revision),
-            ..ExactChanges::default()
-        },
-        facade,
-    )
+    ExactChanges::ProxyAuth(expected_revision).adopt(data_dir.as_ref(), config, facade)
 }
 
 pub fn persist_env_var_credential_transaction_at_revision_with_adoption(
@@ -3769,14 +3458,9 @@ pub fn persist_env_var_credential_transaction_at_revision_with_adoption(
     expected_revision: u64,
     facade: &crate::ConfigFacade,
 ) -> ConfigStoreResult<CredentialSectionTransactionCommit> {
-    persist_provider_family_with_adoption(
+    ExactChanges::environment(env_intents, expected_revision).adopt(
         data_dir.as_ref(),
         config,
-        ExactChanges {
-            env_intents,
-            env_expected_revision: Some(expected_revision),
-            ..ExactChanges::default()
-        },
         facade,
     )
 }
@@ -3789,67 +3473,12 @@ pub fn persist_notification_credential_transaction_at_revision_with_reset_and_ad
     expected_revision: u64,
     facade: &crate::ConfigFacade,
 ) -> ConfigStoreResult<CredentialSectionTransactionCommit> {
-    persist_provider_family_with_adoption(
-        data_dir.as_ref(),
-        config,
-        ExactChanges {
-            notification_transaction: true,
-            notification_intents: secret_intents,
-            notification_reset: reset_domain,
-            notification_expected_revision: Some(expected_revision),
-            ..ExactChanges::default()
-        },
-        facade,
-    )
-}
-
-enum ScopedSectionMutation<'a> {
-    Mcp(&'a BTreeSet<CredentialRef>),
-    Connect(&'a crate::patch::ConnectSecretIntents),
-    AccessControl {
-        password: bool,
-        devices: &'a BTreeSet<String>,
-    },
-    Reset,
-}
-
-fn persist_scoped_section_with_adoption(
-    data_dir: &Path,
-    config: &mut crate::Config,
-    scope: ExactTransactionScope,
-    expected_revision: u64,
-    facade: &crate::ConfigFacade,
-    mutation: ScopedSectionMutation<'_>,
-) -> ConfigStoreResult<CredentialSectionTransactionCommit> {
-    require_modular_exact_adoption(data_dir)?;
-    let (connect_transaction, access_transaction, mcp_transaction, reset) = match mutation {
-        ScopedSectionMutation::Mcp(intents) => (None, None, Some(intents), false),
-        ScopedSectionMutation::Connect(intents) => (Some(intents), None, None, false),
-        ScopedSectionMutation::AccessControl { password, devices } => {
-            (None, Some((password, devices)), None, false)
-        }
-        ScopedSectionMutation::Reset => (None, None, None, true),
-    };
-    persist_section_transaction_with_adoption(facade, |post_commit| {
-        persist_exact_credential_transaction_inner(
-            data_dir,
-            config,
-            ExactChanges {
-                connect_transaction: connect_transaction
-                    .map(|intents| (intents, expected_revision)),
-                access_transaction: access_transaction
-                    .as_ref()
-                    .map(|(password, devices)| (*password, *devices, expected_revision)),
-                mcp_transaction: mcp_transaction.map(|intents| (intents, expected_revision)),
-                reset_scope: reset.then_some((scope, expected_revision)),
-                ..ExactChanges::default()
-            },
-            Some(post_commit),
-            None,
-            #[cfg(test)]
-            None,
-        )
-    })
+    ExactChanges::Notifications {
+        intents: secret_intents,
+        reset: reset_domain,
+        revision: expected_revision,
+    }
+    .adopt(data_dir.as_ref(), config, facade)
 }
 
 pub fn persist_mcp_credential_transaction_at_revision_with_adoption(
@@ -3859,14 +3488,7 @@ pub fn persist_mcp_credential_transaction_at_revision_with_adoption(
     expected_revision: u64,
     facade: &crate::ConfigFacade,
 ) -> ConfigStoreResult<CredentialSectionTransactionCommit> {
-    persist_scoped_section_with_adoption(
-        data_dir.as_ref(),
-        config,
-        ExactTransactionScope::Mcp,
-        expected_revision,
-        facade,
-        ScopedSectionMutation::Mcp(intents),
-    )
+    ExactChanges::Mcp(intents, expected_revision).adopt(data_dir.as_ref(), config, facade)
 }
 
 pub fn persist_mcp_reset_credential_transaction_at_revision_with_adoption(
@@ -3875,14 +3497,12 @@ pub fn persist_mcp_reset_credential_transaction_at_revision_with_adoption(
     expected_revision: u64,
     facade: &crate::ConfigFacade,
 ) -> ConfigStoreResult<CredentialSectionTransactionCommit> {
-    let intents = BTreeSet::new();
-    persist_scoped_section_with_adoption(
-        data_dir.as_ref(),
+    persist_mcp_credential_transaction_at_revision_with_adoption(
+        data_dir,
         config,
-        ExactTransactionScope::Mcp,
+        &BTreeSet::new(),
         expected_revision,
         facade,
-        ScopedSectionMutation::Mcp(&intents),
     )
 }
 
@@ -3893,14 +3513,7 @@ pub fn persist_connect_credential_transaction_at_revision_with_adoption(
     expected_revision: u64,
     facade: &crate::ConfigFacade,
 ) -> ConfigStoreResult<CredentialSectionTransactionCommit> {
-    persist_scoped_section_with_adoption(
-        data_dir.as_ref(),
-        config,
-        ExactTransactionScope::Connect,
-        expected_revision,
-        facade,
-        ScopedSectionMutation::Connect(intents),
-    )
+    ExactChanges::Connect(intents, expected_revision).adopt(data_dir.as_ref(), config, facade)
 }
 
 pub fn persist_access_control_credential_transaction_at_revision_with_adoption(
@@ -3911,46 +3524,24 @@ pub fn persist_access_control_credential_transaction_at_revision_with_adoption(
     expected_revision: u64,
     facade: &crate::ConfigFacade,
 ) -> ConfigStoreResult<CredentialSectionTransactionCommit> {
-    persist_scoped_section_with_adoption(
-        data_dir.as_ref(),
-        config,
-        ExactTransactionScope::AccessControl,
-        expected_revision,
-        facade,
-        ScopedSectionMutation::AccessControl {
-            password: password_intent,
-            devices: device_intents,
-        },
-    )
+    ExactChanges::Access {
+        password: password_intent,
+        devices: device_intents,
+        revision: expected_revision,
+    }
+    .adopt(data_dir.as_ref(), config, facade)
 }
 
 pub fn persist_credential_backed_section_reset_at_revision_with_adoption(
     data_dir: impl AsRef<Path>,
     config: &mut crate::Config,
-    section: crate::SectionId,
+    section: SectionId,
     expected_revision: u64,
     facade: &crate::ConfigFacade,
 ) -> ConfigStoreResult<CredentialSectionTransactionCommit> {
-    let scope = match section {
-        crate::SectionId::Core => ExactTransactionScope::ProxyAuth,
-        crate::SectionId::Notifications => ExactTransactionScope::Notifications,
-        crate::SectionId::Connect => ExactTransactionScope::Connect,
-        crate::SectionId::Env => ExactTransactionScope::EnvVars,
-        crate::SectionId::AccessControl => ExactTransactionScope::AccessControl,
-        _ => {
-            return Err(invalid_config(
-                "section is not a non-cluster credential-backed reset domain",
-            ))
-        }
-    };
-    persist_scoped_section_with_adoption(
-        data_dir.as_ref(),
-        config,
-        scope,
-        expected_revision,
-        facade,
-        ScopedSectionMutation::Reset,
-    )
+    let scope = non_cluster_credential_scope(section)
+        .required("section is not a non-cluster credential-backed reset domain")?;
+    ExactChanges::Reset(scope, expected_revision).adopt(data_dir.as_ref(), config, facade)
 }
 
 /// Reset cluster-fabric and adopt its exact committed snapshot into one
@@ -3965,11 +3556,10 @@ pub fn persist_cluster_fabric_reset_at_revision_with_adoption<F>(
 where
     F: FnMut(u64, &crate::ClusterFabricConfig),
 {
-    if !crate::section_layout_is_active(data_dir.as_ref())? {
-        return Err(invalid_config(
-            "cluster reset requires the modular configuration layout",
-        ));
-    }
+    invalid_if(
+        !crate::section_layout_is_active(data_dir.as_ref())?,
+        "cluster reset requires the modular configuration layout",
+    )?;
     persist_cluster_with_adoption(
         data_dir.as_ref(),
         config,
@@ -3987,17 +3577,24 @@ fn persist_provider_credential_transaction_inner(
     provider_intents: &BTreeSet<String>,
     fault: Option<MigrationFault>,
 ) -> ConfigStoreResult<()> {
+    // Keep the legacy fault-injection path's revision read, even for mixed requests.
+    let revision = provider_intents
+        .contains("__proxy_auth")
+        .then(|| CredentialStore::open(data_dir).revision_unchecked())
+        .transpose()?;
+    let empty = BTreeSet::new();
+    let changes = match revision {
+        Some(revision) if provider_intents.len() == 1 => ExactChanges::ProxyAuth(revision),
+        _ => ExactChanges::Providers {
+            provider_intents,
+            provider_instance_intents: &empty,
+            base: None,
+        },
+    };
     persist_exact_credential_transaction_inner(
         data_dir,
         config,
-        ExactChanges {
-            provider_intents,
-            proxy_expected_revision: provider_intents
-                .contains("__proxy_auth")
-                .then(|| CredentialStore::open(data_dir).revision_unchecked())
-                .transpose()?,
-            ..ExactChanges::default()
-        },
+        changes,
         None,
         None,
         #[cfg(test)]
@@ -4007,52 +3604,69 @@ fn persist_provider_credential_transaction_inner(
 }
 
 mod exact;
-use exact::{Domains, SectionPreflight};
+use exact::SectionPreflight;
 
-/// Inputs are named at each caller. An empty set means no changes for that
-/// domain; notifications retain a separate flag for metadata-only updates.
+/// A transaction has exactly one owner. Carry each owner's precondition
+/// with its payload so mixed writes cannot reach the migration lock.
 #[derive(Clone, Copy)]
-struct ExactChanges<'a> {
-    provider_intents: &'a BTreeSet<String>,
-    provider_instance_intents: &'a BTreeSet<String>,
-    proxy_expected_revision: Option<u64>,
-    env_intents: &'a BTreeSet<String>,
-    env_expected_revision: Option<u64>,
-    notification_transaction: bool,
-    notification_intents: &'a BTreeSet<String>,
-    notification_reset: bool,
-    notification_expected_revision: Option<u64>,
-    cluster_transaction: Option<(
+enum ExactChanges<'a> {
+    Providers {
+        provider_intents: &'a BTreeSet<String>,
+        provider_instance_intents: &'a BTreeSet<String>,
+        base: Option<ProviderTransactionBase<'a>>,
+    },
+    ProxyAuth(u64),
+    EnvVars(&'a BTreeSet<String>, u64),
+    Notifications {
+        intents: &'a BTreeSet<String>,
+        reset: bool,
+        revision: u64,
+    },
+    Cluster(
         &'a BTreeMap<String, crate::ClusterNodeCredentialIntents>,
         u64,
-    )>,
-    connect_transaction: Option<(&'a crate::patch::ConnectSecretIntents, u64)>,
-    access_transaction: Option<(bool, &'a BTreeSet<String>, u64)>,
-    provider_base: Option<ProviderTransactionBase<'a>>,
-    mcp_transaction: Option<(&'a BTreeSet<CredentialRef>, u64)>,
-    reset_scope: Option<(ExactTransactionScope, u64)>,
+    ),
+    Connect(&'a crate::patch::ConnectSecretIntents, u64),
+    Access {
+        password: bool,
+        devices: &'a BTreeSet<String>,
+        revision: u64,
+    },
+    Mcp(&'a BTreeSet<CredentialRef>, u64),
+    Reset(ExactTransactionScope, u64),
 }
 
-impl Default for ExactChanges<'_> {
-    fn default() -> Self {
-        static EMPTY: BTreeSet<String> = BTreeSet::new();
-        Self {
-            provider_intents: &EMPTY,
-            provider_instance_intents: &EMPTY,
-            proxy_expected_revision: None,
-            env_intents: &EMPTY,
-            env_expected_revision: None,
-            notification_transaction: false,
-            notification_intents: &EMPTY,
-            notification_reset: false,
-            notification_expected_revision: None,
-            cluster_transaction: None,
-            connect_transaction: None,
-            access_transaction: None,
-            provider_base: None,
-            mcp_transaction: None,
-            reset_scope: None,
-        }
+impl ExactChanges<'_> {
+    fn commit(self, data_dir: &Path, config: &mut crate::Config) -> ConfigStoreResult<u64> {
+        persist_exact_credential_transaction_inner(
+            data_dir,
+            config,
+            self,
+            None,
+            None,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn adopt(
+        self,
+        data_dir: &Path,
+        config: &mut crate::Config,
+        facade: &crate::ConfigFacade,
+    ) -> ConfigStoreResult<CredentialSectionTransactionCommit> {
+        require_modular_exact_adoption(data_dir)?;
+        persist_section_transaction_with_adoption(facade, |post_commit| {
+            persist_exact_credential_transaction_inner(
+                data_dir,
+                config,
+                self,
+                Some(post_commit),
+                None,
+                #[cfg(test)]
+                None,
+            )
+        })
     }
 }
 
@@ -4064,43 +3678,16 @@ fn persist_exact_credential_transaction_inner(
     mut cluster_post_commit: Option<ClusterPostCommit<'_>>,
     #[cfg(test)] fault: Option<MigrationFault>,
 ) -> ConfigStoreResult<u64> {
-    let domains = changes.classify()?;
-    let Domains {
-        proxy_only,
-        env_only,
-        notification_only,
-        cluster_only,
-        connect_only,
-        access_only,
-        mcp_only,
-    } = domains;
-    let ExactChanges {
-        provider_base,
-        cluster_transaction,
-        reset_scope,
-        proxy_expected_revision,
-        env_expected_revision,
-        notification_expected_revision,
-        connect_transaction,
-        access_transaction,
-        notification_reset,
-        env_intents,
-        ..
-    } = changes;
-    let reset_is = |scope| reset_scope.is_some_and(|(reset, _)| reset == scope);
-
+    use ExactTransactionScope::*;
+    let scope = changes.scope();
+    let cluster_only = scope == ClusterFabric;
+    let reset = matches!(changes, ExactChanges::Reset(..));
     std::fs::create_dir_all(data_dir)?;
     let lock = open_migration_lock(&data_dir.join(LOCK_FILE))?;
     lock.lock()?;
     let _lock = MigrationLock(lock);
 
-    cleanup_orphan_transaction_dirs(data_dir)?;
-    recover_committed(
-        data_dir,
-        #[cfg(test)]
-        None,
-    )?;
-    discard_uncommitted(data_dir)?;
+    recover_and_discard_locked(data_dir)?;
 
     // All authority and revision checks follow recovery while the migration
     // lock is held. The lock continues to fence staging, publication and adoption.
@@ -4108,7 +3695,7 @@ fn persist_exact_credential_transaction_inner(
         exact_scope,
         active_section,
         provider_instance_deletion,
-    } = changes.check_section(data_dir, config, domains)?;
+    } = changes.check_section(data_dir, config)?;
 
     let credentials_original = read_target_or_empty(&data_dir.join(CREDENTIALS_FILE))?;
     let providers_original = read_target_or_empty(&data_dir.join(PROVIDERS_FILE))?;
@@ -4120,14 +3707,17 @@ fn persist_exact_credential_transaction_inner(
     let (store, prepared) = changes.prepare_document(
         data_dir,
         config,
-        domains,
         exact_scope,
         domain_original,
         &config_original,
     )?;
     let mut prepared = match prepared {
         Some(prepared) => prepared,
-        None if provider_base.is_some() || cluster_transaction.is_some() => {
+        None if matches!(
+            changes,
+            ExactChanges::Providers { base: Some(_), .. } | ExactChanges::Cluster(..)
+        ) =>
+        {
             store.prepare_provider_metadata_update()?
         }
         None if section_post_commit.is_some() && active_section.is_some() => {
@@ -4151,90 +3741,42 @@ fn persist_exact_credential_transaction_inner(
         None => return store.revision_unchecked(),
     };
     if active_section.is_none() {
-        let actual = prepared.expected_revision;
-        let check = |expected| {
-            if actual == expected {
-                Ok(())
-            } else {
-                Err(ConfigStoreError::Conflict { expected, actual })
-            }
-        };
-        if reset_scope.is_none() {
-            for (selected, name, revision) in [
-                (proxy_only, "proxy auth", proxy_expected_revision),
-                (env_only, "env", env_expected_revision),
-                (
-                    notification_only,
-                    "notification",
-                    notification_expected_revision,
-                ),
-            ] {
-                if selected {
-                    check(revision.ok_or_else(|| {
-                        invalid_config(format!(
-                            "{name} credential revision precondition is required"
-                        ))
-                    })?)?;
-                }
-            }
-        }
-        if let Some((_, expected)) = connect_transaction {
-            check(expected)?;
-        }
-        if let Some((_, _, expected)) = access_transaction {
-            check(expected)?;
-        }
+        changes.check_legacy_revision(prepared.expected_revision)?;
     }
-    if proxy_only && active_section.is_some() && prepared.required_refs.is_empty() {
+    if scope == ProxyAuth && active_section.is_some() && prepared.required_refs.is_empty() {
         config.proxy_auth_credential_ref = None;
     }
     if active_section.is_some()
         && matches!(
-            exact_scope,
-            Some(
-                ExactTransactionScope::ProxyAuth
-                    | ExactTransactionScope::EnvVars
-                    | ExactTransactionScope::Notifications
-                    | ExactTransactionScope::Connect
-                    | ExactTransactionScope::AccessControl
-            )
+            scope,
+            ProxyAuth | EnvVars | Notifications | Connect | AccessControl
         )
     {
-        let scope = exact_scope.expect("matched an active non-cluster credential scope");
         let active_refs = credential_refs_for_scope(config, scope);
         prepared.validate_active_values(&active_refs, |_, value| {
             credential_value_is_valid_for_scope(scope, value)
         })?;
     }
     let mut provider_update = None;
-    let config_bytes = if proxy_only {
-        prepare_proxy_auth_config_document(domain_original, config)?
-    } else if env_only {
-        prepare_env_var_config_document(domain_original, config)?
-    } else if notification_only {
-        prepare_notification_config_document(
+    let config_bytes = match scope {
+        ProxyAuth => prepare_proxy_auth_config_document(domain_original, config)?,
+        EnvVars => prepare_env_var_config_document(domain_original, config)?,
+        Notifications => prepare_notification_config_document(
             domain_original,
             config,
-            notification_reset || reset_is(ExactTransactionScope::Notifications),
-        )?
-    } else if cluster_only {
-        prepare_cluster_fabric_config_document(domain_original, config)?
-    } else if connect_only {
-        prepare_connect_config_document(domain_original, config)?
-    } else if access_only {
-        prepare_access_control_config_document(
-            domain_original,
-            config,
-            reset_is(ExactTransactionScope::AccessControl),
-        )?
-    } else if mcp_only {
-        serde_json::to_vec_pretty(&config.mcp)?
-    } else {
-        let (bytes, providers) = config
-            .prepare_provider_transaction_documents(&providers_original)
-            .map_err(|error| ConfigStoreError::Validation(error.to_string()))?;
-        provider_update = Some(providers);
-        bytes
+            reset || matches!(changes, ExactChanges::Notifications { reset: true, .. }),
+        )?,
+        ClusterFabric => prepare_cluster_fabric_config_document(domain_original, config)?,
+        Connect => prepare_connect_config_document(domain_original, config)?,
+        AccessControl => prepare_access_control_config_document(domain_original, config, reset)?,
+        Mcp => serde_json::to_vec_pretty(&config.mcp)?,
+        Providers => {
+            let (bytes, providers) = config
+                .prepare_provider_transaction_documents(&providers_original)
+                .map_err(|error| ConfigStoreError::Validation(error.to_string()))?;
+            provider_update = Some(providers);
+            bytes
+        }
     };
     let (
         authority_name,
@@ -4251,10 +3793,10 @@ fn persist_exact_credential_transaction_inner(
         let candidate_revision = section
             .expected_revision
             .checked_add(1)
-            .ok_or_else(|| invalid_config("provider section revision counter exhausted"))?;
+            .required("provider section revision counter exhausted")?;
         let candidate_object = candidate_envelope
             .as_object_mut()
-            .ok_or_else(|| invalid_config("provider section envelope is invalid"))?;
+            .required("provider section envelope is invalid")?;
         candidate_object.insert("revision".to_string(), Value::from(candidate_revision));
         candidate_object.insert("data".to_string(), candidate_data.clone());
         let provider_section_bytes = serde_json::to_vec_pretty(&candidate_envelope)?;
@@ -4299,7 +3841,7 @@ fn persist_exact_credential_transaction_inner(
     };
     // Validate the selected legacy data even when the section envelope changed.
     let exact_domain_changed =
-        domains.config_changed(domain_original, &config_bytes)? || active_domain_changed;
+        scope.legacy_data_changed(domain_original, &config_bytes)? || active_domain_changed;
     if exact_domain_changed && !cluster_only {
         prepared.advance_revision_for_domain_change()?;
     }
@@ -4318,18 +3860,8 @@ fn persist_exact_credential_transaction_inner(
         )?;
     }
     let current_credential_revision = store.revision_unchecked()?;
-    let owned_section_is_public_authority = active_section.is_some()
-        && matches!(
-            exact_scope,
-            Some(
-                ExactTransactionScope::ProxyAuth
-                    | ExactTransactionScope::EnvVars
-                    | ExactTransactionScope::Notifications
-                    | ExactTransactionScope::Connect
-                    | ExactTransactionScope::AccessControl
-                    | ExactTransactionScope::ClusterFabric
-            )
-        );
+    let owned_section_is_public_authority =
+        active_section.is_some() && !matches!(scope, Providers | Mcp);
     if current_credential_revision != prepared.expected_revision
         && !owned_section_is_public_authority
     {
@@ -4345,12 +3877,10 @@ fn persist_exact_credential_transaction_inner(
     // A true env-domain no-op keeps the CAS revision and avoids publishing an
     // event or rewriting either durable member. Any credential or config
     // semantic change advances the one shared revision exactly once.
-    if (env_only
-        || notification_only
-        || cluster_only
-        || connect_only
-        || access_only
-        || active_section.is_some())
+    if (matches!(
+        scope,
+        EnvVars | Notifications | ClusterFabric | Connect | AccessControl
+    ) || active_section.is_some())
         && !exact_domain_changed
         && prepared.revision == prepared.expected_revision
     {
@@ -4429,7 +3959,7 @@ fn persist_exact_credential_transaction_inner(
         InstallMode::Exact,
         authority_expected_revision,
     )?;
-    if env_only {
+    if let ExactChanges::EnvVars(env_intents, _) = changes {
         authority_file.touched_env_names = env_intents.iter().cloned().collect();
     }
 
@@ -4455,7 +3985,7 @@ fn persist_exact_credential_transaction_inner(
                 .touched_refs
                 .first()
                 .cloned()
-                .ok_or_else(|| invalid_config("credential intent is empty"))?
+                .required("credential intent is empty")?
         } else {
             credential_ref("provider", "anthropic", "api_key")?
         };
@@ -4509,18 +4039,13 @@ fn persist_exact_credential_transaction_inner(
         && take_cluster_exact_after_manifest_test_fault(data_dir);
     #[cfg(not(any(test, feature = "test-utils")))]
     let cluster_fault_after_manifest = false;
-    if cluster_fault_after_manifest && cluster_post_commit.is_none() {
-        return Err(invalid_config(
-            "injected cluster exact transaction fault after manifest",
-        ));
-    }
+    invalid_if(
+        cluster_fault_after_manifest && cluster_post_commit.is_none(),
+        "injected cluster exact transaction fault after manifest",
+    )?;
     #[cfg(feature = "test-utils")]
-    if env_only {
-        if let Some(hook) = ENV_TRANSACTION_TEST_HOOK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
+    if scope == EnvVars {
+        if let Some(hook) = recover_silently(ENV_TRANSACTION_TEST_HOOK.lock()).take() {
             hook(data_dir);
         }
     }
@@ -4543,7 +4068,7 @@ fn persist_exact_credential_transaction_inner(
                 .touched_refs
                 .first()
                 .cloned()
-                .ok_or_else(|| invalid_config("credential intent is empty"))?
+                .required("credential intent is empty")?
         } else {
             credential_ref("provider", "anthropic", "api_key")?
         };
@@ -4567,7 +4092,7 @@ fn persist_exact_credential_transaction_inner(
         let reference = prepared
             .touched_refs
             .first()
-            .ok_or_else(|| invalid_config("cluster credential intent is empty"))?;
+            .required("cluster credential intent is empty")?;
         AtomicFileStore::new(data_dir.join(PROVIDERS_FILE)).write_bytes_without_backup(
             &serde_json::to_vec_pretty(&serde_json::json!({
                 "test_external_consumer": {
@@ -4593,18 +4118,18 @@ fn persist_exact_credential_transaction_inner(
             enabled: true,
         };
         data.as_object_mut()
-            .ok_or_else(|| invalid_config("cluster section data is invalid"))?
+            .required("cluster section data is invalid")?
             .entry("nodes".to_string())
             .or_insert_with(|| Value::Array(Vec::new()))
             .as_array_mut()
-            .ok_or_else(|| invalid_config("cluster node collection is invalid"))?
+            .required("cluster node collection is invalid")?
             .push(serde_json::to_value(external)?);
         let next_revision = revision
             .checked_add(1)
-            .ok_or_else(|| invalid_config("cluster section revision counter exhausted"))?;
+            .required("cluster section revision counter exhausted")?;
         let object = envelope
             .as_object_mut()
-            .ok_or_else(|| invalid_config("cluster section envelope is invalid"))?;
+            .required("cluster section envelope is invalid")?;
         object.insert("revision".to_string(), Value::from(next_revision));
         object.insert("data".to_string(), data);
         let bytes = serde_json::to_vec_pretty(&envelope)?;
@@ -4613,11 +4138,10 @@ fn persist_exact_credential_transaction_inner(
             &bytes,
             next_revision,
         )?;
-        if !AtomicFileStore::new(&target).write_bytes_if_hash(&current_hash, &bytes)? {
-            return Err(invalid_config(
-                "cluster section changed during test race injection",
-            ));
-        }
+        invalid_if(
+            !AtomicFileStore::new(&target).write_bytes_if_hash(&current_hash, &bytes)?,
+            "cluster section changed during test race injection",
+        )?;
     }
     #[cfg(test)]
     if fault == Some(MigrationFault::AfterManifest) {
@@ -4628,11 +4152,10 @@ fn persist_exact_credential_transaction_inner(
     let cluster_install_tracker = adopted_cluster_transaction.then(ClusterInstallTracker::new);
     let mut installed_cluster_candidate = None;
     let completion = (|| {
-        if cluster_fault_after_manifest {
-            return Err(invalid_config(
-                "injected cluster exact transaction fault after manifest",
-            ));
-        }
+        invalid_if(
+            cluster_fault_after_manifest,
+            "injected cluster exact transaction fault after manifest",
+        )?;
         install_pending(
             data_dir,
             &mut manifest,
@@ -4749,9 +4272,7 @@ fn persist_exact_credential_transaction_inner(
     if cluster_only && active_section.is_some() {
         let (actual_revision, actual_candidate) = installed_cluster_candidate
             .or_else(|| load_durable_cluster_candidate_under_migration_lock(data_dir).ok())
-            .ok_or_else(|| {
-                invalid_config("committed cluster transaction authority is unavailable")
-            })?;
+            .required("committed cluster transaction authority is unavailable")?;
         config.cluster_fabric = actual_candidate;
         if let Some(callback) = cluster_post_commit.as_mut() {
             let runtime = materialize_cluster_runtime_under_migration_lock(config, &store);
@@ -4816,13 +4337,21 @@ fn migrate_broker_with_fault(
 
 fn migrate_broker_inner(
     data_dir: &Path,
-    #[cfg_attr(not(test), allow(unused_variables))] fault: Option<MigrationFault>,
+    fault: Option<MigrationFault>,
 ) -> ConfigStoreResult<CredentialMigrationOutcome> {
-    with_migration_lock(data_dir, || migrate_broker_locked(data_dir, fault))
+    with_migration_lock(data_dir, || {
+        migrate_one_locked(data_dir, StandaloneSection::Broker, fault)
+    })
 }
 
-fn migrate_broker_locked(
+enum StandaloneSection {
+    Broker,
+    AccessControl,
+}
+
+fn migrate_one_locked(
     data_dir: &Path,
+    section: StandaloneSection,
     #[cfg_attr(not(test), allow(unused_variables))] fault: Option<MigrationFault>,
 ) -> ConfigStoreResult<CredentialMigrationOutcome> {
     cleanup_orphan_transaction_dirs(data_dir)?;
@@ -4836,8 +4365,17 @@ fn migrate_broker_locked(
     discard_uncommitted(data_dir)?;
 
     let mut extracted = Vec::new();
-    let Some(broker) = plan_broker_section(data_dir, &mut extracted, 1)? else {
-        let migrated_credentials = scrub_broker_credentials_from_backups(data_dir)?;
+    let planned = match section {
+        StandaloneSection::Broker => plan_broker_section(data_dir, &mut extracted, 1)?,
+        StandaloneSection::AccessControl => {
+            CredentialSidecar::AccessControl("section").plan_file(data_dir, &mut extracted, 1)?
+        }
+    };
+    let Some(plan) = planned else {
+        let migrated_credentials = match section {
+            StandaloneSection::Broker => scrub_broker_credentials_from_backups(data_dir)?,
+            StandaloneSection::AccessControl => 0,
+        };
         return Ok(CredentialMigrationOutcome {
             migrated_credentials,
             resumed: false,
@@ -4853,57 +4391,17 @@ fn migrate_broker_locked(
         data_dir,
         &prepared_credentials.bytes,
         credential_original.as_deref(),
-        [broker],
-        None,
-        #[cfg(test)]
-        fault,
-    )?;
-    Ok(CredentialMigrationOutcome {
-        migrated_credentials: prepared_credentials.added,
-        resumed: false,
-    })
-}
-
-fn migrate_access_control_locked(
-    data_dir: &Path,
-    #[cfg_attr(not(test), allow(unused_variables))] fault: Option<MigrationFault>,
-) -> ConfigStoreResult<CredentialMigrationOutcome> {
-    cleanup_orphan_transaction_dirs(data_dir)?;
-    if let Some(outcome) = recover_committed(
-        data_dir,
-        #[cfg(test)]
-        fault,
-    )? {
-        return Ok(outcome);
-    }
-    discard_uncommitted(data_dir)?;
-
-    let mut extracted = Vec::new();
-    let Some(section) = plan_access_control_section(data_dir, &mut extracted, 1)? else {
-        return Ok(CredentialMigrationOutcome {
-            migrated_credentials: 0,
-            resumed: false,
-        });
-    };
-    let credential_original = read_optional_target(&data_dir.join(CREDENTIALS_FILE))?;
-    let store = CredentialStore::open(data_dir);
-    let resolved = ExistingCredentials::Live(&store).resolve(extracted)?;
-    let prepared_credentials = store.prepare_migration(resolved)?;
-
-    staging::install_sections(
-        data_dir,
-        &prepared_credentials.bytes,
-        credential_original.as_deref(),
-        [section],
+        [plan],
         None,
         #[cfg(test)]
         fault.filter(|f| {
-            !matches!(
-                f,
-                MigrationFault::AfterStaging
-                    | MigrationFault::AfterJournal
-                    | MigrationFault::AfterManifest
-            )
+            matches!(section, StandaloneSection::Broker)
+                || !matches!(
+                    f,
+                    MigrationFault::AfterStaging
+                        | MigrationFault::AfterJournal
+                        | MigrationFault::AfterManifest
+                )
         }),
     )?;
     Ok(CredentialMigrationOutcome {
@@ -4931,18 +4429,9 @@ fn migrate_cluster_locked(
     data_dir: &Path,
     #[cfg_attr(not(test), allow(unused_variables))] fault: Option<MigrationFault>,
 ) -> ConfigStoreResult<CredentialMigrationOutcome> {
-    cleanup_orphan_transaction_dirs(data_dir)?;
-    let resumed = recover_committed(
-        data_dir,
-        #[cfg(test)]
-        None,
-    )?
-    .is_some();
-    discard_uncommitted(data_dir)?;
+    let resumed = recover_and_discard_locked(data_dir)?;
 
-    if crate::modular_authority_boundary_present(data_dir)? {
-        return Err(invalid_config("modular configuration authority appeared during cluster migration; legacy root access is forbidden"));
-    }
+    invalid_if(crate::modular_authority_boundary_present(data_dir)?, "modular configuration authority appeared during cluster migration; legacy root access is forbidden")?;
 
     let mut extracted = Vec::new();
     let section = plan_cluster_section(data_dir, &mut extracted, 1, true)?;
@@ -5012,13 +4501,12 @@ fn pending_cluster_refs_are_exclusive(data_dir: &Path) -> ConfigStoreResult<bool
         .files
         .iter()
         .find(|file| file.name == CONFIG_FILE)
-        .ok_or_else(|| invalid_config("committed cluster credential transaction is incomplete"))?;
+        .required("committed cluster credential transaction is incomplete")?;
     let staged = read_managed_file(data_dir, &manifest.stage_dir, &config_file.staged_name)?;
-    if sha256(&staged) != config_file.sha256 {
-        return Err(invalid_config(
-            "staged cluster configuration failed integrity validation",
-        ));
-    }
+    invalid_if(
+        sha256(&staged) != config_file.sha256,
+        "staged cluster configuration failed integrity validation",
+    )?;
     let mut refs = cluster_refs_from_document(&staged)?;
     refs.extend(cluster_refs_from_document(&read_target_or_empty(
         &data_dir.join(CONFIG_FILE),
@@ -5041,8 +4529,8 @@ fn pending_cluster_refs_are_exclusive(data_dir: &Path) -> ConfigStoreResult<bool
 
 fn provider_mcp_documents_are_migration_free(data_dir: &Path) -> ConfigStoreResult<bool> {
     let mut extracted = Vec::new();
-    let providers = plan_provider_section(data_dir, &mut extracted, 1)?;
-    let mcp = plan_mcp_section(data_dir, &mut extracted, 1)?;
+    let providers = CredentialSidecar::Providers.plan_file(data_dir, &mut extracted, 1)?;
+    let mcp = CredentialSidecar::Mcp.plan_file(data_dir, &mut extracted, 1)?;
     let root = plan_provider_instance_section(data_dir, &mut extracted, 1, true, false)?;
     if providers.is_some() || mcp.is_some() || root.is_some() || !extracted.is_empty() {
         return Ok(false);
@@ -5112,13 +4600,11 @@ fn migrate_inner_with_root_builtins_locked(
     }
     discard_uncommitted(data_dir)?;
 
-    if include_root_document && crate::modular_authority_boundary_present(data_dir)? {
-        return Err(invalid_config("modular configuration authority appeared during credential migration; legacy root access is forbidden"));
-    }
+    invalid_if(include_root_document && crate::modular_authority_boundary_present(data_dir)?, "modular configuration authority appeared during credential migration; legacy root access is forbidden")?;
 
     let mut extracted = Vec::new();
-    let providers = plan_provider_section(data_dir, &mut extracted, 1)?;
-    let mcp = plan_mcp_section(data_dir, &mut extracted, 1)?;
+    let providers = CredentialSidecar::Providers.plan_file(data_dir, &mut extracted, 1)?;
+    let mcp = CredentialSidecar::Mcp.plan_file(data_dir, &mut extracted, 1)?;
     let provider_instances = if include_root_document {
         plan_provider_instance_section(data_dir, &mut extracted, 1, true, include_root_builtins)?
     } else {
@@ -5186,11 +4672,10 @@ fn ensure_broker_backup_ownership(
         if let Some(object) = value.as_object_mut() {
             object.remove("credential_ref");
         }
-        if contains_credential_reference(&value, preferred_ref.as_str()) {
-            return Err(invalid_config(
-                "broker credential reference is shared inside broker backup",
-            ));
-        }
+        invalid_if(
+            contains_credential_reference(&value, preferred_ref.as_str()),
+            "broker credential reference is shared inside broker backup",
+        )?;
     }
     Ok(())
 }
@@ -5218,17 +4703,7 @@ fn scrub_authoritative_or_tombstoned_proxy_auth(
         .transpose()?;
     let reference = match tombstone_reference.as_ref() {
         Some(reference) => reference.clone(),
-        None => object
-            .get("proxy_auth_credential_ref")
-            .map(|value| {
-                value
-                    .as_str()
-                    .ok_or_else(|| {
-                        invalid_config("proxy auth credential reference must be a string")
-                    })
-                    .and_then(|value| CredentialRef::parse(value.to_string()))
-            })
-            .transpose()?
+        None => optional_reference(object.get("proxy_auth_credential_ref"), "proxy auth")?
             .unwrap_or(credential_ref("proxy", "default", "auth")?),
     };
     let authoritative = if tombstone_reference.is_some() {
@@ -5293,51 +4768,63 @@ fn consistent_legacy_secret(
     }
 }
 
+fn migrate_provider_key(
+    config: &mut Map<String, Value>,
+    owner: &str,
+    builtin: bool,
+    extracted: &mut Vec<ExtractedSecret>,
+    migration_generation: u64,
+) -> ConfigStoreResult<bool> {
+    let (domain, label) = if builtin {
+        ("provider", "provider")
+    } else {
+        ("provider_instance", "provider instance")
+    };
+    let Some(value) = take_consistent_legacy_secret(
+        config,
+        "api_key",
+        "api_key_encrypted",
+        &format!("{label} '{owner}' API key"),
+    )?
+    else {
+        return Ok(false);
+    };
+    invalid_if(
+        builtin
+            && matches!(value, LegacySecret::Plaintext(_))
+            && config.bool_field("api_key_from_env") == Some(true),
+        "environment-sourced provider plaintext must not be persisted",
+    )?;
+    let credential_ref =
+        existing_or_generated_ref(config.get("credential_ref"), domain, owner, "api_key")?;
+    config.insert(
+        "credential_ref".into(),
+        Value::String(credential_ref.as_str().to_owned()),
+    );
+    extracted.push(ExtractedSecret {
+        credential_ref,
+        value,
+        migration_generation,
+        kind: if builtin {
+            ExtractedSecretKind::ProviderBuiltin(owner.to_owned())
+        } else {
+            ExtractedSecretKind::ProviderInstance
+        },
+    });
+    Ok(true)
+}
+
 fn migrate_builtin_provider_credentials(
     object: &mut Map<String, Value>,
     extracted: &mut Vec<ExtractedSecret>,
     migration_generation: u64,
 ) -> ConfigStoreResult<bool> {
     let mut changed = false;
-    for provider in ["openai", "anthropic", "gemini", "bodhi"] {
-        let Some(config) = object.get_mut(provider).and_then(Value::as_object_mut) else {
-            continue;
-        };
-        let from_environment = config
-            .get("api_key_from_env")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let secret = take_consistent_legacy_secret(
-            config,
-            "api_key",
-            "api_key_encrypted",
-            &format!("provider '{provider}' API key"),
-        )?;
-        if matches!(secret.as_ref(), Some(LegacySecret::Plaintext(_))) && from_environment {
-            return Err(invalid_config(
-                "environment-sourced provider plaintext must not be persisted",
-            ));
+    for provider in PROVIDER_ALIASES {
+        if let Some(config) = object.object_field_mut(provider) {
+            changed |=
+                migrate_provider_key(config, provider, true, extracted, migration_generation)?;
         }
-        if secret.is_none() {
-            continue;
-        }
-        let reference = existing_or_generated_ref(
-            config.get("credential_ref"),
-            "provider",
-            provider,
-            "api_key",
-        )?;
-        config.insert(
-            "credential_ref".to_string(),
-            Value::String(reference.as_str().to_string()),
-        );
-        extracted.push(ExtractedSecret {
-            credential_ref: reference,
-            value: secret.expect("one provider credential exists"),
-            migration_generation,
-            kind: ExtractedSecretKind::ProviderBuiltin(provider.to_string()),
-        });
-        changed = true;
     }
     Ok(changed)
 }
@@ -5352,81 +4839,48 @@ fn migrate_provider_instance_credentials(
     };
     let instances = instances
         .as_object_mut()
-        .ok_or_else(|| invalid_config("provider_instances must be an object"))?;
+        .required("provider_instances must be an object")?;
     let mut changed = false;
     for (instance_id, value) in instances {
         let instance = value
             .as_object_mut()
-            .ok_or_else(|| invalid_config("provider instance must be an object"))?;
-        let secret = take_consistent_legacy_secret(
+            .required("provider instance must be an object")?;
+        changed |= migrate_provider_key(
             instance,
-            "api_key",
-            "api_key_encrypted",
-            &format!("provider instance '{instance_id}' API key"),
-        )?;
-        if secret.is_none() {
-            continue;
-        }
-        let reference = existing_or_generated_ref(
-            instance.get("credential_ref"),
-            "provider_instance",
             instance_id,
-            "api_key",
-        )?;
-        instance.insert(
-            "credential_ref".to_string(),
-            Value::String(reference.as_str().to_string()),
-        );
-        extracted.push(ExtractedSecret {
-            credential_ref: reference,
-            value: secret.expect("one provider-instance credential exists"),
+            false,
+            extracted,
             migration_generation,
-            kind: ExtractedSecretKind::ProviderInstance,
-        });
-        changed = true;
+        )?;
     }
     Ok(changed)
 }
 
-fn plan_provider_section(
-    data_dir: &Path,
-    extracted: &mut Vec<ExtractedSecret>,
-    minimum_generation: u64,
-) -> ConfigStoreResult<Option<PlannedSection>> {
-    let path = data_dir.join(PROVIDERS_FILE);
-    let original = match read_file_reject_symlink(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    plan_provider_document(original, extracted, minimum_generation)
+fn parse_reference(value: &Value, owner: &str) -> ConfigStoreResult<CredentialRef> {
+    let raw = value
+        .as_str()
+        .ok_or_else(|| invalid_config(format!("{owner} credential reference must be a string")))?;
+    CredentialRef::parse(raw.to_owned())
 }
 
-fn plan_provider_document(
-    original: Vec<u8>,
-    extracted: &mut Vec<ExtractedSecret>,
-    minimum_generation: u64,
-) -> ConfigStoreResult<Option<PlannedSection>> {
-    let mut root: Value = serde_json::from_slice(&original)?;
-    let (data, revision) = section_data_mut(&mut root)?;
-    let migration_generation = next_revision(revision.unwrap_or(0))?.max(minimum_generation);
-    let object = data
-        .as_object_mut()
-        .ok_or_else(|| invalid_config("provider section must be an object"))?;
-    let mut changed =
-        migrate_builtin_provider_credentials(object, extracted, migration_generation)?;
-    changed |= migrate_provider_instance_credentials(object, extracted, migration_generation)?;
-    if !changed {
-        return Ok(None);
+fn optional_reference(
+    value: Option<&Value>,
+    owner: &str,
+) -> ConfigStoreResult<Option<CredentialRef>> {
+    value.map(|value| parse_reference(value, owner)).transpose()
+}
+
+fn named_references<'a>(
+    items: impl IntoIterator<Item = (&'a str, &'a Value)>,
+    owner: &str,
+) -> ConfigStoreResult<BTreeMap<String, CredentialRef>> {
+    let mut refs = BTreeMap::new();
+    for (name, item) in items {
+        if let Some(value) = optional_reference(item.get("credential_ref"), owner)? {
+            refs.insert(name.to_owned(), value);
+        }
     }
-    validate_provider_data(data)?;
-    advance_or_wrap(&mut root, revision.is_some(), migration_generation);
-    Ok(Some(PlannedSection {
-        name: PROVIDERS_FILE,
-        bytes: serde_json::to_vec_pretty(&root)?,
-        original,
-        migration_generation,
-    }))
+    Ok(refs)
 }
 
 fn provider_instance_refs_from_document(
@@ -5441,24 +4895,11 @@ fn provider_instance_refs_from_document(
     };
     let instances = instances
         .as_object()
-        .ok_or_else(|| invalid_config("provider_instances must be an object"))?;
-    instances
-        .iter()
-        .filter_map(|(instance_id, value)| {
-            value
-                .get("credential_ref")
-                .map(|value| (instance_id, value))
-        })
-        .map(|(instance_id, value)| {
-            let value = value.as_str().ok_or_else(|| {
-                invalid_config("provider instance credential reference must be a string")
-            })?;
-            Ok((
-                instance_id.clone(),
-                CredentialRef::parse(value.to_string())?,
-            ))
-        })
-        .collect()
+        .required("provider_instances must be an object")?;
+    named_references(
+        instances.iter().map(|(id, v)| (id.as_str(), v)),
+        "provider instance",
+    )
 }
 
 fn provider_refs_from_document(bytes: &[u8]) -> ConfigStoreResult<BTreeMap<String, CredentialRef>> {
@@ -5466,23 +4907,12 @@ fn provider_refs_from_document(bytes: &[u8]) -> ConfigStoreResult<BTreeMap<Strin
         return Ok(BTreeMap::new());
     }
     let root: Value = serde_json::from_slice(bytes)?;
-    ["openai", "anthropic", "gemini", "bodhi"]
-        .into_iter()
-        .filter_map(|provider| {
-            root.get(provider)
-                .and_then(|value| value.get("credential_ref"))
-                .map(|value| (provider, value))
-        })
-        .map(|(provider, value)| {
-            let value = value
-                .as_str()
-                .ok_or_else(|| invalid_config("provider credential reference must be a string"))?;
-            Ok((
-                provider.to_string(),
-                CredentialRef::parse(value.to_string())?,
-            ))
-        })
-        .collect()
+    named_references(
+        PROVIDER_ALIASES
+            .into_iter()
+            .filter_map(|id| root.get(id).map(|v| (id, v))),
+        "provider",
+    )
 }
 
 fn mcp_refs_from_document(bytes: &[u8]) -> ConfigStoreResult<BTreeSet<CredentialRef>> {
@@ -5528,18 +4958,18 @@ fn env_refs_from_document(bytes: &[u8]) -> ConfigStoreResult<BTreeMap<String, Cr
         return Ok(BTreeMap::new());
     }
     let root: Value = serde_json::from_slice(bytes)?;
-    let Some(entries) = root.get("env_vars").and_then(Value::as_array) else {
+    let Some(entries) = root.array_field("env_vars") else {
         return Ok(BTreeMap::new());
     };
     let mut refs = BTreeMap::new();
     for entry in entries {
-        let Some(name) = entry.get("name").and_then(Value::as_str) else {
+        let Some(name) = entry.str_field("name") else {
             continue;
         };
         if let Some(raw) = entry.get("credential_ref") {
             let raw = raw
                 .as_str()
-                .ok_or_else(|| invalid_config("env credential reference must be a string"))?;
+                .required("env credential reference must be a string")?;
             refs.insert(name.to_string(), CredentialRef::parse(raw.to_string())?);
         }
     }
@@ -5553,21 +4983,15 @@ fn notification_refs_from_document(
         return Ok(BTreeMap::new());
     }
     let root: Value = serde_json::from_slice(bytes)?;
-    let mut refs = BTreeMap::new();
-    for channel in ["ntfy", "bark"] {
-        let Some(raw) = root
-            .get("notifications")
-            .and_then(|value| value.get(channel))
-            .and_then(|value| value.get("credential_ref"))
-        else {
-            continue;
-        };
-        let raw = raw
-            .as_str()
-            .ok_or_else(|| invalid_config("notification credential reference must be a string"))?;
-        refs.insert(channel.to_string(), CredentialRef::parse(raw.to_string())?);
-    }
-    Ok(refs)
+    let Some(notifications) = root.get("notifications") else {
+        return Ok(BTreeMap::new());
+    };
+    named_references(
+        ["ntfy", "bark"]
+            .into_iter()
+            .filter_map(|id| notifications.get(id).map(|v| (id, v))),
+        "notification",
+    )
 }
 
 fn plan_cluster_section(
@@ -5576,14 +5000,8 @@ fn plan_cluster_section(
     minimum_generation: u64,
     tolerate_corrupt_root: bool,
 ) -> ConfigStoreResult<Option<PlannedSection>> {
-    let path = data_dir.join(CONFIG_FILE);
-    let original = match read_file_reject_symlink(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) if tolerate_corrupt_root && error.kind() == std::io::ErrorKind::IsADirectory => {
-            return Ok(None);
-        }
-        Err(error) => return Err(error.into()),
+    let Some(original) = read_migration_root(data_dir, tolerate_corrupt_root)? else {
+        return Ok(None);
     };
     let mut planned_extracted = Vec::new();
     match plan_cluster_document(original, &mut planned_extracted, minimum_generation) {
@@ -5610,11 +5028,8 @@ fn plan_cluster_document(
     let mut root: Value = serde_json::from_slice(&original)?;
     let root_object = root
         .as_object_mut()
-        .ok_or_else(|| invalid_config("root configuration must be an object"))?;
-    let Some(cluster) = root_object
-        .get_mut("cluster_fabric")
-        .and_then(Value::as_object_mut)
-    else {
+        .required("root configuration must be an object")?;
+    let Some(cluster) = root_object.object_field_mut("cluster_fabric") else {
         return Ok(None);
     };
     let credential_refs_value = cluster.remove("credential_refs");
@@ -5628,12 +5043,11 @@ fn plan_cluster_document(
             ));
         }
     };
-    let Some(nodes) = cluster.get_mut("nodes").and_then(Value::as_array_mut) else {
-        if !credential_refs.is_empty() {
-            return Err(invalid_config(
-                "cluster credential metadata references an unknown node",
-            ));
-        }
+    let Some(nodes) = cluster.array_field_mut("nodes") else {
+        invalid_if(
+            !credential_refs.is_empty(),
+            "cluster credential metadata references an unknown node",
+        )?;
         if had_credential_refs {
             cluster.insert(
                 "credential_refs".to_string(),
@@ -5648,16 +5062,16 @@ fn plan_cluster_document(
     for node in nodes {
         let node = node
             .as_object_mut()
-            .ok_or_else(|| invalid_config("cluster node must be an object"))?;
+            .required("cluster node must be an object")?;
         let node_id = node
-            .get("id")
-            .and_then(Value::as_str)
+            .str_field("id")
             .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| invalid_config("cluster node id is empty"))?
+            .required("cluster node id is empty")?
             .to_string();
-        if !node_ids.insert(node_id.clone()) {
-            return Err(invalid_config("cluster node ids must be unique"));
-        }
+        invalid_if(
+            !node_ids.insert(node_id.clone()),
+            "cluster node ids must be unique",
+        )?;
         let metadata_value = credential_refs.remove(&node_id);
         let had_metadata = metadata_value.is_some();
         let mut metadata = match metadata_value {
@@ -5670,17 +5084,15 @@ fn plan_cluster_document(
             }
         };
         let placement = node
-            .get_mut("placement")
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| invalid_config("cluster node placement is invalid"))?;
-        match placement.get("type").and_then(Value::as_str) {
+            .object_field_mut("placement")
+            .required("cluster node placement is invalid")?;
+        match placement.str_field("type") {
             Some("local") => ensure_cluster_metadata_empty(&metadata, "local cluster node")?,
             Some("ssh") => {
                 let auth = placement
-                    .get_mut("auth")
-                    .and_then(Value::as_object_mut)
-                    .ok_or_else(|| invalid_config("cluster SSH authentication is invalid"))?;
-                match auth.get("method").and_then(Value::as_str) {
+                    .object_field_mut("auth")
+                    .required("cluster SSH authentication is invalid")?;
+                match auth.str_field("method") {
                     Some("system_ssh_config") => {
                         ensure_cluster_metadata_empty(&metadata, "system SSH node")?
                     }
@@ -5754,14 +5166,12 @@ fn plan_cluster_document(
             credential_refs.insert(node_id, Value::Object(metadata));
         }
     }
-    if !credential_refs
-        .keys()
-        .all(|node_id| node_ids.contains(node_id))
-    {
-        return Err(invalid_config(
-            "cluster credential metadata references an unknown node",
-        ));
-    }
+    invalid_if(
+        !credential_refs
+            .keys()
+            .all(|node_id| node_ids.contains(node_id)),
+        "cluster credential metadata references an unknown node",
+    )?;
     if had_credential_refs || !credential_refs.is_empty() {
         cluster.insert(
             "credential_refs".to_string(),
@@ -5838,11 +5248,10 @@ fn migrate_cluster_auth_field(
                     "legacy cluster credential could not be decrypted".to_string()
                 })
             })?;
-            if plaintext != decrypted {
-                return Err(invalid_config(
-                    "legacy cluster credential fields contain conflicting values",
-                ));
-            }
+            invalid_if(
+                plaintext != decrypted,
+                "legacy cluster credential fields contain conflicting values",
+            )?;
             Some(LegacySecret::Plaintext(plaintext))
         }
         (Some(plaintext), None) => Some(LegacySecret::Plaintext(plaintext)),
@@ -5855,26 +5264,24 @@ fn migrate_cluster_auth_field(
         .map(|value| {
             value
                 .as_str()
-                .ok_or_else(|| invalid_config("cluster credential reference must be a string"))
+                .required("cluster credential reference must be a string")
         })
         .transpose()?
         .map(|value| CredentialRef::parse(value.to_string()))
         .transpose()?;
-    if explicit_ref
-        .as_ref()
-        .is_some_and(|value| value != &canonical)
-    {
-        return Err(invalid_config(
-            "cluster credential reference is not canonical",
-        ));
-    }
+    invalid_if(
+        explicit_ref
+            .as_ref()
+            .is_some_and(|value| value != &canonical),
+        "cluster credential reference is not canonical",
+    )?;
     let previous_configured = metadata.get(configured_key).cloned();
     let configured = previous_configured
         .as_ref()
         .map(|value| {
-            value.as_bool().ok_or_else(|| {
-                invalid_config("cluster credential configured metadata must be boolean")
-            })
+            value
+                .as_bool()
+                .required("cluster credential configured metadata must be boolean")
         })
         .transpose()?
         .unwrap_or(false)
@@ -5920,7 +5327,7 @@ fn cluster_refs_from_document(bytes: &[u8]) -> ConfigStoreResult<BTreeSet<Creden
     for metadata in entries.values() {
         let metadata = metadata
             .as_object()
-            .ok_or_else(|| invalid_config("cluster node credential metadata must be an object"))?;
+            .required("cluster node credential metadata must be an object")?;
         for key in [
             "password_credential_ref",
             "private_key_credential_ref",
@@ -5929,10 +5336,7 @@ fn cluster_refs_from_document(bytes: &[u8]) -> ConfigStoreResult<BTreeSet<Creden
             let Some(value) = metadata.get(key) else {
                 continue;
             };
-            let value = value
-                .as_str()
-                .ok_or_else(|| invalid_config("cluster credential reference must be a string"))?;
-            refs.insert(CredentialRef::parse(value.to_string())?);
+            refs.insert(parse_reference(value, "cluster")?);
         }
     }
     Ok(refs)
@@ -6003,8 +5407,7 @@ fn scrub_cluster_credentials_from_backups(data_dir: &Path) -> ConfigStoreResult<
         let planned = plan_cluster_document(bytes.clone(), &mut extracted, 1)?;
         let candidate = planned
             .as_ref()
-            .map(|section| section.bytes.clone())
-            .unwrap_or_else(|| bytes.clone());
+            .map_or_else(|| bytes.clone(), |section| section.bytes.clone());
         refs.extend(cluster_refs_from_document(&candidate)?);
         if planned.is_some() {
             plans.push((path, candidate, extracted));
@@ -6042,18 +5445,8 @@ fn plan_provider_instance_section(
     tolerate_corrupt_root: bool,
     include_root_builtins: bool,
 ) -> ConfigStoreResult<Option<PlannedSection>> {
-    let path = data_dir.join(CONFIG_FILE);
-    let original = match read_file_reject_symlink(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        // A non-file at the optional root-config location cannot contain a
-        // provider-instance migration source. Leave it for Config's normal
-        // root write/recovery handling while still propagating real read and
-        // permission failures.
-        Err(error) if tolerate_corrupt_root && error.kind() == std::io::ErrorKind::IsADirectory => {
-            return Ok(None);
-        }
-        Err(error) => return Err(error.into()),
+    let Some(original) = read_migration_root(data_dir, tolerate_corrupt_root)? else {
+        return Ok(None);
     };
     let mut root_extracted = Vec::new();
     let planned = plan_provider_instance_document(
@@ -6092,7 +5485,7 @@ fn plan_provider_instance_document(
     let mut root: Value = serde_json::from_slice(&original)?;
     let object = root
         .as_object_mut()
-        .ok_or_else(|| invalid_config("root configuration must be an object"))?;
+        .required("root configuration must be an object")?;
     let migration_generation = minimum_generation;
     let mut changed = migrate_proxy_auth(object, extracted, migration_generation)?;
     changed |= migrate_env_vars(object, extracted, migration_generation)?;
@@ -6101,7 +5494,7 @@ fn plan_provider_instance_document(
         if let Some(providers) = object.get_mut("providers") {
             let providers = providers
                 .as_object_mut()
-                .ok_or_else(|| invalid_config("providers must be an object"))?;
+                .required("providers must be an object")?;
             changed |=
                 migrate_builtin_provider_credentials(providers, extracted, migration_generation)?;
         }
@@ -6118,133 +5511,42 @@ fn plan_provider_instance_document(
     }))
 }
 
+/// Keep the last changed document. A no-op planner can still have modified
+/// its scratch JSON, so only pass on bytes it explicitly chose to publish.
 fn plan_facade_root_document(
-    original: Vec<u8>,
+    original: &[u8],
     extracted: &mut Vec<ExtractedSecret>,
-    migration_generation: u64,
     access_repair_slot: &str,
-) -> ConfigStoreResult<Option<PlannedSection>> {
-    let provider =
-        plan_provider_instance_document(original.clone(), extracted, migration_generation, true)?;
-    let provider_changed = provider.is_some();
-    let provider_bytes = provider
-        .as_ref()
-        .map(|section| section.bytes.clone())
-        .unwrap_or_else(|| original.clone());
-    let mut root_after_provider: Value = serde_json::from_slice(&provider_bytes)?;
-    let root_object = root_after_provider
+) -> ConfigStoreResult<Option<Vec<u8>>> {
+    let mut update = plan_provider_instance_document(original.to_vec(), extracted, 1, true)?
+        .map(|section| section.bytes);
+    let mut root: Value = serde_json::from_slice(update.as_deref().unwrap_or(original))?;
+    let object = root
         .as_object_mut()
-        .ok_or_else(|| invalid_config("root configuration must be an object"))?;
-    let root_mcp = if let Some(mcp) = if root_object.contains_key("mcpServers") {
-        root_object.get_mut("mcpServers")
-    } else {
-        root_object.get_mut("mcp")
-    } {
-        let changed = migrate_mcp_document_data(mcp, extracted, migration_generation)?;
-        if changed {
+        .required("root configuration must be an object")?;
+    if let Some(mcp) = root_mcp_mut(object) {
+        if migrate_mcp_document_data(mcp, extracted, 1)? {
             validate_mcp_data(mcp)?;
-        }
-        changed
-    } else {
-        false
-    };
-    let root_mcp_bytes = if root_mcp {
-        serde_json::to_vec_pretty(&root_after_provider)?
-    } else {
-        provider_bytes
-    };
-    let cluster = plan_cluster_document(root_mcp_bytes.clone(), extracted, migration_generation)?;
-    let cluster_changed = cluster.is_some();
-    let cluster_bytes = cluster
-        .as_ref()
-        .map(|section| section.bytes.clone())
-        .unwrap_or(root_mcp_bytes);
-    let mut root_after_cluster: Value = serde_json::from_slice(&cluster_bytes)?;
-    let connect_changed = root_after_cluster
-        .as_object_mut()
-        .and_then(|root| root.get_mut("connect"))
-        .map(|connect| migrate_connect_credentials(connect, extracted, migration_generation))
-        .transpose()?
-        .unwrap_or(false);
-    let access_changed = root_after_cluster
-        .as_object_mut()
-        .and_then(|root| root.get_mut("access_control"))
-        .map(|access| {
-            migrate_access_control_credentials(
-                access,
-                extracted,
-                migration_generation,
-                access_repair_slot,
-            )
-        })
-        .transpose()?
-        .unwrap_or(false);
-    if !provider_changed && !root_mcp && !cluster_changed && !connect_changed && !access_changed {
-        return Ok(None);
-    }
-    Ok(Some(PlannedSection {
-        name: CONFIG_FILE,
-        bytes: if connect_changed || access_changed {
-            serde_json::to_vec_pretty(&root_after_cluster)?
-        } else {
-            cluster_bytes
-        },
-        original,
-        migration_generation,
-    }))
-}
-
-fn plan_access_control_section(
-    data_dir: &Path,
-    extracted: &mut Vec<ExtractedSecret>,
-    minimum_generation: u64,
-) -> ConfigStoreResult<Option<PlannedSection>> {
-    let path = data_dir.join(ACCESS_CONTROL_FILE);
-    let original = match read_file_reject_symlink(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let structurally_parseable = serde_json::from_slice::<Value>(&original)
-        .ok()
-        .is_some_and(|mut document| section_data_mut(&mut document).is_ok());
-    if structurally_parseable {
-        plan_access_control_document(original, extracted, minimum_generation, "section")
-    } else {
-        let migration_generation =
-            opaque_access_control_repair_generation(data_dir, minimum_generation)?;
-        plan_opaque_access_control_document(original, extracted, migration_generation, "section")
-            .map(Some)
-    }
-}
-
-fn plan_access_control_document(
-    original: Vec<u8>,
-    extracted: &mut Vec<ExtractedSecret>,
-    minimum_generation: u64,
-    repair_slot: &str,
-) -> ConfigStoreResult<Option<PlannedSection>> {
-    let mut root: Value = serde_json::from_slice(&original)?;
-    let (data, revision) = section_data_mut(&mut root)?;
-    let migration_generation = next_revision(revision.unwrap_or(0))?.max(minimum_generation);
-    if !migrate_access_control_credentials(data, extracted, migration_generation, repair_slot)? {
-        return Ok(None);
-    }
-    let access: Option<crate::AccessControlConfig> = serde_json::from_value(data.clone())?;
-    if let Some(access) = access.as_ref() {
-        if access.devices.iter().any(|device| !device.token_configured) {
-            return Err(invalid_config(
-                "access-control device has no token verifier",
-            ));
+            update = Some(serde_json::to_vec_pretty(&root)?);
         }
     }
-    advance_or_wrap(&mut root, revision.is_some(), migration_generation);
-    Ok(Some(PlannedSection {
-        name: ACCESS_CONTROL_FILE,
-        bytes: serde_json::to_vec_pretty(&root)?,
-        original,
-        migration_generation,
-    }))
+    if let Some(section) =
+        plan_cluster_document(update.as_deref().unwrap_or(original).to_vec(), extracted, 1)?
+    {
+        update = Some(section.bytes);
+    }
+    let mut root: Value = serde_json::from_slice(update.as_deref().unwrap_or(original))?;
+    let mut changed = false;
+    if let Some(connect) = root.get_mut("connect") {
+        changed |= migrate_connect_credentials(connect, extracted, 1)?;
+    }
+    if let Some(access) = root.get_mut("access_control") {
+        changed |= migrate_access_control_credentials(access, extracted, 1, access_repair_slot)?;
+    }
+    if changed {
+        update = Some(serde_json::to_vec_pretty(&root)?);
+    }
+    Ok(update)
 }
 
 fn opaque_access_control_repair_generation(
@@ -6261,10 +5563,10 @@ fn opaque_access_control_repair_generation(
             }
         }
     }
-    for suffix in ["", ".bak", ".bak.1", ".bak.2"] {
-        let Some(bytes) =
-            read_optional_target(&data_dir.join(format!("{ACCESS_CONTROL_FILE}{suffix}")))?
-        else {
+    for path in std::iter::once(data_dir.join(ACCESS_CONTROL_FILE))
+        .chain(backup_paths(data_dir, ACCESS_CONTROL_FILE))
+    {
+        let Some(bytes) = read_optional_target(&path)? else {
             continue;
         };
         let Ok(document) = serde_json::from_slice::<Value>(&bytes) else {
@@ -6273,10 +5575,8 @@ fn opaque_access_control_repair_generation(
         let Some(object) = document.as_object() else {
             continue;
         };
-        if object.get("schema_version").and_then(Value::as_u64) == Some(1)
-            && object.contains_key("data")
-        {
-            if let Some(revision) = object.get("revision").and_then(Value::as_u64) {
+        if object.u64_field("schema_version") == Some(1) && object.contains_key("data") {
+            if let Some(revision) = object.u64_field("revision") {
                 revision_floor = revision_floor.max(revision);
             }
         }
@@ -6335,6 +5635,60 @@ pub(crate) fn sanitize_access_control_for_preflight(value: &mut Value) -> Config
     Ok(())
 }
 
+/// Migrate an access verifier or retain its exact canonical binding. An
+/// unconfigured password is valid. Each device requires a usable binding.
+fn migrate_access_verifier(
+    fields: &mut Map<String, Value>,
+    prefix: &str,
+    canonical: CredentialRef,
+    extracted: &mut Vec<ExtractedSecret>,
+    migration_generation: u64,
+    repair_required: &mut bool,
+) -> bool {
+    let hash = fields.remove(&format!("{prefix}_hash"));
+    let salt = fields.remove(&format!("{prefix}_salt"));
+    let ref_key = format!("{prefix}_credential_ref");
+    let flag_key = format!("{prefix}_configured");
+    let reference = fields.remove(&ref_key);
+    let configured = fields.remove(&flag_key);
+    let binding = Value::String(canonical.as_str().to_owned());
+    let has_reference = reference.as_ref() == Some(&binding);
+    let enabled = configured == Some(Value::Bool(true));
+
+    if hash.is_some() || salt.is_some() {
+        let verifier = match (hash, salt) {
+            (Some(Value::String(hash)), Some(Value::String(salt)))
+                if !hash.is_empty() && !salt.is_empty() =>
+            {
+                crate::config_crypto::encode_access_verifier(&hash, &salt).ok()
+            }
+            _ => None,
+        };
+        let Some(verifier) = verifier else {
+            *repair_required = true;
+            fields.insert(flag_key, Value::Bool(false));
+            return false;
+        };
+        *repair_required |=
+            (reference.is_some() && !has_reference) || (configured.is_some() && !enabled);
+        extracted.push(ExtractedSecret {
+            credential_ref: canonical,
+            value: LegacySecret::Plaintext(verifier),
+            migration_generation,
+            kind: ExtractedSecretKind::AccessControl,
+        });
+    } else if !has_reference || !enabled {
+        if reference.is_some() || configured.is_some() {
+            *repair_required |= reference.is_some() || configured != Some(Value::Bool(false));
+            fields.insert(flag_key, Value::Bool(false));
+        }
+        return false;
+    }
+    fields.insert(ref_key, binding);
+    fields.insert(flag_key, Value::Bool(true));
+    true
+}
+
 fn migrate_access_control_credentials(
     value: &mut Value,
     extracted: &mut Vec<ExtractedSecret>,
@@ -6344,7 +5698,6 @@ fn migrate_access_control_credentials(
     if value.is_null() {
         return Ok(false);
     }
-    let original = value.clone();
     let mut repair_required = false;
     let mut access = match value.as_object() {
         Some(access) => access.clone(),
@@ -6399,78 +5752,14 @@ fn migrate_access_control_credentials(
         repair_required = true;
     }
 
-    let password_hash = access.remove("password_hash");
-    let password_salt = access.remove("password_salt");
-    let previous_password_ref = access.remove("password_credential_ref");
-    let previous_password_configured = access.remove("password_configured");
-    let canonical_password = crate::config_crypto::access_password_credential_ref()?;
-    let raw_password_present = password_hash.is_some() || password_salt.is_some();
-    let migrated_password = match (password_hash.as_ref(), password_salt.as_ref()) {
-        (Some(Value::String(hash)), Some(Value::String(salt)))
-            if !hash.is_empty() && !salt.is_empty() =>
-        {
-            match crate::config_crypto::encode_access_verifier(hash, salt) {
-                Ok(verifier) => Some(verifier),
-                Err(_) => {
-                    repair_required = true;
-                    None
-                }
-            }
-        }
-        (None, None) => None,
-        _ => {
-            repair_required = true;
-            None
-        }
-    };
-    if let Some(verifier) = migrated_password {
-        let metadata_valid = previous_password_configured
-            .as_ref()
-            .is_none_or(|value| value.as_bool() == Some(true))
-            && previous_password_ref
-                .as_ref()
-                .is_none_or(|value| value.as_str() == Some(canonical_password.as_str()));
-        repair_required |= !metadata_valid;
-        access.insert(
-            "password_credential_ref".to_string(),
-            Value::String(canonical_password.as_str().to_string()),
-        );
-        access.insert("password_configured".to_string(), Value::Bool(true));
-        extracted.push(ExtractedSecret {
-            credential_ref: canonical_password,
-            value: LegacySecret::Plaintext(verifier),
-            migration_generation,
-            kind: ExtractedSecretKind::AccessControl,
-        });
-    } else if !raw_password_present {
-        let configured = previous_password_configured
-            .as_ref()
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let reference = previous_password_ref.as_ref().and_then(Value::as_str);
-        let binding_valid = (configured && reference == Some(canonical_password.as_str()))
-            || (!configured && reference.is_none());
-        let metadata_typed = previous_password_configured
-            .as_ref()
-            .is_none_or(Value::is_boolean)
-            && previous_password_ref.as_ref().is_none_or(Value::is_string);
-        if binding_valid && metadata_typed {
-            if configured {
-                access.insert(
-                    "password_credential_ref".to_string(),
-                    Value::String(canonical_password.as_str().to_string()),
-                );
-                access.insert("password_configured".to_string(), Value::Bool(true));
-            } else if previous_password_configured.is_some() {
-                access.insert("password_configured".to_string(), Value::Bool(false));
-            }
-        } else {
-            repair_required = true;
-            access.insert("password_configured".to_string(), Value::Bool(false));
-        }
-    } else {
-        access.insert("password_configured".to_string(), Value::Bool(false));
-    }
+    migrate_access_verifier(
+        &mut access,
+        "password",
+        crate::config_crypto::access_password_credential_ref()?,
+        extracted,
+        migration_generation,
+        &mut repair_required,
+    );
 
     let original_had_devices = access.contains_key("devices");
     let original_devices = access.remove("devices");
@@ -6480,7 +5769,7 @@ fn migrate_access_control_credentials(
         None => {}
         Some(Value::Array(devices)) => {
             for raw_device in devices {
-                let Some(mut device) = raw_device.as_object().cloned() else {
+                let Value::Object(mut device) = raw_device else {
                     repair_required = true;
                     continue;
                 };
@@ -6503,8 +5792,7 @@ fn migrate_access_control_credentials(
                     device.retain(|key, _| known_device_fields.contains(&key.as_str()));
                 }
                 let Some(device_id) = device
-                    .get("device_id")
-                    .and_then(Value::as_str)
+                    .str_field("device_id")
                     .filter(|id| !id.trim().is_empty())
                     .map(str::to_string)
                 else {
@@ -6523,74 +5811,28 @@ fn migrate_access_control_credentials(
                     continue;
                 }
 
-                let token_hash = device.remove("token_hash");
-                let token_salt = device.remove("token_salt");
-                let previous_ref = device.remove("token_credential_ref");
-                let previous_configured = device.remove("token_configured");
                 let Ok(canonical) = crate::config_crypto::access_device_credential_ref(&device_id)
                 else {
                     repair_required = true;
                     continue;
                 };
-                let raw_token_present = token_hash.is_some() || token_salt.is_some();
-                let migrated_token = match (token_hash.as_ref(), token_salt.as_ref()) {
-                    (Some(Value::String(hash)), Some(Value::String(salt)))
-                        if !hash.is_empty() && !salt.is_empty() =>
-                    {
-                        crate::config_crypto::encode_access_verifier(hash, salt).ok()
-                    }
-                    _ => None,
-                };
-                if raw_token_present && migrated_token.is_none() {
+                if !migrate_access_verifier(
+                    &mut device,
+                    "token",
+                    canonical,
+                    extracted,
+                    migration_generation,
+                    &mut repair_required,
+                ) {
                     repair_required = true;
                     continue;
                 }
-                if let Some(verifier) = migrated_token {
-                    let metadata_valid = previous_configured
-                        .as_ref()
-                        .is_none_or(|item| item.as_bool() == Some(true))
-                        && previous_ref
-                            .as_ref()
-                            .is_none_or(|item| item.as_str() == Some(canonical.as_str()));
-                    repair_required |= !metadata_valid;
-                    device.insert(
-                        "token_credential_ref".to_string(),
-                        Value::String(canonical.as_str().to_string()),
-                    );
-                    device.insert("token_configured".to_string(), Value::Bool(true));
-                    extracted.push(ExtractedSecret {
-                        credential_ref: canonical,
-                        value: LegacySecret::Plaintext(verifier),
-                        migration_generation,
-                        kind: ExtractedSecretKind::AccessControl,
-                    });
-                } else {
-                    let configured = previous_configured
-                        .as_ref()
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let metadata_valid = configured
-                        && previous_ref.as_ref().and_then(Value::as_str)
-                            == Some(canonical.as_str())
-                        && previous_configured.as_ref().is_some_and(Value::is_boolean)
-                        && previous_ref.as_ref().is_some_and(Value::is_string);
-                    if !metadata_valid {
-                        repair_required = true;
-                        continue;
-                    }
-                    device.insert(
-                        "token_credential_ref".to_string(),
-                        Value::String(canonical.as_str().to_string()),
-                    );
-                    device.insert("token_configured".to_string(), Value::Bool(true));
-                }
-                if serde_json::from_value::<crate::DeviceCredential>(Value::Object(device.clone()))
-                    .is_err()
-                {
+                let device = Value::Object(device);
+                if crate::DeviceCredential::deserialize(&device).is_err() {
                     repair_required = true;
                     continue;
                 }
-                sanitized_devices.push(Value::Object(device));
+                sanitized_devices.push(device);
             }
         }
         Some(_) => {
@@ -6605,14 +5847,14 @@ fn migrate_access_control_credentials(
         "repair_required".to_string(),
         Value::Bool(durable_repair || repair_required),
     );
-    *value = Value::Object(access);
+    let original = std::mem::replace(value, Value::Object(access));
     let changed = *value != original;
     if repair_required {
         let reference = CredentialRef::parse(format!("access_repair.{repair_slot}.payload"))?;
         let payload = serde_json::to_string(&serde_json::json!({
             "schema_version": 1,
             "source_slot": repair_slot,
-            "access_control": original.clone(),
+            "access_control": original,
         }))?;
         extracted.push(ExtractedSecret {
             credential_ref: reference,
@@ -6624,63 +5866,59 @@ fn migrate_access_control_credentials(
     Ok(changed)
 }
 
+const CREDENTIAL_KEYS: (&str, &str) = ("credential_ref", "configured");
+
+fn set_credential_metadata(
+    object: &mut Map<String, Value>,
+    (reference_key, configured_key): (&str, &str),
+    reference: &CredentialRef,
+    configured: bool,
+) -> bool {
+    let old_reference = object.insert(
+        reference_key.into(),
+        Value::String(reference.as_str().into()),
+    );
+    let old_configured = object.insert(configured_key.into(), Value::Bool(configured));
+    old_reference.as_ref().and_then(Value::as_str) != Some(reference.as_str())
+        || old_configured != Some(Value::Bool(configured))
+}
+
 fn migrate_env_vars(
     object: &mut Map<String, Value>,
     extracted: &mut Vec<ExtractedSecret>,
     migration_generation: u64,
 ) -> ConfigStoreResult<bool> {
-    let Some(entries) = object.get_mut("env_vars").and_then(Value::as_array_mut) else {
+    let Some(entries) = object.array_field_mut("env_vars") else {
         return Ok(false);
     };
     let mut changed = false;
     for entry in entries {
         let entry = entry
             .as_object_mut()
-            .ok_or_else(|| invalid_config("env var entry must be an object"))?;
-        if !entry
-            .get("secret")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
+            .required("env var entry must be an object")?;
+        if !entry.bool_field("secret").unwrap_or(false) {
             changed |= entry.remove("value_encrypted").is_some();
-            changed |= entry.remove("credential_ref").is_some();
-            changed |= entry.remove("configured").is_some();
+            changed |= scrub_credential_metadata(entry);
             continue;
         }
         let name = entry
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid_config("env var name is missing"))?
+            .str_field("name")
+            .required("env var name is missing")?
             .to_string();
-        let had_plaintext_field = entry.contains_key("value");
-        let had_ciphertext_field = entry.contains_key("value_encrypted");
-        let previous_ref = entry.get("credential_ref").cloned();
-        let previous_configured = entry.get("configured").cloned();
+        changed |= entry.contains_key("value") || entry.contains_key("value_encrypted");
         let value = LegacySecret::take_fields(entry, "value", "value_encrypted", "env")?;
         let reference =
             existing_or_generated_ref(entry.get("credential_ref"), "env", &name, "value")?;
-        entry.insert(
-            "credential_ref".to_string(),
-            Value::String(reference.as_str().to_string()),
-        );
-        let configured = value.is_some()
-            || entry
-                .get("configured")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-        entry.insert("configured".to_string(), Value::Bool(configured));
+        let configured = value.is_some() || entry.bool_field("configured").unwrap_or(false);
+        changed |= set_credential_metadata(entry, CREDENTIAL_KEYS, &reference, configured);
         if let Some(value) = value {
             extracted.push(ExtractedSecret {
-                credential_ref: reference.clone(),
+                credential_ref: reference,
                 value,
                 migration_generation,
-                kind: ExtractedSecretKind::EnvVar(name.clone()),
+                kind: ExtractedSecretKind::EnvVar(name),
             });
         }
-        changed |= had_plaintext_field
-            || had_ciphertext_field
-            || previous_ref.as_ref() != Some(&Value::String(reference.as_str().to_string()))
-            || previous_configured.as_ref() != Some(&Value::Bool(configured));
     }
     Ok(changed)
 }
@@ -6690,36 +5928,21 @@ fn migrate_notification_credentials(
     extracted: &mut Vec<ExtractedSecret>,
     migration_generation: u64,
 ) -> ConfigStoreResult<bool> {
-    let Some(notifications) = object
-        .get_mut("notifications")
-        .and_then(Value::as_object_mut)
-    else {
+    let Some(notifications) = object.object_field_mut("notifications") else {
         return Ok(false);
     };
     let mut changed = false;
-    for (channel, plaintext_key, ciphertext_key, field) in [
-        ("ntfy", "token", "token_encrypted", "token"),
-        ("bark", "device_key", "device_key_encrypted", "device_key"),
+    for (channel, field, ciphertext_key) in [
+        ("ntfy", "token", "token_encrypted"),
+        ("bark", "device_key", "device_key_encrypted"),
     ] {
-        let Some(config) = notifications
-            .get_mut(channel)
-            .and_then(Value::as_object_mut)
-        else {
+        let Some(config) = notifications.object_field_mut(channel) else {
             continue;
         };
-        let had_plaintext = config.contains_key(plaintext_key);
-        let had_ciphertext = config.contains_key(ciphertext_key);
-        let previous_ref = config.get("credential_ref").cloned();
-        let previous_configured = config.get("configured").cloned();
-        let secret =
-            LegacySecret::take_fields(config, plaintext_key, ciphertext_key, "notification")?;
-        let configured = secret.is_some()
-            || config
-                .get("configured")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-        if secret.is_none() && previous_ref.is_none() && !configured {
-            changed |= had_plaintext || had_ciphertext;
+        changed |= config.contains_key(field) || config.contains_key(ciphertext_key);
+        let secret = LegacySecret::take_fields(config, field, ciphertext_key, "notification")?;
+        let configured = secret.is_some() || config.bool_field("configured").unwrap_or(false);
+        if !configured && !config.contains_key("credential_ref") {
             continue;
         }
         let reference = existing_or_generated_ref(
@@ -6728,37 +5951,26 @@ fn migrate_notification_credentials(
             channel,
             field,
         )?;
-        config.insert(
-            "credential_ref".to_string(),
-            Value::String(reference.as_str().to_string()),
-        );
-        config.insert("configured".to_string(), Value::Bool(configured));
+        changed |= set_credential_metadata(config, CREDENTIAL_KEYS, &reference, configured);
         if let Some(secret) = secret {
             extracted.push(ExtractedSecret {
-                credential_ref: reference.clone(),
+                credential_ref: reference,
                 value: secret,
                 migration_generation,
                 kind: ExtractedSecretKind::Notification(channel),
             });
         }
-        changed |= had_plaintext
-            || had_ciphertext
-            || previous_ref.as_ref() != Some(&Value::String(reference.as_str().to_string()))
-            || previous_configured.as_ref() != Some(&Value::Bool(configured));
     }
     Ok(changed)
 }
 
-fn connect_platform_ids(bytes: &[u8]) -> ConfigStoreResult<BTreeSet<String>> {
-    let mut root: Value = serde_json::from_slice(bytes)?;
-    let (data, _) = section_data_mut(&mut root)?;
+fn connect_platform_ids(data: &Value) -> ConfigStoreResult<BTreeSet<String>> {
     let platforms = data
-        .get("platforms")
-        .and_then(Value::as_array)
-        .ok_or_else(|| invalid_config("connect configuration must contain a platforms array"))?;
+        .array_field("platforms")
+        .required("connect configuration must contain a platforms array")?;
     platforms
         .iter()
-        .filter_map(|platform| platform.get("id").and_then(Value::as_str))
+        .filter_map(|platform| platform.str_field("id"))
         .map(|id| {
             if id.trim().is_empty() {
                 Err(invalid_config("connect platform id must not be empty"))
@@ -6775,15 +5987,14 @@ fn migrate_connect_credentials(
     migration_generation: u64,
 ) -> ConfigStoreResult<bool> {
     let platforms = connect
-        .get_mut("platforms")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| invalid_config("connect configuration must contain a platforms array"))?;
+        .array_field_mut("platforms")
+        .required("connect configuration must contain a platforms array")?;
     let mut changed = false;
     let mut ids = BTreeSet::new();
     for platform in platforms {
         let platform = platform
             .as_object_mut()
-            .ok_or_else(|| invalid_config("connect platform must be an object"))?;
+            .required("connect platform must be an object")?;
         let id = match platform.get("id") {
             Some(Value::String(id)) if !id.trim().is_empty() => id.clone(),
             Some(Value::Null) | None => {
@@ -6796,103 +6007,60 @@ fn migrate_connect_credentials(
                 return Err(invalid_config("connect platform id is invalid"));
             }
         };
-        if !ids.insert(id.clone()) {
-            return Err(invalid_config("connect platform ids must be unique"));
-        }
-        for (plaintext_key, ciphertext_key, reference_key, configured_key, field) in [
+        invalid_if(
+            !ids.insert(id.clone()),
+            "connect platform ids must be unique",
+        )?;
+        for (field, ciphertext_key, reference_key, configured_key) in [
             (
                 "token",
                 "token_encrypted",
                 "token_credential_ref",
                 "token_configured",
-                "token",
             ),
             (
                 "app_secret",
                 "app_secret_encrypted",
                 "app_secret_credential_ref",
                 "app_secret_configured",
-                "app_secret",
             ),
         ] {
-            let had_plaintext = platform.contains_key(plaintext_key);
-            let had_ciphertext = platform.contains_key(ciphertext_key);
-            let previous_ref = platform.get(reference_key).cloned();
-            let previous_configured = platform.get(configured_key).cloned();
+            changed |= platform.contains_key(field) || platform.contains_key(ciphertext_key);
             let secret = take_consistent_legacy_secret(
                 platform,
-                plaintext_key,
+                field,
                 ciphertext_key,
                 &format!("connect platform '{id}' {field}"),
             )?;
-            let configured = secret.is_some()
-                || platform
-                    .get(configured_key)
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-            if secret.is_none() && previous_ref.is_none() && !configured {
-                changed |= had_plaintext || had_ciphertext;
+            let configured =
+                secret.is_some() || platform.bool_field(configured_key).unwrap_or(false);
+            if !configured && !platform.contains_key(reference_key) {
                 continue;
             }
             let reference =
                 existing_or_generated_ref(platform.get(reference_key), "connect", &id, field)?;
             let canonical = credential_ref("connect", &id, field)?;
-            if reference != canonical {
-                return Err(invalid_config(
-                    "connect credential reference is not canonical",
-                ));
-            }
-            platform.insert(
-                reference_key.to_string(),
-                Value::String(reference.as_str().to_string()),
+            invalid_if(
+                reference != canonical,
+                "connect credential reference is not canonical",
+            )?;
+            changed |= set_credential_metadata(
+                platform,
+                (reference_key, configured_key),
+                &reference,
+                configured,
             );
-            platform.insert(configured_key.to_string(), Value::Bool(configured));
             if let Some(value) = secret {
                 extracted.push(ExtractedSecret {
-                    credential_ref: reference.clone(),
+                    credential_ref: reference,
                     value,
                     migration_generation,
                     kind: ExtractedSecretKind::Connect(id.clone()),
                 });
             }
-            changed |= had_plaintext
-                || had_ciphertext
-                || previous_ref.as_ref() != Some(&Value::String(reference.as_str().to_string()))
-                || previous_configured.as_ref() != Some(&Value::Bool(configured));
         }
     }
     Ok(changed)
-}
-
-fn plan_connect_document(
-    original: Vec<u8>,
-    extracted: &mut Vec<ExtractedSecret>,
-    migration_generation: u64,
-) -> ConfigStoreResult<Option<PlannedSection>> {
-    let mut root: Value = serde_json::from_slice(&original)?;
-    let revisioned = root.as_object().is_some_and(|object| {
-        object.contains_key("schema_version")
-            || object.contains_key("revision")
-            || object.contains_key("data")
-    });
-    let (connect, revision) = section_data_mut(&mut root)?;
-    let generation = revision
-        .and_then(|revision| revision.checked_add(1))
-        .unwrap_or(migration_generation)
-        .max(migration_generation);
-    if !migrate_connect_credentials(connect, extracted, generation)? {
-        return Ok(None);
-    }
-    let connect: crate::ConnectConfig = serde_json::from_value(connect.clone())?;
-    crate::section_facade::validate_connect_isolated(&connect)
-        .map_err(ConfigStoreError::Validation)?;
-    advance_or_wrap(&mut root, revisioned, generation);
-    Ok(Some(PlannedSection {
-        name: CONNECT_FILE,
-        bytes: serde_json::to_vec_pretty(&root)?,
-        original,
-        migration_generation: generation,
-    }))
 }
 
 fn migrate_proxy_auth(
@@ -6929,20 +6097,11 @@ fn migrate_proxy_auth(
             secrets.insert(normalize_proxy_auth_secret(&decrypted)?);
         }
     }
-    if secrets.len() > 1 {
-        return Err(invalid_config(
-            "legacy proxy auth fields contain conflicting credentials",
-        ));
-    }
-    let existing = object
-        .get("proxy_auth_credential_ref")
-        .map(|value| {
-            value
-                .as_str()
-                .ok_or_else(|| invalid_config("proxy auth credential reference must be a string"))
-                .and_then(|value| CredentialRef::parse(value.to_string()))
-        })
-        .transpose()?;
+    invalid_if(
+        secrets.len() > 1,
+        "legacy proxy auth fields contain conflicting credentials",
+    )?;
+    let existing = optional_reference(object.get("proxy_auth_credential_ref"), "proxy auth")?;
     let Some(secret) = secrets.into_iter().next() else {
         return Ok(had_legacy);
     };
@@ -6966,72 +6125,35 @@ fn normalize_proxy_auth_secret(value: &str) -> ConfigStoreResult<String> {
     serde_json::to_string(&auth).map_err(ConfigStoreError::Json)
 }
 
-fn plan_mcp_section(
-    data_dir: &Path,
-    extracted: &mut Vec<ExtractedSecret>,
-    minimum_generation: u64,
-) -> ConfigStoreResult<Option<PlannedSection>> {
-    let path = data_dir.join(MCP_FILE);
-    let original = match read_file_reject_symlink(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    plan_mcp_document(original, extracted, minimum_generation)
-}
-
-fn plan_mcp_document(
-    original: Vec<u8>,
-    extracted: &mut Vec<ExtractedSecret>,
-    minimum_generation: u64,
-) -> ConfigStoreResult<Option<PlannedSection>> {
-    let mut root: Value = serde_json::from_slice(&original)?;
-    let (data, revision) = section_data_mut(&mut root)?;
-    let migration_generation = next_revision(revision.unwrap_or(0))?.max(minimum_generation);
-    let changed = migrate_mcp_document_data(data, extracted, migration_generation)?;
-    if !changed {
-        return Ok(None);
-    }
-    validate_mcp_data(data)?;
-    advance_or_wrap(&mut root, revision.is_some(), migration_generation);
-    Ok(Some(PlannedSection {
-        name: MCP_FILE,
-        bytes: serde_json::to_vec_pretty(&root)?,
-        original,
-        migration_generation,
-    }))
-}
-
 fn migrate_mcp_document_data(
     data: &mut Value,
     extracted: &mut Vec<ExtractedSecret>,
     migration_generation: u64,
 ) -> ConfigStoreResult<bool> {
     let mut changed = false;
-    if let Some(servers) = data.get_mut("servers").and_then(Value::as_array_mut) {
+    if let Some(servers) = data.array_field_mut("servers") {
         for server in servers {
             let object = server
                 .as_object_mut()
-                .ok_or_else(|| invalid_config("MCP server must be an object"))?;
+                .required("MCP server must be an object")?;
             let id = object
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| invalid_config("MCP server id is missing"))?
+                .str_field("id")
+                .required("MCP server id is missing")?
                 .to_string();
-            if let Some(transport) = object.get_mut("transport").and_then(Value::as_object_mut) {
+            if let Some(transport) = object.object_field_mut("transport") {
                 changed |= migrate_mcp_transport(&id, transport, extracted, migration_generation)?;
             }
         }
     } else {
         let servers = data
             .as_object_mut()
-            .ok_or_else(|| invalid_config("MCP section must be an object"))?;
+            .required("MCP section must be an object")?;
         for (id, server) in servers {
             let object = server
                 .as_object_mut()
-                .ok_or_else(|| invalid_config("MCP server must be an object"))?;
+                .required("MCP server must be an object")?;
             changed |= migrate_mcp_transport(id, object, extracted, migration_generation)?;
-            if let Some(transport) = object.get_mut("transport").and_then(Value::as_object_mut) {
+            if let Some(transport) = object.object_field_mut("transport") {
                 changed |= migrate_mcp_transport(id, transport, extracted, migration_generation)?;
             }
         }
@@ -7044,11 +6166,8 @@ fn plan_broker_section(
     extracted: &mut Vec<ExtractedSecret>,
     minimum_generation: u64,
 ) -> ConfigStoreResult<Option<PlannedSection>> {
-    let path = data_dir.join(BROKER_FILE);
-    let original = match read_file_reject_symlink(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let Some(original) = read_optional_target(&data_dir.join(BROKER_FILE))? else {
+        return Ok(None);
     };
     plan_broker_document(data_dir, original, extracted, minimum_generation)
 }
@@ -7062,10 +6181,8 @@ fn plan_broker_document(
     let mut root: Value = serde_json::from_slice(&original)?;
     let object = root
         .as_object_mut()
-        .ok_or_else(|| invalid_config("broker configuration must be an object"))?;
-    let had_plaintext = object.contains_key("token");
-    let had_ciphertext = object.contains_key("token_encrypted");
-    if !had_plaintext && !had_ciphertext {
+        .required("broker configuration must be an object")?;
+    if !object.contains_key("token") && !object.contains_key("token_encrypted") {
         let config: crate::BrokerClientConfig = serde_json::from_value(root)
             .map_err(|_| invalid_config("broker configuration is invalid"))?;
         if let Some(reference) = config.credential_ref.as_ref() {
@@ -7077,14 +6194,8 @@ fn plan_broker_document(
 
     let secret = LegacySecret::take_fields(object, "token", "token_encrypted", "broker")?;
 
-    let previous_ref = object.get("credential_ref").cloned();
-    let previous_configured = object.get("configured").cloned();
-    let configured = secret.is_some()
-        || object
-            .get("configured")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-    if secret.is_some() || previous_ref.is_some() || configured {
+    let configured = secret.is_some() || object.bool_field("configured").unwrap_or(false);
+    if configured || object.contains_key("credential_ref") {
         let reference = existing_or_generated_ref(
             object.get("credential_ref"),
             "broker",
@@ -7093,11 +6204,7 @@ fn plan_broker_document(
         )?;
         ensure_broker_ref_exclusive(data_dir, &reference)?;
         ensure_broker_backup_ownership(data_dir, &reference)?;
-        object.insert(
-            "credential_ref".to_string(),
-            Value::String(reference.as_str().to_string()),
-        );
-        object.insert("configured".to_string(), Value::Bool(configured));
+        set_credential_metadata(object, CREDENTIAL_KEYS, &reference, configured);
         if let Some(secret) = secret {
             extracted.push(ExtractedSecret {
                 credential_ref: reference,
@@ -7107,19 +6214,11 @@ fn plan_broker_document(
             });
         }
     } else {
-        object.remove("credential_ref");
-        object.remove("configured");
+        scrub_credential_metadata(object);
     }
 
     serde_json::from_value::<crate::BrokerClientConfig>(root.clone())
         .map_err(|_| invalid_config("broker configuration is invalid"))?;
-    let changed = had_plaintext
-        || had_ciphertext
-        || previous_ref != root.get("credential_ref").cloned()
-        || previous_configured != root.get("configured").cloned();
-    if !changed {
-        return Ok(None);
-    }
     Ok(Some(PlannedSection {
         name: BROKER_FILE,
         bytes: serde_json::to_vec_pretty(&root)?,
@@ -7147,18 +6246,14 @@ fn migrate_mcp_transport(
 
     let array_headers = object.get("headers").is_some_and(Value::is_array);
     if array_headers {
-        let headers = object
-            .get_mut("headers")
-            .and_then(Value::as_array_mut)
-            .expect("array checked");
+        let headers = object.array_field_mut("headers").expect("array checked");
         for header in headers {
             let header = header
                 .as_object_mut()
-                .ok_or_else(|| invalid_config("MCP header must be an object"))?;
+                .required("MCP header must be an object")?;
             let name = header
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| invalid_config("MCP header name is missing"))?
+                .str_field("name")
+                .required("MCP header name is missing")?
                 .to_string();
             let value = consistent_legacy_secret(
                 take_nonempty_string(header, "value")?,
@@ -7272,32 +6367,14 @@ fn section_data_mut(root: &mut Value) -> ConfigStoreResult<(&mut Value, Option<u
     }
     let object = root
         .as_object_mut()
-        .ok_or_else(|| invalid_config("section envelope must be an object"))?;
-    let schema = object.get("schema_version").and_then(Value::as_u64);
-    let revision = object.get("revision").and_then(Value::as_u64);
-    if schema != Some(1) || revision.is_none() || !object.contains_key("data") {
-        return Err(invalid_config(
-            "section envelope is incomplete or unsupported",
-        ));
-    }
+        .required("section envelope must be an object")?;
+    let schema = object.u64_field("schema_version");
+    let revision = object.u64_field("revision");
+    invalid_if(
+        schema != Some(1) || revision.is_none() || !object.contains_key("data"),
+        "section envelope is incomplete or unsupported",
+    )?;
     Ok((object.get_mut("data").expect("checked"), revision))
-}
-
-fn advance_or_wrap(root: &mut Value, revisioned: bool, migration_generation: u64) {
-    if revisioned {
-        let object = root.as_object_mut().expect("validated envelope");
-        object.insert(
-            "revision".to_string(),
-            Value::Number(migration_generation.into()),
-        );
-    } else {
-        let data = std::mem::take(root);
-        *root = serde_json::json!({
-            "schema_version": 1,
-            "revision": migration_generation,
-            "data": data,
-        });
-    }
 }
 
 fn validate_provider_data(value: &Value) -> ConfigStoreResult<()> {
@@ -7352,14 +6429,14 @@ fn take_string_map(
 fn parse_string_map(value: &Value) -> ConfigStoreResult<BTreeMap<String, String>> {
     let object = value
         .as_object()
-        .ok_or_else(|| invalid_config("legacy credential map must be an object"))?;
+        .required("legacy credential map must be an object")?;
     object
         .iter()
         .map(|(name, value)| {
             value
                 .as_str()
                 .map(|value| (name.clone(), value.to_string()))
-                .ok_or_else(|| invalid_config("legacy credential map values must be strings"))
+                .required("legacy credential map values must be strings")
         })
         .collect()
 }
@@ -7444,19 +6521,13 @@ fn section_data_as_legacy_root(
     scope: ExactTransactionScope,
     data: Value,
 ) -> ConfigStoreResult<Value> {
-    let root = match scope {
-        ExactTransactionScope::Providers
-        | ExactTransactionScope::Mcp
-        | ExactTransactionScope::ProxyAuth
-        | ExactTransactionScope::Notifications => data,
-        ExactTransactionScope::EnvVars => serde_json::json!({ "env_vars": data }),
-        ExactTransactionScope::Connect => serde_json::json!({ "connect": data }),
-        ExactTransactionScope::AccessControl => serde_json::json!({ "access_control": data }),
-        ExactTransactionScope::ClusterFabric => serde_json::json!({ "cluster_fabric": data }),
+    let root = match scope.legacy_member() {
+        Some((key, _)) => serde_json::json!({ (key): data }),
+        None => data,
     };
     root.is_object()
         .then_some(root)
-        .ok_or_else(|| invalid_config("authoritative section data has an invalid shape"))
+        .required("authoritative section data has an invalid shape")
 }
 
 fn exact_authority_as_legacy_bytes(
@@ -7477,7 +6548,7 @@ fn load_active_exact_section(
     data_dir: &Path,
     scope: ExactTransactionScope,
 ) -> ConfigStoreResult<ActiveExactSection> {
-    let name = authoritative_section_file(scope);
+    let name = scope.section_id().descriptor().file_name;
     let original = read_target_or_empty(&data_dir.join(name))?;
     let (_, expected_revision, data) = read_exact_input(data_dir, name, &original)?;
     let legacy_root = section_data_as_legacy_root(scope, data)?;
@@ -7495,41 +6566,20 @@ fn prepare_active_exact_section_document(
     updated_legacy_root: &[u8],
     force_revision: bool,
 ) -> ConfigStoreResult<(Vec<u8>, bool)> {
-    let updated_root = parse_config_root_object(
+    let mut updated_root = parse_config_root_object(
         updated_legacy_root,
         "exact transaction produced an invalid authoritative section",
     )?;
-    let mut updated_data = match scope {
-        ExactTransactionScope::Providers
-        | ExactTransactionScope::Mcp
-        | ExactTransactionScope::ProxyAuth
-        | ExactTransactionScope::Notifications => Value::Object(updated_root),
-        ExactTransactionScope::EnvVars => updated_root
-            .get("env_vars")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(Vec::new())),
-        ExactTransactionScope::Connect => updated_root
-            .get("connect")
-            .cloned()
-            .unwrap_or_else(|| Value::Object(Map::new())),
-        ExactTransactionScope::AccessControl => updated_root
-            .get("access_control")
-            .cloned()
-            .unwrap_or(Value::Null),
-        ExactTransactionScope::ClusterFabric => updated_root
-            .get("cluster_fabric")
-            .cloned()
-            .unwrap_or_else(|| Value::Object(Map::new())),
+    let mut updated_data = match scope.legacy_member() {
+        Some((key, default)) => updated_root.remove(key).unwrap_or(default),
+        None => Value::Object(updated_root),
     };
     match scope {
         ExactTransactionScope::EnvVars => {
             if let Some(entries) = updated_data.as_array_mut() {
-                for entry in entries {
-                    let Some(entry) = entry.as_object_mut() else {
-                        continue;
-                    };
-                    if entry.get("secret").and_then(Value::as_bool) == Some(true)
-                        && entry.get("configured").and_then(Value::as_bool) == Some(false)
+                for entry in entries.iter_mut().filter_map(Value::as_object_mut) {
+                    if entry.bool_field("secret") == Some(true)
+                        && entry.bool_field("configured") == Some(false)
                     {
                         entry.remove("credential_ref");
                     }
@@ -7537,16 +6587,10 @@ fn prepare_active_exact_section_document(
             }
         }
         ExactTransactionScope::Notifications => {
-            if let Some(notifications) = updated_data
-                .get_mut("notifications")
-                .and_then(Value::as_object_mut)
-            {
+            if let Some(notifications) = updated_data.object_field_mut("notifications") {
                 for channel in ["ntfy", "bark"] {
-                    if let Some(channel) = notifications
-                        .get_mut(channel)
-                        .and_then(Value::as_object_mut)
-                    {
-                        if channel.get("configured").and_then(Value::as_bool) == Some(false) {
+                    if let Some(channel) = notifications.object_field_mut(channel) {
+                        if channel.bool_field("configured") == Some(false) {
                             channel.remove("credential_ref");
                         }
                     }
@@ -7554,19 +6598,12 @@ fn prepare_active_exact_section_document(
             }
         }
         ExactTransactionScope::Connect => {
-            if let Some(platforms) = updated_data
-                .get_mut("platforms")
-                .and_then(Value::as_array_mut)
-            {
+            if let Some(platforms) = updated_data.array_field_mut("platforms") {
                 for platform in platforms.iter_mut().filter_map(Value::as_object_mut) {
-                    if platform.get("token_configured").and_then(Value::as_bool) == Some(false) {
+                    if platform.bool_field("token_configured") == Some(false) {
                         platform.remove("token_credential_ref");
                     }
-                    if platform
-                        .get("app_secret_configured")
-                        .and_then(Value::as_bool)
-                        == Some(false)
-                    {
+                    if platform.bool_field("app_secret_configured") == Some(false) {
                         platform.remove("app_secret_credential_ref");
                     }
                 }
@@ -7581,13 +6618,10 @@ fn prepare_active_exact_section_document(
     let (mut envelope, _, _) = parse_exact_section_document(section.name, &section.original)?;
     let object = envelope
         .as_object_mut()
-        .ok_or_else(|| invalid_config("authoritative section envelope is invalid"))?;
+        .required("authoritative section envelope is invalid")?;
     let changed = force_revision || object.get("data") != Some(&updated_data);
     let revision = if changed {
-        section
-            .expected_revision
-            .checked_add(1)
-            .ok_or_else(|| invalid_config("configuration revision counter exhausted"))?
+        next_revision(section.expected_revision)?
     } else {
         section.expected_revision
     };
@@ -7596,11 +6630,10 @@ fn prepare_active_exact_section_document(
     let candidate = serde_json::to_vec_pretty(&envelope)?;
     let validated =
         crate::section_facade::validate_section_envelope(section.name, &candidate, revision)?;
-    if validated != revision {
-        return Err(invalid_config(
-            "authoritative section revision validation failed",
-        ));
-    }
+    invalid_if(
+        validated != revision,
+        "authoritative section revision validation failed",
+    )?;
     Ok((candidate, changed))
 }
 
@@ -7637,8 +6670,7 @@ fn prepare_env_var_config_document(
         "config.json is invalid during env credential transaction",
     )?;
     let current_entries = root
-        .get("env_vars")
-        .and_then(Value::as_array)
+        .array_field("env_vars")
         .into_iter()
         .flatten()
         .filter_map(|entry| {
@@ -7650,11 +6682,10 @@ fn prepare_env_var_config_document(
     let mut entries = Vec::with_capacity(candidate.env_vars.len());
     for mut entry in candidate.env_vars.clone() {
         if entry.secret {
-            if entry.configured && entry.credential_ref.is_none() {
-                return Err(invalid_config(
-                    "secret env credential metadata is incomplete",
-                ));
-            }
+            invalid_if(
+                entry.configured && entry.credential_ref.is_none(),
+                "secret env credential metadata is incomplete",
+            )?;
             entry.value.clear();
             entry.value_encrypted = None;
         } else {
@@ -7708,7 +6739,7 @@ fn prepare_notification_config_document(
     let candidate_notifications = serde_json::to_value(&candidate.notifications)?;
     let candidate_notifications = candidate_notifications
         .as_object()
-        .ok_or_else(|| invalid_config("notification config transaction document is invalid"))?;
+        .required("notification config transaction document is invalid")?;
     if reset_domain {
         root.insert(
             "notifications".to_string(),
@@ -7724,16 +6755,11 @@ fn prepare_notification_config_document(
         .entry("notifications".to_string())
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
-        .ok_or_else(|| {
-            invalid_config("notifications must be an object during credential transaction")
-        })?;
+        .required("notifications must be an object during credential transaction")?;
     for channel in ["desktop", "ntfy", "bark"] {
         let candidate_channel = candidate_notifications
-            .get(channel)
-            .and_then(Value::as_object)
-            .ok_or_else(|| {
-                invalid_config("notification channel config transaction document is invalid")
-            })?;
+            .object_field(channel)
+            .required("notification channel config transaction document is invalid")?;
         let channel_object = notifications
             .entry(channel.to_string())
             .or_insert_with(|| Value::Object(Map::new()))
@@ -7767,11 +6793,7 @@ fn env_var_domain_changed(current: &[u8], candidate: &[u8]) -> ConfigStoreResult
             bytes,
             "config.json is invalid during env credential transaction",
         )?;
-        Ok(root
-            .get("env_vars")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default())
+        Ok(root.array_field("env_vars").cloned().unwrap_or_default())
     }
 
     Ok(domain(current)? != domain(candidate)?)
@@ -7795,28 +6817,15 @@ fn connect_refs_from_document(
     for platform in platforms {
         let platform = platform
             .as_object()
-            .ok_or_else(|| invalid_config("connect platform metadata must be an object"))?;
-        let id = platform.get("id").and_then(Value::as_str).ok_or_else(|| {
-            invalid_config("connect credential metadata requires a stable platform id")
-        })?;
-        if id.trim().is_empty() || refs.contains_key(id) {
-            return Err(invalid_config(
-                "connect platform ids must be nonempty and unique",
-            ));
-        }
-        let parse = |key: &str| -> ConfigStoreResult<Option<CredentialRef>> {
-            platform
-                .get(key)
-                .map(|value| {
-                    value
-                        .as_str()
-                        .ok_or_else(|| {
-                            invalid_config("connect credential reference must be a string")
-                        })
-                        .and_then(|value| CredentialRef::parse(value.to_string()))
-                })
-                .transpose()
-        };
+            .required("connect platform metadata must be an object")?;
+        let id = platform
+            .str_field("id")
+            .required("connect credential metadata requires a stable platform id")?;
+        invalid_if(
+            id.trim().is_empty() || refs.contains_key(id),
+            "connect platform ids must be nonempty and unique",
+        )?;
+        let parse = |key: &str| optional_reference(platform.get(key), "connect");
         refs.insert(
             id.to_string(),
             (
@@ -7843,16 +6852,15 @@ fn prepare_connect_config_document(
     let candidate_connect = serde_json::to_value(&candidate.connect)?;
     let candidate_connect = candidate_connect
         .as_object()
-        .ok_or_else(|| invalid_config("connect config transaction document is invalid"))?;
+        .required("connect config transaction document is invalid")?;
     let mut connect = root
         .remove("connect")
         .unwrap_or_else(|| Value::Object(Map::new()))
         .as_object()
         .cloned()
-        .ok_or_else(|| invalid_config("connect must be an object during credential transaction"))?;
+        .required("connect must be an object during credential transaction")?;
     let current_platforms = connect
-        .get("platforms")
-        .and_then(Value::as_array)
+        .array_field("platforms")
         .into_iter()
         .flatten()
         .filter_map(|platform| {
@@ -7863,17 +6871,16 @@ fn prepare_connect_config_document(
         .collect::<BTreeMap<_, _>>();
     let mut platforms = Vec::new();
     for platform in candidate_connect
-        .get("platforms")
-        .and_then(Value::as_array)
+        .array_field("platforms")
         .into_iter()
         .flatten()
     {
-        let typed = platform.as_object().ok_or_else(|| {
-            invalid_config("connect platform config transaction document is invalid")
-        })?;
-        let id = typed.get("id").and_then(Value::as_str).ok_or_else(|| {
-            invalid_config("connect credential metadata requires a stable platform id")
-        })?;
+        let typed = platform
+            .as_object()
+            .required("connect platform config transaction document is invalid")?;
+        let id = typed
+            .str_field("id")
+            .required("connect credential metadata requires a stable platform id")?;
         let mut durable = current_platforms.get(id).cloned().unwrap_or_default();
         for key in [
             "id",
@@ -7911,8 +6918,7 @@ fn access_repair_required_from_document(bytes: &[u8]) -> ConfigStoreResult<bool>
         "config.json is invalid during access-control credential transaction",
     )?;
     Ok(root
-        .get("access_control")
-        .and_then(Value::as_object)
+        .object_field("access_control")
         .and_then(|access| access.get("repair_required"))
         .and_then(Value::as_bool)
         .unwrap_or(false))
@@ -7949,39 +6955,23 @@ fn access_refs_from_document(
     }
     let access = access
         .as_object()
-        .ok_or_else(|| invalid_config("access_control must be an object or null"))?;
-    let parse_ref = |value: Option<&Value>| -> ConfigStoreResult<Option<CredentialRef>> {
-        value
-            .map(|value| {
-                value
-                    .as_str()
-                    .ok_or_else(|| {
-                        invalid_config("access-control credential reference must be a string")
-                    })
-                    .and_then(|value| CredentialRef::parse(value.to_string()))
-            })
-            .transpose()
-    };
+        .required("access_control must be an object or null")?;
+    let parse_ref = |value| optional_reference(value, "access-control");
     let password = parse_ref(access.get("password_credential_ref"))?;
     let mut devices = BTreeMap::new();
-    for device in access
-        .get("devices")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for device in access.array_field("devices").into_iter().flatten() {
         let device = device
             .as_object()
-            .ok_or_else(|| invalid_config("access-control device must be an object"))?;
+            .required("access-control device must be an object")?;
         let id = device
-            .get("device_id")
-            .and_then(Value::as_str)
+            .str_field("device_id")
             .filter(|id| !id.trim().is_empty())
-            .ok_or_else(|| invalid_config("access-control device id is missing"))?;
+            .required("access-control device id is missing")?;
         if let Some(reference) = parse_ref(device.get("token_credential_ref"))? {
-            if devices.insert(id.to_string(), reference).is_some() {
-                return Err(invalid_config("access-control device ids must be unique"));
-            }
+            invalid_if(
+                devices.insert(id.to_string(), reference).is_some(),
+                "access-control device ids must be unique",
+            )?;
         }
     }
     Ok(crate::credential_store::PersistedAccessCredentialRefs { password, devices })
@@ -7992,17 +6982,15 @@ fn prepare_access_control_config_document(
     candidate: &crate::Config,
     allow_repair_clear: bool,
 ) -> ConfigStoreResult<Vec<u8>> {
-    if !allow_repair_clear
-        && access_repair_required_from_document(current)?
-        && !candidate
-            .access_control
-            .as_ref()
-            .is_some_and(|access| access.repair_required)
-    {
-        return Err(invalid_config(
-            "access-control repair state is server-owned and requires an explicit reset",
-        ));
-    }
+    invalid_if(
+        !allow_repair_clear
+            && access_repair_required_from_document(current)?
+            && !candidate
+                .access_control
+                .as_ref()
+                .is_some_and(|access| access.repair_required),
+        "access-control repair state is server-owned and requires an explicit reset",
+    )?;
     let mut root = parse_config_root_object(
         current,
         "config.json is invalid during access-control credential transaction",
@@ -8039,8 +7027,7 @@ fn cluster_node_refs_from_document(
         "config.json is invalid during cluster credential transaction",
     )?;
     let Some(value) = root
-        .get("cluster_fabric")
-        .and_then(Value::as_object)
+        .object_field("cluster_fabric")
         .and_then(|cluster| cluster.get("credential_refs"))
     else {
         return Ok(BTreeMap::new());
@@ -8063,15 +7050,13 @@ fn prepare_cluster_fabric_config_document(
     let candidate_cluster = serde_json::to_value(&candidate.cluster_fabric)?;
     let candidate_cluster = candidate_cluster
         .as_object()
-        .ok_or_else(|| invalid_config("cluster config transaction document is invalid"))?;
+        .required("cluster config transaction document is invalid")?;
     let mut cluster = root
         .remove("cluster_fabric")
         .unwrap_or_else(|| Value::Object(Map::new()))
         .as_object()
         .cloned()
-        .ok_or_else(|| {
-            invalid_config("cluster_fabric must be an object during credential transaction")
-        })?;
+        .required("cluster_fabric must be an object during credential transaction")?;
 
     // Replace the typed domain while retaining unknown/future cluster fields.
     for key in [
@@ -8142,8 +7127,7 @@ fn merge_cluster_named_array(
                 .as_object()
                 .ok_or_else(|| invalid_config(format!("{label} entry is invalid")))?;
             let identity = object
-                .get(identity_key)
-                .and_then(Value::as_str)
+                .str_field(identity_key)
                 .ok_or_else(|| invalid_config(format!("{label} identity is invalid")))?;
             prior.insert(identity.to_string(), object.clone());
         }
@@ -8154,8 +7138,7 @@ fn merge_cluster_named_array(
             .as_object()
             .ok_or_else(|| invalid_config(format!("{label} entry is invalid")))?;
         let identity = object
-            .get(identity_key)
-            .and_then(Value::as_str)
+            .str_field(identity_key)
             .ok_or_else(|| invalid_config(format!("{label} identity is invalid")))?;
         let mut merged_object = prior.remove(identity).unwrap_or_default();
         // Each candidate is a full typed replacement. Serde omits empty
@@ -8177,12 +7160,10 @@ fn parse_config_root_object(
     if bytes.is_empty() {
         return Ok(Map::new());
     }
-    let value: Value =
-        serde_json::from_slice(bytes).map_err(|_| invalid_config(invalid_message))?;
-    value
-        .as_object()
-        .cloned()
-        .ok_or_else(|| invalid_config(invalid_message))
+    match serde_json::from_slice(bytes) {
+        Ok(Value::Object(root)) => Ok(root),
+        _ => Err(invalid_config(invalid_message)),
+    }
 }
 
 fn proxy_auth_domain(root: &Map<String, Value>) -> Map<String, Value> {
@@ -8213,26 +7194,23 @@ fn validate_matching_cluster_journal(
     manifest: &MigrationManifest,
     journal: &MigrationManifest,
 ) -> ConfigStoreResult<()> {
-    if manifest.exact_scope != Some(ExactTransactionScope::ClusterFabric)
-        || journal.exact_scope != Some(ExactTransactionScope::ClusterFabric)
-        || journal.transaction_id != manifest.transaction_id
-        || journal.stage_dir != manifest.stage_dir
-        || journal.migration_scope != manifest.migration_scope
-    {
-        return Err(invalid_config(
-            "cluster abort journal does not match its committed manifest",
-        ));
-    }
-    Ok(())
+    invalid_if(
+        manifest.exact_scope != Some(ExactTransactionScope::ClusterFabric)
+            || journal.exact_scope != Some(ExactTransactionScope::ClusterFabric)
+            || journal.transaction_id != manifest.transaction_id
+            || journal.stage_dir != manifest.stage_dir
+            || journal.migration_scope != manifest.migration_scope,
+        "cluster abort journal does not match its committed manifest",
+    )
 }
 
 fn cluster_rollback_journal_sha256(journal: &MigrationManifest) -> ConfigStoreResult<String> {
     validate_manifest(journal)?;
-    if journal.exact_scope != Some(ExactTransactionScope::ClusterFabric)
-        || journal.state == MigrationState::Complete
-    {
-        return Err(invalid_config("cluster abort rollback journal is invalid"));
-    }
+    invalid_if(
+        journal.exact_scope != Some(ExactTransactionScope::ClusterFabric)
+            || journal.state == MigrationState::Complete,
+        "cluster abort rollback journal is invalid",
+    )?;
     let mut rollback_authority = journal.clone();
     rollback_authority.state = MigrationState::Pending;
     Ok(sha256(&serde_json::to_vec(&rollback_authority)?))
@@ -8242,17 +7220,16 @@ fn validate_cluster_abort_record(record: &ClusterAbortRecord) -> ConfigStoreResu
     let canonical_transaction_id = Uuid::parse_str(&record.transaction_id)
         .ok()
         .map(|uuid| uuid.to_string());
-    if record.version != MIGRATION_VERSION
-        || canonical_transaction_id.as_deref() != Some(record.transaction_id.as_str())
-        || record.stage_dir != format!("{STAGE_PREFIX}{}", record.transaction_id)
-        || record.state != MigrationState::Aborting
-        || record.exact_scope != ExactTransactionScope::ClusterFabric
-        || record.migration_scope.is_some()
-        || !is_sha256_hex(&record.rollback_journal_sha256)
-    {
-        return Err(invalid_config("cluster abort record is invalid"));
-    }
-    Ok(())
+    invalid_if(
+        record.version != MIGRATION_VERSION
+            || canonical_transaction_id.as_deref() != Some(record.transaction_id.as_str())
+            || record.stage_dir != format!("{STAGE_PREFIX}{}", record.transaction_id)
+            || record.state != MigrationState::Aborting
+            || record.exact_scope != ExactTransactionScope::ClusterFabric
+            || record.migration_scope.is_some()
+            || !is_sha256_hex(&record.rollback_journal_sha256),
+        "cluster abort record is invalid",
+    )
 }
 
 fn validate_matching_cluster_abort_record(
@@ -8260,17 +7237,14 @@ fn validate_matching_cluster_abort_record(
     record: &ClusterAbortRecord,
 ) -> ConfigStoreResult<()> {
     validate_cluster_abort_record(record)?;
-    if manifest.exact_scope != Some(ExactTransactionScope::ClusterFabric)
-        || record.transaction_id != manifest.transaction_id
-        || record.stage_dir != manifest.stage_dir
-        || Some(record.exact_scope) != manifest.exact_scope
-        || record.migration_scope != manifest.migration_scope
-    {
-        return Err(invalid_config(
-            "cluster abort record does not match its committed manifest",
-        ));
-    }
-    Ok(())
+    invalid_if(
+        manifest.exact_scope != Some(ExactTransactionScope::ClusterFabric)
+            || record.transaction_id != manifest.transaction_id
+            || record.stage_dir != manifest.stage_dir
+            || Some(record.exact_scope) != manifest.exact_scope
+            || record.migration_scope != manifest.migration_scope,
+        "cluster abort record does not match its committed manifest",
+    )
 }
 
 fn read_cluster_abort_record(data_dir: &Path) -> ConfigStoreResult<Option<ClusterAbortRecord>> {
@@ -8291,14 +7265,13 @@ fn matching_cluster_abort_record(
     };
     validate_matching_cluster_abort_record(manifest, &record)?;
     let journal_bytes = read_optional_migration_file(&data_dir.join(JOURNAL_FILE))?
-        .ok_or_else(|| invalid_config("cluster abort rollback journal is missing"))?;
+        .required("cluster abort rollback journal is missing")?;
     let journal: MigrationManifest = serde_json::from_slice(&journal_bytes)?;
     validate_matching_cluster_journal(manifest, &journal)?;
-    if cluster_rollback_journal_sha256(&journal)? != record.rollback_journal_sha256 {
-        return Err(invalid_config(
-            "cluster abort record does not match its rollback journal",
-        ));
-    }
+    invalid_if(
+        cluster_rollback_journal_sha256(&journal)? != record.rollback_journal_sha256,
+        "cluster abort record does not match its rollback journal",
+    )?;
     Ok(true)
 }
 
@@ -8307,7 +7280,7 @@ fn persist_cluster_abort_record(
     manifest: &MigrationManifest,
 ) -> ConfigStoreResult<()> {
     let journal_bytes = read_optional_migration_file(&data_dir.join(JOURNAL_FILE))?
-        .ok_or_else(|| invalid_config("cluster abort rollback journal is missing"))?;
+        .required("cluster abort rollback journal is missing")?;
     let journal: MigrationManifest = serde_json::from_slice(&journal_bytes)?;
     validate_matching_cluster_journal(manifest, &journal)?;
     let record = ClusterAbortRecord {
@@ -8322,11 +7295,10 @@ fn persist_cluster_abort_record(
     let path = data_dir.join(CLUSTER_ABORT_FILE);
     if let Some(existing) = read_cluster_abort_record(data_dir)? {
         validate_matching_cluster_abort_record(manifest, &existing)?;
-        if existing != record {
-            return Err(invalid_config(
-                "cluster abort record changed during rollback",
-            ));
-        }
+        invalid_if(
+            existing != record,
+            "cluster abort record changed during rollback",
+        )?;
         return Ok(());
     }
     #[cfg(any(test, feature = "test-utils"))]
@@ -8387,16 +7359,15 @@ fn persist_cluster_abort_journal(
     manifest: &MigrationManifest,
 ) -> ConfigStoreResult<()> {
     let path = data_dir.join(JOURNAL_FILE);
-    let bytes = read_optional_migration_file(&path)?
-        .ok_or_else(|| invalid_config("cluster abort journal is missing"))?;
+    let bytes =
+        read_optional_migration_file(&path)?.required("cluster abort journal is missing")?;
     let mut journal: MigrationManifest = serde_json::from_slice(&bytes)?;
     validate_manifest(&journal)?;
     validate_matching_cluster_journal(manifest, &journal)?;
-    if journal.state == MigrationState::Complete {
-        return Err(invalid_config(
-            "a complete cluster journal cannot enter abort rollback",
-        ));
-    }
+    invalid_if(
+        journal.state == MigrationState::Complete,
+        "a complete cluster journal cannot enter abort rollback",
+    )?;
     if journal.state != MigrationState::Aborting {
         #[cfg(any(test, feature = "test-utils"))]
         if cluster_abort_journal_marker_test_fault(data_dir) {
@@ -8408,6 +7379,20 @@ fn persist_cluster_abort_journal(
         write_manifest(path, &journal)?;
     }
     Ok(())
+}
+
+/// Finish any committed transaction first. Only then can the caller discard
+/// uncommitted files and check the authority of a new write under the same lock.
+fn recover_and_discard_locked(data_dir: &Path) -> ConfigStoreResult<bool> {
+    cleanup_orphan_transaction_dirs(data_dir)?;
+    let resumed = recover_committed(
+        data_dir,
+        #[cfg(test)]
+        None,
+    )?
+    .is_some();
+    discard_uncommitted(data_dir)?;
+    Ok(resumed)
 }
 
 fn recover_committed(
@@ -8429,11 +7414,10 @@ fn recover_committed_with_cluster_tracker(
 ) -> ConfigStoreResult<Option<CredentialMigrationOutcome>> {
     let path = data_dir.join(MANIFEST_FILE);
     let Some(bytes) = read_optional_migration_file(&path)? else {
-        if read_optional_migration_file(&data_dir.join(CLUSTER_ABORT_FILE))?.is_some() {
-            return Err(invalid_config(
-                "cluster abort recovery metadata has no committed manifest",
-            ));
-        }
+        invalid_if(
+            read_optional_migration_file(&data_dir.join(CLUSTER_ABORT_FILE))?.is_some(),
+            "cluster abort recovery metadata has no committed manifest",
+        )?;
         return Ok(None);
     };
     let mut manifest: MigrationManifest = serde_json::from_slice(&bytes)?;
@@ -8509,29 +7493,26 @@ fn initial_exact_transaction_member(
     name: &str,
 ) -> ConfigStoreResult<(StagedFile, Vec<u8>)> {
     let journal_bytes = read_optional_migration_file(&data_dir.join(JOURNAL_FILE))?
-        .ok_or_else(|| invalid_config("credential transaction journal is missing"))?;
+        .required("credential transaction journal is missing")?;
     let journal: MigrationManifest = serde_json::from_slice(&journal_bytes)?;
     validate_manifest(&journal)?;
-    if journal.transaction_id != manifest.transaction_id
-        || journal.stage_dir != manifest.stage_dir
-        || journal.exact_scope != manifest.exact_scope
-        || journal.provider_instance_deletion != manifest.provider_instance_deletion
-    {
-        return Err(invalid_config(
-            "credential transaction journal does not match the committed manifest",
-        ));
-    }
+    invalid_if(
+        journal.transaction_id != manifest.transaction_id
+            || journal.stage_dir != manifest.stage_dir
+            || journal.exact_scope != manifest.exact_scope
+            || journal.provider_instance_deletion != manifest.provider_instance_deletion,
+        "credential transaction journal does not match the committed manifest",
+    )?;
     let file = journal
         .files
         .into_iter()
         .find(|file| file.name == name)
-        .ok_or_else(|| invalid_config("credential transaction journal is incomplete"))?;
+        .required("credential transaction journal is incomplete")?;
     let staged = read_managed_file(data_dir, &journal.stage_dir, &file.staged_name)?;
-    if sha256(&staged) != file.sha256 {
-        return Err(invalid_config(
-            "initial transaction document failed integrity validation",
-        ));
-    }
+    invalid_if(
+        sha256(&staged) != file.sha256,
+        "initial transaction document failed integrity validation",
+    )?;
     Ok((file, staged))
 }
 
@@ -8541,8 +7522,8 @@ fn rollback_active_section_member(
 ) -> ConfigStoreResult<()> {
     let scope = manifest
         .exact_scope
-        .ok_or_else(|| invalid_config("exact transaction scope is missing"))?;
-    let name = authoritative_section_file(scope);
+        .required("exact transaction scope is missing")?;
+    let name = scope.section_id().descriptor().file_name;
     if !manifest.files.iter().any(|file| file.name == name) {
         return Ok(());
     }
@@ -8574,12 +7555,10 @@ fn rollback_active_section_member(
         if rolled_back == current_data {
             return Ok(());
         }
-        let revision = current_revision
-            .checked_add(1)
-            .ok_or_else(|| invalid_config("configuration revision counter exhausted"))?;
+        let revision = next_revision(current_revision)?;
         let object = envelope
             .as_object_mut()
-            .ok_or_else(|| invalid_config("authoritative section envelope is invalid"))?;
+            .required("authoritative section envelope is invalid")?;
         object.insert("revision".to_string(), Value::from(revision));
         object.insert("data".to_string(), rolled_back);
         let bytes = serde_json::to_vec_pretty(&envelope)?;
@@ -8635,11 +7614,10 @@ fn rollback_proxy_config_member(
         initial_exact_transaction_member(data_dir, manifest, CONFIG_FILE)?;
     let original =
         read_encrypted_migration_backup(data_dir, &manifest.transaction_id, CONFIG_FILE)?;
-    if initial_file.original_sha256.as_deref() != Some(sha256(&original).as_str()) {
-        return Err(invalid_config(
-            "config transaction backup failed integrity validation",
-        ));
-    }
+    invalid_if(
+        initial_file.original_sha256.as_deref() != Some(sha256(&original).as_str()),
+        "config transaction backup failed integrity validation",
+    )?;
     let original_root = parse_config_root_object(
         &original,
         "config transaction backup is not a valid document",
@@ -8713,11 +7691,10 @@ fn rollback_exact_credentials_matching(
         initial_exact_transaction_member(data_dir, manifest, CREDENTIALS_FILE)?;
     let original =
         read_encrypted_migration_backup(data_dir, &manifest.transaction_id, CREDENTIALS_FILE)?;
-    if initial_file.original_sha256.as_deref() != Some(sha256(&original).as_str()) {
-        return Err(invalid_config(
-            "credential transaction backup failed integrity validation",
-        ));
-    }
+    invalid_if(
+        initial_file.original_sha256.as_deref() != Some(sha256(&original).as_str()),
+        "credential transaction backup failed integrity validation",
+    )?;
     let target = data_dir.join(CREDENTIALS_FILE);
     let rollback_refs = initial_file
         .touched_credential_refs
@@ -8851,11 +7828,10 @@ fn abort_cluster_exact_transaction(
     if manifest.exact_scope != Some(ExactTransactionScope::ClusterFabric) {
         return Ok(());
     }
-    if manifest.state == MigrationState::Complete {
-        return Err(invalid_config(
-            "a complete cluster transaction cannot enter abort rollback",
-        ));
-    }
+    invalid_if(
+        manifest.state == MigrationState::Complete,
+        "a complete cluster transaction cannot enter abort rollback",
+    )?;
     let mut aborting = manifest.clone();
     aborting.state = MigrationState::Aborting;
 
@@ -9099,8 +8075,8 @@ fn ensure_notification_consumers_or_abort(
     }
     let credential_file =
         manifest.credential_file("committed credential transaction is incomplete")?;
-    let authority = exact_authority_file(manifest)
-        .ok_or_else(|| invalid_config("notification transaction authority is missing"))?;
+    let authority =
+        exact_authority_file(manifest).required("notification transaction authority is missing")?;
     let (_, staged_authority) = initial_exact_transaction_member(data_dir, manifest, authority)?;
     let staged_config = exact_authority_as_legacy_bytes(
         ExactTransactionScope::Notifications,
@@ -9123,14 +8099,12 @@ fn ensure_notification_consumers_or_abort(
             .find_map(|(channel, candidate)| {
                 (candidate.as_str() == reference).then_some(channel.as_str())
             })
-            .or_else(|| {
-                (reference == "notification.ntfy.token")
-                    .then_some("ntfy")
-                    .or_else(|| (reference == "notification.bark.device_key").then_some("bark"))
+            .or(match reference.as_str() {
+                "notification.ntfy.token" => Some("ntfy"),
+                "notification.bark.device_key" => Some("bark"),
+                _ => None,
             })
-            .ok_or_else(|| {
-                invalid_config("committed notification transaction reference is invalid")
-            })?;
+            .required("committed notification transaction reference is invalid")?;
         if let Err(error) = ensure_notification_ref_exclusive(data_dir, reference, channel) {
             abort_matching_scope(data_dir, manifest, ExactTransactionScope::Notifications)?;
             return Err(error);
@@ -9187,16 +8161,12 @@ fn ensure_connect_consumers_or_abort(
         }
     }
     for reference in &credential_file.touched_credential_refs {
-        let owner = owners.iter().find_map(|(id, (token_ref, app_secret_ref))| {
-            token_ref
-                .as_ref()
-                .is_some_and(|candidate| candidate.as_str() == reference)
-                .then_some((id.as_str(), "token"))
-                .or_else(|| {
-                    app_secret_ref
-                        .as_ref()
-                        .is_some_and(|candidate| candidate.as_str() == reference)
-                        .then_some((id.as_str(), "app_secret"))
+        let owner = owners.iter().find_map(|(id, (token, secret))| {
+            [(token, "token"), (secret, "app_secret")]
+                .into_iter()
+                .find_map(|(key, field)| {
+                    (key.as_ref().map(CredentialRef::as_str) == Some(reference.as_str()))
+                        .then_some((id.as_str(), field))
                 })
         });
         let Some((platform_id, field)) = owner else {
@@ -9235,38 +8205,26 @@ fn ensure_access_consumers_or_abort(
             // consumer. An explicit AccessControl reset owns and clears them.
             continue;
         }
-        let owner = if staged_refs
-            .password
-            .as_ref()
-            .is_some_and(|r| r.as_str() == raw)
-            || original_refs
-                .password
-                .as_ref()
-                .is_some_and(|r| r.as_str() == raw)
+        // Password references take priority over device references in either generation.
+        let revisions = [&staged_refs, &original_refs];
+        let owner = if revisions
+            .iter()
+            .any(|refs| refs.password.as_ref().is_some_and(|r| r.as_str() == raw))
         {
             None
         } else {
-            staged_refs
-                .devices
-                .iter()
-                .chain(original_refs.devices.iter())
-                .find_map(|(id, reference)| (reference.as_str() == raw).then_some(id.as_str()))
+            let device = revisions
+                .into_iter()
+                .flat_map(|refs| &refs.devices)
+                .find_map(|(id, key)| (key.as_str() == raw).then_some(id.as_str()));
+            if device.is_none() {
+                abort_matching_scope(data_dir, manifest, ExactTransactionScope::AccessControl)?;
+                return Err(invalid_config(
+                    "committed access-control credential reference is invalid",
+                ));
+            }
+            device
         };
-        if owner.is_none()
-            && staged_refs
-                .password
-                .as_ref()
-                .is_none_or(|r| r.as_str() != raw)
-            && original_refs
-                .password
-                .as_ref()
-                .is_none_or(|r| r.as_str() != raw)
-        {
-            abort_matching_scope(data_dir, manifest, ExactTransactionScope::AccessControl)?;
-            return Err(invalid_config(
-                "committed access-control credential reference is invalid",
-            ));
-        }
         if let Err(error) = ensure_access_ref_exclusive(data_dir, raw, owner) {
             abort_matching_scope(data_dir, manifest, ExactTransactionScope::AccessControl)?;
             return Err(error);
@@ -9288,7 +8246,7 @@ fn section_split_completion_members(
     }) {
         let revision = file
             .migration_generation
-            .ok_or_else(|| invalid_config("section layout completion member has no revision"))?;
+            .required("section layout completion member has no revision")?;
         members.insert(
             file.name.clone(),
             crate::section_facade::SectionLayoutCompletionMember {
@@ -9297,15 +8255,13 @@ fn section_split_completion_members(
             },
         );
     }
-    if members.len() != crate::SECTION_DESCRIPTORS.len()
-        || !crate::SECTION_DESCRIPTORS
-            .iter()
-            .all(|descriptor| members.contains_key(descriptor.file_name))
-    {
-        return Err(invalid_config(
-            "section layout completion transcript is incomplete",
-        ));
-    }
+    invalid_if(
+        members.len() != crate::SECTION_DESCRIPTORS.len()
+            || !crate::SECTION_DESCRIPTORS
+                .iter()
+                .all(|descriptor| members.contains_key(descriptor.file_name)),
+        "section layout completion transcript is incomplete",
+    )?;
     Ok(members)
 }
 
@@ -9333,21 +8289,18 @@ fn persist_section_layout_completion_ledger(
     data_dir: &Path,
     manifest: &MigrationManifest,
 ) -> ConfigStoreResult<()> {
-    if manifest.state != MigrationState::Complete
-        || !is_section_layout_scope(manifest.migration_scope)
-    {
-        return Err(invalid_config(
-            "section layout completion ledger requires a complete split transaction",
-        ));
-    }
+    invalid_if(
+        manifest.state != MigrationState::Complete
+            || !is_section_layout_scope(manifest.migration_scope),
+        "section layout completion ledger requires a complete split transaction",
+    )?;
     let marker = read_target_or_empty(&data_dir.join(crate::SECTION_LAYOUT_FILE))?;
     let marker_sha256 = sha256(&marker);
     let completion = crate::section_facade::validate_completed_section_layout_marker(&marker)?;
-    if !section_split_manifest_matches_completion(manifest, &marker_sha256, &completion)? {
-        return Err(invalid_config(
-            "section layout completion ledger does not match its transaction",
-        ));
-    }
+    invalid_if(
+        !section_split_manifest_matches_completion(manifest, &marker_sha256, &completion)?,
+        "section layout completion ledger does not match its transaction",
+    )?;
     let ledger = SectionLayoutCompletionLedger {
         version: SECTION_LAYOUT_COMPLETION_LEDGER_VERSION,
         state: MigrationState::Complete,
@@ -9422,11 +8375,10 @@ fn persist_section_layout_completion_ledger(
                     FacadeSourceBase::Missing => true,
                     FacadeSourceBase::Regular { sha256 } => is_sha256_hex(sha256),
                 });
-        if !immutable_matches || !mutable_shape_valid {
-            return Err(invalid_config(
-                "section layout completion ledger does not match its immutable transaction",
-            ));
-        }
+        invalid_if(
+            !immutable_matches || !mutable_shape_valid,
+            "section layout completion ledger does not match its immutable transaction",
+        )?;
         // Root reconciliation legitimately advances the guard maps and owns a
         // canonical publication outbox in this ledger. A completed manifest
         // recovery must preserve that mutable state rather than reconstructing
@@ -9504,9 +8456,7 @@ fn validated_layout_completion(
 
 fn cleanup_matches(data_dir: &Path, name: &str, expected: &str) -> bool {
     is_sha256_hex(expected)
-        && read_target_or_empty(&data_dir.join(name))
-            .map(|bytes| sha256(&bytes) == expected)
-            .unwrap_or(false)
+        && read_target_or_empty(&data_dir.join(name)).is_ok_and(|bytes| sha256(&bytes) == expected)
 }
 
 fn guard_matches(data_dir: &Path, name: &str, expected: &FacadeSourceBase) -> bool {
@@ -9591,7 +8541,7 @@ pub(crate) fn write_embedded_legacy_root_reconciliation_locked(
 ) -> ConfigStoreResult<()> {
     let path = data_dir.join(SECTION_LAYOUT_COMPLETION_FILE);
     let bytes = read_optional_migration_file(&path)?
-        .ok_or_else(|| invalid_config("section layout completion ledger is unavailable"))?;
+        .required("section layout completion ledger is unavailable")?;
     let mut ledger: SectionLayoutCompletionLedger = serde_json::from_slice(&bytes)?;
     ledger.legacy_root_reconciliation = Some(record);
     AtomicFileStore::new(path).write_bytes_without_backup(&serde_json::to_vec_pretty(&ledger)?)
@@ -9638,11 +8588,10 @@ pub(crate) fn advance_legacy_root_completion_guard_locked(
     data_dir: &Path,
     expected_sha256: Option<&str>,
 ) -> ConfigStoreResult<bool> {
-    if expected_sha256.is_some_and(|expected| !is_sha256_hex(expected)) {
-        return Err(invalid_config(
-            "legacy root reconciliation fingerprint is invalid",
-        ));
-    }
+    invalid_if(
+        expected_sha256.is_some_and(|expected| !is_sha256_hex(expected)),
+        "legacy root reconciliation fingerprint is invalid",
+    )?;
     let marker = match read_optional_target(&data_dir.join(crate::SECTION_LAYOUT_FILE))? {
         Some(marker) => marker,
         None => return Ok(false),
@@ -9667,7 +8616,7 @@ pub(crate) fn advance_legacy_root_completion_guard_locked(
 
     let path = data_dir.join(SECTION_LAYOUT_COMPLETION_FILE);
     let bytes = read_optional_migration_file(&path)?
-        .ok_or_else(|| invalid_config("section layout completion ledger is unavailable"))?;
+        .required("section layout completion ledger is unavailable")?;
     let mut ledger: SectionLayoutCompletionLedger = serde_json::from_slice(&bytes)?;
     for name in durable_legacy_authority_names() {
         ledger.legacy_cleanup.remove(&name);
@@ -9741,16 +8690,14 @@ fn capture_durable_section_split_credentials(
     let current_hash = sha256(&current);
     let file = manifest.files[file_index].clone();
     if let Some(attested_revision) = file.migration_generation {
-        if revision < attested_revision {
-            return Err(invalid_config(
-                "credential section revision moved backwards during migration",
-            ));
-        }
-        if revision == attested_revision && current_hash != file.sha256 {
-            return Err(invalid_config(
-                "credential section changed without advancing its revision",
-            ));
-        }
+        invalid_if(
+            revision < attested_revision,
+            "credential section revision moved backwards during migration",
+        )?;
+        invalid_if(
+            revision == attested_revision && current_hash != file.sha256,
+            "credential section changed without advancing its revision",
+        )?;
         if revision == attested_revision {
             return Ok(false);
         }
@@ -9811,13 +8758,11 @@ fn finalize_section_split_completion(
     data_dir: &Path,
     manifest: &mut MigrationManifest,
 ) -> ConfigStoreResult<()> {
-    if !is_section_layout_scope(manifest.migration_scope)
-        || manifest.state != MigrationState::Pending
-    {
-        return Err(invalid_config(
-            "section layout completion requires a pending split transaction",
-        ));
-    }
+    invalid_if(
+        !is_section_layout_scope(manifest.migration_scope)
+            || manifest.state != MigrationState::Pending,
+        "section layout completion requires a pending split transaction",
+    )?;
 
     for _ in 0..8 {
         let member_names = manifest
@@ -9831,9 +8776,7 @@ fn finalize_section_split_completion(
                 .files
                 .iter()
                 .position(|file| file.name == name)
-                .ok_or_else(|| {
-                    invalid_config("section layout completion transcript is incomplete")
-                })?;
+                .required("section layout completion transcript is incomplete")?;
             if name == CREDENTIALS_FILE {
                 if let Err(error) =
                     capture_durable_section_split_credentials(data_dir, manifest, file_index)
@@ -9897,7 +8840,7 @@ fn finalize_section_split_completion(
             .files
             .iter()
             .position(|file| file.name == crate::SECTION_LAYOUT_FILE)
-            .ok_or_else(|| invalid_config("section layout completion marker is missing"))?;
+            .required("section layout completion marker is missing")?;
         let completed_hash = sha256(&completed);
         if manifest.files[marker_index].sha256 != completed_hash {
             let staged_name = format!("{}.rebase.{}", crate::SECTION_LAYOUT_FILE, Uuid::new_v4());
@@ -9928,22 +8871,19 @@ fn verify_section_split_completion(
         .files
         .iter()
         .find(|file| file.name == crate::SECTION_LAYOUT_FILE)
-        .ok_or_else(|| invalid_config("section layout completion marker is missing"))?;
+        .required("section layout completion marker is missing")?;
     let marker_bytes = read_target_or_empty(&data_dir.join(crate::SECTION_LAYOUT_FILE))?;
-    if sha256(&marker_bytes) != marker.sha256 {
-        return Err(invalid_config(
-            "section layout completion marker failed integrity validation",
-        ));
-    }
+    invalid_if(
+        sha256(&marker_bytes) != marker.sha256,
+        "section layout completion marker failed integrity validation",
+    )?;
     let completion =
         crate::section_facade::validate_completed_section_layout_marker(&marker_bytes)?;
-    if completion.transaction_id != manifest.transaction_id
-        || completion.members != section_split_completion_members(manifest)?
-    {
-        return Err(invalid_config(
-            "section layout completion attestation does not match its transaction",
-        ));
-    }
+    invalid_if(
+        completion.transaction_id != manifest.transaction_id
+            || completion.members != section_split_completion_members(manifest)?,
+        "section layout completion attestation does not match its transaction",
+    )?;
     let members =
         crate::section_facade::check_section_layout_members(data_dir, &completion, completed)?;
     match members {
@@ -9964,11 +8904,10 @@ fn install_pending(
     if manifest.migration_scope == Some(MigrationScope::ConfigShare) {
         return share_transaction::install_pending(data_dir, manifest);
     }
-    if manifest.state != MigrationState::Pending {
-        return Err(invalid_config(
-            "only a pending transaction may install staged members",
-        ));
-    }
+    invalid_if(
+        manifest.state != MigrationState::Pending,
+        "only a pending transaction may install staged members",
+    )?;
     if manifest.exact_scope == Some(ExactTransactionScope::ClusterFabric)
         && matching_cluster_abort_evidence(data_dir, manifest)?
     {
@@ -10057,11 +8996,10 @@ fn install_pending(
             continue;
         }
         let staged = read_managed_file(data_dir, &manifest.stage_dir, &file.staged_name)?;
-        if sha256(&staged) != file.sha256 {
-            return Err(invalid_config(
-                "staged migration document failed integrity validation",
-            ));
-        }
+        invalid_if(
+            sha256(&staged) != file.sha256,
+            "staged migration document failed integrity validation",
+        )?;
         if file.install_mode == InstallMode::Exact {
             ensure_exact_transaction_credentials(data_dir, manifest)?;
             let current = read_target_or_empty(&target)?;
@@ -10069,7 +9007,7 @@ fn install_pending(
                 let expected = file
                     .original_sha256
                     .as_deref()
-                    .ok_or_else(|| invalid_config("transaction member base hash is missing"))?;
+                    .required("transaction member base hash is missing")?;
                 if !AtomicFileStore::new(&target)
                     .sensitive(file.sensitive)
                     .write_bytes_if_hash_with_backup(expected, &staged)?
@@ -10116,11 +9054,7 @@ fn install_pending(
                 store.ensure_initialized_for_section_layout()?;
             }
         } else {
-            let current_hash = match read_file_reject_symlink(&target) {
-                Ok(bytes) => Some(sha256(&bytes)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error.into()),
-            };
+            let current_hash = read_optional_target(&target)?.as_deref().map(sha256);
             if current_hash.as_deref() != Some(file.sha256.as_str())
                 && !install_migration_member_if_base_matches(&target, &file, &staged)?
             {
@@ -10136,11 +9070,10 @@ fn install_pending(
                 let rebased = manifest.files[file_index].clone();
                 let rebased_bytes =
                     read_managed_file(data_dir, &manifest.stage_dir, &rebased.staged_name)?;
-                if !install_migration_member_if_base_matches(&target, &rebased, &rebased_bytes)? {
-                    return Err(invalid_config(
-                        "configuration section changed repeatedly during migration",
-                    ));
-                }
+                invalid_if(
+                    !install_migration_member_if_base_matches(&target, &rebased, &rebased_bytes)?,
+                    "configuration section changed repeatedly during migration",
+                )?;
             }
         }
         #[cfg(test)]
@@ -10195,14 +9128,14 @@ fn install_migration_member_if_base_matches(
             let expected = file
                 .original_sha256
                 .as_deref()
-                .ok_or_else(|| invalid_config("migration section base hash is missing"))?;
+                .required("migration section base hash is missing")?;
             store.write_bytes_if_state(Some(expected), staged)
         }
         None => {
             let expected = file
                 .original_sha256
                 .as_deref()
-                .ok_or_else(|| invalid_config("migration section base hash is missing"))?;
+                .required("migration section base hash is missing")?;
             store.write_bytes_if_hash(expected, staged)
         }
     }
@@ -10241,7 +9174,7 @@ fn parse_exact_section_document(
     let data = envelope
         .get("data")
         .cloned()
-        .ok_or_else(|| invalid_config("authoritative section envelope has no data"))?;
+        .required("authoritative section envelope has no data")?;
     Ok((envelope, revision, data))
 }
 
@@ -10249,193 +9182,114 @@ fn merge_json_slot_three_way(
     current: Option<&Value>,
     original: Option<&Value>,
     staged: Option<&Value>,
+    identity: Option<&str>,
 ) -> Result<Option<Value>, ()> {
-    if current == staged {
+    if current == staged || staged == original {
         return Ok(current.cloned());
     }
     if current == original {
         return Ok(staged.cloned());
     }
-    if staged == original {
-        return Ok(current.cloned());
-    }
-    let (Some(Value::Object(current)), Some(Value::Object(staged))) = (current, staged) else {
+    let (Some(current), Some(staged)) = (current, staged) else {
         return Err(());
     };
+    if let Some(key) = identity {
+        return merge_named_entries(current, original.ok_or(())?, staged, key, None).map(Some);
+    }
+    merge_objects(current, original, staged, false).map(Some)
+}
+
+// Only top-level cluster collections support merging individual array members.
+fn merge_objects(
+    current: &Value,
+    original: Option<&Value>,
+    staged: &Value,
+    cluster_root: bool,
+) -> Result<Value, ()> {
+    let current = current.as_object().ok_or(())?;
+    let staged = staged.as_object().ok_or(())?;
     let empty = Map::new();
     let original = match original {
-        Some(Value::Object(original)) => original,
+        Some(value) => value.as_object().ok_or(())?,
         None => &empty,
-        Some(_) => return Err(()),
     };
     let keys = current
         .keys()
         .chain(original.keys())
         .chain(staged.keys())
-        .cloned()
         .collect::<BTreeSet<_>>();
     let mut merged = Map::new();
     for key in keys {
-        if let Some(value) =
-            merge_json_slot_three_way(current.get(&key), original.get(&key), staged.get(&key))?
-        {
-            merged.insert(key, value);
-        }
-    }
-    Ok(Some(Value::Object(merged)))
-}
-
-fn named_value_map(value: &Value, identity: &str) -> Result<BTreeMap<String, Value>, ()> {
-    let Value::Array(entries) = value else {
-        return Err(());
-    };
-    let mut mapped = BTreeMap::new();
-    for entry in entries {
-        let Some(name) = entry.get(identity).and_then(Value::as_str) else {
-            return Err(());
+        let identity = match (cluster_root, key.as_str()) {
+            (true, "nodes") => Some("id"),
+            (true, "clusters") => Some("name"),
+            _ => None,
         };
-        if mapped.insert(name.to_string(), entry.clone()).is_some() {
-            return Err(());
-        }
-    }
-    Ok(mapped)
-}
-
-fn merge_named_array_slot_three_way(
-    current: Option<&Value>,
-    original: Option<&Value>,
-    staged: Option<&Value>,
-    identity: &str,
-) -> Result<Option<Value>, ()> {
-    if current == staged {
-        return Ok(current.cloned());
-    }
-    if current == original {
-        return Ok(staged.cloned());
-    }
-    if staged == original {
-        return Ok(current.cloned());
-    }
-    let (Some(current), Some(original), Some(staged)) = (current, original, staged) else {
-        return Err(());
-    };
-    let current_map = named_value_map(current, identity)?;
-    let original_map = named_value_map(original, identity)?;
-    let staged_map = named_value_map(staged, identity)?;
-    let names = current_map
-        .keys()
-        .chain(original_map.keys())
-        .chain(staged_map.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let mut merged_map = BTreeMap::new();
-    for name in names {
         if let Some(value) = merge_json_slot_three_way(
-            current_map.get(&name),
-            original_map.get(&name),
-            staged_map.get(&name),
+            current.get(key),
+            original.get(key),
+            staged.get(key),
+            identity,
         )? {
-            merged_map.insert(name, value);
-        }
-    }
-    let mut ordered = Vec::new();
-    let mut emitted = BTreeSet::new();
-    for source in [current, staged] {
-        for entry in source.as_array().ok_or(())? {
-            let name = entry.get(identity).and_then(Value::as_str).ok_or(())?;
-            if emitted.insert(name.to_string()) {
-                if let Some(value) = merged_map.get(name) {
-                    ordered.push(value.clone());
-                }
-            }
-        }
-    }
-    Ok(Some(Value::Array(ordered)))
-}
-
-fn merge_active_env_data(
-    current: &Value,
-    original: &Value,
-    staged: &Value,
-    touched_names: &[String],
-) -> Result<Value, ()> {
-    let current_map = named_value_map(current, "name")?;
-    let original_map = named_value_map(original, "name")?;
-    let staged_map = named_value_map(staged, "name")?;
-    let touched = touched_names.iter().cloned().collect::<BTreeSet<_>>();
-    if touched.is_empty() {
-        return Err(());
-    }
-    let mut merged = current_map.clone();
-    for name in &touched {
-        match merge_json_slot_three_way(
-            current_map.get(name),
-            original_map.get(name),
-            staged_map.get(name),
-        )? {
-            Some(value) => {
-                merged.insert(name.clone(), value);
-            }
-            None => {
-                merged.remove(name);
-            }
-        }
-    }
-    let mut ordered = Vec::new();
-    let mut emitted = BTreeSet::new();
-    for source in [current, staged] {
-        for entry in source.as_array().ok_or(())? {
-            let name = entry.get("name").and_then(Value::as_str).ok_or(())?;
-            if emitted.insert(name.to_string()) {
-                if let Some(value) = merged.get(name) {
-                    ordered.push(value.clone());
-                }
-            }
-        }
-    }
-    Ok(Value::Array(ordered))
-}
-
-fn merge_active_cluster_data(
-    current: &Value,
-    original: &Value,
-    staged: &Value,
-) -> Result<Value, ()> {
-    let (Value::Object(current), Value::Object(original), Value::Object(staged)) =
-        (current, original, staged)
-    else {
-        return Err(());
-    };
-    let keys = current
-        .keys()
-        .chain(original.keys())
-        .chain(staged.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let mut merged = Map::new();
-    for key in keys {
-        let value = match key.as_str() {
-            "nodes" => merge_named_array_slot_three_way(
-                current.get(&key),
-                original.get(&key),
-                staged.get(&key),
-                "id",
-            )?,
-            "clusters" => merge_named_array_slot_three_way(
-                current.get(&key),
-                original.get(&key),
-                staged.get(&key),
-                "name",
-            )?,
-            _ => {
-                merge_json_slot_three_way(current.get(&key), original.get(&key), staged.get(&key))?
-            }
-        };
-        if let Some(value) = value {
-            merged.insert(key, value);
+            merged.insert(key.clone(), value);
         }
     }
     Ok(Value::Object(merged))
+}
+
+fn merge_named_entries(
+    current: &Value,
+    original: &Value,
+    staged: &Value,
+    identity: &str,
+    touched: Option<&[String]>,
+) -> Result<Value, ()> {
+    fn index<'a>(entries: &'a [Value], identity: &str) -> Result<BTreeMap<&'a str, &'a Value>, ()> {
+        let mut by_name = BTreeMap::new();
+        for entry in entries {
+            let name = entry.str_field(identity).ok_or(())?;
+            if by_name.insert(name, entry).is_some() {
+                return Err(());
+            }
+        }
+        Ok(by_name)
+    }
+
+    let current = current.as_array().ok_or(())?;
+    let staged = staged.as_array().ok_or(())?;
+    let current_map = index(current, identity)?;
+    let original_map = index(original.as_array().ok_or(())?, identity)?;
+    let staged_map = index(staged, identity)?;
+    let touched = touched.map(|names| names.iter().map(String::as_str).collect::<BTreeSet<_>>());
+    if touched.as_ref().is_some_and(BTreeSet::is_empty) {
+        return Err(());
+    }
+
+    // Preserve current order and append staged additions. A name absent on
+    // both sides is deleted. Untouched environment entries stay verbatim.
+    let mut ordered = Vec::new();
+    let mut seen = BTreeSet::new();
+    for entry in current.iter().chain(staged) {
+        let name = entry.str_field(identity).ok_or(())?;
+        if !seen.insert(name) {
+            continue;
+        }
+        let live = current_map.get(name).copied();
+        let value = if touched.as_ref().is_some_and(|names| !names.contains(name)) {
+            live.cloned()
+        } else {
+            merge_json_slot_three_way(
+                live,
+                original_map.get(name).copied(),
+                staged_map.get(name).copied(),
+                None,
+            )?
+        };
+        if let Some(value) = value {
+            ordered.push(value);
+        }
+    }
+    Ok(Value::Array(ordered))
 }
 
 fn merge_active_section_data(
@@ -10447,10 +9301,10 @@ fn merge_active_section_data(
 ) -> ConfigStoreResult<Value> {
     let merged = match scope {
         ExactTransactionScope::EnvVars => {
-            merge_active_env_data(current, original, staged, touched_env_names)
+            merge_named_entries(current, original, staged, "name", Some(touched_env_names))
         }
         ExactTransactionScope::ClusterFabric => {
-            merge_active_cluster_data(current, original, staged)
+            merge_objects(current, Some(original), staged, true)
         }
         ExactTransactionScope::Providers
         | ExactTransactionScope::Mcp
@@ -10458,7 +9312,7 @@ fn merge_active_section_data(
         | ExactTransactionScope::Notifications
         | ExactTransactionScope::Connect
         | ExactTransactionScope::AccessControl => {
-            merge_json_slot_three_way(Some(current), Some(original), Some(staged))
+            merge_json_slot_three_way(Some(current), Some(original), Some(staged), None)
                 .and_then(|value| value.ok_or(()))
         }
     };
@@ -10477,8 +9331,8 @@ fn install_rebased_active_section_member(
 ) -> ConfigStoreResult<bool> {
     let scope = manifest
         .exact_scope
-        .ok_or_else(|| invalid_config("exact transaction scope is missing"))?;
-    let name = authoritative_section_file(scope);
+        .required("exact transaction scope is missing")?;
+    let name = scope.section_id().descriptor().file_name;
     let file = manifest.files[file_index].clone();
     if file.name != name {
         return Ok(false);
@@ -10492,13 +9346,11 @@ fn install_rebased_active_section_member(
     } else {
         original_revision
     };
-    if initial_file.expected_revision != Some(original_revision)
-        || initial_file.original_sha256.as_deref() != Some(sha256(&original).as_str())
-    {
-        return Err(invalid_config(
-            "authoritative section transaction base is invalid",
-        ));
-    }
+    invalid_if(
+        initial_file.expected_revision != Some(original_revision)
+            || initial_file.original_sha256.as_deref() != Some(sha256(&original).as_str()),
+        "authoritative section transaction base is invalid",
+    )?;
     let (_, _, staged_data) = parse_exact_section_document(name, &initial_staged)?;
     let target = data_dir.join(name);
     let current = read_target_or_empty(&target)?;
@@ -10533,12 +9385,10 @@ fn install_rebased_active_section_member(
     let (rebased, rebased_revision) = if merged == current_data {
         (current.clone(), current_revision)
     } else {
-        let revision = current_revision
-            .checked_add(1)
-            .ok_or_else(|| invalid_config("configuration revision counter exhausted"))?;
+        let revision = next_revision(current_revision)?;
         let envelope = current_envelope
             .as_object_mut()
-            .ok_or_else(|| invalid_config("authoritative section envelope is invalid"))?;
+            .required("authoritative section envelope is invalid")?;
         envelope.insert("revision".to_string(), Value::from(revision));
         envelope.insert("data".to_string(), merged);
         let bytes = serde_json::to_vec_pretty(&current_envelope)?;
@@ -10556,14 +9406,12 @@ fn install_rebased_active_section_member(
     file.original_present = Some(true);
     file.expected_revision = Some(current_revision);
     write_manifest(data_dir.join(MANIFEST_FILE), manifest)?;
-    if sha256(&rebased) != current_hash
-        && !AtomicFileStore::new(&target)
-            .write_bytes_if_hash_with_backup(&current_hash, &rebased)?
-    {
-        return Err(invalid_config(
-            "authoritative section changed repeatedly during committed transaction",
-        ));
-    }
+    invalid_if(
+        sha256(&rebased) != current_hash
+            && !AtomicFileStore::new(&target)
+                .write_bytes_if_hash_with_backup(&current_hash, &rebased)?,
+        "authoritative section changed repeatedly during committed transaction",
+    )?;
     debug_assert!(rebased_revision >= current_revision);
     Ok(true)
 }
@@ -10724,11 +9572,10 @@ fn merge_legacy_environment(
         .iter()
         .cloned()
         .collect::<BTreeSet<_>>();
-    if touched_names.is_empty() {
-        return Err(invalid_config(
-            "committed env transaction is missing touched names",
-        ));
-    }
+    invalid_if(
+        touched_names.is_empty(),
+        "committed env transaction is missing touched names",
+    )?;
     let required_refs = manifest
         .files
         .iter()
@@ -10775,9 +9622,9 @@ fn merge_legacy_environment(
     // positions first, appends new names in staged order and emits each once.
     let ordered = [&*current_object, staged]
         .into_iter()
-        .filter_map(|root| root.get("env_vars").and_then(Value::as_array))
+        .filter_map(|root| root.array_field("env_vars"))
         .flatten()
-        .filter_map(|entry| entry.get("name").and_then(Value::as_str))
+        .filter_map(|entry| entry.str_field("name"))
         .filter_map(|name| merged_entries.remove(name))
         .collect::<Vec<_>>();
     if ordered.is_empty() {
@@ -10801,17 +9648,17 @@ const ENV_ENTRY_KNOWN_KEYS: [&str; 7] = [
 
 fn env_entry_map(object: &Map<String, Value>) -> ConfigStoreResult<BTreeMap<String, Value>> {
     let mut entries = BTreeMap::new();
-    let Some(array) = object.get("env_vars").and_then(Value::as_array) else {
+    let Some(array) = object.array_field("env_vars") else {
         return Ok(entries);
     };
     for entry in array {
         let name = entry
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid_config("env var name is missing"))?;
-        if entries.insert(name.to_string(), entry.clone()).is_some() {
-            return Err(invalid_config("environment variable names must be unique"));
-        }
+            .str_field("name")
+            .required("env var name is missing")?;
+        invalid_if(
+            entries.insert(name.to_string(), entry.clone()).is_some(),
+            "environment variable names must be unique",
+        )?;
     }
     Ok(entries)
 }
@@ -10841,7 +9688,7 @@ fn merge_env_entry_three_way(
 ) -> ConfigStoreResult<Option<Value>> {
     let staged = staged
         .as_object()
-        .ok_or_else(|| invalid_config("staged env entry is not an object"))?;
+        .required("staged env entry is not an object")?;
     let current_object = current.and_then(Value::as_object);
     let original_object = original.and_then(Value::as_object);
     let mut merged = current_object.cloned().unwrap_or_default();
@@ -10890,9 +9737,7 @@ fn install_rebased_proxy_config_member(
         &manifest.stage_dir,
         &file.staged_name,
     )?)?;
-    let staged_ref = staged
-        .get("proxy_auth_credential_ref")
-        .and_then(Value::as_str);
+    let staged_ref = staged.str_field("proxy_auth_credential_ref");
     if staged_ref != Some(touched_ref.as_str()) {
         return Ok(false);
     }
@@ -10971,12 +9816,10 @@ fn ensure_no_non_proxy_consumers_in_document(
             "{document_name} changed to an invalid document during proxy credential migration"
         ))
     })?;
-    if contains_non_proxy_credential_reference(&document, touched_ref, config_root) {
-        return Err(invalid_config(
-            "proxy auth credential reference has a durable non-proxy consumer",
-        ));
-    }
-    Ok(())
+    invalid_if(
+        contains_non_proxy_credential_reference(&document, touched_ref, config_root),
+        "proxy auth credential reference has a durable non-proxy consumer",
+    )
 }
 
 fn contains_non_proxy_credential_reference(
@@ -11043,21 +9886,17 @@ fn install_exact_credential_member(
 
     for _ in 0..16 {
         let file = manifest.files[file_index].clone();
-        if file
-            .transaction_base_sha256
-            .as_deref()
-            .is_some_and(|expected| sha256(&original) != expected)
-        {
-            return Err(invalid_config(
-                "credential migration backup failed integrity validation",
-            ));
-        }
+        invalid_if(
+            file.transaction_base_sha256
+                .as_deref()
+                .is_some_and(|expected| sha256(&original) != expected),
+            "credential migration backup failed integrity validation",
+        )?;
         let staged = read_managed_file(data_dir, &manifest.stage_dir, &file.staged_name)?;
-        if sha256(&staged) != file.sha256 {
-            return Err(invalid_config(
-                "staged migration document failed integrity validation",
-            ));
-        }
+        invalid_if(
+            sha256(&staged) != file.sha256,
+            "staged migration document failed integrity validation",
+        )?;
         let current = read_target_or_empty(&target)?;
         let current_hash = sha256(&current);
         if current_hash == file.sha256 {
@@ -11070,7 +9909,7 @@ fn install_exact_credential_member(
         let expected_hash = file
             .original_sha256
             .as_deref()
-            .ok_or_else(|| invalid_config("transaction member base hash is missing"))?;
+            .required("transaction member base hash is missing")?;
         if current_hash == expected_hash {
             CredentialStore::ensure_required_refs_in_bytes(
                 &staged,
@@ -11088,45 +9927,42 @@ fn install_exact_credential_member(
             }
             continue;
         }
-        if file.touched_credential_refs.is_empty()
-            && !matches!(
-                manifest.exact_scope,
-                Some(
-                    ExactTransactionScope::ProxyAuth
-                        | ExactTransactionScope::EnvVars
-                        | ExactTransactionScope::Notifications
-                        | ExactTransactionScope::Connect
-                        | ExactTransactionScope::AccessControl
-                        | ExactTransactionScope::ClusterFabric
-                )
-            )
-        {
-            return Err(invalid_config(
-                "committed credential transaction cannot be safely rebased",
-            ));
-        }
-        let preserve_notification_domain_revision = if manifest.exact_scope
-            == Some(ExactTransactionScope::Notifications)
-        {
-            let authority = exact_authority_file(manifest)
-                .ok_or_else(|| invalid_config("notification transaction authority is missing"))?;
-            let (_, staged_authority) =
-                initial_exact_transaction_member(data_dir, manifest, authority)?;
-            let original_authority =
-                read_encrypted_migration_backup(data_dir, &manifest.transaction_id, authority)?;
-            if authority == CONFIG_FILE {
-                ExactTransactionScope::Notifications
-                    .legacy_data_changed(&original_authority, &staged_authority)?
+        invalid_if(
+            file.touched_credential_refs.is_empty()
+                && !matches!(
+                    manifest.exact_scope,
+                    Some(
+                        ExactTransactionScope::ProxyAuth
+                            | ExactTransactionScope::EnvVars
+                            | ExactTransactionScope::Notifications
+                            | ExactTransactionScope::Connect
+                            | ExactTransactionScope::AccessControl
+                            | ExactTransactionScope::ClusterFabric
+                    )
+                ),
+            "committed credential transaction cannot be safely rebased",
+        )?;
+        let preserve_notification_domain_revision =
+            if manifest.exact_scope == Some(ExactTransactionScope::Notifications) {
+                let authority = exact_authority_file(manifest)
+                    .required("notification transaction authority is missing")?;
+                let (_, staged_authority) =
+                    initial_exact_transaction_member(data_dir, manifest, authority)?;
+                let original_authority =
+                    read_encrypted_migration_backup(data_dir, &manifest.transaction_id, authority)?;
+                if authority == CONFIG_FILE {
+                    ExactTransactionScope::Notifications
+                        .legacy_data_changed(&original_authority, &staged_authority)?
+                } else {
+                    let (_, _, original_data) =
+                        parse_exact_section_document(authority, &original_authority)?;
+                    let (_, _, staged_data) =
+                        parse_exact_section_document(authority, &staged_authority)?;
+                    original_data != staged_data
+                }
             } else {
-                let (_, _, original_data) =
-                    parse_exact_section_document(authority, &original_authority)?;
-                let (_, _, staged_data) =
-                    parse_exact_section_document(authority, &staged_authority)?;
-                original_data != staged_data
-            }
-        } else {
-            false
-        };
+                false
+            };
         let (rebased, current_revision, remaining_required_refs) =
             CredentialStore::merge_exact_transaction_documents(
                 &original,
@@ -11171,7 +10007,7 @@ fn ensure_exact_transaction_credentials(
         .files
         .iter()
         .find(|file| file.name == CREDENTIALS_FILE)
-        .ok_or_else(|| invalid_config("committed credential transaction is incomplete"))?;
+        .required("committed credential transaction is incomplete")?;
     let current = read_target_or_empty(&data_dir.join(CREDENTIALS_FILE))?;
     CredentialStore::ensure_required_refs_in_bytes(&current, &file.required_credential_refs)
 }
@@ -11190,11 +10026,10 @@ fn rollback_removed_provider_facade_credentials(
                 &manifest.transaction_id,
                 CREDENTIALS_FILE,
             )?;
-            if sha256(&bytes) != expected {
-                return Err(invalid_config(
-                    "credential transaction backup failed integrity validation",
-                ));
-            }
+            invalid_if(
+                sha256(&bytes) != expected,
+                "credential transaction backup failed integrity validation",
+            )?;
             bytes
         }
         None => Vec::new(),
@@ -11258,10 +10093,8 @@ fn provider_facade_ref_has_other_consumer(
         .collect::<BTreeSet<_>>();
     names.insert(BROKER_FILE);
     for name in names {
-        let bytes = match read_file_reject_symlink(&data_dir.join(name)) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
+        let Some(bytes) = read_optional_target(&data_dir.join(name))? else {
+            continue;
         };
         let value: Value = serde_json::from_slice(&bytes)?;
         if contains_credential_reference(&value, reference) {
@@ -11280,13 +10113,13 @@ fn read_encrypted_migration_backup(
     let backup_dir = format!("{BACKUP_PREFIX}{transaction_id}");
     let protected: Value =
         serde_json::from_slice(&read_managed_file(data_dir, &backup_dir, file_name)?)?;
-    if protected.get("version").and_then(Value::as_u64) != Some(1) {
-        return Err(invalid_config("credential migration backup is invalid"));
-    }
+    invalid_if(
+        protected.u64_field("version") != Some(1),
+        "credential migration backup is invalid",
+    )?;
     let ciphertext = protected
-        .get("ciphertext")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid_config("credential migration backup is invalid"))?;
+        .str_field("ciphertext")
+        .required("credential migration backup is invalid")?;
     crate::encryption::decrypt(ciphertext)
         .map(String::into_bytes)
         .map_err(|error| {
@@ -11360,12 +10193,18 @@ fn rebase_changed_section(
     let minimum_generation =
         next_revision(manifest.files[file_index].migration_generation.unwrap_or(0))?;
     let section = match name.as_str() {
-        PROVIDERS_FILE => plan_provider_section(data_dir, &mut extracted, minimum_generation)?,
-        MCP_FILE => plan_mcp_section(data_dir, &mut extracted, minimum_generation)?,
-        BROKER_FILE => plan_broker_section(data_dir, &mut extracted, minimum_generation)?,
-        ACCESS_CONTROL_FILE => {
-            plan_access_control_section(data_dir, &mut extracted, minimum_generation)?
+        PROVIDERS_FILE => {
+            CredentialSidecar::Providers.plan_file(data_dir, &mut extracted, minimum_generation)?
         }
+        MCP_FILE => {
+            CredentialSidecar::Mcp.plan_file(data_dir, &mut extracted, minimum_generation)?
+        }
+        BROKER_FILE => plan_broker_section(data_dir, &mut extracted, minimum_generation)?,
+        ACCESS_CONTROL_FILE => CredentialSidecar::AccessControl("section").plan_file(
+            data_dir,
+            &mut extracted,
+            minimum_generation,
+        )?,
         CONFIG_FILE if manifest.migration_scope == Some(MigrationScope::ClusterFabric) => {
             plan_cluster_section(data_dir, &mut extracted, minimum_generation, false)?
         }
@@ -11445,15 +10284,14 @@ fn abort_section_split_transaction(
         return Ok(());
     }
     let journal_bytes = read_optional_migration_file(&data_dir.join(JOURNAL_FILE))?
-        .ok_or_else(|| invalid_config("section migration journal is missing"))?;
+        .required("section migration journal is missing")?;
     let initial: MigrationManifest = serde_json::from_slice(&journal_bytes)?;
     validate_manifest(&initial)?;
-    if initial.transaction_id != manifest.transaction_id || initial.stage_dir != manifest.stage_dir
-    {
-        return Err(invalid_config(
-            "section migration journal does not match committed manifest",
-        ));
-    }
+    invalid_if(
+        initial.transaction_id != manifest.transaction_id
+            || initial.stage_dir != manifest.stage_dir,
+        "section migration journal does not match committed manifest",
+    )?;
     for file in manifest.files.iter().filter(|file| {
         file.name != CREDENTIALS_FILE && file.install_mode != InstallMode::SourceGuard
     }) {
@@ -11466,7 +10304,7 @@ fn abort_section_split_transaction(
             .files
             .iter()
             .find(|candidate| candidate.name == file.name)
-            .ok_or_else(|| invalid_config("section migration journal is incomplete"))?;
+            .required("section migration journal is incomplete")?;
         let target = data_dir.join(&file.name);
         let current = read_target_or_empty(&target)?;
         let installed_hash = if file.name == crate::SECTION_LAYOUT_FILE {
@@ -11479,33 +10317,29 @@ fn abort_section_split_transaction(
             continue;
         }
         if initial_file.original_present == Some(false) {
-            if !AtomicFileStore::new(&target).remove_if_hash(installed_hash)? {
-                return Err(invalid_config(
-                    "section changed repeatedly during migration rollback",
-                ));
-            }
+            invalid_if(
+                !AtomicFileStore::new(&target).remove_if_hash(installed_hash)?,
+                "section changed repeatedly during migration rollback",
+            )?;
             continue;
         }
         let original =
             read_encrypted_migration_backup(data_dir, &manifest.transaction_id, &file.name)?;
-        if initial_file.original_sha256.as_deref() != Some(sha256(&original).as_str()) {
-            return Err(invalid_config(
-                "section migration backup failed integrity validation",
-            ));
-        }
+        invalid_if(
+            initial_file.original_sha256.as_deref() != Some(sha256(&original).as_str()),
+            "section migration backup failed integrity validation",
+        )?;
         if initial_file.original_present.is_none() && original.is_empty() {
-            if !AtomicFileStore::new(&target).remove_if_hash(installed_hash)? {
-                return Err(invalid_config(
-                    "section changed repeatedly during migration rollback",
-                ));
-            }
+            invalid_if(
+                !AtomicFileStore::new(&target).remove_if_hash(installed_hash)?,
+                "section changed repeatedly during migration rollback",
+            )?;
             continue;
         }
-        if !AtomicFileStore::new(&target).write_bytes_if_hash(installed_hash, &original)? {
-            return Err(invalid_config(
-                "section changed repeatedly during migration rollback",
-            ));
-        }
+        invalid_if(
+            !AtomicFileStore::new(&target).write_bytes_if_hash(installed_hash, &original)?,
+            "section changed repeatedly during migration rollback",
+        )?;
     }
 
     rollback_section_split_credentials(data_dir, &initial)?;
@@ -11527,7 +10361,7 @@ fn rollback_section_split_credentials(
         .files
         .iter()
         .find(|file| file.name == CREDENTIALS_FILE)
-        .ok_or_else(|| invalid_config("section migration journal is incomplete"))?;
+        .required("section migration journal is incomplete")?;
     let original = match credential_file.original_present {
         Some(false) => Vec::new(),
         Some(true) | None if credential_file.original_sha256.is_some() => {
@@ -11585,9 +10419,7 @@ fn rollback_section_split_credentials(
 
 fn publish_plain_members(data_dir: &Path, manifest: &MigrationManifest) -> ConfigStoreResult<()> {
     for member in &manifest.files {
-        if crate::SectionId::from_file_name(&member.name)
-            .is_some_and(crate::SectionId::uses_plain_file)
-        {
+        if SectionId::from_file_name(&member.name).is_some_and(SectionId::uses_plain_file) {
             crate::config_store::editable::publish(&data_dir.join(&member.name), &member.name)?;
         }
     }
@@ -11598,13 +10430,11 @@ fn finish_transaction(data_dir: &Path, mut manifest: MigrationManifest) -> Confi
     if manifest.migration_scope == Some(MigrationScope::ConfigShare) {
         return share_transaction::finish(data_dir, manifest);
     }
-    if manifest.exact_scope == Some(ExactTransactionScope::ClusterFabric)
-        && matching_cluster_abort_evidence(data_dir, &manifest)?
-    {
-        return Err(invalid_config(
-            "cluster transaction carries durable abort intent",
-        ));
-    }
+    invalid_if(
+        manifest.exact_scope == Some(ExactTransactionScope::ClusterFabric)
+            && matching_cluster_abort_evidence(data_dir, &manifest)?,
+        "cluster transaction carries durable abort intent",
+    )?;
     let section_split = is_section_layout_scope(manifest.migration_scope);
     if section_split {
         verify_section_split_completion(data_dir, &manifest, false)?;
@@ -11618,8 +10448,10 @@ fn finish_transaction(data_dir: &Path, mut manifest: MigrationManifest) -> Confi
     let compound = manifest.migration_scope == Some(MigrationScope::FacadeCompound);
     if contains_non_broker_config && !compound {
         let proxy_clear_tombstones = proxy_clear_tombstones_from_manifest(&manifest);
-        let env_clear_tombstones = env_clear_tombstones_from_manifest(&manifest);
-        let notification_clear_tombstones = notification_clear_tombstones_from_manifest(&manifest);
+        let env_clear_tombstones =
+            clear_tombstones_from_manifest(&manifest, ExactTransactionScope::EnvVars);
+        let notification_clear_tombstones =
+            clear_tombstones_from_manifest(&manifest, ExactTransactionScope::Notifications);
         scrub_provider_instance_credentials_from_backups(
             data_dir,
             &proxy_clear_tombstones,
@@ -11650,13 +10482,9 @@ fn finish_transaction(data_dir: &Path, mut manifest: MigrationManifest) -> Confi
 }
 
 fn scrub_broker_credentials_from_backups(data_dir: &Path) -> ConfigStoreResult<usize> {
-    let mut reference = match read_file_reject_symlink(&data_dir.join(BROKER_FILE)) {
-        Ok(bytes) => serde_json::from_slice::<crate::BrokerClientConfig>(&bytes)
-            .ok()
-            .and_then(|primary| primary.credential_ref),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
+    let mut reference = read_optional_target(&data_dir.join(BROKER_FILE))?
+        .and_then(|bytes| serde_json::from_slice::<crate::BrokerClientConfig>(&bytes).ok())
+        .and_then(|primary| primary.credential_ref);
     let store = CredentialStore::open(data_dir);
     let mut backup_secret = None;
     for backup in rotating_backups(data_dir, BROKER_FILE) {
@@ -11676,11 +10504,10 @@ fn scrub_broker_credentials_from_backups(data_dir: &Path) -> ConfigStoreResult<u
         if let Some(object) = root.as_object_mut() {
             object.remove("credential_ref");
         }
-        if contains_credential_reference(&root, current_ref.as_str()) {
-            return Err(invalid_config(
-                "broker credential reference is shared inside broker backup",
-            ));
-        }
+        invalid_if(
+            contains_credential_reference(&root, current_ref.as_str()),
+            "broker credential reference is shared inside broker backup",
+        )?;
         if backup_secret.is_none()
             && !store.status_unchecked(current_ref)?.configured
             && candidate_secret.is_some()
@@ -11718,16 +10545,10 @@ fn scrub_broker_credentials_from_backups(data_dir: &Path) -> ConfigStoreResult<u
         };
         let mut changed = object.remove("token").is_some();
         changed |= object.remove("token_encrypted").is_some();
-        changed |= object.get("credential_ref").and_then(Value::as_str) != Some(reference.as_str());
-        changed |= object.get("configured").and_then(Value::as_bool) != Some(configured);
+        changed |= set_credential_metadata(object, CREDENTIAL_KEYS, &reference, configured);
         if !changed {
             continue;
         }
-        object.insert(
-            "credential_ref".to_string(),
-            Value::String(reference.as_str().to_string()),
-        );
-        object.insert("configured".to_string(), Value::Bool(configured));
         AtomicFileStore::new(path)
             .write_bytes_without_backup(&serde_json::to_vec_pretty(&root)?)?;
     }
@@ -11746,26 +10567,13 @@ fn broker_backup_candidate(
         return Ok((None, None));
     };
     let secret = LegacySecret::take_fields(object, "token", "token_encrypted", "broker backup")?;
-    let configured = object
-        .get("configured")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let explicit_ref = object
-        .get("credential_ref")
-        .map(|value| {
-            value.as_str().ok_or_else(|| {
-                invalid_config("broker backup credential reference must be a string")
-            })
-        })
-        .transpose()?
-        .map(|value| CredentialRef::parse(value.to_string()))
-        .transpose()?;
+    let configured = object.bool_field("configured").unwrap_or(false);
+    let explicit_ref = optional_reference(object.get("credential_ref"), "broker backup")?;
     if let (Some(preferred), Some(explicit)) = (preferred_ref, explicit_ref.as_ref()) {
-        if preferred != explicit {
-            return Err(invalid_config(
-                "broker backup credential reference conflicts with primary configuration",
-            ));
-        }
+        invalid_if(
+            preferred != explicit,
+            "broker backup credential reference conflicts with primary configuration",
+        )?;
     }
     let reference = match preferred_ref {
         Some(reference) => Some(reference.clone()),
@@ -11792,26 +10600,11 @@ fn proxy_clear_tombstones_from_manifest(manifest: &MigrationManifest) -> BTreeSe
         .collect()
 }
 
-fn env_clear_tombstones_from_manifest(manifest: &MigrationManifest) -> BTreeSet<String> {
-    if manifest.exact_scope != Some(ExactTransactionScope::EnvVars) {
-        return BTreeSet::new();
-    }
-    let Some(file) = manifest
-        .files
-        .iter()
-        .find(|file| file.name == CREDENTIALS_FILE)
-    else {
-        return BTreeSet::new();
-    };
-    file.touched_credential_refs
-        .iter()
-        .filter(|reference| !file.required_credential_refs.contains(reference))
-        .cloned()
-        .collect()
-}
-
-fn notification_clear_tombstones_from_manifest(manifest: &MigrationManifest) -> BTreeSet<String> {
-    if manifest.exact_scope != Some(ExactTransactionScope::Notifications) {
+fn clear_tombstones_from_manifest(
+    manifest: &MigrationManifest,
+    scope: ExactTransactionScope,
+) -> BTreeSet<String> {
+    if manifest.exact_scope != Some(scope) {
         return BTreeSet::new();
     }
     let Some(file) = manifest
@@ -11877,14 +10670,13 @@ fn scrub_provider_instance_credentials(
         };
     changed |= migrate_env_vars(object, &mut extracted, 1)?;
     changed |= migrate_notification_credentials(object, &mut extracted, 1)?;
-    if let Some(entries) = object.get_mut("env_vars").and_then(Value::as_array_mut) {
+    if let Some(entries) = object.array_field_mut("env_vars") {
         for entry in entries {
             let Some(entry) = entry.as_object_mut() else {
                 continue;
             };
             if entry
-                .get("credential_ref")
-                .and_then(Value::as_str)
+                .str_field("credential_ref")
                 .is_some_and(|reference| env_clear_tombstones.contains(reference))
             {
                 entry.insert("configured".to_string(), Value::Bool(false));
@@ -11893,16 +10685,14 @@ fn scrub_provider_instance_credentials(
     }
     for channel in ["ntfy", "bark"] {
         let Some(config) = object
-            .get_mut("notifications")
-            .and_then(Value::as_object_mut)
+            .object_field_mut("notifications")
             .and_then(|notifications| notifications.get_mut(channel))
             .and_then(Value::as_object_mut)
         else {
             continue;
         };
         if config
-            .get("credential_ref")
-            .and_then(Value::as_str)
+            .str_field("credential_ref")
             .is_some_and(|reference| notification_clear_tombstones.contains(reference))
         {
             config.insert("configured".to_string(), Value::Bool(false));
@@ -11927,10 +10717,7 @@ fn scrub_provider_instance_credentials(
         pending.push(secret);
     }
     let mut extracted = pending;
-    if let Some(instances) = object
-        .get_mut("provider_instances")
-        .and_then(Value::as_object_mut)
-    {
+    if let Some(instances) = object.object_field_mut("provider_instances") {
         for (instance_id, value) in instances {
             let Some(instance) = value.as_object_mut() else {
                 continue;
@@ -11947,9 +10734,9 @@ fn scrub_provider_instance_credentials(
                 &format!("provider instance '{instance_id}' API key"),
             )?;
             let reference = if let Some(existing) = instance.get("credential_ref") {
-                let existing = existing.as_str().ok_or_else(|| {
-                    invalid_config("provider instance credential reference must be a string")
-                })?;
+                let existing = existing
+                    .as_str()
+                    .required("provider instance credential reference must be a string")?;
                 CredentialRef::parse(existing.to_string())?
             } else {
                 credential_ref("provider_instance", instance_id, "api_key")?
@@ -12007,9 +10794,10 @@ fn cleanup_transaction_dirs(
 }
 
 pub(crate) fn discard_uncommitted(data_dir: &Path) -> ConfigStoreResult<()> {
-    if read_optional_migration_file(&data_dir.join(CLUSTER_ABORT_FILE))?.is_some() {
-        return Err(invalid_config("cluster abort recovery is still pending"));
-    }
+    invalid_if(
+        read_optional_migration_file(&data_dir.join(CLUSTER_ABORT_FILE))?.is_some(),
+        "cluster abort recovery is still pending",
+    )?;
     let journal_path = data_dir.join(JOURNAL_FILE);
     let Some(bytes) = read_optional_migration_file(&journal_path)? else {
         return Ok(());
@@ -12070,16 +10858,68 @@ fn is_strict_transaction_dir_name(name: &str) -> bool {
 }
 
 fn read_optional_migration_file(path: &Path) -> ConfigStoreResult<Option<Vec<u8>>> {
-    match read_file_reject_symlink(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(invalid_config(
-            "credential migration metadata is unavailable",
-        )),
+    read_optional_target(path)
+        .map_err(|_| invalid_config("credential migration metadata is unavailable"))
+}
+
+/// A directory cannot contain a root migration source. Leave it to normal
+/// config recovery only in tolerant mode. Propagate permission and read failures.
+fn read_migration_root(
+    data_dir: &Path,
+    tolerate_corrupt_root: bool,
+) -> ConfigStoreResult<Option<Vec<u8>>> {
+    match read_optional_target(&data_dir.join(CONFIG_FILE)) {
+        Err(ConfigStoreError::Io(error))
+            if tolerate_corrupt_root && error.kind() == std::io::ErrorKind::IsADirectory =>
+        {
+            Ok(None)
+        }
+        result => result,
     }
 }
 
 const BACKUP_GENERATIONS: [&str; 3] = ["bak", "bak.1", "bak.2"];
+const LEGACY_BACKUP_SOURCES: [&str; 6] = [
+    CONFIG_FILE,
+    PROVIDERS_FILE,
+    MCP_FILE,
+    BROKER_FILE,
+    CONNECT_FILE,
+    ACCESS_CONTROL_FILE,
+];
+
+fn backup_names(file: &str) -> impl Iterator<Item = String> + '_ {
+    BACKUP_GENERATIONS
+        .into_iter()
+        .map(move |suffix| format!("{file}.{suffix}"))
+}
+
+fn backup_base(name: &str) -> Option<&str> {
+    BACKUP_GENERATIONS
+        .into_iter()
+        .find_map(|suffix| name.strip_suffix(suffix)?.strip_suffix('.'))
+}
+
+pub(crate) fn migration_source_names() -> BTreeSet<String> {
+    crate::SECTION_DESCRIPTORS
+        .iter()
+        .map(|section| section.file_name)
+        .chain([CONFIG_FILE, BROKER_FILE, crate::SECTION_LAYOUT_FILE])
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) fn preflight_source_names() -> BTreeSet<String> {
+    let mut names = migration_source_names();
+    names.extend(
+        LEGACY_BACKUP_SOURCES
+            .into_iter()
+            .chain([CREDENTIALS_FILE])
+            .flat_map(backup_names),
+    );
+    names.extend([MANIFEST_FILE, JOURNAL_FILE, SECTION_LAYOUT_COMPLETION_FILE].map(str::to_owned));
+    names
+}
 
 /// Read newest first. Open one file at a time so an earlier validation
 /// failure takes precedence over a later I/O error. Only missing files vanish.
@@ -12094,25 +10934,16 @@ fn rotating_backups<'a>(
 }
 
 fn backup_paths<'a>(data_dir: &'a Path, file: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
-    BACKUP_GENERATIONS
-        .into_iter()
-        .map(move |suffix| data_dir.join(format!("{file}.{suffix}")))
+    backup_names(file).map(move |name| data_dir.join(name))
 }
 
 fn read_target_or_empty(path: &Path) -> ConfigStoreResult<Vec<u8>> {
     Ok(read_optional_target(path)?.unwrap_or_default())
 }
 
-pub(crate) fn read_section_attestation_target(path: &Path) -> ConfigStoreResult<Option<Vec<u8>>> {
-    read_optional_target(path)
-}
-
-fn read_optional_target(path: &Path) -> ConfigStoreResult<Option<Vec<u8>>> {
-    match read_file_reject_symlink(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+/// Read a regular file without following symlinks. Only a missing target is absent.
+pub(crate) fn read_optional_target(path: &Path) -> ConfigStoreResult<Option<Vec<u8>>> {
+    optional_io(read_file_reject_symlink(path)).map_err(Into::into)
 }
 
 fn read_file_reject_symlink(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -12165,25 +10996,7 @@ fn open_managed_directory(data_dir: &Path, directory_name: &str) -> std::io::Res
 /// handle, then validate the opened handle rather than re-querying the path.
 /// This closes both the final-component race and a swap of the immediate parent.
 fn open_existing_regular_file(path: &Path) -> std::io::Result<File> {
-    #[cfg(any(unix, windows))]
-    {
-        let parent = path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let name = path.file_name().ok_or_else(invalid_migration_file)?;
-        validate_relative_component(name)?;
-        let parent = open_directory_no_follow(parent)?;
-        open_relative_no_follow(&parent, name, RelativeKind::RegularFile)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let mut options = OpenOptions::new();
-        options.read(true);
-        let file = options.open(path)?;
-        validate_open_regular_file(&file)?;
-        Ok(file)
-    }
+    open_migration_file(path, RelativeKind::RegularFile)
 }
 
 /// Open (or race-safely create) the shared migration lock without following a
@@ -12191,6 +11004,10 @@ fn open_existing_regular_file(path: &Path) -> std::io::Result<File> {
 /// relative to a pinned data-directory handle, so a swapped data-directory
 /// path cannot redirect the lock operation after that handle is acquired.
 fn open_migration_lock(path: &Path) -> std::io::Result<File> {
+    open_migration_file(path, RelativeKind::LockFile)
+}
+
+fn open_migration_file(path: &Path, kind: RelativeKind) -> std::io::Result<File> {
     #[cfg(any(unix, windows))]
     {
         let parent = path
@@ -12200,12 +11017,15 @@ fn open_migration_lock(path: &Path) -> std::io::Result<File> {
         let name = path.file_name().ok_or_else(invalid_migration_file)?;
         validate_relative_component(name)?;
         let parent = open_directory_no_follow(parent)?;
-        open_relative_no_follow(&parent, name, RelativeKind::LockFile)
+        open_relative_no_follow(&parent, name, kind)
     }
     #[cfg(not(any(unix, windows)))]
     {
         let mut options = OpenOptions::new();
-        options.create(true).truncate(false).read(true).write(true);
+        options.read(true);
+        if matches!(kind, RelativeKind::LockFile) {
+            options.create(true).truncate(false).write(true);
+        }
         let file = options.open(path)?;
         validate_open_regular_file(&file)?;
         Ok(file)
@@ -12318,83 +11138,38 @@ fn open_relative_no_follow(
     name: &OsStr,
     kind: RelativeKind,
 ) -> std::io::Result<File> {
+    use bamboo_domain::windows_path::{RelativeOpen, RelativeOpenError};
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
-    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
-    use windows_sys::Wdk::Storage::FileSystem::{
-        NtCreateFile, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
-        FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
-    };
-    use windows_sys::Win32::Foundation::{
-        RtlNtStatusToDosError, HANDLE, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
-    };
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_OPEN, FILE_OPEN_IF};
+    use windows_sys::Win32::Foundation::OBJ_CASE_INSENSITIVE;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
     };
-    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
-
     validate_relative_component(name)?;
-    let mut name = name.encode_wide().collect::<Vec<_>>();
-    if name.iter().any(|character| *character == 0)
-        || name.len() > (u16::MAX as usize / std::mem::size_of::<u16>())
-    {
-        return Err(invalid_migration_file());
+    let (access, disposition) = match kind {
+        RelativeKind::Directory => (FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_OPEN),
+        RelativeKind::RegularFile => (FILE_GENERIC_READ, FILE_OPEN),
+        RelativeKind::LockFile => (FILE_GENERIC_READ | FILE_GENERIC_WRITE, FILE_OPEN_IF),
+    };
+    let file = RelativeOpen {
+        access,
+        disposition,
+        sharing: FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        object_flags: OBJ_CASE_INSENSITIVE,
+        file_attributes: FILE_ATTRIBUTE_NORMAL,
+        backup_intent: false,
     }
-    let byte_len = (name.len() * std::mem::size_of::<u16>()) as u16;
-    let unicode_name = UNICODE_STRING {
-        Length: byte_len,
-        MaximumLength: byte_len,
-        Buffer: name.as_mut_ptr(),
-    };
-    let attributes = OBJECT_ATTRIBUTES {
-        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: directory.as_raw_handle() as HANDLE,
-        ObjectName: &unicode_name,
-        Attributes: OBJ_CASE_INSENSITIVE,
-        SecurityDescriptor: std::ptr::null(),
-        SecurityQualityOfService: std::ptr::null(),
-    };
-    let mut handle: HANDLE = std::ptr::null_mut();
-    let mut io_status = IO_STATUS_BLOCK::default();
-    let (access, disposition, expected_type) = match kind {
-        RelativeKind::Directory => (
-            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            FILE_OPEN,
-            RelativeKind::Directory,
-        ),
-        RelativeKind::RegularFile => (FILE_GENERIC_READ, FILE_OPEN, RelativeKind::RegularFile),
-        RelativeKind::LockFile => (
-            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
-            FILE_OPEN_IF,
-            RelativeKind::RegularFile,
-        ),
-    };
-    let type_option = match expected_type {
-        RelativeKind::Directory => FILE_DIRECTORY_FILE,
-        RelativeKind::RegularFile | RelativeKind::LockFile => FILE_NON_DIRECTORY_FILE,
-    };
-    let status = unsafe {
-        NtCreateFile(
-            &mut handle,
-            access,
-            &attributes,
-            &mut io_status,
-            std::ptr::null(),
-            FILE_ATTRIBUTE_NORMAL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            disposition,
-            type_option | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
-            std::ptr::null(),
-            0,
-        )
-    };
-    if status < 0 {
-        let error = unsafe { RtlNtStatusToDosError(status) };
-        return Err(std::io::Error::from_raw_os_error(error as i32));
-    }
-    let file = unsafe { File::from_raw_handle(handle) };
-    match expected_type {
+    .open(
+        directory,
+        name.encode_wide().collect(),
+        matches!(kind, RelativeKind::Directory),
+    )
+    .map_err(|err| match err {
+        RelativeOpenError::InvalidName => invalid_migration_file(),
+        _ => err.into(),
+    })?;
+    match kind {
         RelativeKind::Directory => validate_open_directory(&file)?,
         RelativeKind::RegularFile | RelativeKind::LockFile => validate_open_regular_file(&file)?,
     }
@@ -12442,10 +11217,7 @@ fn validate_open_directory(file: &File) -> std::io::Result<()> {
 }
 
 fn invalid_migration_file() -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidInput,
-        "credential migration path must be a regular file opened without following links",
-    )
+    invalid_input("credential migration path must be a regular file opened without following links")
 }
 
 fn facade_source_base_matches_file(base: &FacadeSourceBase, file: &StagedFile) -> bool {
@@ -12475,7 +11247,7 @@ fn facade_source_attestation_is_valid(manifest: &MigrationManifest) -> bool {
         return manifest.source_attestation.is_empty();
     }
 
-    let expected = crate::section_facade::preflight_source_names();
+    let expected = preflight_source_names();
     if manifest.source_attestation.len() != expected.len()
         || expected
             .iter()
@@ -12519,311 +11291,189 @@ fn facade_source_attestation_is_valid(manifest: &MigrationManifest) -> bool {
 }
 
 fn validate_manifest(manifest: &MigrationManifest) -> ConfigStoreResult<()> {
-    if manifest
-        .provider_instance_deletion
-        .as_ref()
-        .is_some_and(|id| {
-            id.trim().is_empty()
-                || id.len() > 128
-                || manifest.exact_scope != Some(ExactTransactionScope::Providers)
-                || manifest.migration_scope.is_some()
-                || manifest
-                    .files
-                    .iter()
-                    .any(|file| file.install_mode != InstallMode::Exact)
-        })
-    {
-        return Err(invalid_config(
-            "provider deletion manifest requires exact Providers ownership",
-        ));
-    }
+    invalid_if(
+        manifest
+            .provider_instance_deletion
+            .as_ref()
+            .is_some_and(|id| {
+                id.trim().is_empty()
+                    || id.len() > 128
+                    || manifest.exact_scope != Some(ExactTransactionScope::Providers)
+                    || manifest.migration_scope.is_some()
+                    || manifest
+                        .files
+                        .iter()
+                        .any(|file| file.install_mode != InstallMode::Exact)
+            }),
+        "provider deletion manifest requires exact Providers ownership",
+    )?;
     if manifest.migration_scope == Some(MigrationScope::ConfigShare) {
         return share_transaction::validate_manifest(manifest);
     }
-    let expected_stage = format!("{STAGE_PREFIX}{}", manifest.transaction_id);
-    let unique = manifest
-        .files
-        .iter()
-        .map(|file| file.name.as_str())
-        .collect::<BTreeSet<_>>();
-    let credential_count = manifest
-        .files
-        .iter()
-        .filter(|file| file.name == CREDENTIALS_FILE)
-        .count();
-    let exact_transaction = manifest
-        .files
+    const INVALID: &str = "credential migration manifest is invalid";
+    let files = &manifest.files;
+    let names: BTreeSet<_> = files.iter().map(|file| file.name.as_str()).collect();
+    // All general migrations have exactly one credentials member. Check this
+    // before interpreting a two-file transaction as credentials + authority.
+    invalid_if(
+        manifest.version != MIGRATION_VERSION
+            || Uuid::parse_str(&manifest.transaction_id).is_err()
+            || manifest.stage_dir != format!("{STAGE_PREFIX}{}", manifest.transaction_id)
+            || names.len() != files.len()
+            || !names.contains(CREDENTIALS_FILE),
+        INVALID,
+    )?;
+
+    use ExactTransactionScope as Scope;
+    use MigrationScope::{ClusterFabric, FacadeCompound, ProviderFacade, SectionSplit};
+    let exact = files
         .iter()
         .any(|file| file.install_mode == InstallMode::Exact);
-    let migration_scope_valid = match (exact_transaction, manifest.migration_scope) {
-        (true, None) | (false, None) => true,
-        (false, Some(MigrationScope::ClusterFabric)) => {
-            manifest.files.len() == 2
-                && unique.contains(CREDENTIALS_FILE)
-                && unique.contains(CONFIG_FILE)
-        }
-        (false, Some(MigrationScope::ProviderFacade)) => {
-            unique.contains(CREDENTIALS_FILE)
-                && unique.contains(CONFIG_FILE)
-                && unique.iter().all(|name| {
+    let authority = exact_authority_file(manifest);
+    let valid_scope = match (exact, manifest.migration_scope, manifest.exact_scope) {
+        (false, None, None) => true,
+        (false, Some(ClusterFabric), None) => files.len() == 2 && names.contains(CONFIG_FILE),
+        (false, Some(ProviderFacade), None) => {
+            names.contains(CONFIG_FILE)
+                && names.iter().all(|name| {
                     matches!(
                         *name,
                         CREDENTIALS_FILE | CONFIG_FILE | PROVIDERS_FILE | MCP_FILE
                     )
                 })
         }
-        (false, Some(MigrationScope::SectionSplit)) => {
-            manifest.files.len() == crate::SECTION_DESCRIPTORS.len() + 1
-                && unique.contains(CREDENTIALS_FILE)
-                && unique.contains(crate::SECTION_LAYOUT_FILE)
-                && manifest
-                    .files
-                    .last()
-                    .is_some_and(|file| file.name == crate::SECTION_LAYOUT_FILE)
+        (false, Some(scope @ (SectionSplit | FacadeCompound)), None) => {
+            files
+                .last()
+                .is_some_and(|file| file.name == crate::SECTION_LAYOUT_FILE)
                 && crate::SECTION_DESCRIPTORS
                     .iter()
-                    .all(|descriptor| unique.contains(descriptor.file_name))
-                && manifest
-                    .files
-                    .iter()
-                    .all(|file| file.install_mode != InstallMode::LegacyCleanup)
+                    .all(|d| names.contains(d.file_name))
+                && if scope == SectionSplit {
+                    files.len() == crate::SECTION_DESCRIPTORS.len() + 1
+                        && files
+                            .iter()
+                            .all(|file| file.install_mode != InstallMode::LegacyCleanup)
+                } else {
+                    files.iter().all(|file| match file.install_mode {
+                        InstallMode::LegacyCleanup => is_legacy_cleanup_file(&file.name),
+                        InstallMode::SourceGuard => valid_source_guard_name(&file.name),
+                        InstallMode::Migration | InstallMode::Exact => true,
+                    })
+                }
         }
-        (false, Some(MigrationScope::FacadeCompound)) => {
-            unique.contains(CREDENTIALS_FILE)
-                && unique.contains(crate::SECTION_LAYOUT_FILE)
-                && manifest
-                    .files
-                    .last()
-                    .is_some_and(|file| file.name == crate::SECTION_LAYOUT_FILE)
-                && crate::SECTION_DESCRIPTORS
-                    .iter()
-                    .all(|descriptor| unique.contains(descriptor.file_name))
-                && manifest.files.iter().all(|file| match file.install_mode {
-                    InstallMode::LegacyCleanup => is_legacy_cleanup_file(&file.name),
-                    InstallMode::SourceGuard => valid_source_guard_name(&file.name),
-                    InstallMode::Migration | InstallMode::Exact => true,
-                })
+        (true, None, None) => {
+            files.len() == 3 && names.contains(PROVIDERS_FILE) && names.contains(CONFIG_FILE)
         }
-        (true, Some(_)) | (false, Some(MigrationScope::ConfigShare)) => false,
+        (true, None, Some(scope)) => {
+            let section = scope.section_id().descriptor().file_name;
+            files.len() == 2
+                && match scope {
+                    Scope::Providers | Scope::Mcp | Scope::Connect | Scope::AccessControl => {
+                        names.contains(section)
+                    }
+                    Scope::EnvVars | Scope::Notifications | Scope::ClusterFabric => {
+                        authority.is_some()
+                    }
+                    Scope::ProxyAuth => {
+                        authority.is_some()
+                            && files.iter().any(|file| {
+                                file.name == CREDENTIALS_FILE
+                                    && file.touched_credential_refs.len() == 1
+                            })
+                    }
+                }
+        }
+        _ => false,
     };
-    let exact_scope_valid = match (exact_transaction, manifest.exact_scope) {
-        (false, None) => true,
-        (true, Some(ExactTransactionScope::Providers)) => {
-            manifest.files.len() == 2
-                && unique.contains(CREDENTIALS_FILE)
-                && unique.contains(PROVIDERS_FILE)
+    invalid_if(
+        !valid_scope || !facade_source_attestation_is_valid(manifest),
+        INVALID,
+    )?;
+
+    for file in files {
+        let credentials = file.name == CREDENTIALS_FILE;
+        let guarded = matches!(
+            file.install_mode,
+            InstallMode::LegacyCleanup | InstallMode::SourceGuard
+        );
+        let allowed = is_allowed_manifest_file(&file.name)
+            || (manifest.migration_scope == Some(FacadeCompound)
+                && file.install_mode == InstallMode::SourceGuard
+                && valid_source_guard_name(&file.name));
+        let original = match &file.original_sha256 {
+            Some(hash) => {
+                is_sha256_hex(hash) && (credentials || file.original_present != Some(false))
+            }
+            None => !exact && (credentials || file.original_present == Some(false)),
+        };
+        let has_revision = file.expected_revision.is_some();
+        if exact {
+            let versioned =
+                credentials || (authority == Some(file.name.as_str()) && file.name != CONFIG_FILE);
+            invalid_if(
+                file.install_mode != InstallMode::Exact
+                    || file.migration_generation.is_some()
+                    || has_revision != versioned,
+                INVALID,
+            )?;
+        } else if guarded {
+            invalid_if(
+                file.migration_generation.is_some()
+                    || has_revision
+                    || credentials
+                    || file.name == crate::SECTION_LAYOUT_FILE,
+                INVALID,
+            )?;
+        } else {
+            invalid_if(has_revision && !credentials, INVALID)?;
         }
-        (true, Some(ExactTransactionScope::Mcp)) => {
-            manifest.files.len() == 2
-                && unique.contains(CREDENTIALS_FILE)
-                && unique.contains(MCP_FILE)
-        }
-        (true, Some(ExactTransactionScope::ProxyAuth)) => {
-            manifest.files.len() == 2
-                && (unique.contains(CONFIG_FILE) ^ unique.contains(CORE_FILE))
-                && manifest
-                    .files
-                    .iter()
-                    .find(|file| file.name == CREDENTIALS_FILE)
-                    .is_some_and(|file| file.touched_credential_refs.len() == 1)
-        }
-        (true, Some(ExactTransactionScope::EnvVars)) => {
-            manifest.files.len() == 2 && (unique.contains(CONFIG_FILE) ^ unique.contains(ENV_FILE))
-        }
-        (true, Some(ExactTransactionScope::Notifications)) => {
-            manifest.files.len() == 2
-                && (unique.contains(CONFIG_FILE) ^ unique.contains(NOTIFICATIONS_FILE))
-        }
-        (true, Some(ExactTransactionScope::Connect)) => {
-            manifest.files.len() == 2
-                && unique.contains(CREDENTIALS_FILE)
-                && unique.contains(CONNECT_FILE)
-        }
-        (true, Some(ExactTransactionScope::AccessControl)) => {
-            manifest.files.len() == 2
-                && unique.contains(CREDENTIALS_FILE)
-                && unique.contains(ACCESS_CONTROL_FILE)
-        }
-        (true, Some(ExactTransactionScope::ClusterFabric)) => {
-            manifest.files.len() == 2
-                && (unique.contains(CONFIG_FILE) ^ unique.contains(CLUSTER_FABRIC_FILE))
-                && unique.contains(CREDENTIALS_FILE)
-        }
-        (true, None) => manifest.files.len() == 3 && unique.contains(PROVIDERS_FILE),
-        (false, Some(_)) => false,
-    };
-    let exact_authority = exact_authority_file(manifest);
-    let source_attestation_valid = facade_source_attestation_is_valid(manifest);
-    let exact_shape_valid = !exact_transaction
-        || ((manifest.files.len() == 2 || manifest.files.len() == 3)
-            && manifest
-                .files
-                .iter()
-                .all(|file| file.install_mode == InstallMode::Exact)
-            && (manifest.exact_scope.is_some() && exact_authority.is_some()
-                || manifest.exact_scope.is_none() && unique.contains(CONFIG_FILE))
-            && exact_scope_valid
-            && manifest.files.iter().all(|file| {
-                file.migration_generation.is_none()
-                    && ((file.name == CREDENTIALS_FILE && file.expected_revision.is_some())
-                        || (file.name != CREDENTIALS_FILE
-                            && if exact_authority == Some(file.name.as_str())
-                                && file.name != CONFIG_FILE
-                            {
-                                file.expected_revision.is_some()
-                            } else {
-                                file.expected_revision.is_none()
-                            }))
-            }));
-    if manifest.version != MIGRATION_VERSION
-        || Uuid::parse_str(&manifest.transaction_id).is_err()
-        || manifest.stage_dir != expected_stage
-        || manifest.files.is_empty()
-        || unique.len() != manifest.files.len()
-        || credential_count != 1
-        || !migration_scope_valid
-        || !exact_scope_valid
-        || !exact_shape_valid
-        || !source_attestation_valid
-        || manifest.files.iter().any(|file| {
-            !(is_allowed_manifest_file(&file.name)
-                || (manifest.migration_scope == Some(MigrationScope::FacadeCompound)
-                    && file.install_mode == InstallMode::SourceGuard
-                    && valid_source_guard_name(&file.name)))
+        invalid_if(
+            !allowed
+                || !original
+                || file.sensitive != (credentials || guarded)
                 || !is_sha256_hex(&file.sha256)
                 || !valid_staged_name(file)
-                || file
-                    .original_sha256
-                    .as_ref()
-                    .is_some_and(|hash| !is_sha256_hex(hash))
-                || (file.name != CREDENTIALS_FILE
-                    && match file.original_present {
-                        Some(false) => file.original_sha256.is_some(),
-                        Some(true) | None => file
-                            .original_sha256
-                            .as_ref()
-                            .is_none_or(|hash| !is_sha256_hex(hash)),
-                    })
-                || (file.install_mode == InstallMode::Exact
-                    && file
-                        .original_sha256
-                        .as_ref()
-                        .is_none_or(|hash| !is_sha256_hex(hash)))
-                || (file.install_mode == InstallMode::LegacyCleanup
-                    && (file.migration_generation.is_some()
-                        || file.expected_revision.is_some()
-                        || file.name == CREDENTIALS_FILE
-                        || file.name == crate::SECTION_LAYOUT_FILE))
-                || (file.install_mode == InstallMode::SourceGuard
-                    && (file.migration_generation.is_some()
-                        || file.expected_revision.is_some()
-                        || file.name == CREDENTIALS_FILE
-                        || file.name == crate::SECTION_LAYOUT_FILE))
-                || (file.name == CREDENTIALS_FILE && !file.sensitive)
-                || (file.name != CREDENTIALS_FILE
-                    && file.sensitive
-                    && !matches!(
-                        file.install_mode,
-                        InstallMode::LegacyCleanup | InstallMode::SourceGuard
-                    ))
-                || (matches!(
-                    file.install_mode,
-                    InstallMode::LegacyCleanup | InstallMode::SourceGuard
-                ) && !file.sensitive)
-                || (file.expected_revision.is_some()
-                    && file.name != CREDENTIALS_FILE
-                    && !(exact_transaction
-                        && exact_authority == Some(file.name.as_str())
-                        && file.name != CONFIG_FILE))
                 || file
                     .transaction_base_sha256
                     .as_ref()
                     .is_some_and(|hash| !is_sha256_hex(hash))
-                || !valid_credential_ref_metadata(file)
-        })
-    {
-        return Err(invalid_config("credential migration manifest is invalid"));
+                || !valid_credential_ref_metadata(file),
+            INVALID,
+        )?;
     }
     Ok(())
 }
 
 fn is_allowed_manifest_file(name: &str) -> bool {
-    matches!(
-        name,
-        PROVIDERS_FILE
-            | MCP_FILE
-            | BROKER_FILE
-            | CREDENTIALS_FILE
-            | CONFIG_FILE
-            | CORE_FILE
-            | TOOLS_SKILLS_FILE
-            | MEMORY_FILE
-            | SUBAGENTS_FILE
-            | NOTIFICATIONS_FILE
-            | CONNECT_FILE
-            | CLUSTER_FABRIC_FILE
-            | ENV_FILE
-            | ACCESS_CONTROL_FILE
-            | HOOKS_FILE
-            | MODEL_POLICY_FILE
-            | MODEL_LIMITS_FILE
-    ) || name == crate::SECTION_LAYOUT_FILE
+    SectionId::from_file_name(name).is_some()
+        || name == crate::SECTION_LAYOUT_FILE
         || is_legacy_cleanup_file(name)
 }
 
 fn valid_source_guard_name(name: &str) -> bool {
-    crate::section_facade::preflight_source_names().contains(name)
-        && !matches!(
-            name,
-            MANIFEST_FILE
-                | JOURNAL_FILE
-                | CLUSTER_ABORT_FILE
-                | SECTION_LAYOUT_COMPLETION_FILE
-                | crate::SECTION_LAYOUT_FILE
-        )
+    // Preflight includes credential backups for attestation. Their names
+    // must never make them writable targets or legacy cleanup candidates.
+    name != crate::SECTION_LAYOUT_FILE
+        && (is_allowed_manifest_file(name) || is_compound_internal_derivative_source(name))
 }
 
 fn is_compound_internal_derivative_source(name: &str) -> bool {
-    ["bak", "bak.1", "bak.2"]
-        .into_iter()
-        .any(|suffix| name == format!("{CREDENTIALS_FILE}.{suffix}"))
+    backup_base(name) == Some(CREDENTIALS_FILE)
 }
 
 fn is_legacy_cleanup_file(name: &str) -> bool {
     matches!(name, CONFIG_FILE | BROKER_FILE)
-        || [
-            CONFIG_FILE,
-            PROVIDERS_FILE,
-            MCP_FILE,
-            BROKER_FILE,
-            CONNECT_FILE,
-            ACCESS_CONTROL_FILE,
-        ]
-        .into_iter()
-        .any(|base| {
-            ["bak", "bak.1", "bak.2"]
-                .into_iter()
-                .any(|suffix| name == format!("{base}.{suffix}"))
-        })
+        || backup_base(name).is_some_and(|base| LEGACY_BACKUP_SOURCES.contains(&base))
 }
 
-/// Legacy root configuration is no longer an active section authority once
-/// the facade marker is published. Keep its scrubbed primary/backups bound to
-/// the completion evidence. Provider/MCP/connect/credential backups remain
-/// active LKG generations and broker.json remains an independently managed
-/// runtime source, so normal post-activation writes must not invalidate the
-/// section layout.
 fn is_durable_legacy_authority(name: &str) -> bool {
-    durable_legacy_authority_names().contains(name)
+    name == CONFIG_FILE || backup_base(name) == Some(CONFIG_FILE)
 }
 
 fn durable_legacy_authority_names() -> BTreeSet<String> {
-    std::iter::once(CONFIG_FILE.to_string())
-        .chain(
-            ["bak", "bak.1", "bak.2"]
-                .into_iter()
-                .map(|suffix| format!("{CONFIG_FILE}.{suffix}")),
-        )
+    std::iter::once(CONFIG_FILE.to_owned())
+        .chain(backup_names(CONFIG_FILE))
         .collect()
 }
 
@@ -12869,9 +11519,10 @@ fn valid_credential_ref_metadata(file: &StagedFile) -> bool {
 
 fn validated_stage_dir(data_dir: &Path, name: &str) -> ConfigStoreResult<PathBuf> {
     let path = data_dir.join(name);
-    if !name.starts_with(STAGE_PREFIX) || path.parent() != Some(data_dir) {
-        return Err(invalid_config("credential migration stage path is invalid"));
-    }
+    invalid_if(
+        !name.starts_with(STAGE_PREFIX) || path.parent() != Some(data_dir),
+        "credential migration stage path is invalid",
+    )?;
     match open_managed_directory(data_dir, name) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -12885,18 +11536,16 @@ fn validated_stage_dir(data_dir: &Path, name: &str) -> ConfigStoreResult<PathBuf
 fn validated_backup_dir(data_dir: &Path, transaction_id: &str) -> ConfigStoreResult<PathBuf> {
     let parsed = Uuid::parse_str(transaction_id)
         .map_err(|_| invalid_config("credential migration backup path is invalid"))?;
-    if parsed.to_string() != transaction_id {
-        return Err(invalid_config(
-            "credential migration backup path is invalid",
-        ));
-    }
+    invalid_if(
+        parsed.to_string() != transaction_id,
+        "credential migration backup path is invalid",
+    )?;
     let name = format!("{BACKUP_PREFIX}{transaction_id}");
     let path = data_dir.join(&name);
-    if path.parent() != Some(data_dir) {
-        return Err(invalid_config(
-            "credential migration backup path is invalid",
-        ));
-    }
+    invalid_if(
+        path.parent() != Some(data_dir),
+        "credential migration backup path is invalid",
+    )?;
     match open_managed_directory(data_dir, &name) {
         Ok(_) => Ok(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -12920,18 +11569,10 @@ fn remove_managed_directory_if_exists(path: &Path) -> ConfigStoreResult<()> {
     }
 }
 
-fn next_revision(revision: u64) -> ConfigStoreResult<u64> {
-    revision
-        .checked_add(1)
-        .ok_or_else(|| invalid_config("configuration revision counter exhausted"))
-}
-
 fn remove_file_if_exists(path: &Path) -> ConfigStoreResult<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
+    optional_io(std::fs::remove_file(path))
+        .map(|_| ())
+        .map_err(Into::into)
 }
 
 fn create_private_dir(path: &Path) -> ConfigStoreResult<()> {
@@ -12969,10 +11610,6 @@ fn restrict_directory_files_to_owner(path: &Path) -> ConfigStoreResult<()> {
     Ok(())
 }
 
-fn sha256(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
 fn sync_dir(path: &Path) -> ConfigStoreResult<()> {
     #[cfg(unix)]
     File::open(path)?.sync_all()?;
@@ -12997,6 +11634,32 @@ impl Drop for MigrationLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_preflight_and_writable_manifest_members_remain_distinct() {
+        let names = preflight_source_names();
+        for suffix in ["bak", "bak.1", "bak.2"] {
+            let credential = format!("credentials.json.{suffix}");
+            assert!(names.contains(&credential));
+            assert!(!is_allowed_manifest_file(&credential));
+            assert!(!is_legacy_cleanup_file(&credential));
+            assert!(is_legacy_cleanup_file(&format!("providers.json.{suffix}")));
+            assert!(is_durable_legacy_authority(&format!(
+                "config.json.{suffix}"
+            )));
+        }
+        assert!(!valid_source_guard_name(crate::SECTION_LAYOUT_FILE));
+        for unknown in [
+            "config.json.bak.3",
+            "core.json.bak",
+            "../providers.json.bak",
+            "config.json..bak",
+        ] {
+            assert!(!names.contains(unknown));
+            assert!(!valid_source_guard_name(unknown));
+            assert!(!is_allowed_manifest_file(unknown));
+        }
+    }
 
     #[test]
     fn backup_iteration_is_lazy_and_distinguishes_missing_empty_and_unreadable() {
@@ -14742,6 +13405,31 @@ mod tests {
     }
 
     #[test]
+    fn connect_migration_preserves_its_revision_fallback() {
+        use serde_json::json;
+        for (revision, expected) in [(None, 7), (Some(0), 7), (Some(10), 11), (Some(u64::MAX), 7)] {
+            let data = json!({"platforms": [{"id":"x","type":"telegram","token":"example"}]});
+            let original = match revision {
+                None => data,
+                Some(rev) => json!({"schema_version":1,"revision":rev,"data":data}),
+            };
+            let bytes = serde_json::to_vec(&original).unwrap();
+            let mut secrets = Vec::new();
+            let plan = CredentialSidecar::Connect
+                .plan(&bytes, original, &mut secrets, 7, None)
+                .unwrap()
+                .expect("legacy token");
+            let updated: Value = serde_json::from_slice(&plan.bytes).unwrap();
+            assert_eq!(plan.original, bytes);
+            assert_eq!(plan.migration_generation, expected);
+            assert_eq!(updated["revision"], expected);
+            assert!(updated["data"]["platforms"][0].get("token").is_none());
+            assert_eq!(secrets.len(), 1);
+            assert_eq!(secrets[0].migration_generation, expected);
+        }
+    }
+
+    #[test]
     fn migration_rejects_exhausted_section_and_credential_revisions() {
         let _key = crate::encryption::set_test_encryption_key([0x75; 32]);
 
@@ -15491,24 +14179,14 @@ mod tests {
     ) -> ConfigStoreResult<u64> {
         let empty = BTreeSet::new();
         match scope {
-            ExactTransactionScope::ProxyAuth => {
-                let providers = BTreeSet::from(["__proxy_auth".to_string()]);
-                persist_exact_credential_transaction_inner(
-                    data_dir,
-                    config,
-                    ExactChanges {
-                        provider_intents: &providers,
-                        provider_instance_intents: &empty,
-                        proxy_expected_revision: Some(expected_revision),
-                        env_intents: &empty,
-                        notification_intents: &empty,
-                        ..ExactChanges::default()
-                    },
-                    None,
-                    None,
-                    Some(fault),
-                )
-            }
+            ExactTransactionScope::ProxyAuth => persist_exact_credential_transaction_inner(
+                data_dir,
+                config,
+                ExactChanges::ProxyAuth(expected_revision),
+                None,
+                None,
+                Some(fault),
+            ),
             ExactTransactionScope::EnvVars => {
                 let intents = config
                     .env_vars
@@ -15518,14 +14196,7 @@ mod tests {
                 persist_exact_credential_transaction_inner(
                     data_dir,
                     config,
-                    ExactChanges {
-                        provider_intents: &empty,
-                        provider_instance_intents: &empty,
-                        env_intents: &intents,
-                        env_expected_revision: Some(expected_revision),
-                        notification_intents: &empty,
-                        ..ExactChanges::default()
-                    },
+                    ExactChanges::environment(&intents, expected_revision),
                     None,
                     None,
                     Some(fault),
@@ -15536,14 +14207,10 @@ mod tests {
                 persist_exact_credential_transaction_inner(
                     data_dir,
                     config,
-                    ExactChanges {
-                        provider_intents: &empty,
-                        provider_instance_intents: &empty,
-                        env_intents: &empty,
-                        notification_transaction: true,
-                        notification_intents: &intents,
-                        notification_expected_revision: Some(expected_revision),
-                        ..ExactChanges::default()
+                    ExactChanges::Notifications {
+                        intents: &intents,
+                        reset: false,
+                        revision: expected_revision,
                     },
                     None,
                     None,
@@ -15556,14 +14223,7 @@ mod tests {
                 persist_exact_credential_transaction_inner(
                     data_dir,
                     config,
-                    ExactChanges {
-                        provider_intents: &empty,
-                        provider_instance_intents: &empty,
-                        env_intents: &empty,
-                        notification_intents: &empty,
-                        connect_transaction: Some((&intents, expected_revision)),
-                        ..ExactChanges::default()
-                    },
+                    ExactChanges::Connect(&intents, expected_revision),
                     None,
                     None,
                     Some(fault),
@@ -15572,13 +14232,10 @@ mod tests {
             ExactTransactionScope::AccessControl => persist_exact_credential_transaction_inner(
                 data_dir,
                 config,
-                ExactChanges {
-                    provider_intents: &empty,
-                    provider_instance_intents: &empty,
-                    env_intents: &empty,
-                    notification_intents: &empty,
-                    access_transaction: Some((true, &empty, expected_revision)),
-                    ..ExactChanges::default()
+                ExactChanges::Access {
+                    password: true,
+                    devices: &empty,
+                    revision: expected_revision,
                 },
                 None,
                 None,
@@ -15696,7 +14353,10 @@ mod tests {
         assert_eq!(manifest.exact_scope, Some(expected));
         assert_eq!(manifest.files.len(), 2);
         assert_eq!(manifest.files[0].name, CREDENTIALS_FILE);
-        assert_eq!(manifest.files[1].name, authoritative_section_file(expected));
+        assert_eq!(
+            manifest.files[1].name,
+            expected.section_id().descriptor().file_name
+        );
         assert!(!manifest.files.iter().any(|file| file.name == CONFIG_FILE));
         assert!(manifest.files[1].expected_revision.is_some());
     }
@@ -18707,11 +17367,7 @@ mod tests {
             let error = persist_exact_credential_transaction_inner(
                 dir.path(),
                 &mut candidate,
-                ExactChanges {
-                    env_intents: &intents,
-                    env_expected_revision: Some(revision),
-                    ..ExactChanges::default()
-                },
+                ExactChanges::environment(&intents, revision),
                 None,
                 None,
                 Some(fault),
@@ -18753,11 +17409,7 @@ mod tests {
         let error = persist_exact_credential_transaction_inner(
             data_dir,
             &mut candidate,
-            ExactChanges {
-                env_intents: &BTreeSet::from(["RACE_TOKEN".to_string()]),
-                env_expected_revision: Some(revision),
-                ..ExactChanges::default()
-            },
+            ExactChanges::environment(&BTreeSet::from(["RACE_TOKEN".to_string()]), revision),
             None,
             None,
             Some(MigrationFault::AfterCredentials),
@@ -19370,9 +18022,10 @@ mod tests {
         persist_exact_credential_transaction_inner(
             dir.path(),
             &mut candidate,
-            ExactChanges {
+            ExactChanges::Providers {
+                provider_intents: &BTreeSet::new(),
                 provider_instance_intents: &instance_intents,
-                ..ExactChanges::default()
+                base: None,
             },
             None,
             None,
@@ -19466,10 +18119,10 @@ mod tests {
             let error = persist_exact_credential_transaction_inner(
                 data_dir,
                 &mut config,
-                ExactChanges {
+                ExactChanges::Providers {
+                    provider_intents: &BTreeSet::new(),
                     provider_instance_intents: &intents,
-                    provider_base: Some(ProviderTransactionBase::InstanceDeletion(&base)),
-                    ..ExactChanges::default()
+                    base: Some(ProviderTransactionBase::InstanceDeletion(&base)),
                 },
                 None,
                 None,
@@ -19589,9 +18242,10 @@ mod tests {
         persist_exact_credential_transaction_inner(
             dir.path(),
             &mut candidate,
-            ExactChanges {
+            ExactChanges::Providers {
+                provider_intents: &BTreeSet::new(),
                 provider_instance_intents: &BTreeSet::from(["work".to_string()]),
-                ..ExactChanges::default()
+                base: None,
             },
             None,
             None,
@@ -20339,11 +18993,7 @@ mod tests {
         let error = persist_exact_credential_transaction_inner(
             dir.path(),
             &mut candidate,
-            ExactChanges {
-                env_intents: &intents,
-                env_expected_revision: Some(0),
-                ..ExactChanges::default()
-            },
+            ExactChanges::environment(&intents, 0),
             None,
             None,
             Some(MigrationFault::AfterManifest),
@@ -20494,11 +19144,7 @@ mod tests {
         let error = persist_exact_credential_transaction_inner(
             dir,
             &mut candidate,
-            ExactChanges {
-                env_intents: &BTreeSet::from([name.to_string()]),
-                env_expected_revision: Some(0),
-                ..ExactChanges::default()
-            },
+            ExactChanges::environment(&BTreeSet::from([name.to_string()]), 0),
             None,
             None,
             Some(MigrationFault::AfterCredentials),
@@ -20649,11 +19295,7 @@ mod tests {
             let error = persist_exact_credential_transaction_inner(
                 dir.path(),
                 &mut candidate,
-                ExactChanges {
-                    env_intents: &BTreeSet::from(["TOKEN".to_string()]),
-                    env_expected_revision: Some(1),
-                    ..ExactChanges::default()
-                },
+                ExactChanges::environment(&BTreeSet::from(["TOKEN".to_string()]), 1),
                 None,
                 None,
                 Some(MigrationFault::AfterCredentials),
@@ -21188,10 +19830,10 @@ mod tests {
         let revision = persist_exact_credential_transaction_inner(
             dir.path(),
             &mut candidate,
-            ExactChanges {
-                notification_transaction: true,
-                notification_expected_revision: Some(0),
-                ..ExactChanges::default()
+            ExactChanges::Notifications {
+                intents: &BTreeSet::new(),
+                reset: false,
+                revision: 0,
             },
             None,
             None,
@@ -21227,11 +19869,10 @@ mod tests {
         let error = persist_exact_credential_transaction_inner(
             dir.path(),
             &mut candidate,
-            ExactChanges {
-                notification_transaction: true,
-                notification_intents: &BTreeSet::from(["bark".to_string()]),
-                notification_expected_revision: Some(0),
-                ..ExactChanges::default()
+            ExactChanges::Notifications {
+                intents: &BTreeSet::from(["bark".to_string()]),
+                reset: false,
+                revision: 0,
             },
             None,
             None,

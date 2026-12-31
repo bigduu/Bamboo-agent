@@ -203,19 +203,14 @@ pub(super) struct Consolidate {
     pub(super) project_key: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Default, Debug, Deserialize)]
+#[serde(default)]
 pub(super) struct Purge {
-    #[serde(default)]
     pub(super) id: Option<String>,
-    #[serde(default)]
     pub(super) scope: Option<String>,
-    #[serde(default)]
     pub(super) reason: Option<String>,
-    #[serde(default)]
     pub(super) project_key: Option<String>,
-    #[serde(default)]
     pub(super) filters: Option<QueryFilters>,
-    #[serde(default)]
     pub(super) mode: Option<String>,
 }
 
@@ -229,16 +224,14 @@ pub(super) struct MemoryActionOptions {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(default)]
 pub(super) struct QueryFilters {
-    #[serde(default)]
     pub(super) r#type: Vec<String>,
-    #[serde(default)]
     pub(super) status: Vec<String>,
     /// Optional temporal-granularity filter (day/week/month/quarter/year). Shared
     /// by `query` and `purge`. Empty/omitted = no filtering (back-compat); a
     /// memory with no granularity never matches a non-empty filter (issue #61
     /// phase 2 recall filtering, the "只看本周的 memory" ask).
-    #[serde(default)]
     pub(super) granularity: Vec<String>,
 }
 

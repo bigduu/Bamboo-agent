@@ -36,6 +36,20 @@ impl ProviderModelRef {
         self
     }
 
+    /// Both routing keys are nonempty and already trimmed. This does not
+    /// check registry membership, availability or any caller-specific sentinel.
+    pub fn has_canonical_names(&self) -> bool {
+        [self.provider.as_str(), self.model.as_str()]
+            .into_iter()
+            .all(|name| !name.is_empty() && name.trim() == name)
+    }
+
+    /// Legacy sessions may carry surrounding whitespace and the placeholder
+    /// model "unknown" until the first concrete model has been selected.
+    pub fn is_placeholder(&self) -> bool {
+        self.provider.trim().is_empty() || matches!(self.model.trim(), "" | "unknown")
+    }
+
     pub fn to_pair(&self) -> (&str, &str) {
         (&self.provider, &self.model)
     }

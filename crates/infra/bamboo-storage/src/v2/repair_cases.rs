@@ -44,8 +44,7 @@ impl SessionStoreV2 {
     ) -> io::Result<Vec<T>> {
         let id = &scope.session_id;
         validate_session_id(id)?;
-        let lifecycle = self.lock_default_writer_lifecycle().await?;
-        let runtime_task = self.lock_runtime_task_sidecar_shared().await?;
+        let (lifecycle, runtime_task) = self.lock_writer_and_task().await?;
         let writer = self.acquire_session_maintenance_lock(id).await?;
         let guards = DefaultWriterGuards::shared(lifecycle, runtime_task, writer);
         let Some(entry) = self.get_index_entry(id).await else {
@@ -189,7 +188,7 @@ mod tests {
         assert!(store.load_repair_cases(&scope, "birch").await?.is_empty());
         let path = store
             .session_json_path(&root.id)
-            .await?
+            .await
             .unwrap()
             .with_file_name(FILE);
         let original = std::fs::read(&path)?;
@@ -231,7 +230,7 @@ mod tests {
         let scope = DerivedSessionScope::for_session(&root).unwrap();
         let path = store
             .session_json_path(&root.id)
-            .await?
+            .await
             .unwrap()
             .with_file_name(FILE);
         let write = |records| {

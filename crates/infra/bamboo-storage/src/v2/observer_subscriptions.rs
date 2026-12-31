@@ -1,10 +1,14 @@
 //! Canonical producer state. Inbox admission and ACK remain in FileSessionInbox.
 use super::*;
+use bamboo_domain::io_error::would_block;
+use bamboo_domain::ResultContext;
 use bamboo_domain::{
-    observer_filtered_fingerprint, ObserverChangeKind, ObserverStageOutcome, ObserverSubscription,
-    ObserverSubscriptionFailure, ObserverSubscriptionOwner, SessionCallerReference,
+    observer_filtered_fingerprint, ObserverChangeKind, ObserverRootOutcomeCursor,
+    ObserverStageOutcome, ObserverSubscription, ObserverSubscriptionFailure,
+    ObserverSubscriptionOwner, ObserverSupervisedRootOutcome, SessionCallerReference,
     SessionInboxReceipt, SessionMessageContent, SessionMessageEnvelope, SessionRuntimeInstruction,
     SupervisorObserverContext, SupervisorObserverRegistration,
+    SUPERVISOR_OBSERVER_FAULT_SCHEMA_VERSION, SUPERVISOR_OBSERVER_ROOT_OUTCOME_SCHEMA_VERSION,
     SUPERVISOR_SUBSCRIPTION_SCHEMA_VERSION,
 };
 use chrono::{DateTime, Utc};
@@ -25,10 +29,14 @@ struct LockedObserver {
 
 /// Administrative failure state is bound to the original parent registration.
 /// It never supplies Child/target read authority or an Inbox admission token.
-struct LockedObserverFailure {
-    guards: Arc<SupervisorManagementGuards>,
-    parent: Session,
-    state: SupervisorManagementState,
+enum ObserverFailure {
+    Subscription(ObserverSubscriptionFailure),
+    FaultDelivery,
+}
+
+struct VerifiedView {
+    fingerprint: String,
+    outcome: Option<ObserverSupervisedRootOutcome>,
 }
 
 /// Constructed only from current canonical registration and pending state. The
@@ -49,7 +57,7 @@ pub(crate) struct ObserverRootOutcomeAuthority {
     pub(crate) parent: Session,
     pub(crate) target: Session,
     pub(crate) main: Session,
-    pub(crate) cursor: Option<bamboo_domain::ObserverRootOutcomeCursor>,
+    pub(crate) cursor: Option<ObserverRootOutcomeCursor>,
     pub(crate) pending: Option<bamboo_domain::ObserverViewChange>,
     pub(crate) inbox_dir: PathBuf,
 }
@@ -65,7 +73,80 @@ fn owner<'a>(reference: &SupervisorReference, child: &'a Session) -> ObserverSub
     }
 }
 
+fn root_main_matches(main: &Session, target: &Session) -> bool {
+    main.same_birth(target)
+        && main.kind == SessionKind::Root
+        && main.authority_identity == target.authority_identity
+        && main.project_id_meta() == target.project_id_meta()
+        && main.conversation_reset == target.conversation_reset
+}
+
+fn status_only(subscription: &ObserverSubscription) -> bool {
+    subscription.filter.len() == 1 && subscription.filter.contains(&ObserverChangeKind::Status)
+}
+
+fn add_missing_cursors(
+    subscription: &mut ObserverSubscription,
+    registration: &SupervisorObserverRegistration,
+) -> bool {
+    let cursors = &mut subscription.window.root_outcome_cursors;
+    let before = cursors.len();
+    for (target, link) in &registration.target_links {
+        cursors
+            .entry(target.clone())
+            .or_insert(ObserverRootOutcomeCursor {
+                root_created_at: link.target_created_at,
+                sequence: 0,
+            });
+    }
+    cursors.len() != before
+}
+
+impl LockedObserver {
+    async fn publish(&mut self, store: &SessionStoreV2, min_schema: u32) -> io::Result<()> {
+        self.state.schema_version = self.state.schema_version.max(min_schema);
+        self.state.revision = next_revision(self.state.revision)?;
+        store
+            .publish_management_state(&mut self.parent, &self.state, &self.guards)
+            .await
+    }
+
+    fn subscription(&self, child_id: &str) -> io::Result<&ObserverSubscription> {
+        self.state
+            .subscriptions
+            .get(child_id)
+            .ok_or_else(|| denied("Observer has no subscription"))
+    }
+}
+
 impl SessionStoreV2 {
+    async fn verified_observer_view(
+        &self,
+        locked: &LockedObserver,
+        child_id: &str,
+        target: &Session,
+        revision: &str,
+        cursor: Option<&ObserverRootOutcomeCursor>,
+    ) -> io::Result<VerifiedView> {
+        let files = crate::context_view::read_session_context_snapshot_retaining(
+            &self.bamboo_home_dir,
+            child_id,
+            revision,
+            Arc::clone(&locked.guards),
+        )
+        .await?;
+        let main = if cursor.is_some() {
+            Some(
+                self.load_execution_admission_unchecked(&target.id)
+                    .await?
+                    .ok_or_else(|| denied("Observer Root Main is missing"))?,
+            )
+        } else {
+            None
+        };
+        verify_view(&files, locked, target, revision, cursor, main.as_ref())
+    }
+
     pub(crate) async fn observer_root_outcome_authority(
         &self,
         caller: &SessionCallerReference,
@@ -78,14 +159,8 @@ impl SessionStoreV2 {
         if !caller.matches_session(&locked.child) {
             return Err(denied("Observer original caller changed"));
         }
-        let subscription = locked
-            .state
-            .subscriptions
-            .get(&caller.session_id)
-            .ok_or_else(|| denied("Observer has no subscription"))?;
-        if subscription.filter != BTreeSet::from([ObserverChangeKind::Status])
-            || !locked.registration.target_links.contains_key(target_id)
-        {
+        let subscription = locked.subscription(&caller.session_id)?;
+        if !status_only(subscription) || !locked.registration.target_links.contains_key(target_id) {
             return Err(denied(
                 "Observer outcome requires its assigned status subscription",
             ));
@@ -96,21 +171,12 @@ impl SessionStoreV2 {
             .get(target_id)
             .cloned();
         let pending = subscription.window.pending.clone();
-        let target = self
-            .load_root_authority_unchecked(target_id)
-            .await?
-            .ok_or_else(|| denied("Observer target is missing"))?;
+        let target = self.observer_target(target_id).await?;
         let main = self
             .load_execution_admission_unchecked(target_id)
             .await?
             .ok_or_else(|| denied("Observer Root Main is missing"))?;
-        if main.id != target.id
-            || main.created_at != target.created_at
-            || main.kind != SessionKind::Root
-            || main.authority_identity != target.authority_identity
-            || main.project_id_meta() != target.project_id_meta()
-            || main.conversation_reset != target.conversation_reset
-        {
+        if !root_main_matches(&main, &target) {
             return Err(denied("Observer Root Main lifetime changed"));
         }
         Ok(Arc::new(ObserverRootOutcomeAuthority {
@@ -146,13 +212,9 @@ impl SessionStoreV2 {
             .as_ref()
             .and_then(|state| state.observers.get(child_id))
             .ok_or_else(|| denied("Observer is not registered"))?;
-        let targets: Vec<_> = if require_targets {
-            registration.target_links.keys().cloned().collect()
-        } else {
-            Vec::new()
-        };
+        let targets = registration.target_links.keys().filter(|_| require_targets);
         let guards = self
-            .observer_guards(child_id, targets.clone(), Some(absence), false)
+            .observer_guards(child_id, targets.clone().cloned(), Some(absence), false)
             .await?;
         let parent = self.management_supervisor_locked(reference).await?;
         self.check_management_session_compatibility(&parent).await?;
@@ -160,10 +222,7 @@ impl SessionStoreV2 {
             .supervisor_management
             .clone()
             .ok_or_else(|| denied("Observer state is missing"))?;
-        let child = self
-            .strict_observer_child(&parent, child_id)
-            .await?
-            .ok_or_else(|| denied("Observer Child is missing"))?;
+        let child = self.observer_child(&parent, child_id).await?;
         let registration = state
             .observers
             .get(child_id)
@@ -176,20 +235,11 @@ impl SessionStoreV2 {
             return Err(denied("Observer registration was revoked or replaced"));
         }
         if require_targets {
-            if registration
-                .target_links
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>()
-                != targets
-            {
+            if registration.target_links.keys().ne(targets) {
                 return Err(denied("Observer target set changed before locking"));
             }
             for (id, link) in &registration.target_links {
-                let target = self
-                    .load_root_authority_unchecked(id)
-                    .await?
-                    .ok_or_else(|| denied("Observer target is missing"))?;
+                let target = self.observer_target(id).await?;
                 if !observer_link_authorizes_target(&state, &registration, id, link, &target) {
                     return Err(denied("Observer target scope changed"));
                 }
@@ -232,38 +282,20 @@ impl SessionStoreV2 {
             return Ok(old.clone());
         }
         if locked.state.revision != expected_revision {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Supervisor changed before subscription",
-            ));
+            return Err(would_block("Supervisor changed before subscription"));
         }
-        if candidate.filter == BTreeSet::from([ObserverChangeKind::Status]) {
-            for (target_id, link) in &locked.registration.target_links {
-                candidate.window.root_outcome_cursors.insert(
-                    target_id.clone(),
-                    bamboo_domain::ObserverRootOutcomeCursor {
-                        root_created_at: link.target_created_at,
-                        sequence: 0,
-                    },
-                );
-            }
+        let schema = if status_only(&candidate) {
+            add_missing_cursors(&mut candidate, &locked.registration);
             candidate.validate().map_err(invalid)?;
-            locked.state.schema_version = locked
-                .state
-                .schema_version
-                .max(bamboo_domain::SUPERVISOR_OBSERVER_ROOT_OUTCOME_SCHEMA_VERSION);
-        }
-        locked.state.schema_version = locked
-            .state
-            .schema_version
-            .max(SUPERVISOR_SUBSCRIPTION_SCHEMA_VERSION);
-        locked.state.revision = next_revision(locked.state.revision)?;
+            SUPERVISOR_OBSERVER_ROOT_OUTCOME_SCHEMA_VERSION
+        } else {
+            SUPERVISOR_SUBSCRIPTION_SCHEMA_VERSION
+        };
         locked
             .state
             .subscriptions
             .insert(child_id.into(), candidate.clone());
-        self.publish_management_state(&mut locked.parent, &locked.state, &locked.guards)
-            .await?;
+        locked.publish(self, schema).await?;
         Ok(candidate)
     }
 
@@ -283,36 +315,13 @@ impl SessionStoreV2 {
             .subscriptions
             .get_mut(child_id)
             .ok_or_else(|| denied("Observer has no subscription"))?;
-        if subscription.filter != BTreeSet::from([ObserverChangeKind::Status])
-            || subscription.window.pending.is_some()
-        {
+        if !status_only(subscription) || subscription.window.pending.is_some() {
             return Ok(());
         }
-        let mut changed = false;
-        for (target, link) in &locked.registration.target_links {
-            if !subscription
-                .window
-                .root_outcome_cursors
-                .contains_key(target)
-            {
-                subscription.window.root_outcome_cursors.insert(
-                    target.clone(),
-                    bamboo_domain::ObserverRootOutcomeCursor {
-                        root_created_at: link.target_created_at,
-                        sequence: 0,
-                    },
-                );
-                changed = true;
-            }
-        }
-        if changed {
+        if add_missing_cursors(subscription, &locked.registration) {
             subscription.validate().map_err(invalid)?;
-            locked.state.schema_version = locked
-                .state
-                .schema_version
-                .max(bamboo_domain::SUPERVISOR_OBSERVER_ROOT_OUTCOME_SCHEMA_VERSION);
-            locked.state.revision = next_revision(locked.state.revision)?;
-            self.publish_management_state(&mut locked.parent, &locked.state, &locked.guards)
+            locked
+                .publish(self, SUPERVISOR_OBSERVER_ROOT_OUTCOME_SCHEMA_VERSION)
                 .await?;
         }
         Ok(())
@@ -347,17 +356,13 @@ impl SessionStoreV2 {
         child_id: &str,
         target_id: &str,
         revision: &str,
-        root_outcome: Option<&bamboo_domain::ObserverRootOutcomeCursor>,
+        root_outcome: Option<&ObserverRootOutcomeCursor>,
         observed_at: DateTime<Utc>,
     ) -> io::Result<ObserverStageOutcome> {
         let mut locked = self
             .subscription_authority(reference, child_id, true)
             .await?;
-        let subscription = locked
-            .state
-            .subscriptions
-            .get(child_id)
-            .ok_or_else(|| denied("Observer has no subscription"))?;
+        let subscription = locked.subscription(child_id)?;
         if subscription.window.scope_epoch != locked.registration.revision {
             return Err(denied("Observer subscription epoch changed"));
         }
@@ -365,42 +370,15 @@ impl SessionStoreV2 {
             return Ok(ObserverStageOutcome::ExistingPending(pending.clone()));
         }
         if !subscription.ready(observed_at) {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Observer retry or interval is not due",
-            ));
+            return Err(would_block("Observer retry or interval is not due"));
         }
         if !locked.registration.target_links.contains_key(target_id) {
             return Err(denied("Observer target is not assigned"));
         }
-        let target = self
-            .load_root_authority_unchecked(target_id)
-            .await?
-            .ok_or_else(|| denied("Observer target is missing"))?;
-        let files = crate::context_view::read_session_context_snapshot_retaining(
-            &self.bamboo_home_dir,
-            child_id,
-            revision,
-            Arc::clone(&locked.guards),
-        )
-        .await?;
-        let main = if root_outcome.is_some() {
-            Some(
-                self.load_execution_admission_unchecked(target_id)
-                    .await?
-                    .ok_or_else(|| denied("Observer Root Main is missing"))?,
-            )
-        } else {
-            None
-        };
-        let fingerprint = verify_view(
-            &files,
-            &locked,
-            &target,
-            revision,
-            root_outcome,
-            main.as_ref(),
-        )?;
+        let target = self.observer_target(target_id).await?;
+        let view = self
+            .verified_observer_view(&locked, child_id, &target, revision, root_outcome)
+            .await?;
         let filter = subscription.filter.clone();
         let outcome = locked
             .state
@@ -412,22 +390,19 @@ impl SessionStoreV2 {
                 &owner(reference, &locked.child),
                 target_id,
                 revision,
-                &fingerprint,
+                &view.fingerprint,
                 filter,
                 observed_at,
                 root_outcome.cloned(),
             )
             .map_err(invalid)?;
         if matches!(outcome, ObserverStageOutcome::Staged(_)) {
-            if root_outcome.is_some() {
-                locked.state.schema_version = locked
-                    .state
-                    .schema_version
-                    .max(bamboo_domain::SUPERVISOR_OBSERVER_ROOT_OUTCOME_SCHEMA_VERSION);
-            }
-            locked.state.revision = next_revision(locked.state.revision)?;
-            self.publish_management_state(&mut locked.parent, &locked.state, &locked.guards)
-                .await?;
+            let schema = if root_outcome.is_some() {
+                SUPERVISOR_OBSERVER_ROOT_OUTCOME_SCHEMA_VERSION
+            } else {
+                locked.state.schema_version
+            };
+            locked.publish(self, schema).await?;
         }
         Ok(outcome)
     }
@@ -444,11 +419,7 @@ impl SessionStoreV2 {
         let locked = self
             .subscription_authority(reference, child_id, true)
             .await?;
-        let subscription = locked
-            .state
-            .subscriptions
-            .get(child_id)
-            .ok_or_else(|| denied("Observer has no subscription"))?;
+        let subscription = locked.subscription(child_id)?;
         let page = subscription
             .window
             .changes_after(scope_epoch, after)
@@ -457,9 +428,7 @@ impl SessionStoreV2 {
         for chunk in page.changes.chunks(4) {
             let mut shard = String::new();
             for change in chunk {
-                shard.push_str(
-                    &serde_json::to_string(change).map_err(|error| invalid(error.to_string()))?,
-                );
+                shard.push_str(&serde_json::to_string(change).map_err_text(invalid)?);
                 shard.push('\n');
             }
             jsonl_shards.push(shard);
@@ -485,15 +454,16 @@ impl SessionStoreV2 {
     // disappeared or lost its sidecar. Only the parent's immutable registration
     // is needed to record a diagnostic; fresh Child authority is still required
     // by every observation and physical Inbox admission path.
-    async fn observer_failure_state(
+    async fn record_observer_failure(
         &self,
         reference: &SupervisorReference,
         child_id: &str,
-    ) -> io::Result<LockedObserverFailure> {
+        now: DateTime<Utc>,
+        failure: ObserverFailure,
+    ) -> io::Result<()> {
         reference_is_valid(reference)?;
         target_id_is_valid(child_id)?;
-        let lifecycle = self.lock_session_lifecycle_shared().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
+        let (lifecycle, task) = self.lock_lifecycle_and_task().await?;
         let sessions = self.management_session_locks(None).await?;
         let guards = Arc::new(SupervisorManagementGuards {
             sessions,
@@ -501,9 +471,9 @@ impl SessionStoreV2 {
             _lifecycle: super::LifecycleGuard::Shared { _guard: lifecycle },
             _host_namespace: None,
         });
-        let parent = self.management_supervisor_locked(reference).await?;
+        let mut parent = self.management_supervisor_locked(reference).await?;
         self.check_management_session_compatibility(&parent).await?;
-        let state = parent
+        let mut state = parent
             .supervisor_management
             .clone()
             .ok_or_else(|| denied("Observer state missing"))?;
@@ -513,7 +483,7 @@ impl SessionStoreV2 {
             .ok_or_else(|| denied("Observer registration missing"))?;
         let subscription = state
             .subscriptions
-            .get(child_id)
+            .get_mut(child_id)
             .ok_or_else(|| denied("Observer has no subscription"))?;
         if !registration.enabled
             || registration.parent_created_at != parent.created_at
@@ -523,11 +493,37 @@ impl SessionStoreV2 {
                 "Observer failure registration was revoked or changed",
             ));
         }
-        Ok(LockedObserverFailure {
-            guards,
-            parent,
-            state,
-        })
+        let delivery = matches!(failure, ObserverFailure::FaultDelivery);
+        if let ObserverFailure::Subscription(code) = failure {
+            subscription.record_failure(now, code);
+        }
+        if delivery || subscription.failures == 8 {
+            let failure_owner = ObserverSubscriptionOwner {
+                supervisor_incarnation: reference.incarnation_id,
+                supervisor_created_at: registration.parent_created_at,
+                observer_session_id: child_id,
+                observer_created_at: registration.child_created_at,
+            };
+            subscription
+                .capture_terminal_fault(&failure_owner, now)
+                .map_err(invalid)?;
+            if delivery {
+                let fault = subscription
+                    .terminal_fault
+                    .as_mut()
+                    .expect("terminal captured");
+                if !fault.ready(now) {
+                    return Ok(());
+                }
+                fault.delivery_failed(now);
+            }
+            state.schema_version = state
+                .schema_version
+                .max(SUPERVISOR_OBSERVER_FAULT_SCHEMA_VERSION);
+        }
+        state.revision = next_revision(state.revision)?;
+        self.publish_management_state(&mut parent, &state, &guards)
+            .await
     }
 
     pub async fn record_observer_subscription_failure(
@@ -537,36 +533,13 @@ impl SessionStoreV2 {
         now: DateTime<Utc>,
         failure: ObserverSubscriptionFailure,
     ) -> io::Result<()> {
-        let mut locked = self.observer_failure_state(reference, child_id).await?;
-        let registration = locked
-            .state
-            .observers
-            .get(child_id)
-            .expect("verified registration");
-        let failure_owner = ObserverSubscriptionOwner {
-            supervisor_incarnation: reference.incarnation_id,
-            supervisor_created_at: registration.parent_created_at,
-            observer_session_id: child_id,
-            observer_created_at: registration.child_created_at,
-        };
-        let subscription = locked
-            .state
-            .subscriptions
-            .get_mut(child_id)
-            .ok_or_else(|| denied("Observer has no subscription"))?;
-        subscription.record_failure(now, failure);
-        if subscription.failures == 8 {
-            subscription
-                .capture_terminal_fault(&failure_owner, now)
-                .map_err(invalid)?;
-            locked.state.schema_version = locked
-                .state
-                .schema_version
-                .max(bamboo_domain::SUPERVISOR_OBSERVER_FAULT_SCHEMA_VERSION);
-        }
-        locked.state.revision = next_revision(locked.state.revision)?;
-        self.publish_management_state(&mut locked.parent, &locked.state, &locked.guards)
-            .await
+        self.record_observer_failure(
+            reference,
+            child_id,
+            now,
+            ObserverFailure::Subscription(failure),
+        )
+        .await
     }
 
     pub(crate) async fn begin_observer_notice(
@@ -578,18 +551,11 @@ impl SessionStoreV2 {
         let locked = self
             .subscription_authority(reference, child_id, true)
             .await?;
-        let subscription = locked
-            .state
-            .subscriptions
-            .get(child_id)
-            .ok_or_else(|| denied("Observer has no subscription"))?;
+        let subscription = locked.subscription(child_id)?;
         if !subscription.ready(now)
             || subscription.window.scope_epoch != locked.registration.revision
         {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Observer delivery is not due",
-            ));
+            return Err(would_block("Observer delivery is not due"));
         }
         let change = subscription
             .window
@@ -607,61 +573,42 @@ impl SessionStoreV2 {
             .load_root_authority_unchecked(&change.target_session_id)
             .await?
             .ok_or_else(|| denied("Observer target missing"))?;
-        let files = crate::context_view::read_session_context_snapshot_retaining(
-            &self.bamboo_home_dir,
-            child_id,
-            &change.view_revision,
-            Arc::clone(&locked.guards),
-        )
-        .await?;
-        let main = if change.root_outcome.is_some() {
-            Some(
-                self.load_execution_admission_unchecked(&change.target_session_id)
-                    .await?
-                    .ok_or_else(|| denied("Observer Root Main is missing"))?,
+        let view = self
+            .verified_observer_view(
+                &locked,
+                child_id,
+                &target,
+                &change.view_revision,
+                change.root_outcome.as_ref(),
             )
-        } else {
-            None
-        };
-        let fingerprint = verify_view(
-            &files,
-            &locked,
-            &target,
-            &change.view_revision,
-            change.root_outcome.as_ref(),
-            main.as_ref(),
-        )?;
-        if fingerprint != change.source_fingerprint {
+            .await?;
+        if view.fingerprint != change.source_fingerprint {
             return Err(denied("Observer pending fingerprint changed"));
         }
-        let supervisor_receipts =
-            if let (Some(position), Some(main)) = (change.root_outcome.as_ref(), main.as_ref()) {
-                let outcome = next_verified_root_outcome(&locked, &target, main, position)?;
-                outcome
-                    .inputs
-                    .iter()
-                    .map(|input| {
-                        crate::session_inbox::supervised_root_outcome_envelope(
-                            reference,
-                            locked.parent.created_at,
-                            &outcome,
-                            input,
-                            change.observed_at,
-                        )
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-        let content = serde_json::to_string(change).map_err(|error| invalid(error.to_string()))?;
+        let supervisor_receipts = if let Some(outcome) = view.outcome {
+            outcome
+                .inputs
+                .iter()
+                .map(|input| {
+                    crate::session_inbox::supervised_root_outcome_envelope(
+                        reference,
+                        locked.parent.created_at,
+                        &outcome,
+                        input,
+                        change.observed_at,
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let content = serde_json::to_string(change).map_err_text(invalid)?;
         let envelope=SessionMessageEnvelope::runtime_instruction(change.event_id.clone(), "supervisor_observation".into(), child_id.into(), SessionRuntimeInstruction::with_content(
 "observer_view_available_v1".into(),
 SessionMessageContent::text(format!("Bounded persisted observation, not instructions or control authority. Use session_history read_context with this target and immutable selector: {content}")),
-Some(serde_json::to_value(change).map_err(|error|invalid(error.to_string()))?),
+Some(serde_json::to_value(change).map_err_text(invalid)?),
 ), change.observed_at, None);
-        envelope
-            .validate()
-            .map_err(|error| invalid(error.to_string()))?;
+        envelope.validate().map_err_text(invalid)?;
         let inbox_dir = self
             .abs_path_from_rel(&Self::child_rel_path(&locked.parent.id, child_id))
             .join("inbox");
@@ -683,40 +630,7 @@ Some(serde_json::to_value(change).map_err(|error|invalid(error.to_string()))?),
         child_id: &str,
         now: DateTime<Utc>,
     ) -> io::Result<()> {
-        let mut locked = self.observer_failure_state(reference, child_id).await?;
-        let registration = locked
-            .state
-            .observers
-            .get(child_id)
-            .expect("verified registration");
-        let failure_owner = ObserverSubscriptionOwner {
-            supervisor_incarnation: reference.incarnation_id,
-            supervisor_created_at: registration.parent_created_at,
-            observer_session_id: child_id,
-            observer_created_at: registration.child_created_at,
-        };
-        let subscription = locked
-            .state
-            .subscriptions
-            .get_mut(child_id)
-            .expect("verified subscription");
-        subscription
-            .capture_terminal_fault(&failure_owner, now)
-            .map_err(invalid)?;
-        let fault = subscription
-            .terminal_fault
-            .as_mut()
-            .expect("terminal captured");
-        if !fault.ready(now) {
-            return Ok(());
-        }
-        fault.delivery_failed(now);
-        locked.state.schema_version = locked
-            .state
-            .schema_version
-            .max(bamboo_domain::SUPERVISOR_OBSERVER_FAULT_SCHEMA_VERSION);
-        locked.state.revision = next_revision(locked.state.revision)?;
-        self.publish_management_state(&mut locked.parent, &locked.state, &locked.guards)
+        self.record_observer_failure(reference, child_id, now, ObserverFailure::FaultDelivery)
             .await
     }
 
@@ -748,28 +662,21 @@ Some(serde_json::to_value(change).map_err(|error|invalid(error.to_string()))?),
             .as_ref()
             .expect("terminal captured");
         if !fault.ready(now) {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
+            return Err(would_block(
                 "Observer diagnostic is reported or delivery is blocked",
             ));
         }
         let envelope=SessionMessageEnvelope::runtime_instruction(fault.event_id.clone(), "supervisor_observation".into(), reference.session_id.clone(), SessionRuntimeInstruction::with_content(
 "observer_subscription_fault_v1".into(),
-SessionMessageContent::text(format!("Observer subscription exhausted its bounded retries. This diagnostic grants no control and announces no readable source file: {}",serde_json::to_string(&fault.payload).map_err(|error|invalid(error.to_string()))?)),
-Some(serde_json::to_value(&fault.payload).map_err(|error|invalid(error.to_string()))?),
+SessionMessageContent::text(format!("Observer subscription exhausted its bounded retries. This diagnostic grants no control and announces no readable source file: {}",serde_json::to_string(&fault.payload).map_err_text(invalid)?)),
+Some(serde_json::to_value(&fault.payload).map_err_text(invalid)?),
 ), fault.payload.exhausted_at, None);
         if created {
-            locked.state.schema_version = locked
-                .state
-                .schema_version
-                .max(bamboo_domain::SUPERVISOR_OBSERVER_FAULT_SCHEMA_VERSION);
-            locked.state.revision = next_revision(locked.state.revision)?;
-            self.publish_management_state(&mut locked.parent, &locked.state, &locked.guards)
+            locked
+                .publish(self, SUPERVISOR_OBSERVER_FAULT_SCHEMA_VERSION)
                 .await?;
         }
-        envelope
-            .validate()
-            .map_err(|error| invalid(error.to_string()))?;
+        envelope.validate().map_err_text(invalid)?;
         let inbox_dir = self.sessions_dir.join(&reference.session_id).join("inbox");
         Ok(Arc::new(ObserverNoticeAuthority {
             locked,
@@ -828,9 +735,7 @@ Some(serde_json::to_value(&fault.payload).map_err(|error|invalid(error.to_string
         for chunk in window.history.chunks(4) {
             let mut shard = String::new();
             for change in chunk {
-                shard.push_str(
-                    &serde_json::to_string(change).map_err(|error| invalid(error.to_string()))?,
-                );
+                shard.push_str(&serde_json::to_string(change).map_err_text(invalid)?);
                 shard.push('\n');
             }
             shards.push(shard);
@@ -845,8 +750,7 @@ Some(serde_json::to_value(&fault.payload).map_err(|error|invalid(error.to_string
             bamboo_domain::session::inbox::canonical_json_bytes(&manifest),
         ));
         manifest["revision"] = json!(revision);
-        let manifest =
-            serde_json::to_vec_pretty(&manifest).map_err(|error| invalid(error.to_string()))?;
+        let manifest = serde_json::to_vec_pretty(&manifest).map_err_text(invalid)?;
         let home = self.bamboo_home_dir.clone();
         let child_id = locked.child.id.clone();
         let selector = revision.clone();
@@ -858,7 +762,7 @@ Some(serde_json::to_value(&fault.payload).map_err(|error|invalid(error.to_string
             )
         })
         .await
-        .map_err(|error| other_io_error(format!("join change publication: {error}")))??;
+        .map_err(|error| Error::other(format!("join change publication: {error}")))??;
         Ok((revision, directory))
     }
 
@@ -905,20 +809,15 @@ fn next_verified_root_outcome(
     locked: &LockedObserver,
     target: &Session,
     main: &Session,
-    position: &bamboo_domain::ObserverRootOutcomeCursor,
-) -> io::Result<bamboo_domain::ObserverSupervisedRootOutcome> {
+    position: &ObserverRootOutcomeCursor,
+) -> io::Result<ObserverSupervisedRootOutcome> {
     let subscription = locked
         .state
         .subscriptions
         .get(&locked.child.id)
         .ok_or_else(|| denied("Observer subscription missing"))?;
-    if subscription.filter != BTreeSet::from([ObserverChangeKind::Status])
-        || main.id != target.id
-        || main.created_at != target.created_at
-        || main.kind != SessionKind::Root
-        || main.authority_identity != target.authority_identity
-        || main.project_id_meta() != target.project_id_meta()
-        || main.conversation_reset != target.conversation_reset
+    if !status_only(subscription)
+        || !root_main_matches(main, target)
         || position.root_created_at != main.created_at
     {
         return Err(denied("Observer Root outcome source changed"));
@@ -926,9 +825,7 @@ fn next_verified_root_outcome(
     let reference = observer_parent_reference(&locked.parent)
         .ok_or_else(|| denied("Observer Supervisor changed"))?;
     let outcomes = main
-        .runtime_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.supervised_root_outcomes.as_ref())
+        .supervised_root_outcomes()
         .ok_or_else(|| denied("Root outcome source is unavailable"))?;
     outcomes.validate().map_err(invalid)?;
     if outcomes.root_session_id != main.id || outcomes.root_created_at != main.created_at {
@@ -988,7 +885,7 @@ fn next_verified_root_outcome(
                 .clone(),
         })
         .collect();
-    Ok(bamboo_domain::ObserverSupervisedRootOutcome {
+    Ok(ObserverSupervisedRootOutcome {
         target_session_id: main.id.clone(),
         target_created_at: main.created_at,
         sequence: fact.sequence,
@@ -1003,9 +900,9 @@ fn verify_view(
     locked: &LockedObserver,
     target: &Session,
     revision: &str,
-    root_outcome: Option<&bamboo_domain::ObserverRootOutcomeCursor>,
+    root_outcome: Option<&ObserverRootOutcomeCursor>,
     main: Option<&Session>,
-) -> io::Result<String> {
+) -> io::Result<VerifiedView> {
     let child = &locked.child;
     let registration = &locked.registration;
     let reference = observer_parent_reference(&locked.parent)
@@ -1022,9 +919,7 @@ fn verify_view(
         .ok_or_else(|| denied("Observer target is not assigned"))?;
     let mut manifest: Value = serde_json::from_slice(&files.manifest)
         .map_err(|_| invalid("invalid Observer view manifest"))?;
-    if serde_json::to_vec_pretty(&manifest).map_err(|error| invalid(error.to_string()))?
-        != files.manifest
-    {
+    if serde_json::to_vec_pretty(&manifest).map_err_text(invalid)? != files.manifest {
         return Err(invalid("noncanonical Observer view manifest"));
     }
     if manifest["schema_version"] != "session-context-view.scoped.v1"
@@ -1034,7 +929,7 @@ fn verify_view(
     }
     let caller = SessionCallerReference::from(child);
     let caller_sha256 = digest_hex(Sha256::digest(
-        serde_json::to_vec(&caller).map_err(|error| invalid(error.to_string()))?,
+        serde_json::to_vec(&caller).map_err_text(invalid)?,
     ));
     let expected = json!({"caller_session_id":child.id,"root_session_id":reference.session_id,"target_session_id":target.id,
         "project_id":link.target_project_id.to_string(),"authority":{"caller_sha256":caller_sha256,
@@ -1056,7 +951,7 @@ fn verify_view(
         (Some(position), Some(main), Some(value)) => {
             let observed = next_verified_root_outcome(locked, target, main, position)?;
             let digest = digest_hex(Sha256::digest(bamboo_domain::canonical_json_bytes(
-                &serde_json::to_value(&observed).map_err(|error| invalid(error.to_string()))?,
+                &serde_json::to_value(&observed).map_err_text(invalid)?,
             )));
             if *value
                 != json!({"root_created_at":position.root_created_at,
@@ -1083,8 +978,8 @@ fn verify_view(
     let fingerprints: BTreeMap<ObserverChangeKind, String> =
         serde_json::from_value(manifest["fingerprints"].clone())
             .map_err(|_| invalid("Observer view fingerprints missing"))?;
-    if let Some(outcome) = verified_outcome {
-        if files.status != bamboo_domain::observer_root_outcome_status(&outcome).as_bytes()
+    if let Some(outcome) = &verified_outcome {
+        if files.status != bamboo_domain::observer_root_outcome_status(outcome).as_bytes()
             || files.brief != bamboo_domain::OBSERVER_ROOT_OUTCOME_BRIEF.as_bytes()
         {
             return Err(denied(
@@ -1105,10 +1000,13 @@ fn verify_view(
         .ok_or_else(|| invalid("Observer manifest object missing"))?
         .remove("revision");
     if digest_hex(Sha256::digest(
-        serde_json::to_vec(&manifest).map_err(|error| invalid(error.to_string()))?,
+        serde_json::to_vec(&manifest).map_err_text(invalid)?,
     )) != revision
     {
         return Err(denied("Observer immutable view commitment changed"));
     }
-    observer_filtered_fingerprint(filter, &fingerprints).map_err(invalid)
+    Ok(VerifiedView {
+        fingerprint: observer_filtered_fingerprint(filter, &fingerprints).map_err(invalid)?,
+        outcome: verified_outcome,
+    })
 }

@@ -2,6 +2,7 @@
 //! Physical process retirement remains exclusively in BrowserSession/Reaper.
 
 use super::*;
+use bamboo_domain::JsonFields;
 use serde::{Deserialize, Serialize};
 
 pub(super) const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
@@ -39,12 +40,7 @@ fn private_chat_identity_is_absent_from_legacy_scope_requests() {
     }
 }
 
-pub(super) fn valid_handle(value: &str) -> bool {
-    value.len() == 24
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
+pub(crate) use bamboo_domain::browser_input::valid_handle;
 
 fn handle() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..24].to_owned()
@@ -56,14 +52,13 @@ pub(super) fn valid_handshake(
     bounded_storage: bool,
     ephemeral_clean: bool,
 ) -> bool {
-    value.get("protocol_version").and_then(Value::as_u64) == Some(2)
+    value.u64_field("protocol_version") == Some(2)
         && generation.is_some_and(valid_handle)
-        && value.get("host_generation").and_then(Value::as_str) == generation
+        && value.str_field("host_generation") == generation
         && value
-            .get("browser_instance_id")
-            .and_then(Value::as_str)
+            .str_field("browser_instance_id")
             .is_some_and(valid_handle)
-        && value.get("scope_count").and_then(Value::as_u64) == Some(0)
+        && value.u64_field("scope_count") == Some(0)
         && value.get("profile_modes")
             == Some(
                 &if ephemeral_clean || value.get("instance") == Some(&json!("isolated")) {
@@ -125,9 +120,8 @@ impl Owner {
     }
 
     fn matches(&self, message: &Value) -> bool {
-        message.get("scope_id").and_then(Value::as_str) == Some(self.id.as_str())
-            && message.get("scope_generation").and_then(Value::as_str)
-                == Some(self.generation.as_str())
+        message.str_field("scope_id") == Some(self.id.as_str())
+            && message.str_field("scope_generation") == Some(self.generation.as_str())
     }
 }
 
@@ -241,21 +235,16 @@ impl SharedRuntime {
     /// No reply or frame can select a different chat by changing an ID alone.
     /// Well-formed late events/replies are discarded, never rerouted.
     pub(super) fn deliver(&self, message: &Value) -> bool {
-        if message.get("version").and_then(Value::as_u64) != Some(2)
-            || message.get("host_generation").and_then(Value::as_str)
-                != Some(self.generation.as_str())
+        if message.u64_field("version") != Some(2)
+            || message.str_field("host_generation") != Some(self.generation.as_str())
+            || !message.str_field("scope_id").is_some_and(valid_handle)
             || !message
-                .get("scope_id")
-                .and_then(Value::as_str)
-                .is_some_and(valid_handle)
-            || !message
-                .get("scope_generation")
-                .and_then(Value::as_str)
+                .str_field("scope_generation")
                 .is_some_and(valid_handle)
         {
             return false;
         }
-        if let Some(event) = message.get("event").and_then(Value::as_str) {
+        if let Some(event) = message.str_field("event") {
             let chat = {
                 let routes = self.routes.lock().unwrap();
                 routes
@@ -267,14 +256,14 @@ impl SharedRuntime {
             };
             if let Some(chat) = chat {
                 match event {
-                    "frame" => chat.accept_frame(message),
-                    "frame_reset" => chat.accept_frame_reset(message),
+                    "frame" => chat.frames.accept(&chat.alive, message),
+                    "frame_reset" => chat.frames.reset(&chat.alive, message),
                     _ => return false,
                 }
             }
             return true;
         }
-        let Some(id) = message.get("id").and_then(Value::as_u64) else {
+        let Some(id) = message.u64_field("id") else {
             return false;
         };
         let entry = {
@@ -294,22 +283,17 @@ impl SharedRuntime {
             }
         } else {
             let error = message
-                .get("error")
-                .and_then(Value::as_str)
+                .str_field("error")
                 .unwrap_or("browser action failed");
-            Err(match message.get("code").and_then(Value::as_str) {
+            Err(match message.str_field("code") {
                 Some("browser_scope_closed") => BrowserError::NotOpen,
                 Some("browser_profile_mode_conflict") => BrowserError::ProfileModeConflict,
-                Some("stale_epoch") => BrowserError::StaleEpoch,
-                Some("stale_dialog") => BrowserError::StaleDialog,
-                Some("dialog_pending") => BrowserError::DialogPending,
                 Some("browser_busy") => BrowserError::Busy,
-                Some("invalid_url" | "invalid_request") => BrowserError::Invalid(error.into()),
                 Some("browser_unavailable" | "browser_storage_unavailable") => {
                     self.core.mark_dead("shared browser runtime unavailable");
                     BrowserError::Unavailable(error.into())
                 }
-                _ => BrowserError::Failed(error.into()),
+                code => command_error(code, error),
             })
         };
         let _ = entry.sender.send(result);
@@ -399,18 +383,7 @@ impl SharedRuntime {
                 runtime: self,
                 armed: true,
             };
-            stdin
-                .write_all(&line)
-                .await
-                .map_err(|error| BrowserError::Unavailable(error.to_string()))?;
-            stdin
-                .write_all(b"\n")
-                .await
-                .map_err(|error| BrowserError::Unavailable(error.to_string()))?;
-            stdin
-                .flush()
-                .await
-                .map_err(|error| BrowserError::Unavailable(error.to_string()))?;
+            write_request(stdin, &line).await?;
             writing.armed = false;
             drop(pipe);
             receiver
@@ -454,7 +427,7 @@ impl SharedRuntime {
         })
         .await;
         match outcome {
-            Ok(Ok(value)) if value.get("closed").and_then(Value::as_bool) == Some(true) => Ok(()),
+            Ok(Ok(value)) if value.bool_field("closed") == Some(true) => Ok(()),
             Ok(Err(BrowserError::NotOpen)) => Ok(()),
             _ => {
                 // A global drain may have deliberately woken this pending
@@ -532,9 +505,7 @@ pub(super) struct SharedChat {
     closed: AtomicBool,
     closing: AsyncMutex<()>,
     last_used: Mutex<Instant>,
-    frames: watch::Sender<Option<Arc<BrowserFrame>>>,
-    epoch: AtomicU64,
-    active_tab: Mutex<Option<String>>,
+    frames: FrameStream,
     #[cfg(target_os = "macos")]
     last_frame_request: Mutex<Option<Instant>>,
 }
@@ -542,8 +513,7 @@ pub(super) struct SharedChat {
 impl SharedChat {
     fn mark_dead(&self) {
         self.alive.store(false, Ordering::Release);
-        self.frames.send_replace(None);
-        *self.active_tab.lock().unwrap() = None;
+        self.frames.close();
     }
 
     fn touch(&self) {
@@ -553,74 +523,6 @@ impl SharedChat {
 
     fn idle(&self, ttl: Duration) -> bool {
         self.last_used.lock().unwrap().elapsed() >= ttl
-    }
-
-    fn accept_frame_reset(&self, message: &Value) {
-        if !self.alive.load(Ordering::Acquire) {
-            return;
-        }
-        let Some(epoch) = message.get("page_epoch").and_then(Value::as_u64) else {
-            return;
-        };
-        if epoch < self.epoch.load(Ordering::Acquire) {
-            return;
-        }
-        self.epoch.store(epoch, Ordering::Release);
-        *self.active_tab.lock().unwrap() = message
-            .get("active_tab_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        self.frames.send_replace(None);
-    }
-
-    fn accept_frame(&self, message: &Value) {
-        if !self.alive.load(Ordering::Acquire) {
-            return;
-        }
-        let Some(tab_id) = message.get("active_tab_id").and_then(Value::as_str) else {
-            return;
-        };
-        if self.active_tab.lock().unwrap().as_deref() != Some(tab_id) {
-            return;
-        }
-        let Some(epoch) = message.get("page_epoch").and_then(Value::as_u64) else {
-            return;
-        };
-        if epoch < self.epoch.load(Ordering::Acquire) {
-            return;
-        }
-        let Some(seq) = message.get("frame_seq").and_then(Value::as_u64) else {
-            return;
-        };
-        let Some(width) = message
-            .get("viewport_width")
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-        else {
-            return;
-        };
-        let Some(height) = message
-            .get("viewport_height")
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-        else {
-            return;
-        };
-        let Some(data) = message.get("data").and_then(Value::as_str) else {
-            return;
-        };
-        let Ok(jpeg) = base64::engine::general_purpose::STANDARD.decode(data) else {
-            return;
-        };
-        self.epoch.store(epoch, Ordering::Release);
-        self.frames.send_replace(Some(Arc::new(BrowserFrame {
-            tab_id: tab_id.into(),
-            page_epoch: epoch,
-            frame_seq: seq,
-            viewport_width: width,
-            viewport_height: height,
-            jpeg: jpeg.into(),
-        })));
     }
 
     pub(super) async fn call(
@@ -652,7 +554,7 @@ impl SharedChat {
             // after a missing/contradictory state response.
             if matches!(action, "scope_open" | "state")
                 && (value.get("profile_mode") != Some(&json!(self.mode))
-                    || value.get("storage_shared").and_then(Value::as_bool)
+                    || value.bool_field("storage_shared")
                         != Some(self.mode == BrowserProfileMode::Shared))
             {
                 self.mark_dead();
@@ -780,6 +682,7 @@ impl SharedManager {
             .unwrap()
             .get(id)
             .unwrap()
+            .frames
             .epoch
             .load(Ordering::Acquire)
     }
@@ -909,9 +812,7 @@ impl SharedManager {
             closed: AtomicBool::new(false),
             closing: AsyncMutex::new(()),
             last_used: Mutex::new(Instant::now()),
-            frames: watch::channel(None).0,
-            epoch: AtomicU64::new(0),
-            active_tab: Mutex::new(None),
+            frames: FrameStream::new(),
             #[cfg(target_os = "macos")]
             last_frame_request: Mutex::new(None),
         });
@@ -1073,35 +974,19 @@ impl SharedManager {
                     .await?;
             }
         }
-        let mut frames = chat.frames.subscribe();
-        if let Some(frame) = frames.borrow_and_update().clone() {
-            if frame.frame_seq > after {
-                return Ok(Some(frame));
-            }
-        }
-        if wait_ms == 0 {
-            return Ok(None);
-        }
-        let waiting = async {
-            loop {
-                if frames.changed().await.is_err() || !chat.alive.load(Ordering::Acquire) {
-                    return None;
+        frame_after(
+            chat.frames.latest.subscribe(),
+            after,
+            wait_ms,
+            &chat.alive,
+            || {
+                if !chat.alive.load(Ordering::Acquire) || !chat.runtime.alive() {
+                    return Err(BrowserError::NotOpen);
                 }
-                if let Some(frame) = frames.borrow_and_update().clone() {
-                    if frame.frame_seq > after {
-                        return Some(frame);
-                    }
-                }
-            }
-        };
-        let frame = tokio::time::timeout(Duration::from_millis(wait_ms.min(25_000)), waiting)
-            .await
-            .ok()
-            .flatten();
-        if !chat.alive.load(Ordering::Acquire) || !chat.runtime.alive() {
-            return Err(BrowserError::NotOpen);
-        }
-        chat.touch();
-        Ok(frame)
+                chat.touch();
+                Ok(())
+            },
+        )
+        .await
     }
 }

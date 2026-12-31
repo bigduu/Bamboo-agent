@@ -161,11 +161,7 @@ impl SummaryReview {
     }
 
     fn work(&mut self, session: &Session, claims: &Claims) {
-        let Some(list) = session
-            .task_list
-            .as_ref()
-            .filter(|tasks| tasks.session_id == session.id)
-        else {
+        let Some(list) = session.own_task_list() else {
             return;
         };
         let mut ids = HashSet::new();

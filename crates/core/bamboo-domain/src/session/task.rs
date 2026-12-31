@@ -152,6 +152,13 @@ pub struct TaskEvidence {
 }
 
 impl TaskEvidence {
+    /// Both durable items and the running loop keep repeated observations.
+    pub fn append_to(self, history: &mut Vec<Self>) {
+        if !self.summary.trim().is_empty() {
+            history.push(self);
+        }
+    }
+
     /// Tool references share a line with prompt text. Never truncate an ID
     /// into an alias or let it introduce a second field.
     pub fn valid_tool_call_id(id: &str) -> bool {
@@ -226,6 +233,17 @@ pub struct TaskBlocker {
     pub waiting_on: Option<String>,
 }
 
+impl TaskBlocker {
+    /// A blocker is identified by its kind, summary and dependency.
+    pub fn insert_into(self, blockers: &mut Vec<Self>) -> bool {
+        if self.summary.trim().is_empty() || blockers.contains(&self) {
+            return false;
+        }
+        blockers.push(self);
+        true
+    }
+}
+
 /// History entry for task state changes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskTransition {
@@ -236,6 +254,45 @@ pub struct TaskTransition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round: Option<u32>,
     pub changed_at: DateTime<Utc>,
+}
+
+pub fn append_task_note(notes: &mut String, note: &str) {
+    if let Some(note) = crate::trim_nonempty(note) {
+        if !notes.is_empty() {
+            notes.push('\n');
+        }
+        notes.push_str(note);
+    }
+}
+
+impl TaskTransition {
+    /// Repeating the same status can append a note without creating a transition.
+    pub fn record(
+        current: &mut TaskItemStatus,
+        notes: &mut String,
+        history: &mut Vec<Self>,
+        blockers: &mut Vec<TaskBlocker>,
+        next: TaskItemStatus,
+        reason: Option<&str>,
+        round: Option<u32>,
+    ) -> bool {
+        let reason = reason.and_then(crate::trim_nonempty);
+        let resolved = next.resolve_tool_failures(blockers);
+        let changed = *current != next;
+        if changed {
+            history.push(Self {
+                from_status: std::mem::replace(current, next),
+                to_status: current.clone(),
+                reason: reason.map(str::to_owned),
+                round,
+                changed_at: Utc::now(),
+            });
+        }
+        if let Some(note) = reason {
+            append_task_note(notes, note);
+        }
+        changed || resolved
+    }
 }
 
 /// Task item for task tracking.
@@ -292,14 +349,7 @@ impl TaskItem {
 
     /// Append notes while preserving previous content.
     pub fn append_notes(&mut self, note: &str) {
-        let note = note.trim();
-        if note.is_empty() {
-            return;
-        }
-        if !self.notes.is_empty() {
-            self.notes.push('\n');
-        }
-        self.notes.push_str(note);
+        append_task_note(&mut self.notes, note);
     }
 
     /// Return the most useful active-form display for the task.
@@ -316,25 +366,12 @@ impl TaskItem {
 
     /// Add structured evidence if it contains useful content.
     pub fn push_evidence(&mut self, evidence: TaskEvidence) {
-        if evidence.summary.trim().is_empty() {
-            return;
-        }
-        self.evidence.push(evidence);
+        evidence.append_to(&mut self.evidence);
     }
 
     /// Add a blocker if it is not empty and not already recorded.
     pub fn add_blocker(&mut self, blocker: TaskBlocker) {
-        if blocker.summary.trim().is_empty() {
-            return;
-        }
-        if self.blockers.iter().any(|existing| {
-            existing.kind == blocker.kind
-                && existing.summary == blocker.summary
-                && existing.waiting_on == blocker.waiting_on
-        }) {
-            return;
-        }
-        self.blockers.push(blocker);
+        blocker.insert_into(&mut self.blockers);
     }
 
     /// Return whether the status or active blockers changed. Reapplying a
@@ -345,28 +382,15 @@ impl TaskItem {
         reason: Option<&str>,
         round: Option<u32>,
     ) -> bool {
-        let reason = reason.and_then(crate::trim_nonempty);
-        let resolved = status.resolve_tool_failures(&mut self.blockers);
-        if self.status == status {
-            if let Some(reason) = reason {
-                self.append_notes(reason);
-            }
-            return resolved;
-        }
-
-        let transition = TaskTransition {
-            from_status: self.status.clone(),
-            to_status: status.clone(),
-            reason: reason.map(ToOwned::to_owned),
+        TaskTransition::record(
+            &mut self.status,
+            &mut self.notes,
+            &mut self.transitions,
+            &mut self.blockers,
+            status,
+            reason,
             round,
-            changed_at: Utc::now(),
-        };
-        self.status = status;
-        if let Some(reason) = transition.reason.as_deref() {
-            self.append_notes(reason);
-        }
-        self.transitions.push(transition);
-        true
+        )
     }
 
     /// Whether all declared dependencies are already completed.
@@ -435,6 +459,65 @@ pub fn task_status_label(status: &TaskItemStatus) -> &'static str {
         TaskItemStatus::InProgress => "in_progress",
         TaskItemStatus::Completed => "completed",
         TaskItemStatus::Blocked => "blocked",
+    }
+}
+
+/// Append the shared task metadata after any execution-specific graph tags.
+pub fn append_task_tags(
+    output: &mut String,
+    mut tags: Vec<String>,
+    phase: &TaskPhase,
+    priority: &TaskPriority,
+    parent: Option<&str>,
+    depends_on: &[String],
+) {
+    if *phase != TaskPhase::Execution {
+        tags.push(format!("phase={}", task_phase_label(phase)));
+    }
+    if *priority != TaskPriority::Medium {
+        tags.push(format!("priority={}", task_priority_label(priority)));
+    }
+    if let Some(parent_id) = parent.filter(|value| !value.is_empty()) {
+        tags.push(format!("parent={parent_id}"));
+    }
+    if !depends_on.is_empty() {
+        tags.push(format!("depends_on={}", depends_on.join(", ")));
+    }
+    if !tags.is_empty() {
+        output.push_str(&format!(" [{}]", tags.join(" | ")));
+    }
+}
+
+/// Append the latest feedback with the same bounds in the loop and on resume.
+pub fn append_task_feedback(
+    output: &mut String,
+    blockers: &[TaskBlocker],
+    evidence: &[TaskEvidence],
+    notes: &str,
+    active_form: Option<&str>,
+    description: &str,
+) {
+    if let Some(blocker) = blockers.last() {
+        let mut blocker_line = truncate_for_prompt(&blocker.summary, 140);
+        if let Some(waiting_on) = blocker
+            .waiting_on
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            blocker_line.push_str(&format!(
+                " (waiting_on: {})",
+                truncate_for_prompt(waiting_on, 60)
+            ));
+        }
+        output.push_str(&format!("\n    Blocked by: {blocker_line}"));
+    }
+
+    TaskEvidence::append_for_prompt(evidence, output);
+
+    let notes = notes.trim();
+    let active_form = active_form.map(str::trim);
+    if !notes.is_empty() && notes != description && Some(notes) != active_form {
+        output.push_str(&format!("\n    Notes: {}", truncate_for_prompt(notes, 160)));
     }
 }
 
@@ -536,22 +619,14 @@ impl TaskList {
                 item.description
             ));
 
-            let mut tags = Vec::new();
-            if item.phase != TaskPhase::Execution {
-                tags.push(format!("phase={}", task_phase_label(&item.phase)));
-            }
-            if item.priority != TaskPriority::Medium {
-                tags.push(format!("priority={}", task_priority_label(&item.priority)));
-            }
-            if let Some(parent_id) = item.parent_id.as_deref().filter(|value| !value.is_empty()) {
-                tags.push(format!("parent={parent_id}"));
-            }
-            if !item.depends_on.is_empty() {
-                tags.push(format!("depends_on={}", item.depends_on.join(", ")));
-            }
-            if !tags.is_empty() {
-                output.push_str(&format!(" [{}]", tags.join(" | ")));
-            }
+            append_task_tags(
+                &mut output,
+                Vec::new(),
+                &item.phase,
+                &item.priority,
+                item.parent_id.as_deref(),
+                &item.depends_on,
+            );
 
             let description = item.description.trim();
             if matches!(item.status, TaskItemStatus::InProgress) {
@@ -580,28 +655,14 @@ impl TaskList {
                 }
             }
 
-            if let Some(blocker) = item.blockers.last() {
-                let mut blocker_line = truncate_for_prompt(&blocker.summary, 140);
-                if let Some(waiting_on) = blocker
-                    .waiting_on
-                    .as_deref()
-                    .filter(|value| !value.is_empty())
-                {
-                    blocker_line.push_str(&format!(
-                        " (waiting_on: {})",
-                        truncate_for_prompt(waiting_on, 60)
-                    ));
-                }
-                output.push_str(&format!("\n    Blocked by: {blocker_line}"));
-            }
-
-            TaskEvidence::append_for_prompt(&item.evidence, &mut output);
-
-            let notes = item.notes.trim();
-            let active_form = item.active_form.as_deref().map(str::trim);
-            if !notes.is_empty() && notes != description && Some(notes) != active_form {
-                output.push_str(&format!("\n    Notes: {}", truncate_for_prompt(notes, 160)));
-            }
+            append_task_feedback(
+                &mut output,
+                &item.blockers,
+                &item.evidence,
+                &item.notes,
+                item.active_form.as_deref(),
+                description,
+            );
         }
 
         let completed = self
@@ -635,15 +696,13 @@ impl TaskList {
     }
 }
 
-fn truncate_for_prompt(value: &str, max_chars: usize) -> String {
+/// Normalize a single task prompt field, trimming trailing space before the ellipsis.
+pub fn truncate_for_prompt(value: &str, max_chars: usize) -> String {
     let trimmed = value.trim().replace('\n', " ");
-    let char_count = trimmed.chars().count();
-    if char_count <= max_chars {
-        return trimmed;
+    match trimmed.char_indices().nth(max_chars) {
+        Some((end, _)) => format!("{}…", trimmed[..end].trim_end()),
+        None => trimmed,
     }
-
-    let truncated: String = trimmed.chars().take(max_chars).collect();
-    format!("{}…", truncated.trim_end())
 }
 
 #[cfg(test)]

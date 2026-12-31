@@ -1,4 +1,5 @@
 //! Read-only Darwin group observations; a kill request alone is not a receipt.
+use bamboo_domain::io_error::{invalid_data, would_block};
 use std::{io, mem::size_of};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,29 +34,25 @@ fn decode_pid_list(
     }
     let count = count as usize;
     if count > PID_WINDOW {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+        return Err(invalid_data(
             "Darwin process-group list exceeded its buffer",
         ));
     }
     if count == PID_WINDOW {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
+        return Err(would_block(
             "Darwin process-group observation window is full",
         ));
     }
     let pids = &pids[..count];
     if pids.iter().any(|pid| *pid <= 0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+        return Err(invalid_data(
             "Darwin process-group list contains an invalid PID",
         ));
     }
     let mut pids: Vec<_> = pids.iter().map(|pid| *pid as u32).collect();
     pids.sort_unstable();
     if pids.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+        return Err(invalid_data(
             "Darwin process-group list contains a duplicate PID",
         ));
     }

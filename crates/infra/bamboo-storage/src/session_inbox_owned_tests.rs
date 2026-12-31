@@ -1191,7 +1191,7 @@ async fn old_v2_ack(
         Err(error) if error.kind() == ErrorKind::NotFound => {
             // Idempotent retry only when the exact permanent receipt is
             // already present. A missing claim without that proof is stale.
-            return match FileSessionInbox::admitted_receipt(&dir, &claim.envelope).await? {
+            return match Enqueue.admitted(&dir, &claim.envelope).await? {
                 Some(receipt) if receipt.delivery.generation == claim.generation => Ok(()),
                 _ => Err(SessionInboxError::InvalidClaim(format!(
                     "canonical claim no longer exists: {}",
@@ -1239,7 +1239,7 @@ async fn old_v2_ack(
     }
 
     let admitted_path = FileSessionInbox::admitted_path(&dir, &claim.envelope.id);
-    if let Some(existing) = FileSessionInbox::admitted_receipt(&dir, &claim.envelope).await? {
+    if let Some(existing) = Enqueue.admitted(&dir, &claim.envelope).await? {
         if existing.delivery.generation != claim.generation || existing.intent != intent {
             return Err(SessionInboxError::InvalidClaim(format!(
                 "admitted receipt generation mismatch for {}",

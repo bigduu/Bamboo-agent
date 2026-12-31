@@ -1,3 +1,4 @@
+use bamboo_domain::io_error;
 use std::sync::Arc;
 
 use crate::runtime::execution::spawn::{
@@ -6,7 +7,7 @@ use crate::runtime::execution::spawn::{
 use crate::runtime::execution::{ExternalChildRunner, SessionInboxRuntimeBinding, SpawnJob};
 use async_trait::async_trait;
 use bamboo_a2a::A2AJsonRpcClient;
-use bamboo_agent_core::{AgentError, AgentEvent};
+use bamboo_agent_core::{AgentError, AgentEvent, Session};
 use bamboo_llm::Config;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -21,7 +22,7 @@ use super::paired_routes::PairedRoutes;
 /// The caller cannot submit a resolved ceiling through the public tool schema.
 #[async_trait]
 pub trait NativeToolCeilingSource: Send + Sync {
-    async fn observe(&self, session: &bamboo_domain::Session) -> Result<Vec<String>, String>;
+    async fn observe(&self, session: &Session) -> Result<Vec<String>, String>;
 }
 
 /// Whether the default Child route explicitly requests the process runtime.
@@ -81,7 +82,17 @@ impl CompositeExternalChildRunner {
                 .is_none_or(|routes| routes.dormant())
     }
 
-    async fn check_observer_route(&self, session: &bamboo_domain::Session) -> Result<(), String> {
+    // Evaluate policy afresh at each boundary and preserve registration order.
+    async fn runner_for(&self, session: &Session) -> Option<&dyn ExternalChildRunner> {
+        for runner in &self.runners {
+            if runner.should_handle(session).await {
+                return Some(runner.as_ref());
+            }
+        }
+        None
+    }
+
+    async fn check_observer_route(&self, session: &Session) -> Result<(), String> {
         use bamboo_domain::Storage;
         let store = self
             .store
@@ -148,7 +159,7 @@ impl ExternalChildRunner for CompositeExternalChildRunner {
             .max_by_key(|d| d.observed_at)
     }
 
-    async fn cancel_native_root_wait(&self, child: &bamboo_domain::Session) {
+    async fn cancel_native_root_wait(&self, child: &Session) {
         if let Some(runner) = self.runners.first() {
             runner.cancel_native_root_wait(child).await;
         }
@@ -160,7 +171,7 @@ impl ExternalChildRunner for CompositeExternalChildRunner {
             .is_some_and(|runner| runner.queues_native_root_admission())
     }
 
-    fn supports_native_child_startup(&self, session: &bamboo_domain::Session) -> bool {
+    fn supports_native_child_startup(&self, session: &Session) -> bool {
         // The production builder places the native route first unless the
         // default Child uses the legacy Worker. A declined native route must
         // keep the behavior of its selected process or remote backend.
@@ -238,8 +249,7 @@ impl ExternalChildRunner for CompositeExternalChildRunner {
         &self,
     ) -> std::io::Result<Option<super::local_task::NativeChildUpdateHold>> {
         if !self.native_backend() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
+            return Err(io_error::unsupported(
                 "Planned updates require one native Child backend",
             ));
         }
@@ -268,7 +278,7 @@ impl ExternalChildRunner for CompositeExternalChildRunner {
 
     async fn prepare_child_execution(
         &self,
-        session: &bamboo_agent_core::Session,
+        session: &Session,
         run_id: &str,
         cancel: CancellationToken,
     ) -> Result<Option<Arc<dyn bamboo_domain::RuntimeSessionPersistence>>, String> {
@@ -279,7 +289,7 @@ impl ExternalChildRunner for CompositeExternalChildRunner {
 
     async fn try_prepare_child_execution(
         &self,
-        session: &bamboo_agent_core::Session,
+        session: &Session,
         run_id: &str,
         cancel: CancellationToken,
     ) -> Result<Option<Arc<dyn bamboo_domain::RuntimeSessionPersistence>>, ChildPreparationError>
@@ -290,37 +300,29 @@ impl ExternalChildRunner for CompositeExternalChildRunner {
 
     async fn prepare_child_startup(
         &self,
-        session: &bamboo_agent_core::Session,
+        session: &Session,
         run_id: &str,
         cancel: CancellationToken,
         wait: &mut ChildStartupWait<'_>,
     ) -> Result<Option<Arc<dyn bamboo_domain::RuntimeSessionPersistence>>, ChildPreparationError>
     {
         self.check_observer_route(session).await?;
-        for runner in &self.runners {
-            if runner.should_handle(session).await {
-                return runner
-                    .prepare_child_startup(session, run_id, cancel, wait)
-                    .await;
-            }
+        if let Some(runner) = self.runner_for(session).await {
+            return runner
+                .prepare_child_startup(session, run_id, cancel, wait)
+                .await;
         }
         Err("No child execution backend matched the canonical Session".into())
     }
 
-    async fn abandon_child_execution(
-        &self,
-        session: &bamboo_agent_core::Session,
-        run_id: &str,
-    ) -> Result<(), String> {
-        for runner in &self.runners {
-            if runner.should_handle(session).await {
-                return runner.abandon_child_execution(session, run_id).await;
-            }
+    async fn abandon_child_execution(&self, session: &Session, run_id: &str) -> Result<(), String> {
+        if let Some(runner) = self.runner_for(session).await {
+            return runner.abandon_child_execution(session, run_id).await;
         }
         Err("Child execution backend disappeared before rollback".into())
     }
 
-    fn quarantine_child_execution(&self, session: &bamboo_agent_core::Session, run_id: &str) {
+    fn quarantine_child_execution(&self, session: &Session, run_id: &str) {
         for runner in &self.runners {
             runner.quarantine_child_execution(session, run_id);
         }
@@ -340,16 +342,14 @@ impl ExternalChildRunner for CompositeExternalChildRunner {
 
     async fn finish_child_execution(
         &self,
-        session: &bamboo_agent_core::Session,
+        session: &Session,
         run_id: &str,
         history_committed: bool,
     ) -> Result<(), String> {
-        for runner in &self.runners {
-            if runner.should_handle(session).await {
-                return runner
-                    .finish_child_execution(session, run_id, history_committed)
-                    .await;
-            }
+        if let Some(runner) = self.runner_for(session).await {
+            return runner
+                .finish_child_execution(session, run_id, history_committed)
+                .await;
         }
         Err("Child execution backend disappeared before finalization".into())
     }
@@ -374,29 +374,19 @@ impl ExternalChildRunner for CompositeExternalChildRunner {
         }
     }
 
-    async fn validate_required_child_context_route(
-        &self,
-        session: &bamboo_agent_core::Session,
-    ) -> Result<(), String> {
-        for runner in &self.runners {
-            if runner.should_handle(session).await {
-                return runner.validate_required_child_context_route(session).await;
-            }
+    async fn validate_required_child_context_route(&self, session: &Session) -> Result<(), String> {
+        if let Some(runner) = self.runner_for(session).await {
+            return runner.validate_required_child_context_route(session).await;
         }
         Err("required_child_context_unsupported: no matching registered worker route".into())
     }
-    async fn should_handle(&self, session: &bamboo_agent_core::Session) -> bool {
-        for runner in &self.runners {
-            if runner.should_handle(session).await {
-                return true;
-            }
-        }
-        false
+    async fn should_handle(&self, session: &Session) -> bool {
+        self.runner_for(session).await.is_some()
     }
 
     async fn execute_external_child(
         &self,
-        session: &mut bamboo_agent_core::Session,
+        session: &mut Session,
         job: &SpawnJob,
         event_tx: mpsc::Sender<AgentEvent>,
         cancel_token: CancellationToken,
@@ -404,12 +394,10 @@ impl ExternalChildRunner for CompositeExternalChildRunner {
         self.check_observer_route(session)
             .await
             .map_err(AgentError::LLM)?;
-        for runner in &self.runners {
-            if runner.should_handle(session).await {
-                return runner
-                    .execute_external_child(session, job, event_tx, cancel_token)
-                    .await;
-            }
+        if let Some(runner) = self.runner_for(session).await {
+            return runner
+                .execute_external_child(session, job, event_tx, cancel_token)
+                .await;
         }
         Err(AgentError::LLM(
             "No matching external child runner found for session metadata".to_string(),
@@ -418,7 +406,7 @@ impl ExternalChildRunner for CompositeExternalChildRunner {
 
     async fn commit_durable_child_delivery(
         &self,
-        session: &bamboo_agent_core::Session,
+        session: &Session,
         activation_run_id: &str,
     ) -> Result<(), String> {
         for runner in &self.runners {
@@ -431,7 +419,7 @@ impl ExternalChildRunner for CompositeExternalChildRunner {
 
     async fn confirm_durable_child_delivery(
         &self,
-        session: &bamboo_agent_core::Session,
+        session: &Session,
         activation_run_id: &str,
         history_committed: bool,
     ) -> Result<(), String> {
@@ -445,7 +433,7 @@ impl ExternalChildRunner for CompositeExternalChildRunner {
 
     async fn prepare_durable_child_delivery(
         &self,
-        session: &bamboo_agent_core::Session,
+        session: &Session,
         activation_run_id: &str,
     ) -> Result<bool, String> {
         let mut prepared = false;
@@ -638,22 +626,25 @@ fn build_external_child_runner_internal(
     // Ordinary native Child executions stay in this Host process. The old
     // Worker/broker implementation remains available only for explicit legacy
     // configuration; a local task failure never selects it as a fallback.
-    if uses_legacy_default_child_runtime(config) {
-        match build_local_actor_runner(
-            config,
-            approval_registry.clone(),
-            approval_reviewer.clone(),
-            permission_config.clone(),
-            codex_run_tokens.clone(),
-            live_provider_config.clone(),
-            native_tool_ceiling.clone(),
-        ) {
-            Ok(runner) => runners.push(Arc::new(runner)),
-            Err(error) => tracing::error!("explicit legacy child runner unavailable: {error}"),
+    let configure_actor = |mut runner: ActorChildRunner| {
+        if let Some(registry) = approval_registry.clone() {
+            runner = runner.with_approval_registry(registry);
         }
-    } else {
-        let has_remote = !config.subagents().remote_placements.is_empty()
-            || !config.subagents().schedulable_placements.is_empty();
+        if let Some(reviewer) = approval_reviewer.clone() {
+            runner = runner.with_approval_reviewer(reviewer);
+        }
+        if let Some(config) = permission_config.clone() {
+            runner = runner.with_permission_config(config);
+        }
+        if let Some(config) = live_provider_config.clone() {
+            runner = runner.with_live_provider_config(config);
+        }
+        runner.with_codex_run_tokens(codex_run_tokens.clone())
+    };
+    let legacy = uses_legacy_default_child_runtime(config);
+    let has_remote = !config.subagents().remote_placements.is_empty()
+        || !config.subagents().schedulable_placements.is_empty();
+    if !legacy {
         // A live Host may approve its first pairing after startup. Install
         // a dormant actor with the usual late-bound Host hooks. No worker,
         // broker connection or background task starts on this path.
@@ -669,23 +660,19 @@ fn build_external_child_runner_internal(
             .with_approval(approval_registry.clone(), approval_reviewer.clone())
             .with_paired_routes(paired_routes.clone()),
         ));
-        if has_remote || paired_routes.is_some() {
-            match build_local_actor_runner(
-                config,
-                approval_registry.clone(),
-                approval_reviewer.clone(),
-                permission_config.clone(),
-                codex_run_tokens.clone(),
-                live_provider_config.clone(),
-                native_tool_ceiling.clone(),
-            ) {
-                Ok(runner) => {
-                    runners.push(Arc::new(runner.with_paired_routes(paired_routes.clone())))
-                }
-                Err(error) => {
-                    paired_routes = None;
-                    tracing::error!("remote child route unavailable: {error}");
-                }
+    }
+    if legacy || has_remote || paired_routes.is_some() {
+        match build_local_actor_runner(config, live_provider_config.is_some(), native_tool_ceiling)
+        {
+            Ok(runner) => runners.push(Arc::new(
+                configure_actor(runner).with_paired_routes(paired_routes.clone()),
+            )),
+            Err(error) if legacy => {
+                tracing::error!("explicit legacy child runner unavailable: {error}")
+            }
+            Err(error) => {
+                paired_routes = None;
+                tracing::error!("remote child route unavailable: {error}");
             }
         }
     }
@@ -719,11 +706,10 @@ fn build_external_child_runner_internal(
             // #217: default under the persistent data-dir subagents home
             // instead of `env::temp_dir()`, so fabric discovery state
             // survives reboots and stays inside the tenant's data dir.
-            let fabric_dir = profile
-                .fabric_dir
-                .clone()
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(bamboo_config::paths::subagents_dir);
+            let fabric_dir = profile.fabric_dir.clone().map_or_else(
+                bamboo_config::paths::subagents_dir,
+                std::path::PathBuf::from,
+            );
             let executor = match actor_executor::for_profile(config, &profile) {
                 Ok(spec) => spec,
                 Err(error) => {
@@ -734,7 +720,7 @@ fn build_external_child_runner_internal(
                     continue;
                 }
             };
-            let mut runner = ActorChildRunner::new(
+            let runner = ActorChildRunner::new(
                 profile.agent_id.clone(),
                 std::path::PathBuf::from(worker_bin),
                 profile.worker_args.clone(),
@@ -748,20 +734,7 @@ fn build_external_child_runner_internal(
                     .unwrap_or(super::actor_adapter::DEFAULT_MAX_CONCURRENT_ACTORS),
             )
             .with_max_spawn_depth(config.subagents().effective_max_spawn_depth());
-            if let Some(registry) = approval_registry.clone() {
-                runner = runner.with_approval_registry(registry);
-            }
-            if let Some(reviewer) = approval_reviewer.clone() {
-                runner = runner.with_approval_reviewer(reviewer);
-            }
-            if let Some(config) = permission_config.clone() {
-                runner = runner.with_permission_config(config);
-            }
-            if let Some(config) = live_provider_config.clone() {
-                runner = runner.with_live_provider_config(config);
-            }
-            runner = runner.with_codex_run_tokens(codex_run_tokens.clone());
-            runners.push(Arc::new(runner));
+            runners.push(Arc::new(configure_actor(runner)));
             continue;
         }
 
@@ -842,11 +815,7 @@ fn builtin_local_worker_launch(worker_bin: &std::path::Path, worker_args: &[Stri
 /// Build the explicitly selected local process runner from typed configuration.
 fn build_local_actor_runner(
     config: &Config,
-    approval_registry: Option<super::approval_registry::SharedApprovalRegistry>,
-    approval_reviewer: Option<Arc<dyn ChildApprovalReviewer>>,
-    permission_config: Option<Arc<bamboo_tools::permission::PermissionConfig>>,
-    codex_run_tokens: Option<Arc<dyn CodexRunTokenAuthority>>,
-    live_provider_config: Option<Arc<tokio::sync::RwLock<Config>>>,
+    live_provider: bool,
     native_tool_ceiling: Option<Arc<dyn NativeToolCeilingSource>>,
 ) -> Result<ActorChildRunner, String> {
     let sub = config.subagents();
@@ -866,16 +835,15 @@ fn build_local_actor_runner(
 
     // #217: default under the persistent data-dir subagents home instead of
     // `env::temp_dir()` (mirrors the `build_external_child_runner` arm above).
-    let fabric_dir = sub
-        .fabric_dir
-        .clone()
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(bamboo_config::paths::subagents_dir);
+    let fabric_dir = sub.fabric_dir.clone().map_or_else(
+        bamboo_config::paths::subagents_dir,
+        std::path::PathBuf::from,
+    );
 
     let executor = actor_executor::for_default(config)?;
     let builtin_required_context_route = builtin_local_worker_launch(&worker_bin, &worker_args);
 
-    let mut runner = ActorChildRunner::new(
+    let runner = ActorChildRunner::new(
         super::config::LOCAL_ACTOR_AGENT_ID.to_string(),
         worker_bin,
         worker_args,
@@ -883,7 +851,7 @@ fn build_local_actor_runner(
         executor,
         // Live actors resolve the provider at activation. A dormant actor
         // should not retain another copy of startup credentials.
-        if live_provider_config.is_some() {
+        if live_provider {
             Vec::new()
         } else {
             extract_provider_credentials(config)
@@ -907,20 +875,7 @@ fn build_local_actor_runner(
         endpoint: b.endpoint.clone(),
         token: b.token.clone(),
     }))
-    .with_codex_run_tokens(codex_run_tokens)
     .with_native_tool_ceiling_source(native_tool_ceiling);
-    if let Some(registry) = approval_registry {
-        runner = runner.with_approval_registry(registry);
-    }
-    if let Some(reviewer) = approval_reviewer {
-        runner = runner.with_approval_reviewer(reviewer);
-    }
-    if let Some(config) = permission_config {
-        runner = runner.with_permission_config(config);
-    }
-    if let Some(config) = live_provider_config {
-        runner = runner.with_live_provider_config(config);
-    }
     Ok(runner)
 }
 
@@ -1144,110 +1099,59 @@ pub fn extract_provider_credentials(
     config: &Config,
 ) -> Vec<bamboo_subagent::provision::ScopedCredential> {
     let mut out = Vec::new();
-
-    fn push_instance(
-        out: &mut Vec<bamboo_subagent::provision::ScopedCredential>,
-        id: &str,
-        instance: &bamboo_config::ProviderInstanceConfig,
-    ) {
-        if !instance.enabled {
-            return;
+    let mut push = |id: &str,
+                    kind: &str,
+                    key: &str,
+                    url: Option<&str>,
+                    reference: Option<&bamboo_config::CredentialRef>| {
+        if let Some(api_key) = bamboo_domain::trim_nonempty_owned(key) {
+            out.push(bamboo_subagent::provision::ScopedCredential {
+                provider: id.to_owned(),
+                api_key,
+                base_url: url.map(str::to_owned),
+                provider_type: Some(kind.to_owned()),
+                credential_ref: reference.map(|r| r.as_str().to_owned()),
+            });
         }
-        let api_key = instance.api_key.trim().to_string();
-        if api_key.is_empty() {
-            return;
-        }
-        out.push(bamboo_subagent::provision::ScopedCredential {
-            provider: id.to_string(),
-            api_key,
-            base_url: instance.base_url.clone(),
-            provider_type: Some(instance.provider_type.clone()),
-            credential_ref: instance
-                .credential_ref
-                .as_ref()
-                .map(|reference| reference.as_str().to_string()),
-        });
-    }
+    };
 
-    if !config.provider_instances.is_empty() {
-        // Native instances are authoritative. Export enabled explicit
-        // instances only; stale legacy slots must not leak into child workers.
-        for (id, instance) in &config.provider_instances {
-            push_instance(&mut out, id, instance);
-        }
-
-        // Narrow #780 compatibility seam: a hybrid default may still name a
-        // real legacy alias not yet materialized. Mirror the registry's exact
-        // rule and add only that default, never every legacy credential.
-        let default_id = config.effective_default_provider();
-        if !config.provider_instances.contains_key(default_id) {
-            if let Some((_, instance)) = bamboo_config::synthesize_legacy_instances(config)
-                .into_iter()
-                .find(|(id, _)| id == default_id)
-            {
-                push_instance(&mut out, default_id, &instance);
-            }
+    if config.provider_instances.is_empty() {
+        for (name, provider) in config.providers().builtins() {
+            push(
+                name,
+                name,
+                provider.api_key,
+                provider.base_url,
+                provider.credential_ref,
+            );
         }
         return out;
     }
 
-    // Legacy single-instance slots: providers.anthropic / openai / gemini /
-    // the legacy Bodhi gateway.
-    let mut push_legacy =
-        |name: &str, api_key: &str, base_url: Option<String>, credential_ref: Option<String>| {
-            let api_key = api_key.trim().to_string();
-            if api_key.is_empty() {
-                return;
-            }
-            out.push(bamboo_subagent::provision::ScopedCredential {
-                provider: name.to_string(),
-                api_key,
-                base_url,
-                provider_type: Some(name.to_string()),
-                credential_ref,
-            });
-        };
-    if let Some(c) = &config.providers().openai {
-        push_legacy(
-            "openai",
-            &c.api_key,
-            c.base_url.clone(),
-            c.credential_ref
-                .as_ref()
-                .map(|reference| reference.as_str().to_string()),
-        );
-    }
-    if let Some(c) = &config.providers().anthropic {
-        push_legacy(
-            "anthropic",
-            &c.api_key,
-            c.base_url.clone(),
-            c.credential_ref
-                .as_ref()
-                .map(|reference| reference.as_str().to_string()),
-        );
-    }
-    if let Some(c) = &config.providers().gemini {
-        push_legacy(
-            "gemini",
-            &c.api_key,
-            c.base_url.clone(),
-            c.credential_ref
-                .as_ref()
-                .map(|reference| reference.as_str().to_string()),
-        );
-    }
-    if let Some(c) = &config.providers().bodhi {
-        push_legacy(
-            "bodhi",
-            &c.api_key,
-            c.base_url.clone(),
-            c.credential_ref
-                .as_ref()
-                .map(|reference| reference.as_str().to_string()),
-        );
+    // Native instances are authoritative. Stale legacy slots must never
+    // contribute credentials to the child worker.
+    let mut push_instance = |id: &str, instance: &bamboo_config::ProviderInstanceConfig| {
+        if instance.enabled {
+            push(
+                id,
+                &instance.provider_type,
+                &instance.api_key,
+                instance.base_url.as_deref(),
+                instance.credential_ref.as_ref(),
+            );
+        }
+    };
+    for (id, instance) in &config.provider_instances {
+        push_instance(id, instance);
     }
 
+    // #780: only the named, unmaterialized hybrid default is eligible.
+    let default_id = config.effective_default_provider();
+    if !config.provider_instances.contains_key(default_id) {
+        if let Some(instance) = config.providers().legacy_instance(default_id) {
+            push_instance(default_id, &instance);
+        }
+    }
     out
 }
 

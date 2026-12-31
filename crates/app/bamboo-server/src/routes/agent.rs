@@ -210,51 +210,21 @@ fn tickets_scope() -> impl HttpServiceFactory {
 }
 
 fn browser_routes(cfg: &mut web::ServiceConfig) {
-    const BROWSER_SESSION: &str = "/browser/sessions/{session_id}";
-    cfg.route(BROWSER_SESSION, put().to(browser::open))
-        .route(BROWSER_SESSION, get().to(browser::state))
-        .route(BROWSER_SESSION, delete().to(browser::close))
-        .route(
-            "/browser/sessions/{session_id}/tabs",
-            post().to(browser::tab_create),
-        )
-        .route(
-            "/browser/sessions/{session_id}/tabs/activate",
-            post().to(browser::tab_activate),
-        )
-        .route(
-            "/browser/sessions/{session_id}/tabs/close",
-            post().to(browser::tab_close),
-        )
-        .route(
-            "/browser/sessions/{session_id}/navigate",
-            post().to(browser::navigate),
-        )
-        .route(
-            "/browser/sessions/{session_id}/history",
-            post().to(browser::history),
-        )
-        .route(
-            "/browser/sessions/{session_id}/viewport",
-            post().to(browser::viewport),
-        )
-        .route(
-            "/browser/sessions/{session_id}/input",
-            post().to(browser::input),
-        )
-        .route(
-            "/browser/sessions/{session_id}/dialog",
-            post().to(browser::dialog_respond),
-        )
-        .route("/browser/sessions/{session_id}/dom", get().to(browser::dom))
-        .route(
-            "/browser/sessions/{session_id}/frame",
-            get().to(browser::frame),
-        )
-        .route(
-            "/browser/sessions/{session_id}/screenshot",
-            get().to(browser::screenshot),
-        );
+    let mut route = super::routes_under(cfg, "/browser/sessions/{session_id}");
+    route("", put().to(browser::open));
+    route("", get().to(browser::state));
+    route("", delete().to(browser::close));
+    route("/tabs", post().to(browser::tab_create));
+    route("/tabs/activate", post().to(browser::tab_activate));
+    route("/tabs/close", post().to(browser::tab_close));
+    route("/navigate", post().to(browser::navigate));
+    route("/history", post().to(browser::history));
+    route("/viewport", post().to(browser::viewport));
+    route("/input", post().to(browser::input));
+    route("/dialog", post().to(browser::dialog_respond));
+    route("/dom", get().to(browser::dom));
+    route("/frame", get().to(browser::frame));
+    route("/screenshot", get().to(browser::screenshot));
 }
 
 fn chat_routes(cfg: &mut web::ServiceConfig) {
@@ -285,7 +255,6 @@ fn chat_routes(cfg: &mut web::ServiceConfig) {
 }
 
 fn session_index_routes(cfg: &mut web::ServiceConfig) {
-    const GUIDANCE: &str = "/sessions/{session_id}/guidance";
     cfg.route(
         "/runs/active",
         get().to(sessions::running_sessions_snapshot),
@@ -301,44 +270,35 @@ fn session_index_routes(cfg: &mut web::ServiceConfig) {
     .route(
         "/actors/{root_id}/snapshot",
         get().to(agent::actor_snapshot::handler),
-    )
-    .route(GUIDANCE, get().to(guidance::list))
-    .route(GUIDANCE, post().to(guidance::send))
-    .route(
-        "/sessions/{session_id}/guidance/{message_id}",
-        delete().to(guidance::cancel),
-    )
-    .route(
-        "/sessions/{session_id}/dead-letters",
-        get().to(agent::dead_letters::inspect),
-    )
-    .route(
-        "/sessions/{session_id}/cache-diagnostics",
-        get().to(traces::cache_diagnostics),
-    )
-    .route("/sessions/{session_id}/traces", get().to(traces::list))
-    .route(
-        "/sessions/{session_id}/traces/{trace_id}",
-        get().to(traces::detail),
-    )
-    .route(
-        "/sessions/{session_id}/dead-letters/{message_id}/retry",
-        post().to(agent::dead_letters::retry),
-    )
-    .route("/sessions", get().to(sessions::list_sessions))
-    .route("/sessions", post().to(sessions::create_session))
-    .service(sessions::content_search::resource())
-    .service(sessions::file_preview::resource())
-    .route(
-        "/session-create-operations/{key}",
-        get().to(sessions::get_session_create_operation),
     );
+    {
+        let mut route = super::routes_under(cfg, "/sessions/{session_id}");
+        route("/guidance", get().to(guidance::list));
+        route("/guidance", post().to(guidance::send));
+        route("/guidance/{message_id}", delete().to(guidance::cancel));
+        route("/dead-letters", get().to(agent::dead_letters::inspect));
+        route("/cache-diagnostics", get().to(traces::cache_diagnostics));
+        route("/traces", get().to(traces::list));
+        route("/traces/{trace_id}", get().to(traces::detail));
+        route(
+            "/dead-letters/{message_id}/retry",
+            post().to(agent::dead_letters::retry),
+        );
+    }
+    cfg.route("/sessions", get().to(sessions::list_sessions))
+        .route("/sessions", post().to(sessions::create_session))
+        .service(sessions::content_search::resource())
+        .service(sessions::file_preview::resource())
+        .route(
+            "/session-create-operations/{key}",
+            get().to(sessions::get_session_create_operation),
+        );
 }
 
 fn project_routes(cfg: &mut web::ServiceConfig) {
-    const WORKTREES: &str = "/projects/{project_id}/worktrees";
+    use crate::app_state::ticket_application::{project_manager, project_scan};
     const PROJECT: &str = "/projects/{project_id}";
-    const WORKSPACES: &str = "/projects/{project_id}/workspaces";
+    const WORKTREES: &str = "/projects/{project_id}/worktrees";
     cfg.route(
         "/projects/migrations/legacy/dry-run",
         post().to(projects::legacy_dry_run),
@@ -368,45 +328,30 @@ fn project_routes(cfg: &mut web::ServiceConfig) {
         web::resource("/projects/{project_id}/goals/actions")
             .app_data(web::JsonConfig::default().limit(32 * 1024))
             .route(post().to(proactive::edit_goal)),
-    )
-    .route(
-        "/projects/{project_id}/manager",
-        post().to(crate::app_state::ticket_application::project_manager::open),
-    )
-    .route(
-        "/projects/{project_id}/scan",
-        get().to(crate::app_state::ticket_application::project_scan::status),
-    )
-    .route(
-        "/projects/{project_id}/scan",
-        post().to(crate::app_state::ticket_application::project_scan::control),
-    )
-    .route(PROJECT, get().to(projects::get_project))
-    .route(
-        "/projects/{project_id}/session-categories",
-        get().to(projects::project_session_categories),
-    )
-    .service(projects::category_suggestion::resource())
-    .route(PROJECT, patch().to(projects::patch_project))
-    .route(WORKSPACES, post().to(projects::bind_workspace))
-    .route(WORKSPACES, delete().to(projects::unbind_workspace))
-    .route(
-        "/projects/{project_id}/resources",
-        get().to(projects::project_resources),
-    )
-    .route(
-        "/projects/{project_id}/archive",
-        post().to(projects::archive_project),
-    )
-    .route(
-        "/projects/{project_id}/unarchive",
-        post().to(projects::unarchive_project),
     );
+    {
+        let mut route = super::routes_under(cfg, PROJECT);
+        route("/manager", post().to(project_manager::open));
+        route("/scan", get().to(project_scan::status));
+        route("/scan", post().to(project_scan::control));
+        route("", get().to(projects::get_project));
+        route(
+            "/session-categories",
+            get().to(projects::project_session_categories),
+        );
+    }
+    cfg.service(projects::category_suggestion::resource());
+    let mut route = super::routes_under(cfg, PROJECT);
+    route("", patch().to(projects::patch_project));
+    route("/workspaces", post().to(projects::bind_workspace));
+    route("/workspaces", delete().to(projects::unbind_workspace));
+    route("/resources", get().to(projects::project_resources));
+    route("/archive", post().to(projects::archive_project));
+    route("/unarchive", post().to(projects::unarchive_project));
 }
 
 fn session_management_routes(cfg: &mut web::ServiceConfig) {
     const SESSION: &str = "/sessions/{session_id}";
-    const COMPACT: &str = "/sessions/{session_id}/compact";
     cfg.route("/sessions/cleanup", post().to(sessions::cleanup_sessions))
         .route(SESSION, get().to(sessions::get_session))
         .route(
@@ -421,90 +366,73 @@ fn session_management_routes(cfg: &mut web::ServiceConfig) {
         .route(
             "/session-storage/archive-preview",
             get().to(sessions::preview_session_archives),
-        )
-        .route(
-            "/sessions/{session_id}/storage-archive",
-            post().to(sessions::archive_session),
-        )
-        .route(
-            "/sessions/{session_id}/storage-archive/restore",
-            post().to(sessions::restore_session_archive),
-        )
-        .route(
-            "/sessions/{session_id}/named-agent-profiles",
-            get().to(agent::named_agent_catalog::handler),
-        )
-        .route(
-            "/sessions/{session_id}/root-mode-operations/{operation_id}/recover",
-            post().to(sessions::recover_root_mode),
-        )
-        .route(
-            "/sessions/{session_id}/copy",
-            post().to(sessions::copy_session),
-        )
-        .route(
-            "/sessions/{session_id}/fork",
-            post().to(sessions::fork_session),
-        )
-        .route(
-            "/sessions/{session_id}/system-prompt",
-            get().to(sessions::get_system_prompt_snapshot),
-        )
-        .route(
-            "/sessions/{session_id}/discoverable-tools",
-            get().to(sessions::list_discoverable_tools),
-        )
-        .route(
-            "/sessions/{session_id}/discoverable-tools",
-            post().to(sessions::activate_discoverable_tools),
-        )
-        .route(
-            "/sessions/{session_id}/discoverable-tools",
-            delete().to(sessions::deactivate_discoverable_tools),
-        )
-        .route(SESSION, patch().to(sessions::patch_session))
-        .route(
-            "/sessions/{session_id}/regenerate-title",
-            post().to(sessions::regenerate_session_title),
-        )
-        .route(
-            "/sessions/{session_id}/clear",
-            post().to(sessions::clear_session),
-        )
-        .route(COMPACT, post().to(sessions::compact_session))
-        .route(COMPACT, get().to(sessions::get_session_compaction))
-        .route(
-            "/sessions/{session_id}/compact/history",
-            get().to(sessions::get_compaction_history),
-        )
-        .route(
-            "/sessions/{session_id}/compact/history",
-            post().to(sessions::update_compaction_history),
-        )
-        .route(
-            "/sessions/{session_id}/compact/review",
-            post().to(sessions::start_summary_review),
-        )
-        .route(
-            "/sessions/{session_id}/compact/review/{attempt}",
-            get().to(sessions::summary_review_status),
-        )
-        .route(
-            "/sessions/{session_id}/compact/review/{attempt}/cancel",
-            post().to(sessions::cancel_summary_review),
-        )
-        .route(
-            "/sessions/{session_id}/compact/{attempt_id}/recovery",
-            post().to(sessions::respond_to_compaction),
-        )
-        .route(
-            "/sessions/{session_id}/compact/{attempt_id}/cancel",
-            post().to(sessions::cancel_session_compaction),
-        )
-        .route(
-            "/sessions/{session_id}/project-dream/run",
-            post().to(sessions::run_project_dream),
         );
+    let mut route = super::routes_under(cfg, SESSION);
+    route("/storage-archive", post().to(sessions::archive_session));
+    route(
+        "/storage-archive/restore",
+        post().to(sessions::restore_session_archive),
+    );
+    route(
+        "/named-agent-profiles",
+        get().to(agent::named_agent_catalog::handler),
+    );
+    route(
+        "/root-mode-operations/{operation_id}/recover",
+        post().to(sessions::recover_root_mode),
+    );
+    route("/copy", post().to(sessions::copy_session));
+    route("/fork", post().to(sessions::fork_session));
+    route(
+        "/system-prompt",
+        get().to(sessions::get_system_prompt_snapshot),
+    );
+    route(
+        "/discoverable-tools",
+        get().to(sessions::list_discoverable_tools),
+    );
+    route(
+        "/discoverable-tools",
+        post().to(sessions::activate_discoverable_tools),
+    );
+    route(
+        "/discoverable-tools",
+        delete().to(sessions::deactivate_discoverable_tools),
+    );
+    route("", patch().to(sessions::patch_session));
+    route(
+        "/regenerate-title",
+        post().to(sessions::regenerate_session_title),
+    );
+    route("/clear", post().to(sessions::clear_session));
+    route("/compact", post().to(sessions::compact_session));
+    route("/compact", get().to(sessions::get_session_compaction));
+    route(
+        "/compact/history",
+        get().to(sessions::get_compaction_history),
+    );
+    route(
+        "/compact/history",
+        post().to(sessions::update_compaction_history),
+    );
+    route("/compact/review", post().to(sessions::start_summary_review));
+    route(
+        "/compact/review/{attempt}",
+        get().to(sessions::summary_review_status),
+    );
+    route(
+        "/compact/review/{attempt}/cancel",
+        post().to(sessions::cancel_summary_review),
+    );
+    route(
+        "/compact/{attempt_id}/recovery",
+        post().to(sessions::respond_to_compaction),
+    );
+    route(
+        "/compact/{attempt_id}/cancel",
+        post().to(sessions::cancel_session_compaction),
+    );
+    route("/project-dream/run", post().to(sessions::run_project_dream));
 }
 
 fn message_routes(cfg: &mut web::ServiceConfig) {
@@ -558,60 +486,39 @@ fn message_routes(cfg: &mut web::ServiceConfig) {
 }
 
 fn schedule_routes(cfg: &mut web::ServiceConfig) {
-    const SCHEDULE: &str = "/schedules/{schedule_id}";
     cfg.route("/schedules", get().to(schedules::list_schedules))
         .route("/schedules", post().to(schedules::create_schedule))
-        .route("/schedules/preview", post().to(schedules::preview_schedule))
-        .route(SCHEDULE, patch().to(schedules::patch_schedule))
-        .route(
-            "/schedules/{schedule_id}/name",
-            patch().to(schedules::rename_schedule),
-        )
-        .route(
-            "/schedules/{schedule_id}/interval",
-            patch().to(schedules::set_schedule_interval),
-        )
-        .route(
-            "/schedules/{schedule_id}/cron-expression",
-            patch().to(schedules::set_schedule_cron_expression),
-        )
-        .route(
-            "/schedules/{schedule_id}/once-at",
-            patch().to(schedules::set_schedule_once_at),
-        )
-        .route(
-            "/schedules/{schedule_id}/daily-time",
-            patch().to(schedules::set_schedule_daily_time),
-        )
-        .route(
-            "/schedules/{schedule_id}/weekly-time",
-            patch().to(schedules::set_schedule_weekly_time),
-        )
-        .route(
-            "/schedules/{schedule_id}/monthly-time",
-            patch().to(schedules::set_schedule_monthly_time),
-        )
-        .route(
-            "/schedules/{schedule_id}/prompt",
-            patch().to(schedules::set_schedule_prompt),
-        )
-        .route(SCHEDULE, delete().to(schedules::delete_schedule))
-        .route(
-            "/schedules/{schedule_id}/run",
-            post().to(schedules::run_now),
-        )
-        .route(
-            "/schedules/{schedule_id}/sessions",
-            get().to(schedules::list_sessions_for_schedule),
-        )
-        .route(
-            "/schedules/{schedule_id}/runs",
-            get().to(schedules::list_runs_for_schedule),
-        )
-        .route(
-            "/schedules/{schedule_id}/runs/{run_id}/cancel",
-            post().to(schedules::cancel_schedule_run),
-        );
+        .route("/schedules/preview", post().to(schedules::preview_schedule));
+    let mut route = super::routes_under(cfg, "/schedules/{schedule_id}");
+    route("", patch().to(schedules::patch_schedule));
+    route("/name", patch().to(schedules::rename_schedule));
+    route("/interval", patch().to(schedules::set_schedule_interval));
+    route(
+        "/cron-expression",
+        patch().to(schedules::set_schedule_cron_expression),
+    );
+    route("/once-at", patch().to(schedules::set_schedule_once_at));
+    route(
+        "/daily-time",
+        patch().to(schedules::set_schedule_daily_time),
+    );
+    route(
+        "/weekly-time",
+        patch().to(schedules::set_schedule_weekly_time),
+    );
+    route(
+        "/monthly-time",
+        patch().to(schedules::set_schedule_monthly_time),
+    );
+    route("/prompt", patch().to(schedules::set_schedule_prompt));
+    route("", delete().to(schedules::delete_schedule));
+    route("/run", post().to(schedules::run_now));
+    route("/sessions", get().to(schedules::list_sessions_for_schedule));
+    route("/runs", get().to(schedules::list_runs_for_schedule));
+    route(
+        "/runs/{run_id}/cancel",
+        post().to(schedules::cancel_schedule_run),
+    );
 }
 
 fn session_action_routes(cfg: &mut web::ServiceConfig) {
@@ -658,44 +565,30 @@ fn session_action_routes(cfg: &mut web::ServiceConfig) {
     ] {
         cfg.route(path, post().to(agent::child_approval::handler));
     }
-    cfg.route(
-        "/sessions/{session_id}/runs/{run_id}/output",
+    let mut route = super::routes_under(cfg, "/sessions/{session_id}");
+    route(
+        "/runs/{run_id}/output",
         get().to(agent::run_output::handler),
-    )
-    .route(
-        "/sessions/{session_id}/runs/stop",
-        post().to(stop::stop_run),
-    )
-    .route(
-        "/sessions/{session_id}/background-command-wait/cancel",
+    );
+    route("/runs/stop", post().to(stop::stop_run));
+    route(
+        "/background-command-wait/cancel",
         post().to(stop::cancel_background_command_wait),
-    )
-    .route(
-        "/sessions/{session_id}/runs/{run_id}/background-commands/{command_id}",
+    );
+    route(
+        "/runs/{run_id}/background-commands/{command_id}",
         get().to(agent::background_command::handler),
-    )
-    .route(
-        "/sessions/{session_id}/history/reasoning/{reference}",
+    );
+    route(
+        "/history/reasoning/{reference}",
         get().to(agent::history::reasoning),
-    )
-    .route(
-        "/sessions/{session_id}/orchestration",
-        get().to(task::orchestration),
-    )
-    .route(
-        "/sessions/{session_id}/orchestration/recheck",
-        post().to(task::refresh_delivery),
-    )
-    .route(
-        "/sessions/{session_id}/task-requests",
-        post().to(task::preview),
-    )
-    .route(
-        "/sessions/{session_id}/task-requests/decision",
-        post().to(task::decide),
-    )
-    .route(
-        "/sessions/{session_id}/permission-decisions",
+    );
+    route("/orchestration", get().to(task::orchestration));
+    route("/orchestration/recheck", post().to(task::refresh_delivery));
+    route("/task-requests", post().to(task::preview));
+    route("/task-requests/decision", post().to(task::decide));
+    route(
+        "/permission-decisions",
         post().to(respond::submit_permission_decision),
     );
 }
@@ -707,41 +600,24 @@ fn metrics_routes(cfg: &mut web::ServiceConfig) {
     ] {
         cfg.route(path, get().to(metrics::compression_threshold_sweep));
     }
-    cfg.route("/metrics/summary", get().to(metrics::summary))
-        .route("/metrics/by-model", get().to(metrics::by_model))
-        .route("/metrics/sessions", get().to(metrics::sessions))
-        .route(
-            "/metrics/sessions/{session_id}",
-            get().to(metrics::session_detail),
-        )
-        .route("/metrics/daily", get().to(metrics::daily))
-        .route(
-            "/metrics/usage-breakdown",
-            get().to(metrics::usage_breakdown),
-        )
-        .route("/metrics/memory/summary", get().to(metrics::memory_summary))
-        .route(
-            "/metrics/memory/timeline",
-            get().to(metrics::memory_timeline),
-        )
-        .route("/metrics/persistence", get().to(metrics::persistence))
-        .route(
-            "/metrics/forward/summary",
-            get().to(metrics::forward_summary),
-        )
-        .route(
-            "/metrics/forward/by-endpoint",
-            get().to(metrics::forward_by_endpoint),
-        )
-        .route(
-            "/metrics/forward/requests",
-            get().to(metrics::forward_requests),
-        )
-        .route("/metrics/v2/summary", get().to(metrics::v2_unified_summary))
-        .route(
-            "/metrics/v2/timeline",
-            get().to(metrics::v2_unified_timeline),
-        );
+    let mut route = super::routes_under(cfg, "/metrics");
+    route("/summary", get().to(metrics::summary));
+    route("/by-model", get().to(metrics::by_model));
+    route("/sessions", get().to(metrics::sessions));
+    route("/sessions/{session_id}", get().to(metrics::session_detail));
+    route("/daily", get().to(metrics::daily));
+    route("/usage-breakdown", get().to(metrics::usage_breakdown));
+    route("/memory/summary", get().to(metrics::memory_summary));
+    route("/memory/timeline", get().to(metrics::memory_timeline));
+    route("/persistence", get().to(metrics::persistence));
+    route("/forward/summary", get().to(metrics::forward_summary));
+    route(
+        "/forward/by-endpoint",
+        get().to(metrics::forward_by_endpoint),
+    );
+    route("/forward/requests", get().to(metrics::forward_requests));
+    route("/v2/summary", get().to(metrics::v2_unified_summary));
+    route("/v2/timeline", get().to(metrics::v2_unified_timeline));
 }
 
 fn device_routes(cfg: &mut web::ServiceConfig) {

@@ -184,8 +184,7 @@ fn show_xdg_notification(title: &str, body: &str, priority: &str) -> zbus::Resul
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            bamboo_domain::io_error::invalid_data(
                 "desktop notification executable has no UTF-8 basename",
             )
         })?

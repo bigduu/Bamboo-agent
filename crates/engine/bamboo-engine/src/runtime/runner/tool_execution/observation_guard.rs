@@ -170,8 +170,8 @@ impl Guard {
             self.repetitions = 0;
         }
         if self.repetitions >= 2 || before >= 2 || name == "write_stdin" {
-            session.metadata.insert(
-                bamboo_orchestration::conditions::PROGRESS.into(),
+            session.set_raw_metadata(
+                bamboo_orchestration::conditions::PROGRESS,
                 json!({
                     "no_progress_iterations":self.repetitions.saturating_sub(1),
                     "stalled":self.repetitions>=3,

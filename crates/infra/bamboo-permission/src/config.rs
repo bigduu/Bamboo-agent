@@ -3,6 +3,8 @@
 //! This module provides a flexible permission system for controlling access to
 //! potentially dangerous operations like file writes, command execution, and HTTP requests.
 
+use bamboo_domain::io_error::{invalid_input, not_found, permission_denied};
+use bamboo_domain::JsonFields;
 use std::collections::HashMap;
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -87,6 +89,27 @@ fn should_normalize_path(perm_type: PermissionType, resource: &str) -> bool {
         && (perm_type == PermissionType::WriteFile || Path::new(resource).is_absolute())
 }
 
+/// Rules and session grants match non-path values directly against the glob.
+/// Path and pattern normalization are independent and fail closed.
+fn matches_resource(perm_type: PermissionType, pattern: &str, resource: &str) -> bool {
+    let canonical;
+    let resource = if should_normalize_path(perm_type, resource) {
+        canonical = canonicalize_path_for_matching(resource);
+        let Some(path) = canonical.as_deref() else {
+            return false;
+        };
+        path
+    } else {
+        resource
+    };
+    if should_normalize_path(perm_type, pattern) {
+        canonicalize_path_pattern_for_matching(pattern)
+            .is_some_and(|path| match_glob_pattern(&path, resource))
+    } else {
+        match_glob_pattern(pattern, resource)
+    }
+}
+
 /// Risk level for permission types
 ///
 /// Ordered `Low < Medium < High` (derived from declaration order), so a risk
@@ -147,42 +170,14 @@ impl PermissionRule {
 
     /// Check if this rule has expired
     pub fn is_expired(&self) -> bool {
-        self.expires_at
-            .map(|exp| chrono::Utc::now() > exp)
-            .unwrap_or(false)
+        self.expires_at.is_some_and(|exp| chrono::Utc::now() > exp)
     }
 
     /// Check if this rule matches the given permission type and resource
     pub fn matches(&self, perm_type: PermissionType, resource: &str) -> bool {
-        if self.tool_type != perm_type {
-            return false;
-        }
-        if self.is_expired() {
-            return false;
-        }
-
-        // For file-related permissions, normalize the path
-        // For other permissions (HTTP, commands, etc.), match directly
-        let normalized_resource = if should_normalize_path(perm_type, resource) {
-            canonicalize_path_for_matching(resource)
-        } else {
-            Some(resource.to_string())
-        };
-
-        let normalized_resource = match normalized_resource {
-            Some(r) => r,
-            None => return false,
-        };
-
-        // Use globset for proper glob matching
-        let normalized_pattern = if should_normalize_path(perm_type, &self.resource_pattern) {
-            canonicalize_path_pattern_for_matching(&self.resource_pattern)
-        } else {
-            Some(self.resource_pattern.clone())
-        };
-        normalized_pattern
-            .as_deref()
-            .is_some_and(|pattern| match_glob_pattern(pattern, &normalized_resource))
+        self.tool_type == perm_type
+            && !self.is_expired()
+            && matches_resource(perm_type, &self.resource_pattern, resource)
     }
 }
 
@@ -224,31 +219,13 @@ impl SessionGrant {
     ///
     /// `true` if the grant matches and has not expired, `false` otherwise.
     pub fn matches(&self, perm_type: PermissionType, resource: &str) -> bool {
-        if self.is_expired() {
-            return false;
-        }
+        !self.is_expired() && matches_resource(perm_type, &self.resource_pattern, resource)
+    }
 
-        // For file-related permissions, normalize the path
-        // For other permissions (HTTP, commands, etc.), match directly
-        let normalized_resource = if should_normalize_path(perm_type, resource) {
-            canonicalize_path_for_matching(resource)
-        } else {
-            Some(resource.to_string())
-        };
-
-        let normalized_resource = match normalized_resource {
-            Some(r) => r,
-            None => return false,
-        };
-
-        let normalized_pattern = if should_normalize_path(perm_type, &self.resource_pattern) {
-            canonicalize_path_pattern_for_matching(&self.resource_pattern)
-        } else {
-            Some(self.resource_pattern.clone())
-        };
-        normalized_pattern
-            .as_deref()
-            .is_some_and(|pattern| match_glob_pattern(pattern, &normalized_resource))
+    fn store(self, entries: &PatternGrants, permission: PermissionType) {
+        let mut grants = entries.entry(permission).or_default();
+        grants.retain(|_, grant| !grant.is_expired());
+        grants.insert(self.resource_pattern.clone(), self);
     }
 }
 
@@ -560,10 +537,7 @@ pub fn open_file_no_follow(path: &Path) -> Result<std::fs::File, std::io::Error>
         // by checking the file type before opening
         if let Ok(metadata) = std::fs::symlink_metadata(path) {
             if metadata.file_type().is_symlink() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "Path is a symbolic link",
-                ));
+                return Err(permission_denied("Path is a symbolic link"));
             }
         }
         std::fs::OpenOptions::new()
@@ -589,35 +563,25 @@ pub fn open_file_for_write_secure(path: &Path) -> Result<std::fs::File, std::io:
     }
 
     // File doesn't exist - we need to check the parent directory
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "Path has no parent directory",
-        )
-    })?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid_input("Path has no parent directory"))?;
 
     // Canonicalize parent to resolve any symlinks in the path
     // This ensures we're creating the file in the intended location
-    let canonical_parent = std::fs::canonicalize(parent).map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("Parent directory cannot be resolved: {}", e),
-        )
-    })?;
+    let canonical_parent = std::fs::canonicalize(parent)
+        .map_err(|e| not_found(format!("Parent directory cannot be resolved: {}", e)))?;
 
     // Verify the parent is actually a directory
     let parent_metadata = std::fs::metadata(&canonical_parent)?;
     if !parent_metadata.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "Parent path is not a directory",
-        ));
+        return Err(permission_denied("Parent path is not a directory"));
     }
 
     // Reconstruct the full path with canonical parent
-    let file_name = path.file_name().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Path has no file name")
-    })?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| invalid_input("Path has no file name"))?;
 
     let canonical_path = canonical_parent.join(file_name);
 
@@ -686,28 +650,17 @@ pub(crate) fn match_glob_pattern(pattern: &str, resource: &str) -> bool {
         return resource.ends_with(suffix);
     }
 
-    // Try matching with the resource as-is first
     if match_pattern_internal(pattern, &resource) {
         return true;
     }
-
-    // On macOS and some systems, /tmp is a symlink to /private/tmp
-    // Handle common symlink patterns by checking both directions
-    if resource.starts_with("/private/tmp/") && pattern.starts_with("/tmp/") {
-        let alt_resource = resource.replacen("/private/tmp/", "/tmp/", 1);
-        if match_pattern_internal(pattern, &alt_resource) {
-            return true;
-        }
+    // Keep the /tmp/ boundary when comparing the two macOS aliases.
+    if pattern.starts_with("/tmp/") && resource.starts_with("/private/tmp/") {
+        match_pattern_internal(pattern, &resource["/private".len()..])
+    } else if pattern.starts_with("/private/tmp/") && resource.starts_with("/tmp/") {
+        match_pattern_internal(&pattern["/private".len()..], &resource)
+    } else {
+        false
     }
-
-    if resource.starts_with("/tmp/") && pattern.starts_with("/private/tmp/") {
-        let alt_resource = resource.replacen("/tmp/", "/private/tmp/", 1);
-        if match_pattern_internal(pattern, &alt_resource) {
-            return true;
-        }
-    }
-
-    false
 }
 
 /// Internal pattern matching logic
@@ -731,8 +684,69 @@ fn match_pattern_internal(pattern: &str, resource: &str) -> bool {
     resource == pattern
 }
 
-type TypedSessionGrantMatchers = HashMap<(PermissionMatcherKind, String), TypedSessionGrant>;
-type TypedScopedSessionGrants = DashMap<String, DashMap<PermissionType, TypedSessionGrantMatchers>>;
+type PatternGrants = DashMap<PermissionType, HashMap<String, SessionGrant>>;
+type MatcherGrants = HashMap<(PermissionMatcherKind, String), TypedSessionGrant>;
+
+#[derive(Debug, Default)]
+struct ScopedSessionGrants {
+    patterns: DashMap<String, PatternGrants>,
+    typed: DashMap<String, DashMap<PermissionType, MatcherGrants>>,
+}
+
+impl ScopedSessionGrants {
+    fn insert(&self, session: &str, permission: PermissionType, grant: SessionGrant) {
+        grant.store(
+            &self.patterns.entry(session.to_owned()).or_default(),
+            permission,
+        );
+    }
+
+    fn insert_typed(
+        &self,
+        session: &str,
+        permission: PermissionType,
+        matcher: PermissionMatcher,
+        duration: Duration,
+    ) -> Result<(), String> {
+        matcher.validate(permission)?;
+        let key = (matcher.kind, matcher.value.clone());
+        let grant = TypedSessionGrant::new(matcher, duration);
+        let session = self.typed.entry(session.to_owned()).or_default();
+        let mut grants = session.entry(permission).or_default();
+        grants.retain(|_, grant| !grant.is_expired());
+        grants.insert(key, grant);
+        Ok(())
+    }
+
+    fn matches(&self, session: &str, permission: PermissionType, resource: &str) -> bool {
+        // Path canonicalization can perform I/O. Release both map guards first.
+        fn snapshot<K, V: Clone>(
+            grants: &DashMap<String, DashMap<PermissionType, HashMap<K, V>>>,
+            session: &str,
+            permission: PermissionType,
+        ) -> Vec<V> {
+            grants
+                .get(session)
+                .and_then(|s| s.get(&permission).map(|m| m.values().cloned().collect()))
+                .unwrap_or_default()
+        }
+
+        snapshot(&self.typed, session, permission)
+            .iter()
+            .any(|g| g.matches(permission, resource))
+            || snapshot(&self.patterns, session, permission)
+                .iter()
+                .any(|g| g.matches(permission, resource))
+    }
+}
+
+/// A legacy boolean grant has no generation. It must never match a typed replay.
+#[derive(Debug, PartialEq, Eq)]
+struct OneShotGrant {
+    generation: Option<String>,
+    permission: PermissionType,
+    resource: String,
+}
 
 /// Global permission configuration
 ///
@@ -750,17 +764,13 @@ pub struct PermissionConfig {
     /// entry instead of appending a duplicate. The per-pattern lookup cannot be
     /// used to resolve a *match*, however, because matching is glob-based — see
     /// [`PermissionConfig::is_session_granted`].
-    session_grants: DashMap<PermissionType, HashMap<String, SessionGrant>>,
+    session_grants: PatternGrants,
     /// Grants keyed by stable session id. New interactive approvals use this
     /// map; the unscoped map above remains only for API compatibility.
-    scoped_session_grants: DashMap<String, DashMap<PermissionType, HashMap<String, SessionGrant>>>,
-    scoped_session_denies: DashMap<String, DashMap<PermissionType, HashMap<String, SessionGrant>>>,
-    typed_scoped_session_grants: TypedScopedSessionGrants,
-    typed_scoped_session_denies: TypedScopedSessionGrants,
-    /// Compatibility grants created by legacy boolean response paths.
-    one_shot_grants: DashMap<(String, String), Vec<(PermissionType, String)>>,
-    /// Typed one-shot grants are additionally bound to the server generation.
-    typed_one_shot_grants: DashMap<(String, String, String), Vec<(PermissionType, String)>>,
+    scoped_allows: ScopedSessionGrants,
+    scoped_denies: ScopedSessionGrants,
+    /// Group generations by request so reconnect only prunes that request.
+    one_shot_grants: DashMap<(String, String), Vec<OneShotGrant>>,
     /// Default session grant duration (default: 30 minutes)
     session_grant_duration: Duration,
     /// Whether permission checks are enabled
@@ -815,31 +825,7 @@ impl Default for PermissionConfig {
 impl PermissionConfig {
     /// Create a new permission config with default settings
     pub fn new() -> Self {
-        Self {
-            whitelist: DashMap::new(),
-            session_grants: DashMap::new(),
-            scoped_session_grants: DashMap::new(),
-            scoped_session_denies: DashMap::new(),
-            typed_scoped_session_grants: DashMap::new(),
-            typed_scoped_session_denies: DashMap::new(),
-            one_shot_grants: DashMap::new(),
-            typed_one_shot_grants: DashMap::new(),
-            session_grant_duration: Duration::from_secs(30 * 60), // 30 minutes
-            enabled: AtomicBool::new(true),
-            approval_deadlines: AtomicBool::new(false),
-            mode: RwLock::new(PermissionMode::Default),
-            confirm_threshold: RwLock::new(RiskLevel::Low),
-            ask_rules: RwLock::new(Vec::new()),
-            durable_rules: DashMap::new(),
-            policy_revision: AtomicU64::new(0),
-            pending_requests: DashMap::new(),
-            decision_receipts: DashMap::new(),
-            default_session_permission_mode: RwLock::new(
-                bamboo_domain::SessionPermissionMode::Default,
-            ),
-            supervisor_approval_handoff_since: RwLock::new(None),
-            session_workspaces: DashMap::new(),
-        }
+        Self::with_settings(true, Duration::from_secs(30 * 60))
     }
 
     /// Create a new permission config with specific settings
@@ -847,12 +833,9 @@ impl PermissionConfig {
         Self {
             whitelist: DashMap::new(),
             session_grants: DashMap::new(),
-            scoped_session_grants: DashMap::new(),
-            scoped_session_denies: DashMap::new(),
-            typed_scoped_session_grants: DashMap::new(),
-            typed_scoped_session_denies: DashMap::new(),
+            scoped_allows: ScopedSessionGrants::default(),
+            scoped_denies: ScopedSessionGrants::default(),
             one_shot_grants: DashMap::new(),
-            typed_one_shot_grants: DashMap::new(),
             session_grant_duration: session_duration,
             enabled: AtomicBool::new(enabled),
             approval_deadlines: AtomicBool::new(false),
@@ -953,10 +936,7 @@ impl PermissionConfig {
         workspace_path: Option<String>,
     ) {
         let session_id = session_id.into();
-        match workspace_path
-            .map(|workspace| workspace.trim().to_string())
-            .filter(|workspace| !workspace.is_empty())
-        {
+        match bamboo_domain::trim_optional_string(workspace_path) {
             Some(workspace) => {
                 self.session_workspaces.insert(session_id, workspace);
             }
@@ -1006,13 +986,10 @@ impl PermissionConfig {
         // the current generation: a concurrent decision writes its grant
         // immediately before its receipt, and reconnect hydration must never
         // revoke that already-authorized operation in the intervening window.
-        self.one_shot_grants.remove(&key);
-        self.typed_one_shot_grants
-            .retain(|(session_id, request_id, generation), _| {
-                session_id != &request.session_id
-                    || request_id != &request.request_id
-                    || generation == &request_generation
-            });
+        self.one_shot_grants.remove_if_mut(&key, |_, grants| {
+            grants.retain(|g| g.generation.as_deref() == Some(request_generation.as_str()));
+            grants.is_empty()
+        });
         before_insert();
         self.pending_requests.insert(key.clone(), request);
         // Close the opposite interleaving: a decision receipt may have landed
@@ -1294,16 +1271,8 @@ impl PermissionConfig {
         perm_type: PermissionType,
         resource_pattern: impl Into<String>,
     ) {
-        let grant = SessionGrant::new(resource_pattern, self.session_grant_duration);
-        let pattern = grant.resource_pattern.clone();
-
-        let mut grants = self.session_grants.entry(perm_type).or_default();
-
-        // Opportunistic auto-cleanup: drop expired grants on every insert.
-        grants.retain(|_, g| !g.is_expired());
-
-        // Dedup: re-granting the same pattern replaces/refreshes the entry.
-        grants.insert(pattern, grant);
+        SessionGrant::new(resource_pattern, self.session_grant_duration)
+            .store(&self.session_grants, perm_type);
     }
 
     /// Check if a permission is granted for the current session.
@@ -1316,12 +1285,9 @@ impl PermissionConfig {
     /// of expired entries, so it never grows without bound. Expired grants are
     /// still skipped defensively here in case the set hasn't been pruned yet.
     pub fn is_session_granted(&self, perm_type: PermissionType, resource: &str) -> bool {
-        if let Some(grants) = self.session_grants.get(&perm_type) {
-            return grants
-                .values()
-                .any(|grant| !grant.is_expired() && grant.matches(perm_type, resource));
-        }
-        false
+        self.session_grants
+            .get(&perm_type)
+            .is_some_and(|grants| grants.values().any(|g| g.matches(perm_type, resource)))
     }
 
     pub fn grant_scoped_session_permission(
@@ -1331,14 +1297,7 @@ impl PermissionConfig {
         resource_pattern: impl Into<String>,
     ) {
         let grant = SessionGrant::new(resource_pattern, self.session_grant_duration);
-        let pattern = grant.resource_pattern.clone();
-        let session = self
-            .scoped_session_grants
-            .entry(session_id.to_string())
-            .or_default();
-        let mut grants = session.entry(perm_type).or_default();
-        grants.retain(|_, grant| !grant.is_expired());
-        grants.insert(pattern, grant);
+        self.scoped_allows.insert(session_id, perm_type, grant);
     }
 
     /// Remember a session allow with the exact typed matcher selected by the
@@ -1350,17 +1309,8 @@ impl PermissionConfig {
         perm_type: PermissionType,
         matcher: PermissionMatcher,
     ) -> Result<(), String> {
-        matcher.validate(perm_type)?;
-        let key = (matcher.kind, matcher.value.clone());
-        let grant = TypedSessionGrant::new(matcher, self.session_grant_duration);
-        let session = self
-            .typed_scoped_session_grants
-            .entry(session_id.to_string())
-            .or_default();
-        let mut grants = session.entry(perm_type).or_default();
-        grants.retain(|_, grant| !grant.is_expired());
-        grants.insert(key, grant);
-        Ok(())
+        self.scoped_allows
+            .insert_typed(session_id, perm_type, matcher, self.session_grant_duration)
     }
 
     pub fn is_scoped_session_granted(
@@ -1369,25 +1319,7 @@ impl PermissionConfig {
         perm_type: PermissionType,
         resource: &str,
     ) -> bool {
-        let typed = self
-            .typed_scoped_session_grants
-            .get(session_id)
-            .and_then(|session| session.get(&perm_type).map(|grants| grants.clone()))
-            .is_some_and(|grants| {
-                grants
-                    .values()
-                    .any(|grant| grant.matches(perm_type, resource))
-            });
-        typed
-            || self
-                .scoped_session_grants
-                .get(session_id)
-                .and_then(|session| session.get(&perm_type).map(|grants| grants.clone()))
-                .is_some_and(|grants| {
-                    grants
-                        .values()
-                        .any(|grant| !grant.is_expired() && grant.matches(perm_type, resource))
-                })
+        self.scoped_allows.matches(session_id, perm_type, resource)
     }
 
     pub fn deny_scoped_session_permission(
@@ -1397,14 +1329,7 @@ impl PermissionConfig {
         resource_pattern: impl Into<String>,
     ) {
         let grant = SessionGrant::new(resource_pattern, self.session_grant_duration);
-        let pattern = grant.resource_pattern.clone();
-        let session = self
-            .scoped_session_denies
-            .entry(session_id.to_string())
-            .or_default();
-        let mut denies = session.entry(perm_type).or_default();
-        denies.retain(|_, deny| !deny.is_expired());
-        denies.insert(pattern, grant);
+        self.scoped_denies.insert(session_id, perm_type, grant);
     }
 
     /// Remember a session deny with the exact typed matcher selected by the
@@ -1415,17 +1340,8 @@ impl PermissionConfig {
         perm_type: PermissionType,
         matcher: PermissionMatcher,
     ) -> Result<(), String> {
-        matcher.validate(perm_type)?;
-        let key = (matcher.kind, matcher.value.clone());
-        let deny = TypedSessionGrant::new(matcher, self.session_grant_duration);
-        let session = self
-            .typed_scoped_session_denies
-            .entry(session_id.to_string())
-            .or_default();
-        let mut denies = session.entry(perm_type).or_default();
-        denies.retain(|_, deny| !deny.is_expired());
-        denies.insert(key, deny);
-        Ok(())
+        self.scoped_denies
+            .insert_typed(session_id, perm_type, matcher, self.session_grant_duration)
     }
 
     pub fn is_scoped_session_denied(
@@ -1434,25 +1350,7 @@ impl PermissionConfig {
         perm_type: PermissionType,
         resource: &str,
     ) -> bool {
-        let typed = self
-            .typed_scoped_session_denies
-            .get(session_id)
-            .and_then(|session| session.get(&perm_type).map(|denies| denies.clone()))
-            .is_some_and(|denies| {
-                denies
-                    .values()
-                    .any(|deny| deny.matches(perm_type, resource))
-            });
-        typed
-            || self
-                .scoped_session_denies
-                .get(session_id)
-                .and_then(|session| session.get(&perm_type).map(|denies| denies.clone()))
-                .is_some_and(|denies| {
-                    denies
-                        .values()
-                        .any(|deny| !deny.is_expired() && deny.matches(perm_type, resource))
-                })
+        self.scoped_denies.matches(session_id, perm_type, resource)
     }
 
     /// Consume a one-shot grant bound to one session. Legacy `Approve` maps to
@@ -1463,14 +1361,14 @@ impl PermissionConfig {
         perm_type: PermissionType,
         resource: &str,
     ) -> bool {
-        let Some(session) = self.scoped_session_grants.get(session_id) else {
+        let Some(session) = self.scoped_allows.patterns.get(session_id) else {
             return false;
         };
         let Some(mut grants) = session.get_mut(&perm_type) else {
             return false;
         };
         let matched = grants.iter().find_map(|(pattern, grant)| {
-            (!grant.is_expired() && grant.matches(perm_type, resource)).then(|| pattern.clone())
+            grant.matches(perm_type, resource).then(|| pattern.clone())
         });
         matched.is_some_and(|pattern| grants.remove(&pattern).is_some())
     }
@@ -1482,16 +1380,7 @@ impl PermissionConfig {
         perm_type: PermissionType,
         resource: String,
     ) {
-        let mut grants = self
-            .one_shot_grants
-            .entry((session_id.to_string(), request_id.to_string()))
-            .or_default();
-        if !grants
-            .iter()
-            .any(|grant| grant.0 == perm_type && grant.1 == resource)
-        {
-            grants.push((perm_type, resource));
-        }
+        self.insert_one_shot(session_id, request_id, None, perm_type, resource);
     }
 
     pub fn grant_once_for_generation(
@@ -1505,21 +1394,36 @@ impl PermissionConfig {
         if request_generation.trim().is_empty() {
             return Err("permission grant generation must not be blank".to_string());
         }
-        let mut grants = self
-            .typed_one_shot_grants
-            .entry((
-                session_id.to_string(),
-                request_id.to_string(),
-                request_generation.to_string(),
-            ))
-            .or_default();
-        if !grants
-            .iter()
-            .any(|grant| grant.0 == perm_type && grant.1 == resource)
-        {
-            grants.push((perm_type, resource));
-        }
+        self.insert_one_shot(
+            session_id,
+            request_id,
+            Some(request_generation),
+            perm_type,
+            resource,
+        );
         Ok(())
+    }
+
+    fn insert_one_shot(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        generation: Option<&str>,
+        permission: PermissionType,
+        resource: String,
+    ) {
+        let grant = OneShotGrant {
+            generation: generation.map(str::to_owned),
+            permission,
+            resource,
+        };
+        let mut grants = self
+            .one_shot_grants
+            .entry((session_id.to_string(), request_id.to_string()))
+            .or_default();
+        if !grants.contains(&grant) {
+            grants.push(grant);
+        }
     }
 
     pub fn consume_once(
@@ -1529,24 +1433,7 @@ impl PermissionConfig {
         perm_type: PermissionType,
         resource: &str,
     ) -> bool {
-        let key = (session_id.to_string(), request_id.to_string());
-        let Some(mut grants) = self.one_shot_grants.get_mut(&key) else {
-            return false;
-        };
-        let Some(index) = grants
-            .iter()
-            .position(|grant| grant.0 == perm_type && grant.1 == resource)
-        else {
-            return false;
-        };
-        grants.swap_remove(index);
-        let empty = grants.is_empty();
-        drop(grants);
-        if empty {
-            self.one_shot_grants
-                .remove_if(&key, |_, grants| grants.is_empty());
-        }
-        true
+        self.take_one_shot(session_id, request_id, None, perm_type, resource)
     }
 
     pub fn consume_once_for_generation(
@@ -1560,39 +1447,47 @@ impl PermissionConfig {
         if request_generation.trim().is_empty() {
             return false;
         }
-        let key = (
-            session_id.to_string(),
-            request_id.to_string(),
-            request_generation.to_string(),
-        );
-        let Some(mut grants) = self.typed_one_shot_grants.get_mut(&key) else {
-            return false;
-        };
-        let Some(index) = grants
-            .iter()
-            .position(|grant| grant.0 == perm_type && grant.1 == resource)
-        else {
-            return false;
-        };
-        grants.swap_remove(index);
-        let empty = grants.is_empty();
-        drop(grants);
-        if empty {
-            self.typed_one_shot_grants
-                .remove_if(&key, |_, grants| grants.is_empty());
-        }
-        true
+        self.take_one_shot(
+            session_id,
+            request_id,
+            Some(request_generation),
+            perm_type,
+            resource,
+        )
+    }
+
+    fn take_one_shot(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        generation: Option<&str>,
+        perm_type: PermissionType,
+        resource: &str,
+    ) -> bool {
+        let key = (session_id.to_string(), request_id.to_string());
+        let mut consumed = false;
+        self.one_shot_grants.remove_if_mut(&key, |_, grants| {
+            if let Some(index) = grants.iter().position(|grant| {
+                grant.generation.as_deref() == generation
+                    && grant.permission == perm_type
+                    && grant.resource == resource
+            }) {
+                grants.swap_remove(index);
+                consumed = true;
+            }
+            grants.is_empty()
+        });
+        consumed
     }
 
     /// Clear all session grants
     pub fn clear_session_grants(&self) {
         self.session_grants.clear();
-        self.scoped_session_grants.clear();
-        self.scoped_session_denies.clear();
-        self.typed_scoped_session_grants.clear();
-        self.typed_scoped_session_denies.clear();
+        self.scoped_allows.patterns.clear();
+        self.scoped_denies.patterns.clear();
+        self.scoped_allows.typed.clear();
+        self.scoped_denies.typed.clear();
         self.one_shot_grants.clear();
-        self.typed_one_shot_grants.clear();
     }
 
     /// Return a deterministic read-only snapshot of active runtime grants.
@@ -1605,76 +1500,72 @@ impl PermissionConfig {
         let now_utc = chrono::Utc::now();
         let mut result = Vec::new();
 
-        for permission_entry in self.session_grants.iter() {
-            for grant in permission_entry.value().values() {
-                if grant.expires_at < now_instant {
-                    continue;
-                }
-                result.push(temporary_session_grant(
-                    TemporaryPermissionGrantScope::UnscopedSession,
-                    TemporaryPermissionGrantEffect::Allow,
-                    None,
-                    *permission_entry.key(),
-                    grant,
-                    now_instant,
-                    now_utc,
-                ));
-            }
-        }
+        use TemporaryPermissionGrantEffect::{Allow, Deny};
+        use TemporaryPermissionGrantScope::{Session, UnscopedSession};
 
-        for (entries, effect) in [
-            (
-                &self.scoped_session_grants,
-                TemporaryPermissionGrantEffect::Allow,
-            ),
-            (
-                &self.scoped_session_denies,
-                TemporaryPermissionGrantEffect::Deny,
-            ),
-        ] {
-            for session_entry in entries.iter() {
-                for permission_entry in session_entry.value().iter() {
-                    for grant in permission_entry.value().values() {
-                        if grant.expires_at < now_instant {
-                            continue;
-                        }
-                        result.push(temporary_session_grant(
-                            TemporaryPermissionGrantScope::Session,
-                            effect,
-                            Some(session_entry.key().clone()),
-                            *permission_entry.key(),
-                            grant,
-                            now_instant,
-                            now_utc,
-                        ));
-                    }
+        let session_grant = |session_id: Option<&String>,
+                             effect,
+                             permission_type,
+                             matcher,
+                             granted_at,
+                             expires_at| {
+            TemporaryPermissionGrant {
+                scope: if session_id.is_some() {
+                    Session
+                } else {
+                    UnscopedSession
+                },
+                effect,
+                session_id: session_id.cloned(),
+                request_id: None,
+                permission_type,
+                matcher,
+                granted_at: instant_to_utc(granted_at, now_instant, now_utc),
+                expires_at: instant_to_utc(expires_at, now_instant, now_utc),
+            }
+        };
+        let scoped = [(&self.scoped_allows, Allow), (&self.scoped_denies, Deny)];
+        let mut patterns = |entries: &PatternGrants, session: Option<&String>, effect| {
+            for entry in entries {
+                for grant in entry
+                    .value()
+                    .values()
+                    .filter(|g| g.expires_at >= now_instant)
+                {
+                    result.push(session_grant(
+                        session,
+                        effect,
+                        *entry.key(),
+                        grant.resource_pattern.clone(),
+                        grant.granted_at,
+                        grant.expires_at,
+                    ));
                 }
             }
+        };
+        patterns(&self.session_grants, None, Allow);
+        for (grants, effect) in scoped {
+            for session in &grants.patterns {
+                patterns(session.value(), Some(session.key()), effect);
+            }
         }
-
-        for (entries, effect) in [
-            (
-                &self.typed_scoped_session_grants,
-                TemporaryPermissionGrantEffect::Allow,
-            ),
-            (
-                &self.typed_scoped_session_denies,
-                TemporaryPermissionGrantEffect::Deny,
-            ),
-        ] {
-            for session_entry in entries.iter() {
-                for permission_entry in session_entry.value().iter() {
-                    for grant in permission_entry.value().values() {
-                        if grant.expires_at < now_instant {
-                            continue;
-                        }
-                        result.push(temporary_typed_session_grant(
+        for (grants, effect) in scoped {
+            for session in &grants.typed {
+                for entry in session.value() {
+                    for grant in entry
+                        .value()
+                        .values()
+                        .filter(|g| g.expires_at >= now_instant)
+                    {
+                        let matcher = serde_json::to_string(&grant.matcher)
+                            .unwrap_or_else(|_| grant.matcher.value.clone());
+                        result.push(session_grant(
+                            Some(session.key()),
                             effect,
-                            session_entry.key().clone(),
-                            *permission_entry.key(),
-                            grant,
-                            now_instant,
-                            now_utc,
+                            *entry.key(),
+                            matcher,
+                            grant.granted_at,
+                            grant.expires_at,
                         ));
                     }
                 }
@@ -1683,30 +1574,14 @@ impl PermissionConfig {
 
         for receipt_entry in self.one_shot_grants.iter() {
             let (session_id, request_id) = receipt_entry.key();
-            for (permission_type, matcher) in receipt_entry.value() {
+            for grant in receipt_entry.value() {
                 result.push(TemporaryPermissionGrant {
                     scope: TemporaryPermissionGrantScope::OneShot,
-                    effect: TemporaryPermissionGrantEffect::Allow,
+                    effect: Allow,
                     session_id: Some(session_id.clone()),
                     request_id: Some(request_id.clone()),
-                    permission_type: *permission_type,
-                    matcher: matcher.clone(),
-                    granted_at: None,
-                    expires_at: None,
-                });
-            }
-        }
-
-        for receipt_entry in self.typed_one_shot_grants.iter() {
-            let (session_id, request_id, _) = receipt_entry.key();
-            for (permission_type, matcher) in receipt_entry.value() {
-                result.push(TemporaryPermissionGrant {
-                    scope: TemporaryPermissionGrantScope::OneShot,
-                    effect: TemporaryPermissionGrantEffect::Allow,
-                    session_id: Some(session_id.clone()),
-                    request_id: Some(request_id.clone()),
-                    permission_type: *permission_type,
-                    matcher: matcher.clone(),
+                    permission_type: grant.permission,
+                    matcher: grant.resource.clone(),
                     granted_at: None,
                     expires_at: None,
                 });
@@ -1734,16 +1609,13 @@ impl PermissionConfig {
         for mut entry in self.session_grants.iter_mut() {
             entry.value_mut().retain(|_, g| !g.is_expired());
         }
-        for session in self.typed_scoped_session_grants.iter() {
-            for mut permission in session.value().iter_mut() {
-                permission
-                    .value_mut()
-                    .retain(|_, grant| !grant.is_expired());
-            }
-        }
-        for session in self.typed_scoped_session_denies.iter() {
-            for mut permission in session.value().iter_mut() {
-                permission.value_mut().retain(|_, deny| !deny.is_expired());
+        for grants in [&self.scoped_allows, &self.scoped_denies] {
+            for session in grants.typed.iter() {
+                for mut permission in session.value().iter_mut() {
+                    permission
+                        .value_mut()
+                        .retain(|_, grant| !grant.is_expired());
+                }
             }
         }
     }
@@ -1843,11 +1715,7 @@ impl PermissionConfig {
         if input.tool_name == "session_coordination" {
             if input.permission_type != PermissionType::ExecuteCommand
                 || input.resource != "session_coordination send"
-                || input
-                    .tool_args
-                    .get("action")
-                    .and_then(serde_json::Value::as_str)
-                    != Some("send")
+                || input.tool_args.str_field("action") != Some("send")
             {
                 input.platform_hard_deny =
                     Some("Session coordination send restriction unavailable".into());
@@ -2329,12 +2197,9 @@ impl PermissionConfig {
         Self {
             whitelist,
             session_grants: DashMap::new(),
-            scoped_session_grants: DashMap::new(),
-            scoped_session_denies: DashMap::new(),
-            typed_scoped_session_grants: DashMap::new(),
-            typed_scoped_session_denies: DashMap::new(),
+            scoped_allows: ScopedSessionGrants::default(),
+            scoped_denies: ScopedSessionGrants::default(),
             one_shot_grants: DashMap::new(),
-            typed_one_shot_grants: DashMap::new(),
             session_grant_duration: Duration::from_secs(config.session_grant_duration_secs),
             enabled: AtomicBool::new(config.enabled),
             approval_deadlines: AtomicBool::new(false),
@@ -2423,48 +2288,6 @@ impl PermissionConfig {
         merged.set_policy_revision(other.policy_revision());
 
         merged
-    }
-}
-
-fn temporary_session_grant(
-    scope: TemporaryPermissionGrantScope,
-    effect: TemporaryPermissionGrantEffect,
-    session_id: Option<String>,
-    permission_type: PermissionType,
-    grant: &SessionGrant,
-    now_instant: Instant,
-    now_utc: chrono::DateTime<chrono::Utc>,
-) -> TemporaryPermissionGrant {
-    TemporaryPermissionGrant {
-        scope,
-        effect,
-        session_id,
-        request_id: None,
-        permission_type,
-        matcher: grant.resource_pattern.clone(),
-        granted_at: instant_to_utc(grant.granted_at, now_instant, now_utc),
-        expires_at: instant_to_utc(grant.expires_at, now_instant, now_utc),
-    }
-}
-
-fn temporary_typed_session_grant(
-    effect: TemporaryPermissionGrantEffect,
-    session_id: String,
-    permission_type: PermissionType,
-    grant: &TypedSessionGrant,
-    now_instant: Instant,
-    now_utc: chrono::DateTime<chrono::Utc>,
-) -> TemporaryPermissionGrant {
-    TemporaryPermissionGrant {
-        scope: TemporaryPermissionGrantScope::Session,
-        effect,
-        session_id: Some(session_id),
-        request_id: None,
-        permission_type,
-        matcher: serde_json::to_string(&grant.matcher)
-            .unwrap_or_else(|_| grant.matcher.value.clone()),
-        granted_at: instant_to_utc(grant.granted_at, now_instant, now_utc),
-        expires_at: instant_to_utc(grant.expires_at, now_instant, now_utc),
     }
 }
 
@@ -3571,7 +3394,8 @@ mod integration_tests {
         );
 
         let session = config
-            .scoped_session_grants
+            .scoped_allows
+            .patterns
             .entry("session-expired".to_string())
             .or_default();
         session
@@ -4536,6 +4360,24 @@ mod integration_tests {
     }
 
     #[test]
+    fn legacy_and_typed_one_shots_share_request_but_never_consume_each_other() {
+        let config = PermissionConfig::new();
+        let permission = PermissionType::ExecuteCommand;
+        for _ in 0..2 {
+            config.grant_once("s", "r", permission, "ls".into());
+            config
+                .grant_once_for_generation("s", "r", "one", permission, "ls".into())
+                .unwrap();
+        }
+        assert_eq!(config.temporary_grants().len(), 2);
+        assert!(!config.consume_once_for_generation("s", "r", "two", permission, "ls"));
+        assert!(config.consume_once("s", "r", permission, "ls"));
+        assert!(!config.consume_once("s", "r", permission, "ls"));
+        assert!(config.consume_once_for_generation("s", "r", "one", permission, "ls"));
+        assert!(config.one_shot_grants.is_empty());
+    }
+
+    #[test]
     fn pending_registration_preserves_current_generation_grant_and_prunes_old_generation() {
         let config = PermissionConfig::new();
         for generation in ["generation-old", "generation-current"] {
@@ -4556,19 +4398,21 @@ mod integration_tests {
             };
         request.request_generation = "generation-current".to_string();
 
+        config.grant_once(
+            "session-a",
+            "request-a",
+            PermissionType::ExecuteCommand,
+            "cargo test".into(),
+        );
         // Model the grant -> reconnect registration -> receipt interleaving.
         config.register_pending_request(request);
 
-        assert!(!config.typed_one_shot_grants.contains_key(&(
-            "session-a".to_string(),
-            "request-a".to_string(),
-            "generation-old".to_string(),
-        )));
-        assert!(config.typed_one_shot_grants.contains_key(&(
-            "session-a".to_string(),
-            "request-a".to_string(),
-            "generation-current".to_string(),
-        )));
+        {
+            let key = ("session-a".to_string(), "request-a".to_string());
+            let grants = config.one_shot_grants.get(&key).unwrap();
+            assert_eq!(grants.len(), 1);
+            assert_eq!(grants[0].generation.as_deref(), Some("generation-current"));
+        }
 
         assert_eq!(
             config.record_decision(

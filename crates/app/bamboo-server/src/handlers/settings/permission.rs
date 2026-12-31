@@ -67,8 +67,7 @@ pub async fn update_permission_ask_rules(
     let mut rules: Vec<String> = req
         .rules
         .into_iter()
-        .map(|rule| rule.trim().to_string())
-        .filter(|rule| !rule.is_empty())
+        .filter_map(|rule| bamboo_domain::trim_nonempty_owned(&rule))
         .collect();
     let mut seen = std::collections::HashSet::new();
     rules.retain(|rule| seen.insert(rule.clone()));

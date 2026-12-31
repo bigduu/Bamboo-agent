@@ -1,3 +1,4 @@
+use crate::handlers::llm_compat::test_metrics;
 use serde_json::Value;
 
 use super::super::output::{build_completed_response, build_output_items};
@@ -115,15 +116,6 @@ fn raw_protocol_events_preserve_items_and_get_monotonic_sequences() {
         &mut sequence,
     ));
     assert_eq!(second["sequence_number"], 5);
-}
-
-fn test_metrics() -> (bamboo_metrics::MetricsCollector, tempfile::TempDir) {
-    use bamboo_metrics::storage::SqliteMetricsStorage;
-    use std::sync::Arc;
-
-    let dir = tempfile::tempdir().expect("temp metrics directory");
-    let storage = Arc::new(SqliteMetricsStorage::new(dir.path().join("metrics.db")));
-    (bamboo_metrics::MetricsCollector::spawn(storage, 7), dir)
 }
 
 fn drain_frames(

@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::{SkillActivationSnapshot, WorkflowKind, WorkflowSource};
 
@@ -28,7 +27,7 @@ pub fn workflow_lifecycle_event_id(session_id: &str, event: &Value) -> String {
     let material = serde_json::json!({"session_id": session_id, "event": event});
     format!(
         "workflow-lifecycle-{}",
-        hex::encode(Sha256::digest(material.to_string().as_bytes()))
+        bamboo_domain::sha256_hex(material.to_string().as_bytes())
     )
 }
 
@@ -369,8 +368,7 @@ pub fn record_loaded_workflow_activation(
     }
     let selection_source = metadata
         .get(crate::runtime_metadata::SKILL_RUNTIME_SELECTION_SOURCE_KEY)
-        .map(String::as_str)
-        .unwrap_or("auto");
+        .map_or("auto", String::as_str);
     let invoked_by = if selection_source == "explicit" {
         WorkflowInvokedBy::User
     } else {
@@ -430,9 +428,7 @@ pub fn record_loaded_workflow_activation(
         source: entry.source,
         revision: entry.revision,
         kind: entry.kind,
-        args: typed
-            .map(|selection| selection.args)
-            .unwrap_or_else(|| serde_json::json!({})),
+        args: typed.map_or_else(|| serde_json::json!({}), |selection| selection.args),
         invoked_by,
         activated_at: Utc::now(),
         status: WorkflowActivationStatus::Active,

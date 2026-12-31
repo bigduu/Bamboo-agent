@@ -1,7 +1,6 @@
 use super::{Failure, Status};
 use bamboo_compression::minilm;
 use reqwest::{redirect, Client, Url};
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{self, Cursor},
@@ -104,7 +103,7 @@ pub(super) fn inspect(dir: &Path) -> Result<Status, Failure> {
 }
 
 fn unpack(dir: &Path, bytes: Vec<u8>) -> Result<(), Failure> {
-    if bytes.len() as u64 != SIZE || hex::encode(Sha256::digest(&bytes)) != SHA256 {
+    if bytes.len() as u64 != SIZE || bamboo_domain::sha256_hex(&bytes) != SHA256 {
         return Err(Failure::Integrity);
     }
     // Authenticate the exact archive before reading any ZIP metadata. Extract

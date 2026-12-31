@@ -12,16 +12,6 @@ impl App {
         let retry =
             self.action_key_phrase(ActionContext::CommandPalette, ActionId::Refresh, "retries");
         let current_session = self.chat.session_id.clone();
-        let selected_key = self
-            .command_palette
-            .as_ref()
-            .filter(|palette| {
-                palette.epoch == epoch
-                    && palette.session_id == session_id
-                    && current_session == session_id
-            })
-            .and_then(CommandPalette::selected_entry)
-            .map(CommandPaletteEntry::key);
         let Some(palette) = self.command_palette.as_mut().filter(|palette| {
             palette.epoch == epoch
                 && palette.session_id == session_id
@@ -34,6 +24,7 @@ impl App {
         palette.mouse_pressed_item = None;
         match result {
             Ok(catalog) => {
+                let selected_key = palette.selected_entry().map(CommandPaletteEntry::key);
                 palette.entries = merged_command_palette_entries(catalog.commands);
                 palette.error = None;
                 palette.refresh_filter(selected_key);
@@ -64,7 +55,6 @@ impl App {
             return;
         };
         self.command_palette_task = None;
-        palette.resolving = false;
         palette.resolving_key = None;
         match result {
             Ok(detail) => {
@@ -115,23 +105,14 @@ impl App {
         if self.chat.session_id != session_id {
             return;
         }
-        if !self
+        let Some(picker) = self
             .model_picker
-            .as_ref()
-            .is_some_and(|picker| picker.epoch == epoch && picker.session_id == session_id)
-        {
-            return;
-        }
-        let selected_key = self
-            .model_picker
-            .as_ref()
+            .as_mut()
             .filter(|picker| picker.epoch == epoch && picker.session_id == session_id)
-            .and_then(ModelPicker::selected_model)
-            .map(model_key);
-        let reasoning_touched = self
-            .model_picker
-            .as_ref()
-            .is_some_and(|picker| picker.epoch == epoch && picker.reasoning_touched);
+        else {
+            return;
+        };
+        let selected_key = picker.selected_model().map(model_key);
 
         let (profile, profile_error) = match (session_id.as_deref(), session) {
             (None, None) => (None, None),
@@ -165,17 +146,10 @@ impl App {
                 .or_else(|| versioned.summary.provider.clone());
             self.chat.reasoning_effort = versioned.summary.reasoning_effort;
         }
-        let Some(picker) = self
-            .model_picker
-            .as_mut()
-            .filter(|picker| picker.epoch == epoch && picker.session_id == session_id)
-        else {
-            return;
-        };
         self.model_picker_task = None;
         picker.loading = false;
         picker.metadata_version = profile.as_ref().map(|value| value.metadata_version);
-        if !reasoning_touched {
+        if !picker.reasoning_touched {
             if let Some(versioned) = profile.as_ref() {
                 picker.reasoning_effort = versioned.summary.reasoning_effort;
             }

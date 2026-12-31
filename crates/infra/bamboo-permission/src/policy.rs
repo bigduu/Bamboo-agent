@@ -440,6 +440,14 @@ pub struct PermissionDecisionReceipt {
 }
 
 impl PermissionRequest {
+    /// Bind approval to the complete serialized operation, including its generation.
+    pub fn operation_digest(&self) -> serde_json::Result<bamboo_domain::SessionMessageId> {
+        Ok(bamboo_domain::SessionMessageId::stable(
+            "permission-operation",
+            &serde_json::to_value(self)?,
+        ))
+    }
+
     /// Display surfaces must hide the private keyed identity of page scripts.
     /// This is separate from focused input's one-shot approval policy: eval
     /// keeps the configured BrowserInteraction decision scopes.
@@ -451,11 +459,9 @@ impl PermissionRequest {
     pub fn is_private_browser_resource(tool_name: &str, resource: &str) -> bool {
         Self::is_focused_browser_resource(tool_name, resource)
             || Self::is_private_browser_file_resource(tool_name, resource)
-            || (tool_name
+            || (bamboo_domain::tool_name_suffix(tool_name)
                 .trim()
-                .rsplit("::")
-                .next()
-                .is_some_and(|name| name.trim().eq_ignore_ascii_case("browser_eval"))
+                .eq_ignore_ascii_case("browser_eval")
                 && resource.starts_with("browser_eval:"))
     }
 
@@ -463,12 +469,7 @@ impl PermissionRequest {
     /// logging surfaces must never expose that fingerprint or the original
     /// payload, while the authoritative request retains it for exact replay.
     pub fn is_private_browser_file_resource(tool_name: &str, resource: &str) -> bool {
-        if !tool_name
-            .trim()
-            .rsplit("::")
-            .next()
-            .is_some_and(|name| name.eq_ignore_ascii_case("browser"))
-        {
+        if !bamboo_domain::tool_name_suffix(tool_name.trim()).eq_ignore_ascii_case("browser") {
             return false;
         }
         let mut parts = resource.splitn(4, ':');

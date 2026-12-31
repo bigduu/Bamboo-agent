@@ -1,20 +1,19 @@
+use bamboo_domain::{JsonFields, ResultContext};
+use bamboo_skills::{access_control, SkillManager, WorkflowActivationStatus};
+use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
-use serde_json::json;
-use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
 use bamboo_llm::Config;
-use bamboo_skills::access_control;
 use bamboo_skills::runtime_metadata::{
     validate_pinned_activation_metadata, LAST_LOADED_SKILL_ID_METADATA_KEY,
     LAST_LOADED_SKILL_SUMMARY_METADATA_KEY, LOADED_SKILL_IDS_METADATA_KEY,
     SKILL_RUNTIME_SELECTION_SOURCE_KEY,
 };
-use bamboo_skills::SkillManager;
 use bamboo_skills::WorkflowActivationErrorCode::{ProviderFailed, ProviderOutputInvalid};
 
 use bamboo_agent_core::tools::{
@@ -197,7 +196,7 @@ impl LoadSkillTool {
             provenance: provenance.to_string(),
             generated_at: now,
             expires_at: None,
-            status: bamboo_skills::WorkflowActivationStatus::Degraded,
+            status: WorkflowActivationStatus::Degraded,
             stop_on_failure: declaration.stop_on_failure,
             content: String::new(),
             diagnostic: Some(diagnostic),
@@ -294,7 +293,7 @@ impl LoadSkillTool {
                 "permission_scope": "strict_no_bypass",
                 "permission_policy_revision": permission_config.policy_revision(),
             });
-            let cache_key = hex::encode(Sha256::digest(cache_material.to_string().as_bytes()));
+            let cache_key = bamboo_domain::sha256_hex(cache_material.to_string().as_bytes());
             // Cached content is never injected without re-running the concrete
             // tool permission gate. The current ToolExecutor surface has no
             // authorization-only check or immutable policy revision, so a raw
@@ -367,11 +366,10 @@ impl LoadSkillTool {
             )
             .await
             .map(|outcome| outcome.map(ToolOutcome::enforce_suspension_restriction));
-            if bamboo_agent_core::tools::suspension_running_violated() {
-                return Err(ToolError::execution(
-                    "suspension_disabled: dynamic context returned Running; stop unconfirmed",
-                ));
-            }
+            ToolError::fail_if(
+                bamboo_agent_core::tools::suspension_running_violated(),
+                "suspension_disabled: dynamic context returned Running; stop unconfirmed",
+            )?;
             let block = match result {
                 Ok(Ok(ToolOutcome::Completed(result)))
                     if result.success && !tool_result_requires_approval(&result) =>
@@ -392,7 +390,7 @@ impl LoadSkillTool {
                         generated_at: now,
                         expires_at: (ttl > 0)
                             .then(|| now + chrono::Duration::seconds(ttl as i64)),
-                        status: bamboo_skills::WorkflowActivationStatus::Active,
+                        status: WorkflowActivationStatus::Active,
                         stop_on_failure,
                         content,
                         diagnostic: truncated.then(|| {
@@ -456,14 +454,13 @@ impl LoadSkillTool {
             }
             blocks.push(block);
             if blocks.last().is_some_and(|block| {
-                block.status == bamboo_skills::WorkflowActivationStatus::Degraded
-                    && block.stop_on_failure
+                block.status == WorkflowActivationStatus::Degraded && block.stop_on_failure
             }) {
                 break;
             }
         }
-        session.metadata.insert(
-            bamboo_skills::WORKFLOW_CONTEXT_CACHE_METADATA_KEY.to_string(),
+        session.set_raw_metadata(
+            bamboo_skills::WORKFLOW_CONTEXT_CACHE_METADATA_KEY,
             serde_json::to_string(&cache).unwrap_or_else(|_| "{}".to_string()),
         );
         Ok(blocks)
@@ -481,7 +478,7 @@ fn tool_result_requires_approval(result: &ToolResult) -> bool {
         .display_preference
         .as_deref()
         .is_some_and(|value| value.eq_ignore_ascii_case("request_permissions"))
-        || serde_json::from_str::<serde_json::Value>(&result.result)
+        || serde_json::from_str::<Value>(&result.result)
             .ok()
             .is_some_and(|value| {
                 value["status"].as_str().is_some_and(|status| {
@@ -538,8 +535,8 @@ async fn canonicalize_scoped_path(
 async fn confine_dynamic_provider_input(
     session: &bamboo_agent_core::Session,
     tool: &str,
-    input: &serde_json::Value,
-) -> Result<serde_json::Value, bamboo_skills::WorkflowActivationDiagnostic> {
+    input: &Value,
+) -> Result<Value, bamboo_skills::WorkflowActivationDiagnostic> {
     let workspace = session
         .workspace_path_meta()
         .filter(|path| !path.trim().is_empty())
@@ -556,40 +553,33 @@ async fn confine_dynamic_provider_input(
         let raw = normalized
             .get("file_path")
             .or_else(|| normalized.get("path"))
-            .and_then(serde_json::Value::as_str)
+            .and_then(Value::as_str)
             .ok_or_else(confinement_diagnostic)?;
         let canonical = canonicalize_scoped_path(&workspace, raw, false).await?;
         normalized.remove("path");
         normalized.insert(
             "file_path".to_string(),
-            serde_json::Value::String(canonical.to_string_lossy().into_owned()),
+            Value::String(canonical.to_string_lossy().into_owned()),
         );
     } else if canonical_tool == "getfileinfo" {
         let raw = normalized
-            .get("path")
-            .and_then(serde_json::Value::as_str)
+            .str_field("path")
             .ok_or_else(confinement_diagnostic)?;
         let canonical = canonicalize_scoped_path(&workspace, raw, true).await?;
         normalized.remove("file_path");
         normalized.insert(
             "path".to_string(),
-            serde_json::Value::String(canonical.to_string_lossy().into_owned()),
+            Value::String(canonical.to_string_lossy().into_owned()),
         );
     } else if matches!(canonical_tool.as_str(), "glob" | "grep" | "list_directory") {
-        let raw = normalized
-            .get("path")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(".");
+        let raw = normalized.str_field("path").unwrap_or(".");
         let canonical = canonicalize_scoped_path(&workspace, raw, false).await?;
         normalized.insert(
             "path".to_string(),
-            serde_json::Value::String(canonical.to_string_lossy().into_owned()),
+            Value::String(canonical.to_string_lossy().into_owned()),
         );
         for pattern_key in ["pattern", "glob"] {
-            if let Some(pattern) = normalized
-                .get(pattern_key)
-                .and_then(serde_json::Value::as_str)
-            {
+            if let Some(pattern) = normalized.str_field(pattern_key) {
                 let pattern_path = std::path::Path::new(pattern);
                 if pattern_path.is_absolute() || path_has_parent_component(pattern_path) {
                     return Err(confinement_diagnostic());
@@ -599,13 +589,13 @@ async fn confine_dynamic_provider_input(
     } else {
         return Err(confinement_diagnostic());
     }
-    Ok(serde_json::Value::Object(normalized))
+    Ok(Value::Object(normalized))
 }
 
 fn redact_dynamic_context(raw: &str) -> String {
-    fn redact_value(value: &mut serde_json::Value) {
+    fn redact_value(value: &mut Value) {
         match value {
-            serde_json::Value::Object(map) => {
+            Value::Object(map) => {
                 for (key, value) in map {
                     let sensitive = [
                         "token",
@@ -618,14 +608,14 @@ fn redact_dynamic_context(raw: &str) -> String {
                     .iter()
                     .any(|needle| key.to_ascii_lowercase().contains(needle));
                     if sensitive {
-                        *value = serde_json::Value::String("[REDACTED]".to_string());
+                        *value = Value::String("[REDACTED]".to_string());
                     } else {
                         redact_value(value);
                     }
                 }
             }
-            serde_json::Value::Array(values) => values.iter_mut().for_each(redact_value),
-            serde_json::Value::String(text) => {
+            Value::Array(values) => values.iter_mut().for_each(redact_value),
+            Value::String(text) => {
                 let lower = text.to_ascii_lowercase();
                 if [
                     "-----begin",
@@ -645,7 +635,7 @@ fn redact_dynamic_context(raw: &str) -> String {
             _ => {}
         }
     }
-    if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) {
+    if let Ok(mut value) = serde_json::from_str::<Value>(raw) {
         redact_value(&mut value);
         return value.to_string();
     }
@@ -843,15 +833,12 @@ mod redaction_tests {
 
 #[async_trait]
 impl Tool for LoadSkillTool {
-    fn name(&self) -> &str {
-        "load_skill"
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "load_skill",
+        "Load a skill's detailed SKILL.md instructions by skill_id.",
+    );
 
-    fn description(&self) -> &str {
-        "Load a skill's detailed SKILL.md instructions by skill_id."
-    }
-
-    fn parameters_schema(&self) -> serde_json::Value {
+    fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
@@ -864,24 +851,13 @@ impl Tool for LoadSkillTool {
         })
     }
 
-    async fn invoke(
-        &self,
-        args: serde_json::Value,
-        ctx: ToolCtx,
-    ) -> Result<ToolOutcome, ToolError> {
-        let parsed: LoadSkillArgs = serde_json::from_value(args).map_err(|err| {
-            ToolError::InvalidArguments(format!("Invalid load_skill args: {err}"))
-        })?;
+    async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
+        let parsed: LoadSkillArgs = serde_json::from_value(args)
+            .map_err_context("Invalid load_skill args", ToolError::InvalidArguments)?;
         let skill_id = parsed.skill_id.trim();
-        if skill_id.is_empty() {
-            return Err(ToolError::invalid_arguments(
-                "skill_id must be a non-empty string",
-            ));
-        }
+        ToolError::invalid_if(skill_id.is_empty(), "skill_id must be a non-empty string")?;
 
-        let session_id = ctx.session_id().ok_or_else(|| {
-            ToolError::execution("load_skill requires a session_id in tool context")
-        })?;
+        let session_id = ctx.require_session_id("load_skill")?;
         let store = self.access.skill_store(ctx.session_id()).await?;
         let reused_published_activation =
             validate_runtime_activation(&self.access, store.as_ref(), session_id, skill_id).await?;
@@ -921,11 +897,10 @@ impl Tool for LoadSkillTool {
             .await
             .and_then(|entries| entries.into_iter().find(|entry| entry.id == skill_id))
             .ok_or_else(|| ToolError::execution("pinned workflow catalog entry is missing"))?;
-        if catalog_entry.kind != bamboo_skills::WorkflowKind::Instruction {
-            return Err(ToolError::invalid_arguments(
-                "orchestration workflows cannot be loaded as instruction skills; use workflow_run",
-            ));
-        }
+        ToolError::invalid_if(
+            catalog_entry.kind != bamboo_skills::WorkflowKind::Instruction,
+            "orchestration workflows cannot be loaded as instruction skills; use workflow_run",
+        )?;
         let mut session = self
             .access
             .session_for_context(Some(session_id))
@@ -937,30 +912,23 @@ impl Tool for LoadSkillTool {
             Some(skill_id),
         )
         .map_err(ToolError::Execution)?;
-        if reused_published_activation && !validated_current_pin {
-            return Err(ToolError::execution(
-                "Pinned workflow activation changed before loading",
-            ));
-        }
+        ToolError::fail_if(
+            reused_published_activation && !validated_current_pin,
+            "Pinned workflow activation changed before loading",
+        )?;
         let automatic_selection = validated_current_pin
-            && session
-                .metadata
-                .get(SKILL_RUNTIME_SELECTION_SOURCE_KEY)
-                .is_some_and(|source| source == "auto");
-        if automatic_selection
-            && session
-                .metadata
-                .get(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY)
-                .and_then(|raw| serde_json::from_str::<bamboo_skills::ActiveWorkflow>(raw).ok())
-                .is_some_and(|active| {
-                    active.status == bamboo_skills::WorkflowActivationStatus::Active
-                        && active.id != skill_id
-                })
-        {
-            return Err(ToolError::invalid_arguments(
-                "An automatic Skill is already active for this execution",
-            ));
-        }
+            && session.raw_metadata(SKILL_RUNTIME_SELECTION_SOURCE_KEY) == Some("auto");
+        ToolError::invalid_if(
+            automatic_selection
+                && session
+                    .metadata_json::<bamboo_skills::ActiveWorkflow>(
+                        bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY,
+                    )
+                    .is_some_and(|active| {
+                        active.status == WorkflowActivationStatus::Active && active.id != skill_id
+                    }),
+            "An automatic Skill is already active for this execution",
+        )?;
         // Direct SDK/tool integrations may pin through the guarded fallback
         // above without running the agent's setup publisher. Materialize the
         // same immutable catalog/snapshot metadata from that pin; never rebuild
@@ -974,8 +942,8 @@ impl Tool for LoadSkillTool {
                 .pinned_activation_catalog_entries(session_id)
                 .await
                 .ok_or_else(|| ToolError::execution("pinned workflow catalog is unavailable"))?;
-            session.metadata.insert(
-                bamboo_skills::runtime_metadata::SKILL_RUNTIME_SELECTED_CATALOG_KEY.to_string(),
+            session.set_raw_metadata(
+                bamboo_skills::runtime_metadata::SKILL_RUNTIME_SELECTED_CATALOG_KEY,
                 serde_json::to_string(&pinned_catalog)
                     .map_err(|_| ToolError::execution("pinned workflow catalog is invalid"))?,
             );
@@ -994,29 +962,26 @@ impl Tool for LoadSkillTool {
                 store.export_activation_snapshot(session_id).await
             }
             .ok_or_else(|| ToolError::execution("pinned workflow snapshot is unavailable"))?;
-            session.metadata.insert(
-                bamboo_skills::runtime_metadata::SKILL_RUNTIME_PINNED_SNAPSHOT_KEY.to_string(),
+            session.set_raw_metadata(
+                bamboo_skills::runtime_metadata::SKILL_RUNTIME_PINNED_SNAPSHOT_KEY,
                 serde_json::to_string(&snapshot)
                     .map_err(|_| ToolError::execution("pinned workflow snapshot is invalid"))?,
             );
         }
-        if let Some(selection) = session
-            .metadata
-            .get(bamboo_skills::WORKFLOW_SELECTION_METADATA_KEY)
-            .and_then(|raw| serde_json::from_str::<bamboo_skills::WorkflowSelection>(raw).ok())
-        {
+        if let Some(selection) = session.metadata_json::<bamboo_skills::WorkflowSelection>(
+            bamboo_skills::WORKFLOW_SELECTION_METADATA_KEY,
+        ) {
             bamboo_domain::validate_schema(&catalog_entry.argument_schema, &selection.args)
-                .map_err(|error| {
-                    ToolError::InvalidArguments(format!(
-                        "workflow arguments do not match the pinned schema: {error}"
-                    ))
-                })?;
+                .map_err_context(
+                    "workflow arguments do not match the pinned schema",
+                    ToolError::InvalidArguments,
+                )?;
         }
         let dynamic_context = self
             .resolve_dynamic_context(&skill, &mut session, &ctx)
             .await?;
-        session.metadata.insert(
-            bamboo_skills::WORKFLOW_LAST_DYNAMIC_CONTEXT_METADATA_KEY.to_string(),
+        session.set_raw_metadata(
+            bamboo_skills::WORKFLOW_LAST_DYNAMIC_CONTEXT_METADATA_KEY,
             serde_json::to_string(&dynamic_context).unwrap_or_else(|_| "[]".to_string()),
         );
         if automatic_selection {
@@ -1025,12 +990,11 @@ impl Tool for LoadSkillTool {
                 .remove(bamboo_skills::runtime_metadata::SKILL_RUNTIME_ACTIVATION_ERROR_KEY);
         }
         let activation_stopped = dynamic_context.iter().any(|block| {
-            block.status == bamboo_skills::WorkflowActivationStatus::Degraded
-                && block.stop_on_failure
+            block.status == WorkflowActivationStatus::Degraded && block.stop_on_failure
         });
         if activation_stopped {
-            session.metadata.insert(
-                bamboo_skills::runtime_metadata::SKILL_RUNTIME_ACTIVATION_ERROR_KEY.to_string(),
+            session.set_raw_metadata(
+                bamboo_skills::runtime_metadata::SKILL_RUNTIME_ACTIVATION_ERROR_KEY,
                 serde_json::to_string(&dynamic_context).unwrap_or_else(|_| {
                     "dynamic workflow context degraded before activation".to_string()
                 }),
@@ -1079,33 +1043,30 @@ impl Tool for LoadSkillTool {
             "instructions": skill.prompt,
             "dynamic_context": dynamic_context,
         });
-        let fingerprint = hex::encode(Sha256::digest(canonical_context.to_string().as_bytes()));
+        let fingerprint = bamboo_domain::sha256_hex(canonical_context.to_string().as_bytes());
         let mut loaded_ids = session
             .metadata
             .get(LOADED_SKILL_IDS_METADATA_KEY)
             .map(|raw| access_control::parse_loaded_skill_ids(raw))
             .unwrap_or_default();
         loaded_ids.insert(skill_id.to_string());
-        session.metadata.insert(
-            LOADED_SKILL_IDS_METADATA_KEY.to_string(),
+        session.set_raw_metadata(
+            LOADED_SKILL_IDS_METADATA_KEY,
             access_control::serialize_loaded_skill_ids(&loaded_ids),
         );
-        session.metadata.insert(
-            LAST_LOADED_SKILL_ID_METADATA_KEY.to_string(),
-            skill_id.to_string(),
-        );
-        session.metadata.insert(
-            LAST_LOADED_SKILL_SUMMARY_METADATA_KEY.to_string(),
+        session.set_raw_metadata(LAST_LOADED_SKILL_ID_METADATA_KEY, skill_id.to_string());
+        session.set_raw_metadata(
+            LAST_LOADED_SKILL_SUMMARY_METADATA_KEY,
             json!({"skill_id": skill_id, "loaded_count": loaded_ids.len()}).to_string(),
         );
         let already_active = session
-            .metadata
-            .get(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY)
-            .and_then(|raw| serde_json::from_str::<bamboo_skills::ActiveWorkflow>(raw).ok())
+            .metadata_json::<bamboo_skills::ActiveWorkflow>(
+                bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY,
+            )
             .is_some_and(|active| {
                 active.id == skill_id
                     && active.revision == revision
-                    && active.status == bamboo_skills::WorkflowActivationStatus::Active
+                    && active.status == WorkflowActivationStatus::Active
             });
         if already_active {
             // Repeated model calls may reload the payload, but they are not a
@@ -1116,8 +1077,10 @@ impl Tool for LoadSkillTool {
                 "workflow loaded state could not be persisted",
             )
             .await?;
-            return Ok(ToolOutcome::Completed(
-                ToolResult::text(true, receipt.to_string()).with_display_preference("Collapsible"),
+            return Ok(ToolOutcome::text_with_display(
+                true,
+                receipt.to_string(),
+                "Collapsible",
             ));
         }
         let active = match bamboo_skills::record_loaded_workflow_activation(
@@ -1127,8 +1090,8 @@ impl Tool for LoadSkillTool {
         ) {
             Ok(active) => active,
             Err(diagnostic) => {
-                session.metadata.insert(
-                    bamboo_skills::runtime_metadata::SKILL_RUNTIME_ACTIVATION_ERROR_KEY.to_string(),
+                session.set_raw_metadata(
+                    bamboo_skills::runtime_metadata::SKILL_RUNTIME_ACTIVATION_ERROR_KEY,
                     serde_json::to_string(&diagnostic)
                         .unwrap_or_else(|_| diagnostic.message.clone()),
                 );
@@ -1147,19 +1110,17 @@ impl Tool for LoadSkillTool {
                     "degraded workflow activation could not be persisted",
                 )
                 .await?;
-                return Ok(ToolOutcome::Completed(
-                    ToolResult::text(
-                        true,
-                        json!({
-                            "skill_id": skill_id,
-                            "revision": revision,
-                            "source": catalog_entry.source,
-                            "kind": catalog_entry.kind,
-                            "activation_status": "degraded",
-                        })
-                        .to_string(),
-                    )
-                    .with_display_preference("Collapsible"),
+                return Ok(ToolOutcome::text_with_display(
+                    true,
+                    json!({
+                        "skill_id": skill_id,
+                        "revision": revision,
+                        "source": catalog_entry.source,
+                        "kind": catalog_entry.kind,
+                        "activation_status": "degraded",
+                    })
+                    .to_string(),
+                    "Collapsible",
                 ));
             }
         };
@@ -1170,9 +1131,7 @@ impl Tool for LoadSkillTool {
         )
         .await?;
         let pending_event = session
-            .metadata
-            .get(bamboo_skills::WORKFLOW_ACTIVATION_EVENT_METADATA_KEY)
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .metadata_json::<Value>(bamboo_skills::WORKFLOW_ACTIVATION_EVENT_METADATA_KEY)
             .ok_or_else(|| ToolError::execution("workflow activation event metadata is invalid"))?;
         let activation_event = bamboo_agent_core::AgentEvent::WorkflowActivated {
             event_id: bamboo_skills::workflow_lifecycle_event_id(session_id, &pending_event),
@@ -1197,8 +1156,10 @@ impl Tool for LoadSkillTool {
             }
         }
 
-        Ok(ToolOutcome::Completed(
-            ToolResult::text(true, receipt.to_string()).with_display_preference("Collapsible"),
+        Ok(ToolOutcome::text_with_display(
+            true,
+            receipt.to_string(),
+            "Collapsible",
         ))
     }
 }

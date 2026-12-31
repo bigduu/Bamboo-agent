@@ -6,6 +6,7 @@
 //! own provider/model reviews the action off-loop; failures and ambiguous
 //! verdicts deny without opening a human approval prompt.
 
+use bamboo_domain::poison::recover_silently;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -44,10 +45,7 @@ struct LiveReviewGuard<'a> {
 
 impl Drop for LiveReviewGuard<'_> {
     fn drop(&mut self) {
-        let mut reviews = self
-            .reviews
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut reviews = recover_silently(self.reviews.lock());
         if reviews
             .get(&self.id)
             .is_some_and(|entry| Arc::ptr_eq(entry, &self.current))
@@ -169,10 +167,7 @@ impl ParentAgentApprovalReviewer {
 
     fn register_live(&self, review: Arc<LiveParentReview>) -> Option<LiveReviewGuard<'_>> {
         let id = review.request.id.to_string();
-        let mut reviews = self
-            .live_reviews
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut reviews = recover_silently(self.live_reviews.lock());
         if reviews.contains_key(&id) {
             return None;
         }
@@ -348,10 +343,7 @@ impl bamboo_server_tools::ParentRequestReplyPort for ParentAgentApprovalReviewer
             let state = outcome::expire(&self.sessions, &envelope)
                 .await
                 .map_err(|_| "Expired ParentRequest denial is unconfirmed")?;
-            if let Some(live) = self
-                .live_reviews
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            if let Some(live) = recover_silently(self.live_reviews.lock())
                 .get(request_id)
                 .cloned()
             {
@@ -365,10 +357,7 @@ impl bamboo_server_tools::ParentRequestReplyPort for ParentAgentApprovalReviewer
                 _ => Err("Expired ParentRequest denial is unconfirmed".into()),
             };
         }
-        let live = self
-            .live_reviews
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        let live = recover_silently(self.live_reviews.lock())
             .get(request_id)
             .cloned()
             .ok_or("ParentRequest has no current live Child approval scope")?;
@@ -377,23 +366,12 @@ impl bamboo_server_tools::ParentRequestReplyPort for ParentAgentApprovalReviewer
             policy_revision,
             ..
         } = &typed.kind;
-        let stamp = live.scope.stamp();
         let live_request = serde_json::to_value(&live.request)
             .map_err(|_| "Live ParentRequest proof is invalid")?;
         let canonical_request = serde_json::to_value(&envelope)
             .map_err(|_| "Canonical ParentRequest proof is invalid")?;
         if live_request != canonical_request
-            || live.scope.deadline() != typed.deadline
-            || stamp.get("host_scope").and_then(serde_json::Value::as_str)
-                != Some(typed.activation.host_scope.as_str())
-            || stamp.get("attempt").and_then(serde_json::Value::as_u64)
-                != Some(u64::from(typed.activation.attempt))
-            || stamp.get("run").and_then(serde_json::Value::as_str)
-                != Some(typed.activation.run.as_str())
-            || stamp.get("epoch").and_then(serde_json::Value::as_u64)
-                != Some(typed.activation.epoch)
-            || stamp.get("reply").and_then(serde_json::Value::as_str)
-                != Some(typed.activation.reply.as_str())
+            || !live.scope.matches_activation(&typed)
             || live.policy_revision != *policy_revision
             || policy.policy_revision() != *policy_revision
         {
@@ -406,10 +384,9 @@ impl bamboo_server_tools::ParentRequestReplyPort for ParentAgentApprovalReviewer
                 .ok_or("Live permission request is unavailable")?,
         )
         .map_err(|_| "Live permission request is invalid")?;
-        let digest = SessionMessageId::stable(
-            "permission-operation",
-            &serde_json::to_value(&permission).map_err(|_| "Live permission request is invalid")?,
-        );
+        let digest = permission
+            .operation_digest()
+            .map_err(|_| "Live permission request is invalid")?;
         if permission.request_generation != typed.generation
             || permission.policy_revision != *policy_revision
             || digest.as_str() != operation_digest
@@ -1699,6 +1676,20 @@ mod tests {
         assert_eq!(typed.activation.attempt, 0);
         assert_eq!(typed.activation.run, "fixture-run");
         assert!(typed.deadline > chrono::Utc::now());
+        let pair = typed.forced_permission_messages(&parent).unwrap();
+        assert_eq!(pair.request, parent.messages.first());
+        assert_eq!(pair.terminal, parent.messages.get(1));
+        let mut reordered = parent.clone();
+        reordered.messages.swap(0, 1);
+        assert!(typed.forced_permission_messages(&reordered).is_none());
+        for message in &parent.messages[..2] {
+            let mut duplicate = parent.clone();
+            duplicate.messages.push(message.clone());
+            assert!(typed.forced_permission_messages(&duplicate).is_none());
+            duplicate.messages.last_mut().unwrap().id = "other".into();
+            assert!(typed.forced_permission_messages(&duplicate).is_none());
+        }
+
         let ParentRequestKind::ForcedPermission { options, .. } = typed.kind;
         assert_eq!(
             options,

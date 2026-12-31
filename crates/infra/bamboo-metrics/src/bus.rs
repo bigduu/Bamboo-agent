@@ -9,6 +9,7 @@ use crate::events::{MetricsEvent, SystemEvent};
 ///
 /// Uses `try_send` for non-blocking emission. If the channel is full,
 /// events are dropped and counted in the `dropped` counter.
+#[derive(Clone)]
 pub struct MetricsBus {
     tx: mpsc::Sender<MetricsEvent>,
     dropped: Arc<AtomicU64>,
@@ -64,15 +65,6 @@ impl MetricsBus {
     /// Check if the channel is closed (receiver dropped)
     pub fn is_closed(&self) -> bool {
         self.tx.is_closed()
-    }
-}
-
-impl Clone for MetricsBus {
-    fn clone(&self) -> Self {
-        Self {
-            tx: self.tx.clone(),
-            dropped: Arc::clone(&self.dropped),
-        }
     }
 }
 

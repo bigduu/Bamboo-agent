@@ -7,7 +7,6 @@ use bamboo_skills::named_agents::{
     BuiltinDelegate, NamedAgentDefinition, NamedAgentProfileIdentity, NamedAgentProfileSource,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::ChildSessionError;
 
@@ -72,7 +71,7 @@ fn rejected() -> ChildSessionError {
 }
 
 fn hash(text: &str) -> String {
-    hex::encode(Sha256::digest(text.as_bytes()))
+    bamboo_domain::sha256_hex(text.as_bytes())
 }
 
 /// Host-only creation from the exact preflight snapshot. No model tool can supply it.
@@ -118,7 +117,7 @@ impl ResolvedChildProfile {
                             .model_ref
                             .as_ref()
                             .map(|model| model.provider.as_str())
-                            .or_else(|| parent.metadata.get("provider_name").map(String::as_str))
+                            .or_else(|| parent.raw_metadata("provider_name"))
                             .unwrap_or(default_provider),
                         hint,
                     )
@@ -255,18 +254,11 @@ impl ResolvedChildProfile {
             name: self.identity.name,
             source: serde_json::to_value(self.identity.source).map_err(|_| rejected())?,
             project_id: self.identity.project_id.map(|id| id.to_string()),
-            scope_project_id:
-                match crate::project_context::ProjectContextResolver::session_project_identity(
-                    child,
-                ) {
-                    crate::project_context::SessionProjectIdentity::Assigned(id) => {
-                        Some(id.to_string())
-                    }
-                    crate::project_context::SessionProjectIdentity::Unassigned => None,
-                    crate::project_context::SessionProjectIdentity::Invalid { .. } => {
-                        return Err(rejected())
-                    }
-                },
+            scope_project_id: crate::project_context::ProjectContextResolver::checked_project_id(
+                child,
+                |_, _| rejected(),
+            )?
+            .map(|id| id.to_string()),
             revision: self.identity.revision,
             child_id: child.id.clone(),
             child_created_at: child.created_at,
@@ -274,15 +266,12 @@ impl ResolvedChildProfile {
             root_id: child.root_session_id.clone(),
             model: child.model.clone(),
             model_ref: child.model_ref.clone(),
-            read_only: child
-                .agent_runtime_state
-                .as_ref()
-                .is_some_and(|r| r.read_only),
+            read_only: child.runtime_read_only(),
             prompt_sha256: hash(base),
             tools,
         };
-        child.metadata.insert(
-            NAMED_PROFILE_BINDING_KEY.into(),
+        child.set_raw_metadata(
+            NAMED_PROFILE_BINDING_KEY,
             serde_json::to_string(&binding).map_err(|_| rejected())?,
         );
         Ok(())
@@ -359,11 +348,7 @@ fn read_binding(session: &Session) -> Result<Option<Binding>, ChildSessionError>
             .collect::<std::collections::BTreeSet<_>>()
             .len()
             != binding.tools.len()
-        || binding.read_only
-            != session
-                .agent_runtime_state
-                .as_ref()
-                .is_some_and(|r| r.read_only)
+        || binding.read_only != session.runtime_read_only()
         || session
             .metadata
             .get("base_system_prompt")
@@ -475,7 +460,7 @@ pub(super) fn supports_member_report(parent: &Session, child: &Session) -> bool 
         | TICKET_CREATOR_ROLE
         | crate::execution::child_completion::LOCAL_CHAT_DELEGATION_ROLE => false,
         _ => {
-            if child.metadata.get("spawned_by").map(String::as_str) != Some("SubAgent")
+            if child.raw_metadata("spawned_by") != Some("SubAgent")
                 || role.len() > 128
                 || role.trim() != role
                 || !super::delivery::dispatch_only(parent)

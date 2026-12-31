@@ -103,8 +103,7 @@ pub(super) fn proxy_fingerprint(config: &Config) -> Option<String> {
     let (username, password) = config
         .proxy_auth
         .as_ref()
-        .map(|a| (a.username.as_str(), a.password.as_str()))
-        .unwrap_or(("", ""));
+        .map_or(("", ""), |a| (a.username.as_str(), a.password.as_str()));
 
     // Hash to avoid keeping raw password copies outside the global config.
     let mut hasher = Sha256::new();

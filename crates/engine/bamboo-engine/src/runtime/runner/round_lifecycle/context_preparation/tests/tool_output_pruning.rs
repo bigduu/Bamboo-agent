@@ -1,6 +1,5 @@
-use super::super::{
-    maybe_apply_summary_context_compression_with_budget, retrieval_window_preflight,
-};
+use super::super::RequestProjection;
+use super::super::{apply_summary_compression, retrieval_window_preflight};
 use super::*;
 
 pub(super) fn history_schema() -> ToolSchema {
@@ -180,10 +179,7 @@ async fn pruning_uses_fresh_provider_pressure_and_invalidates_usage_only_after_r
     for expected_previews in 1..=2 {
         let projection = retrieval_window_preflight(
             &session,
-            &config,
-            "test-model",
-            &tools,
-            &llm,
+            RequestProjection::new(&config, "test-model", &tools, &llm),
             &budget,
             &counter,
         )
@@ -192,13 +188,10 @@ async fn pruning_uses_fresh_provider_pressure_and_invalidates_usage_only_after_r
         assert!(projection.active_tokens < budget.compression_thresholds().trigger_tokens);
         session.token_usage = Some(pressure_usage(14_000, 16_000));
 
-        let summarized = maybe_apply_summary_context_compression_with_budget(
+        let summarized = apply_summary_compression(
             &mut session,
-            &config,
-            "test-model",
+            RequestProjection::new(&config, "test-model", &tools, &llm),
             "old-tools",
-            &tools,
-            &llm,
             raw_budget,
             None,
             "test",

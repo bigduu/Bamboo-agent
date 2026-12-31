@@ -6,7 +6,7 @@ use super::{
     compact_main::{self, CompactMainAuthority},
     history_log, runtime_sidecar_snapshot, SessionControlPlane, RUNTIME_SIDECAR_FILE,
 };
-use bamboo_domain::{AgentStatusState, Session, SessionKind};
+use bamboo_domain::{AgentStatusState, Session};
 use std::{
     io::{self, Read},
     path::Path,
@@ -28,8 +28,7 @@ pub(super) fn reference(session: &Session) -> io::Result<Option<Vec<u8>>> {
     let Some(run) = session.agent_runtime_state.as_ref() else {
         return Ok(None);
     };
-    if session.kind != SessionKind::Root
-        || !session.authority_identity.is_ordinary()
+    if !session.has_ordinary_root_authority()
         || run.status != AgentStatusState::Running
         || session.pending_question.is_some()
         || session
@@ -56,7 +55,7 @@ pub(super) fn identity(bytes: &[u8]) -> io::Result<Session> {
     let (authority, _, _): (CompactMainAuthority, String, Option<String>) =
         serde_json::from_slice(bytes.strip_prefix(MAGIC).ok_or_else(invalid)?)?;
     let session = authority.into_snapshot_session();
-    if session.kind != SessionKind::Root || !session.authority_identity.is_ordinary() {
+    if !session.has_ordinary_root_authority() {
         return Err(invalid());
     }
     Ok(session)

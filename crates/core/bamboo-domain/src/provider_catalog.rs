@@ -11,25 +11,21 @@ pub struct ProviderDescriptor {
 
 /// Capabilities declared for a specific model.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ModelCapabilities {
+    // A missing wire flag means false, while locally built capabilities opt in.
     #[serde(default)]
     pub supports_tools: bool,
-    #[serde(default = "default_vision_support")]
     pub supports_vision: bool,
-    #[serde(default)]
     pub supports_reasoning: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_streaming: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_context_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_input_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
-}
-
-fn default_vision_support() -> bool {
-    true
 }
 
 impl Default for ModelCapabilities {
@@ -101,6 +97,7 @@ mod tests {
         assert!(c.supports_tools);
         assert!(c.supports_vision);
         let legacy: ModelCapabilities = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.supports_tools);
         assert!(legacy.supports_vision);
         let disabled: ModelCapabilities =
             serde_json::from_str(r#"{"supports_vision":false}"#).unwrap();

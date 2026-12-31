@@ -1,3 +1,4 @@
+use bamboo_domain::JsonFields;
 use reqwest::{Response, StatusCode};
 
 pub(super) const CONNECTOR_BODY_LIMIT: usize = 16 * 1024;
@@ -21,12 +22,12 @@ pub(crate) fn is_connector_recovery(status: StatusCode, body: &str) -> bool {
         return false;
     }
     if !matches!(
-        error.get("type").and_then(|v| v.as_str()),
+        error.str_field("type"),
         Some("auth_error" | "authentication_error")
     ) {
         return false;
     }
-    let Some(message) = error.get("message").and_then(|v| v.as_str()) else {
+    let Some(message) = error.str_field("message") else {
         return false;
     };
     let normalized = message

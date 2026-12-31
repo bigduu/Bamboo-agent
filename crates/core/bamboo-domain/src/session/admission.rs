@@ -4,6 +4,7 @@
 //! runs inside `commit`, under the same lock used by the caller's cancellation
 //! guard. A cancelled caller therefore cannot race a late delivery commit.
 
+use crate::poison::recover_silently;
 use std::future::poll_fn;
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
@@ -23,6 +24,18 @@ pub enum AdmissionCommit<T> {
     Cancelled,
 }
 
+impl<T> AdmissionCommit<T> {
+    /// Transform the result of a new commit only. Neither an earlier commit nor
+    /// cancellation grants permission to publish the caller's payload.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> AdmissionCommit<U> {
+        match self {
+            Self::Committed(value) => AdmissionCommit::Committed(f(value)),
+            Self::AlreadyCommitted => AdmissionCommit::AlreadyCommitted,
+            Self::Cancelled => AdmissionCommit::Cancelled,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct AdmissionState {
     state: State,
@@ -34,6 +47,17 @@ struct AdmissionState {
 pub struct AdmissionGate(Arc<Mutex<AdmissionState>>);
 
 impl AdmissionGate {
+    // Explicit cancellation and a deadline observed at commit must both
+    // release this lock before waking a waiter that may check the same gate.
+    fn cancel_pending(mut inner: std::sync::MutexGuard<'_, AdmissionState>) {
+        inner.state = State::Cancelled;
+        let waiters = std::mem::take(&mut inner.cancellation_waiters);
+        drop(inner);
+        for waiter in waiters {
+            waiter.wake();
+        }
+    }
+
     /// Bound the physical commit itself. This is not a timer or a recovered
     /// grant; caller cancellation still uses the same commit/cancel mutex.
     pub fn with_deadline(deadline: std::time::Instant) -> Self {
@@ -51,17 +75,9 @@ impl AdmissionGate {
     }
 
     pub fn cancel_if_pending(&self) {
-        let mut inner = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inner = recover_silently(self.0.lock());
         if inner.state == State::Pending {
-            inner.state = State::Cancelled;
-            let waiters = std::mem::take(&mut inner.cancellation_waiters);
-            drop(inner);
-            for waiter in waiters {
-                waiter.wake();
-            }
+            Self::cancel_pending(inner);
         }
     }
 
@@ -70,10 +86,7 @@ impl AdmissionGate {
     /// no lost wakeup between a caller dropping and an owner parking.
     pub async fn cancelled(&self) {
         poll_fn(|cx| {
-            let mut inner = self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut inner = recover_silently(self.0.lock());
             if inner.state == State::Cancelled {
                 Poll::Ready(())
             } else {
@@ -91,19 +104,11 @@ impl AdmissionGate {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .state
-            == State::Cancelled
+        recover_silently(self.0.lock()).state == State::Cancelled
     }
 
     pub fn is_committed(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .state
-            == State::Committed
+        recover_silently(self.0.lock()).state == State::Committed
     }
 
     /// Runs a synchronous, non-yielding admission commit. An error leaves the
@@ -112,21 +117,13 @@ impl AdmissionGate {
         &self,
         commit: impl FnOnce() -> Result<T, E>,
     ) -> Result<AdmissionCommit<T>, E> {
-        let mut inner = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = recover_silently(self.0.lock());
         if inner.state == State::Pending
             && inner
                 .deadline
                 .is_some_and(|deadline| std::time::Instant::now() >= deadline)
         {
-            inner.state = State::Cancelled;
-            let waiters = std::mem::take(&mut inner.cancellation_waiters);
-            drop(inner);
-            for waiter in waiters {
-                waiter.wake();
-            }
+            Self::cancel_pending(inner);
             return Ok(AdmissionCommit::Cancelled);
         }
         match inner.state {

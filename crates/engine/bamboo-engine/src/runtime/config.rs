@@ -1,17 +1,18 @@
+use bamboo_agent_core::{AgentError, GoldConfidence};
+use bamboo_domain::{
+    JsonFields, ReasoningEffort, ResultContext, RuntimeSessionPersistence, SessionInboxPort,
+    SessionMessageId, SessionSkillRequest,
+};
+use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bamboo_agent_core::storage::AttachmentReader;
-use bamboo_agent_core::storage::Storage;
+use bamboo_agent_core::storage::{AttachmentReader, Storage};
 use bamboo_agent_core::tools::ToolSchema;
-use bamboo_agent_core::GoldConfidence;
 use bamboo_compression::TokenBudget;
-use bamboo_config::MemoryConfig;
-use bamboo_config::PermissionMode;
-use bamboo_domain::ReasoningEffort;
-use bamboo_domain::RuntimeSessionPersistence;
+use bamboo_config::{MemoryConfig, PermissionMode};
 use bamboo_llm::LLMProvider;
 use bamboo_metrics::MetricsCollector;
 use bamboo_skills::SkillManager;
@@ -110,45 +111,32 @@ pub struct AuxiliaryModelConfig {
 /// this prompt can supply its startup observation.
 pub const GOAL_KICKOFF_KIND: &str = "gold_goal_resume";
 
-fn default_gold_max_output_tokens() -> u32 {
-    1024
-}
-
-fn default_gold_min_confidence() -> GoldConfidence {
-    GoldConfidence::Medium
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct GoldConfig {
-    #[serde(default)]
     pub recovery: super::goal_recovery::GoalRecoveryPolicy,
     /// Allow one startup wake from a committed continuation before another
     /// provider round or tool effect was admitted.
-    #[serde(default)]
     pub resume_after_restart: bool,
     /// Master switch for Gold observe-only evaluation.
-    #[serde(default)]
     pub enabled: bool,
     /// Independent switch for Phase 2 low-risk auto-answer.
     ///
     /// Kept separate from `enabled` so Phase 1 observe-only users do not
     /// implicitly opt into automatic clarification responses.
-    #[serde(default)]
     pub auto_answer_enabled: bool,
     /// Independent switch for Phase 3 server-side auto-continue.
     ///
     /// Kept separate from both `enabled` and `auto_answer_enabled` so users can
     /// opt into terminal auto-resume explicitly without enabling other Gold
     /// automation behaviors.
-    #[serde(default)]
     pub auto_continue_enabled: bool,
     /// Opt into Gold observations after work rounds in an autonomous Goal.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub post_round_evaluation_enabled: bool,
     /// Optional dedicated model for Gold evaluation. Falls back to fast model,
     /// then the main chat model when absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model_name: Option<String>,
     /// The user's goal for this session.
     ///
@@ -156,14 +144,13 @@ pub struct GoldConfig {
     /// surfaced to the *main* executing agent as a persistent system-prompt
     /// block so it actively works toward it. The Gold evaluator also measures
     /// progress against this text.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub goal: Option<String>,
     /// Optional custom prompt suffix appended to the built-in Gold evaluator
     /// prompt. This tunes the judge only; it does not set the goal.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub evaluation_prompt: Option<String>,
     /// Output token limit for the Gold evaluator call.
-    #[serde(default = "default_gold_max_output_tokens")]
     pub max_output_tokens: u32,
     /// Legacy field retained for SDK source compatibility.
     /// Automatic continuation follows the terminal review and run guards.
@@ -172,7 +159,6 @@ pub struct GoldConfig {
     /// Minimum evaluator confidence required before Gold auto-continues or
     /// auto-answers. Defaults to `medium` so the loop fires on reasonably
     /// confident verdicts rather than only `high`.
-    #[serde(default = "default_gold_min_confidence")]
     pub min_auto_continue_confidence: GoldConfidence,
 }
 
@@ -188,9 +174,9 @@ impl Default for GoldConfig {
             model_name: None,
             goal: None,
             evaluation_prompt: None,
-            max_output_tokens: default_gold_max_output_tokens(),
+            max_output_tokens: 1024,
             max_auto_continuations: 0,
-            min_auto_continue_confidence: default_gold_min_confidence(),
+            min_auto_continue_confidence: GoldConfidence::Medium,
         }
     }
 }
@@ -208,10 +194,6 @@ impl GoldConfig {
     }
 }
 
-fn default_guardian_max_reviews() -> u32 {
-    2
-}
-
 /// Configuration for the guardian adversarial-review terminal gate.
 ///
 /// Mirrors [`GoldConfig`]: a plain, serde-defaulting struct surfaced per run.
@@ -221,13 +203,11 @@ fn default_guardian_max_reviews() -> u32 {
 #[serde(default)]
 pub struct GuardianConfig {
     /// Master switch for the guardian review gate.
-    #[serde(default)]
     pub enabled: bool,
     /// Optional dedicated reviewer model. Falls back to the run's main model.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model_name: Option<String>,
     /// Maximum guardian review passes per run.
-    #[serde(default = "default_guardian_max_reviews")]
     pub max_reviews: u32,
 }
 
@@ -236,7 +216,7 @@ impl Default for GuardianConfig {
         Self {
             enabled: false,
             model_name: None,
-            max_reviews: default_guardian_max_reviews(),
+            max_reviews: 2,
         }
     }
 }
@@ -372,7 +352,7 @@ pub struct ChildApprovalRequest {
     pub question: String,
     /// The raw `awaiting_permission_approval` payload the child's executor built,
     /// so the parent can reuse the existing grant-extraction path verbatim.
-    pub approval_payload: serde_json::Value,
+    pub approval_payload: Value,
 }
 
 /// What the executor should do after delegating a child's approval upward.
@@ -450,7 +430,7 @@ pub trait SkillExecutionHost: Send + Sync {
         session_id: &str,
         execution_id: &str,
         current: Option<&crate::runtime::managers::lifecycle::BoundedInputRequestBatch>,
-    ) -> Result<(), bamboo_agent_core::AgentError>;
+    ) -> Result<(), AgentError>;
 
     /// Adopt only a scope transition already committed by this registered Host.
     /// Ordinary canonical drift is not authorization to renew a Source.
@@ -458,7 +438,7 @@ pub trait SkillExecutionHost: Send + Sync {
         &self,
         _session: &mut bamboo_agent_core::Session,
         _execution_id: &str,
-    ) -> Result<(), bamboo_agent_core::AgentError> {
+    ) -> Result<(), AgentError> {
         Ok(())
     }
 
@@ -466,7 +446,7 @@ pub trait SkillExecutionHost: Send + Sync {
         &self,
         session: &bamboo_agent_core::Session,
         execution_id: &str,
-    ) -> Result<String, bamboo_agent_core::AgentError>;
+    ) -> Result<String, AgentError>;
 
     /// Hosts may omit automatic suggestions for an explicitly named tool.
     /// Keep the normal prompt unless the host can still validate ownership.
@@ -474,7 +454,7 @@ pub trait SkillExecutionHost: Send + Sync {
         &self,
         session: &bamboo_agent_core::Session,
         execution_id: &str,
-    ) -> Result<String, bamboo_agent_core::AgentError> {
+    ) -> Result<String, AgentError> {
         self.render_skill_prompt(session, execution_id).await
     }
 
@@ -493,7 +473,7 @@ pub trait WorkspaceExecutionHost: Send + Sync {
         session: &mut bamboo_agent_core::Session,
         execution_id: &str,
         persistence: &Arc<dyn bamboo_domain::RuntimeSessionPersistence>,
-    ) -> Result<(), bamboo_agent_core::AgentError>;
+    ) -> Result<(), AgentError>;
 
     /// Close this execution's observation before a successor may be dispatched.
     fn finish(&self);
@@ -503,21 +483,18 @@ pub trait WorkspaceExecutionHost: Send + Sync {
 /// never proof of currentness, a Source grant, or permission to invoke a Skill.
 #[derive(Debug, PartialEq)]
 pub struct UntrustedInputObservation {
-    input_id: bamboo_domain::SessionMessageId,
-    request: Option<bamboo_domain::SessionSkillRequest>,
+    input_id: SessionMessageId,
+    request: Option<SessionSkillRequest>,
 }
 
 impl UntrustedInputObservation {
-    pub fn new(
-        input_id: &str,
-        request: Option<&bamboo_domain::SessionSkillRequest>,
-    ) -> Option<Self> {
+    pub fn new(input_id: &str, request: Option<&SessionSkillRequest>) -> Option<Self> {
         // Bound before the owned ID/request copy. Use the existing canonical ID
         // contract, including its path rules, without trimming or normalizing.
         if input_id.is_empty() || input_id.len() > 256 {
             return None;
         }
-        let input_id = bamboo_domain::SessionMessageId::parse(input_id.to_owned()).ok()?;
+        let input_id = SessionMessageId::parse(input_id.to_owned()).ok()?;
         if let Some(request) = request {
             request.validate().ok()?;
         }
@@ -530,7 +507,7 @@ impl UntrustedInputObservation {
     pub fn input_id(&self) -> &str {
         self.input_id.as_str()
     }
-    pub fn request(&self) -> Option<&bamboo_domain::SessionSkillRequest> {
+    pub fn request(&self) -> Option<&SessionSkillRequest> {
         self.request.as_ref()
     }
 }
@@ -649,7 +626,7 @@ impl UntrustedExecutionInputs {
         &self,
         session: &mut bamboo_agent_core::Session,
         persistence: Option<&Arc<dyn RuntimeSessionPersistence>>,
-    ) -> Result<(), bamboo_agent_core::AgentError> {
+    ) -> Result<(), AgentError> {
         let pending = self
             .sdk_pending
             .lock()
@@ -659,9 +636,7 @@ impl UntrustedExecutionInputs {
             return Ok(());
         };
         let execution_id = self.sdk_execution_id.as_deref().unwrap_or("");
-        let invalid = || {
-            bamboo_agent_core::AgentError::Tool("SDK input acceptance could not be verified".into())
-        };
+        let invalid = || AgentError::Tool("SDK input acceptance could not be verified".into());
         if session.id != pending.session_id || execution_id.is_empty() {
             return Err(invalid());
         }
@@ -681,13 +656,13 @@ impl UntrustedExecutionInputs {
         }
         let final_digest = sdk_message_digest(message);
         let created_at = message.created_at;
-        session.validate_conversation_state().map_err(|error| {
-            bamboo_agent_core::AgentError::Tool(format!("session_conversation_changed: {error}"))
-        })?;
+        session
+            .validate_conversation_state()
+            .map_err_context("session_conversation_changed", AgentError::Tool)?;
         let requires_canonical_generation = session.conversation_reset.is_some();
         let persistence = persistence.ok_or_else(|| {
             if requires_canonical_generation {
-                bamboo_agent_core::AgentError::Tool(
+                AgentError::Tool(
                     "session_conversation_changed: canonical input persistence unavailable".into(),
                 )
             } else {
@@ -698,25 +673,15 @@ impl UntrustedExecutionInputs {
         let checkpoint = persistence.checkpoint_runtime_session(session).await;
         original_generation
             .check_canonical(session)
-            .map_err(|error| {
-                bamboo_agent_core::AgentError::Tool(format!(
-                    "session_conversation_changed: {error}"
-                ))
-            })?;
-        checkpoint.map_err(|error| {
-            bamboo_agent_core::AgentError::Tool(format!("SDK input checkpoint failed: {error}"))
-        })?;
+            .map_err_context("session_conversation_changed", AgentError::Tool)?;
+        checkpoint.map_err_context("SDK input checkpoint failed", AgentError::Tool)?;
         let accepted = persistence
             .load_runtime_session(&session.id)
             .await
-            .map_err(|error| {
-                bamboo_agent_core::AgentError::Tool(format!(
-                    "SDK input verification failed: {error}"
-                ))
-            })?
+            .map_err_context("SDK input verification failed", AgentError::Tool)?
             .ok_or_else(|| {
                 if requires_canonical_generation {
-                    bamboo_agent_core::AgentError::Tool(
+                    AgentError::Tool(
                         "session_conversation_changed: canonical input readback unavailable".into(),
                     )
                 } else {
@@ -725,11 +690,7 @@ impl UntrustedExecutionInputs {
             })?;
         original_generation
             .check_canonical(&accepted)
-            .map_err(|error| {
-                bamboo_agent_core::AgentError::Tool(format!(
-                    "session_conversation_changed: {error}"
-                ))
-            })?;
+            .map_err_context("session_conversation_changed", AgentError::Tool)?;
         let mut matching = accepted
             .messages
             .iter()
@@ -781,7 +742,7 @@ impl UntrustedExecutionInputs {
         session: &mut bamboo_agent_core::Session,
         storage: Option<&Arc<dyn bamboo_agent_core::storage::Storage>>,
         persistence: Option<&Arc<dyn bamboo_domain::RuntimeSessionPersistence>>,
-        inbox: Option<&Arc<dyn bamboo_domain::SessionInboxPort>>,
+        inbox: Option<&Arc<dyn SessionInboxPort>>,
     ) -> (crate::runtime::runner::TurnBoundaryRefresh, Option<Self>) {
         let execution_id = crate::runtime::runner::round_prelude::new_execution_id();
         let (refresh, observation) =
@@ -844,10 +805,7 @@ impl UntrustedExecutionInputs {
                         .iter()
                         .map(|record| {
                             Some(UntrustedInputObservation {
-                                input_id: bamboo_domain::SessionMessageId::parse(
-                                    record.input_id.clone(),
-                                )
-                                .ok()?,
+                                input_id: SessionMessageId::parse(record.input_id.clone()).ok()?,
                                 request: record.request.clone(),
                             })
                         })
@@ -919,7 +877,7 @@ impl UntrustedExecutionInputs {
             if message.id.is_empty() || message.id.len() > 256 {
                 return None;
             }
-            let input_id = bamboo_domain::SessionMessageId::parse(message.id.clone()).ok()?;
+            let input_id = SessionMessageId::parse(message.id.clone()).ok()?;
             observations.push(UntrustedInputObservation { input_id, request });
         }
         Self::new(observations)
@@ -928,18 +886,13 @@ impl UntrustedExecutionInputs {
 
 // Read only the exact bounded request, never deserialize/copy the Message,
 // images, body, proof, or publication metadata merely to transport caller data.
-fn copy_checked_request(
-    value: &serde_json::Value,
-) -> Result<bamboo_domain::SessionSkillRequest, ()> {
-    let selections = value
-        .get("selections")
-        .and_then(serde_json::Value::as_array)
-        .ok_or(())?;
+fn copy_checked_request(value: &Value) -> Result<SessionSkillRequest, ()> {
+    let selections = value.array_field("selections").ok_or(())?;
     if selections.is_empty() || selections.len() > 32 {
         return Err(());
     }
     let mode = match value.get("mode") {
-        None | Some(serde_json::Value::Null) => None,
+        None | Some(Value::Null) => None,
         Some(value) => {
             let mode = value.as_str().ok_or(())?;
             if mode.is_empty()
@@ -957,23 +910,14 @@ fn copy_checked_request(
     // I-W validation supplies nonrecursive depth/node/compact-byte checks.
     for selection in selections {
         bamboo_domain::SessionSkillSelection::validate_borrowed(
-            selection
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .ok_or(())?,
-            selection
-                .get("source")
-                .and_then(serde_json::Value::as_str)
-                .ok_or(())?,
-            selection
-                .get("revision")
-                .and_then(serde_json::Value::as_u64)
-                .ok_or(())?,
-            selection.get("args").unwrap_or(&serde_json::Value::Null),
+            selection.str_field("id").ok_or(())?,
+            selection.str_field("source").ok_or(())?,
+            selection.u64_field("revision").ok_or(())?,
+            selection.get("args").unwrap_or(&Value::Null),
         )
         .map_err(|_| ())?;
     }
-    let request = bamboo_domain::SessionSkillRequest {
+    let request = SessionSkillRequest {
         selections: selections
             .iter()
             .map(|selection| bamboo_domain::SessionSkillSelection {
@@ -1000,7 +944,7 @@ pub trait LiveBootstrapHost: Send + Sync {
         owner: bamboo_domain::RootActorRuntimeWrite,
         proof: bamboo_domain::LiveBootstrapProof,
         persistence: Arc<dyn RuntimeSessionPersistence>,
-        inbox: Arc<dyn bamboo_domain::SessionInboxPort>,
+        inbox: Arc<dyn SessionInboxPort>,
         offer: bamboo_llm::retry::LiveBootstrapOffer,
     ) -> std::io::Result<Box<dyn Send>>;
 }
@@ -1055,9 +999,9 @@ pub struct AgentLoopConfig {
     pub(crate) persistence: Option<Arc<dyn RuntimeSessionPersistence>>,
     pub(crate) guidance_active_run_id: Option<String>,
     /// Durable logical-session inbox admitted at safe round boundaries.
-    pub(crate) session_inbox: Option<Arc<dyn bamboo_domain::SessionInboxPort>>,
+    pub(crate) session_inbox: Option<Arc<dyn SessionInboxPort>>,
     /// Restricted to the continuing Work owner at provider boundaries.
-    pub(crate) work_peer_inbox: Option<Arc<dyn bamboo_domain::SessionInboxPort>>,
+    pub(crate) work_peer_inbox: Option<Arc<dyn SessionInboxPort>>,
     pub(crate) mcp_task_messenger: Option<Arc<crate::SessionMessenger>>,
     pub(crate) live_bootstrap_host: Option<Arc<dyn LiveBootstrapHost>>,
     pub(crate) interrupted_resume_context: bool,
@@ -1166,7 +1110,7 @@ pub struct AgentLoopConfig {
     /// the host section or standalone `model_limits.json` has no matching entry
     /// or cannot be loaded, so the engine never does a disk-reading `Config::new()`
     /// (which would also clobber the global env-var cache). #38.
-    pub(crate) legacy_model_limits: Option<serde_json::Value>,
+    pub(crate) legacy_model_limits: Option<Value>,
     /// Optional image fallback behavior applied to *LLM requests only* (never persisted).
     ///
     /// This is intended for text-only provider paths where image parts must be degraded

@@ -30,6 +30,43 @@ pub(crate) struct CredentialSummary {
     pub(crate) updated_at: Option<DateTime<Utc>>,
 }
 
+/// Single-reference endpoints use the first matching status from their
+/// exact read. Without an active reference an orphan is never configured.
+pub(super) fn section_credential(
+    metadata: &bamboo_config::CredentialSectionRuntimeMetadata,
+    reference: Option<&bamboo_config::CredentialRef>,
+    expected_configured: bool,
+) -> CredentialStatusView {
+    let status = reference.and_then(|key| {
+        metadata
+            .credential_statuses
+            .iter()
+            .find(|s| &s.credential_ref == key)
+    });
+    credential_status_view(
+        reference,
+        expected_configured,
+        status,
+        &metadata.credential_health,
+    )
+}
+
+/// Build the index once per multi-channel response. A later entry with
+/// the same reference replaces an earlier one, as in the stored map.
+pub(super) fn indexed_credentials<'a>(
+    statuses: &'a [bamboo_config::CredentialStatus],
+    health: &'a bamboo_config::CredentialStoreHealth,
+) -> impl Fn(Option<&bamboo_config::CredentialRef>, bool) -> CredentialStatusView + 'a {
+    let by_ref = statuses
+        .iter()
+        .map(|s| (&s.credential_ref, s))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    move |reference, expected| {
+        let status = reference.and_then(|key| by_ref.get(key).copied());
+        credential_status_view(reference, expected, status, health)
+    }
+}
+
 pub(crate) fn credential_status_view(
     reference: Option<&bamboo_config::CredentialRef>,
     expected_configured: bool,

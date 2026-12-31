@@ -30,11 +30,7 @@ impl SessionStoreV2 {
         {
             return Err(io::Error::other("invalid Root checkpoint boundary"));
         }
-        if let Some(outcomes) = session
-            .runtime_metadata
-            .as_ref()
-            .and_then(|meta| meta.supervised_root_outcomes.as_ref())
-        {
+        if let Some(outcomes) = session.supervised_root_outcomes() {
             let mut candidate = session.clone();
             candidate.messages.truncate(keep);
             rebase_supervised_input_transcript(&mut candidate, session, outcomes)?;
@@ -54,19 +50,15 @@ impl SessionStoreV2 {
         keep: usize,
     ) -> io::Result<PreparedMessageRestore<'_>> {
         validate_session_id(&expected.id)?;
-        let lifecycle = self.lock_default_writer_lifecycle().await?;
-        let runtime_task = self.lock_runtime_task_sidecar_shared().await?;
-        let writer = self
-            .acquire_session_write_lock(&expected.id, SaveKind::Full)
-            .await?;
         let directory = self.sessions_dir.join(&expected.id);
-        let proof = root_actor_runtime::RootActorWriteProof::new(directory.clone(), owner.clone());
-        let guards = DefaultWriterGuards::shared_with_root_actor(
-            lifecycle,
-            runtime_task,
-            writer,
-            Some(proof),
-        );
+        let guards = self
+            .lock_writer_with_proof(&expected.id, SaveKind::Full, || {
+                Some(root_actor_runtime::RootActorWriteProof::new(
+                    directory.clone(),
+                    owner.clone(),
+                ))
+            })
+            .await?;
         let mut current = self
             .load_session_unlocked(&expected.id)
             .await?

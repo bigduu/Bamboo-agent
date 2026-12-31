@@ -1,5 +1,6 @@
 //! ACP v1 stdio entrypoint for the same runtime as the headless CLI.
 
+use bamboo_domain::ResultContext;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -159,7 +160,7 @@ async fn startup(args: &AcpArgs, data_dir: PathBuf) -> Result<web::Data<AppState
     Ok(web::Data::new(
         AppState::new(data_dir)
             .await
-            .map_err(|error| format!("boot app state: {error}"))?,
+            .error_context("boot app state")?,
     ))
 }
 
@@ -204,7 +205,7 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
             .and_then(|data| {
                 super::originals::validate_layout(root, &data, args.artifacts_dir.as_deref())
             })
-            .map_err(|e| format!("workspace input protection: {e}"))?;
+            .error_context("workspace input protection")?;
     }
     let target = diagnostics
         .track(Stage::ModelResolution, resolve_target(&args, &state))
@@ -382,7 +383,7 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
     }
     diagnostics.record(Stage::Connection, Outcome::from_result(&result), None, None);
     state.shutdown().await;
-    result.map_err(|error| error.to_string())
+    result.stringify_err()
 }
 
 impl Endpoint {

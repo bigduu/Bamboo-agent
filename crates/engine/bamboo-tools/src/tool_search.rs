@@ -6,6 +6,7 @@
 //! and third_party/codex/NOTICE. Eligibility, exact-first references and bounded
 //! deterministic result projection are Bamboo host adaptations.
 
+use bamboo_domain::JsonFields;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
@@ -257,10 +258,10 @@ fn default_tool_search_text(schema: &ToolSchema) -> String {
 }
 
 fn append_schema_search_text(schema: &Value, parts: &mut Vec<String>) {
-    if let Some(description) = schema.get("description").and_then(Value::as_str) {
+    if let Some(description) = schema.str_field("description") {
         push_search_part(parts, description);
     }
-    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+    if let Some(properties) = schema.object_field("properties") {
         for (name, schema) in properties {
             push_search_part(parts, name);
             append_schema_search_text(schema, parts);
@@ -269,7 +270,7 @@ fn append_schema_search_text(schema: &Value, parts: &mut Vec<String>) {
     if let Some(items) = schema.get("items") {
         append_schema_search_text(items, parts);
     }
-    if let Some(variants) = schema.get("anyOf").and_then(Value::as_array) {
+    if let Some(variants) = schema.array_field("anyOf") {
         for variant in variants {
             append_schema_search_text(variant, parts);
         }

@@ -1,4 +1,5 @@
 use crate::types::LLMChunk;
+use bamboo_domain::JsonFields;
 use bamboo_domain::ToolCall;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -147,10 +148,8 @@ impl super::Wire {
                 .or_else(|| item.get("id"))
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            item.get("name").and_then(Value::as_str).map(str::to_owned),
-            item.get("arguments")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            item.str_field("name").map(str::to_owned),
+            item.str_field("arguments").map(str::to_owned),
         )
     }
 }

@@ -1,11 +1,12 @@
 //! Explicit storage leases; no engine consumer opts in through this module.
 use super::*;
+use bamboo_domain::io_error::already_exists;
 use bamboo_domain::{
-    SessionInboxAdministrationPrincipal, SessionInboxConsumerId, SessionInboxDeadLetterInspection,
-    SessionInboxFailureOutcome, SessionInboxFailureReport, SessionInboxLeaseInspection,
-    SessionInboxLeaseRequest, SessionInboxLeaseToken, SessionInboxOwnedClaim, SessionInboxReceipt,
-    SessionInboxWakeCandidate, SessionInboxWakeReadiness, SessionMcpTaskCompletion,
-    SessionMessageId,
+    ResultContext, SessionInboxAdministrationPrincipal, SessionInboxConsumerId,
+    SessionInboxDeadLetterInspection, SessionInboxFailureOutcome, SessionInboxFailureReport,
+    SessionInboxLeaseInspection, SessionInboxLeaseRequest, SessionInboxLeaseToken,
+    SessionInboxOwnedClaim, SessionInboxReceipt, SessionInboxWakeCandidate,
+    SessionInboxWakeReadiness, SessionMcpTaskCompletion, SessionMessageId,
 };
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
@@ -71,7 +72,7 @@ pub(crate) struct LockedInput {
 }
 
 pub(super) enum LeaseTiming<'a> {
-    Absolute(&'a SessionInboxLeaseRequest),
+    Absolute(SessionInboxLeaseRequest),
     ActorInput {
         consumer: &'a SessionInboxConsumerId,
         selected: Option<&'a mut Option<SessionInboxReceipt>>,
@@ -167,8 +168,8 @@ impl StoredLease {
         let Some(raw) = value.get(LEASE_KEY) else {
             return Ok(None);
         };
-        let lease: Self =
-            serde_json::from_value(raw.clone()).map_err(|_| invalid("invalid Inbox lease"))?;
+        let lease: Self = serde_json::from_value(raw.clone())
+            .map_err(|_| invalid_claim("invalid Inbox lease"))?;
         lease.validate()?;
         Ok(Some(lease))
     }
@@ -177,7 +178,7 @@ impl StoredLease {
     /// be folded into a `Value` before the lease is checked.
     pub(super) fn from_raw(raw: &serde_json::value::RawValue) -> Result<Self, SessionInboxError> {
         let lease: Self =
-            serde_json::from_str(raw.get()).map_err(|_| invalid("invalid Inbox lease"))?;
+            serde_json::from_str(raw.get()).map_err(|_| invalid_claim("invalid Inbox lease"))?;
         lease.validate()?;
         Ok(lease)
     }
@@ -206,31 +207,35 @@ impl StoredLease {
             || (self.retry_after.is_some() && self.dead_lettered_at.is_some())
             || (self.retry_requested_at.is_some() && self.dead_lettered_at.is_none())
         {
-            return Err(invalid("invalid Inbox lease"));
+            return Err(invalid_claim("invalid Inbox lease"));
         }
         Ok(())
     }
 
-    fn same_identity(&self, token: &SessionInboxLeaseToken) -> bool {
-        self.token.consumer == token.consumer
-            && self.token.epoch == token.epoch
-            && self.token.incarnation == token.incarnation
-            && self.token.expires_at == token.expires_at
+    fn validate_queue(&self, dir: &Path, path: &Path) -> Result<(), SessionInboxError> {
+        if self.dead_lettered_at.is_some() && self.retry_requested_at.is_none() {
+            return Err(invalid_claim("dead-letter marker outside claimed queue"));
+        }
+        if self.retry_requested_at.is_some() && path.parent() != Some(dir.join("new").as_path()) {
+            return Err(invalid_claim("Inbox manual retry outside pending queue"));
+        }
+        Ok(())
+    }
+
+    fn matches_claim(&self, claim: &SessionInboxOwnedClaim) -> bool {
+        self.token == claim.lease
+            && self.policy == claim.claim.activation_policy
+            && FileSessionInbox::owned_name(claim.claim.generation, &self.token)
+                == claim.claim.claim_id
     }
 
     pub(super) fn same_optional_identity(left: Option<&Self>, right: Option<&Self>) -> bool {
         match (left, right) {
             (None, None) => true,
-            (Some(left), Some(right)) => {
-                left.same_identity(&right.token) && left.policy == right.policy
-            }
+            (Some(left), Some(right)) => left.token == right.token && left.policy == right.policy,
             _ => false,
         }
     }
-}
-
-fn invalid(message: &str) -> SessionInboxError {
-    SessionInboxError::InvalidClaim(message.into())
 }
 
 // Field order releases Inbox FD, process, then the complete original authority
@@ -451,7 +456,7 @@ impl OwnedFilesystem {
         admitted: PathBuf,
         max_bytes: usize,
     ) -> std::io::Result<bool> {
-        let name = FileSessionInbox::pending_transport_name(&expected);
+        let name = expected.maildir_name();
         let pending = dir.join("new").join(&name);
         let claimed = dir.join("cur").join(name);
         self.job(
@@ -465,8 +470,7 @@ impl OwnedFilesystem {
                     Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
                     Err(error) => return Err(error),
                 };
-                require_unique_json(&bytes)
-                    .map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error))?;
+                require_unique_json(&bytes).map_err(crate::invalid_data)?;
                 if serde_json::from_slice::<InboxMessage>(&bytes)? != expected {
                     return Ok(false);
                 }
@@ -618,7 +622,7 @@ impl OwnedFilesystem {
                                 &expected.expected_run_id,
                             )
                         }) {
-                            *conflict.borrow_mut() = Some(SessionInboxError::invalid_claim(
+                            *conflict.borrow_mut() = Some(invalid_claim(
                                 "Loop owner stopped before delivery publication",
                             ));
                             return Err(std::io::Error::other("expected run publication stopped"));
@@ -633,7 +637,7 @@ impl OwnedFilesystem {
             };
             // The same 20-digit time prefix, hidden temp name and implicit
             // queue creation as the Maildir writer.
-            let name = FileSessionInbox::pending_transport_name(&wrapper);
+            let name = wrapper.maildir_name();
             let queue = dir.join("new");
             let path = queue.join(&name);
             let temp = queue.join(format!(".{name}.tmp.{}", uuid::Uuid::new_v4()));
@@ -666,15 +670,7 @@ impl OwnedFilesystem {
                 return Ok(Err(error));
             }
             let committed = match result {
-                Ok(bamboo_domain::AdmissionCommit::Committed(())) => {
-                    bamboo_domain::AdmissionCommit::Committed(wrapper.id.clone())
-                }
-                Ok(bamboo_domain::AdmissionCommit::AlreadyCommitted) => {
-                    bamboo_domain::AdmissionCommit::AlreadyCommitted
-                }
-                Ok(bamboo_domain::AdmissionCommit::Cancelled) => {
-                    bamboo_domain::AdmissionCommit::Cancelled
-                }
+                Ok(commit) => commit.map(|()| wrapper.id.clone()),
                 Err(error) => return Ok(Err(SessionInboxError::Storage(error.to_string()))),
             };
             let notified = matches!(&committed, bamboo_domain::AdmissionCommit::Committed(_))
@@ -732,15 +728,10 @@ impl OwnedFilesystem {
                     // stop accounting for it once retirement succeeds, so
                     // leaving it behind would let the queue fill with entries
                     // no later retirement could ever clear.
-                    match anchor.remove_file(path) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e),
-                    }
+                    bamboo_domain::io_error::optional_io(anchor.remove_file(path))?;
                     return Ok(());
                 }
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
+                return Err(already_exists(
                     "scoped Loop cancellation tombstone already exists",
                 ));
             }
@@ -765,7 +756,7 @@ impl OwnedFilesystem {
     ) -> Result<(), SessionInboxError> {
         let name = path
             .file_name()
-            .ok_or_else(|| invalid("claim has no filename"))?;
+            .ok_or_else(|| invalid_claim("claim has no filename"))?;
         let corrupt = dir.join("corrupt");
         let to = corrupt.join(name);
         let reason = reason.to_owned();
@@ -780,7 +771,7 @@ impl OwnedFilesystem {
                 Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(error),
             }
-        }).await.map_err(|error| SessionInboxError::Storage(error.to_string()))
+        }).await.map_err_text(SessionInboxError::Storage)
     }
 }
 
@@ -860,7 +851,7 @@ pub(super) async fn complete_owned<T: Send + 'static>(
 ) -> Result<T, SessionInboxError> {
     tokio::spawn(job)
         .await
-        .map_err(|_| invalid("owned Inbox transaction outcome unconfirmed"))?
+        .map_err(|_| invalid_claim("owned Inbox transaction outcome unconfirmed"))?
 }
 
 impl FileSessionInbox {
@@ -876,11 +867,10 @@ impl FileSessionInbox {
             .load_session_unlocked(target)
             .await?
             .ok_or_else(|| SessionInboxError::TargetNotFound(target.to_owned()))?;
-        if current.id != target || !principal.authorizes(&current) {
-            return Err(invalid(
-                "Inbox administration target or Session lifetime mismatch",
-            ));
-        }
+        invalid_claim_if(
+            current.id != target || !principal.authorizes(&current),
+            "Inbox administration target or Session lifetime mismatch",
+        )?;
         Ok(())
     }
 
@@ -890,7 +880,7 @@ impl FileSessionInbox {
         target: &str,
         filesystem: &OwnedFilesystem,
     ) -> Result<(), SessionInboxError> {
-        for (generation, name, path) in Self::owned_queue_entries(dir, "cur", filesystem).await? {
+        for (generation, name, path) in Self::queue_entries(dir, "cur", Some(filesystem)).await? {
             let (wrapper, stored) = self.read_owned_transport(&path).await?;
             let Some(stored) = stored else {
                 continue;
@@ -899,11 +889,12 @@ impl FileSessionInbox {
                 continue;
             }
             let claim = Self::owned_claim(wrapper, generation, name.clone(), stored, target)?;
-            if Self::admitted_receipt(dir, &claim.claim.envelope)
+            if Enqueue
+                .admitted(dir, &claim.claim.envelope)
                 .await?
                 .is_some()
             {
-                return Err(invalid(
+                return Err(invalid_claim(
                     "dead-letter marker conflicts with terminal receipt",
                 ));
             }
@@ -911,7 +902,9 @@ impl FileSessionInbox {
             filesystem.create_dir(&dead_dir).await?;
             let destination = dead_dir.join(name);
             if tokio::fs::try_exists(&destination).await? {
-                return Err(invalid("Inbox dead-letter incarnation already exists"));
+                return Err(invalid_claim(
+                    "Inbox dead-letter incarnation already exists",
+                ));
             }
             filesystem.rotate(&path, &destination).await?;
         }
@@ -927,14 +920,14 @@ impl FileSessionInbox {
                 .sessions
                 .root_owned_inbox_filesystem(self, target, owner)
                 .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()));
+                .map_err_text(SessionInboxError::Storage);
         }
         if let Some(owner) = &self.child_owner {
             return self
                 .sessions
                 .child_owned_inbox_filesystem(self, target, owner)
                 .await
-                .map_err(|error| SessionInboxError::Storage(error.to_string()));
+                .map_err_text(SessionInboxError::Storage);
         }
         let lifecycle = self.lock_lifecycle().await?;
         self.filesystem_with_authority(target, InboxAuthority::Lifecycle { _guard: lifecycle })
@@ -1009,10 +1002,8 @@ impl FileSessionInbox {
             }))
         })
         .await
-        .map_err(|error| {
-            SessionInboxError::Storage(format!("join owned inbox lock task: {error}"))
-        })?
-        .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
+        .map_err_context("join owned inbox lock task", SessionInboxError::Storage)?
+        .map_err_text(SessionInboxError::Storage)?;
         Ok((
             dir,
             OwnedFilesystem {
@@ -1037,12 +1028,8 @@ impl FileSessionInbox {
         let path = dir.join(file);
         let read = match filesystem {
             Some(filesystem) => filesystem.read_legacy_ack(&path).await.and_then(|bytes| {
-                String::from_utf8(bytes).map_err(|_| {
-                    std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "stream did not contain valid UTF-8",
-                    )
-                })
+                String::from_utf8(bytes)
+                    .map_err(|_| crate::invalid_data("stream did not contain valid UTF-8"))
             }),
             None => tokio::fs::read_to_string(path).await,
         };
@@ -1051,16 +1038,16 @@ impl FileSessionInbox {
                 if raw.trim().parse::<u64>().is_ok() {
                     return Ok(0);
                 }
-                let value: VersionedActivationWatermark =
-                    serde_json::from_str(&raw).map_err(|_| invalid("invalid Inbox watermark"))?;
+                let value: VersionedActivationWatermark = serde_json::from_str(&raw)
+                    .map_err(|_| invalid_claim("invalid Inbox watermark"))?;
                 if !matches!(value.version, 2 | 3) {
-                    return Err(invalid("unsupported Inbox watermark version"));
+                    return Err(invalid_claim("unsupported Inbox watermark version"));
                 }
                 if file == ACTIVATION_GENERATION_FILE
                     && value.version == 3
                     && value.interrupt_snapshot.is_none()
                 {
-                    return Err(invalid("owned watermark lacks interrupt snapshot"));
+                    return Err(invalid_claim("owned watermark lacks interrupt snapshot"));
                 }
                 Ok(value.version)
             }
@@ -1091,7 +1078,7 @@ impl FileSessionInbox {
         let interrupt =
             Self::watermark_version_retaining(dir, INTERRUPT_GENERATION_FILE, filesystem).await?;
         if interrupt == 3 && activation != 3 {
-            return Err(invalid("owned activation watermark downgraded"));
+            return Err(invalid_claim("owned activation watermark downgraded"));
         }
         Ok(activation == 3)
     }
@@ -1104,11 +1091,11 @@ impl FileSessionInbox {
         }
         let bytes = tokio::fs::read(dir.join(ACTIVATION_GENERATION_FILE)).await?;
         let header: VersionedActivationWatermark =
-            serde_json::from_slice(&bytes).map_err(|_| invalid("invalid owned watermark"))?;
+            serde_json::from_slice(&bytes).map_err(|_| invalid_claim("invalid owned watermark"))?;
         header
             .interrupt_snapshot
             .map(Some)
-            .ok_or_else(|| invalid("owned watermark lacks interrupt snapshot"))
+            .ok_or_else(|| invalid_claim("owned watermark lacks interrupt snapshot"))
     }
 
     async fn ensure_owned_format(
@@ -1122,11 +1109,9 @@ impl FileSessionInbox {
         }
         if !enabled {
             for queue in ["cur", "new"] {
-                for (_, _, path) in Self::owned_queue_entries(dir, queue, filesystem).await? {
+                for (_, _, path) in Self::queue_entries(dir, queue, Some(filesystem)).await? {
                     let (_, lease) = self.read_owned_transport(&path).await?;
-                    if lease.is_some() {
-                        return Err(invalid("owned lease requires v3 watermarks"));
-                    }
+                    invalid_claim_if(lease.is_some(), "owned lease requires v3 watermarks")?;
                 }
             }
         }
@@ -1144,11 +1129,11 @@ impl FileSessionInbox {
                 generation,
                 interrupt_snapshot: (file == ACTIVATION_GENERATION_FILE).then_some(interrupt),
             })
-            .map_err(|_| invalid("encode Inbox watermark"))?;
+            .map_err(|_| invalid_claim("encode Inbox watermark"))?;
             filesystem.write(&dir.join(file), &bytes).await?;
             #[cfg(test)]
             if file == ACTIVATION_GENERATION_FILE && self.owned_after_header_failure {
-                return Err(invalid("injected Inbox header upgrade failure"));
+                return Err(invalid_claim("injected Inbox header upgrade failure"));
             }
         }
         Ok(())
@@ -1165,31 +1150,31 @@ impl FileSessionInbox {
                 generation,
                 interrupt_snapshot: None,
             })
-            .map_err(|_| invalid("encode Inbox watermark"))?
+            .map_err(|_| invalid_claim("encode Inbox watermark"))?
         } else {
             generation.to_string().into_bytes()
         };
         filesystem
             .write(&dir.join(INTERRUPT_GENERATION_FILE), &bytes)
             .await
-            .map_err(|error| SessionInboxError::Storage(error.to_string()))
+            .map_err_text(SessionInboxError::Storage)
     }
 
     pub(super) fn decode_owned_wrapper(
         bytes: &[u8],
     ) -> Result<(InboxMessage, Option<StoredLease>), SessionInboxError> {
         let mut value: serde_json::Value =
-            serde_json::from_slice(bytes).map_err(|_| invalid("invalid Inbox wrapper"))?;
+            serde_json::from_slice(bytes).map_err(|_| invalid_claim("invalid Inbox wrapper"))?;
         let lease = StoredLease::from_value(&value)?;
         let owned = value.get("kind").and_then(serde_json::Value::as_str) == Some(OWNED_KIND);
         if owned != lease.is_some() {
-            return Err(invalid("Inbox wrapper lease format mismatch"));
+            return Err(invalid_claim("Inbox wrapper lease format mismatch"));
         }
         if owned {
             value["kind"] = serde_json::json!("session_envelope");
         }
         let wrapper =
-            serde_json::from_value(value).map_err(|_| invalid("invalid Inbox wrapper"))?;
+            serde_json::from_value(value).map_err(|_| invalid_claim("invalid Inbox wrapper"))?;
         Ok((wrapper, lease))
     }
 
@@ -1200,12 +1185,12 @@ impl FileSessionInbox {
         let file = tokio::fs::File::open(path).await?;
         let limit = self.max_transport_bytes();
         if file.metadata().await?.len() > limit as u64 {
-            return Err(invalid("Inbox lease transport exceeds byte limit"));
+            return Err(invalid_claim("Inbox lease transport exceeds byte limit"));
         }
         let mut bytes = Vec::new();
         file.take(limit as u64 + 1).read_to_end(&mut bytes).await?;
         if bytes.len() > limit {
-            return Err(invalid("Inbox lease transport exceeds byte limit"));
+            return Err(invalid_claim("Inbox lease transport exceeds byte limit"));
         }
         Self::decode_owned_wrapper(&bytes)
     }
@@ -1222,9 +1207,9 @@ impl FileSessionInbox {
             return Ok(false);
         }
         let run = owner.fence.run_id.as_str();
-        let (dir, filesystem) = self.owned_filesystem(&session.id).await?;
-        let mut entries = Self::queue_entries(&dir, "cur", &filesystem, false).await?;
-        entries.extend(Self::queue_entries(&dir, "new", &filesystem, false).await?);
+        let (dir, _filesystem) = self.owned_filesystem(&session.id).await?;
+        let mut entries = Self::queue_entries(&dir, "cur", None).await?;
+        entries.extend(Self::queue_entries(&dir, "new", None).await?);
         entries.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
         if entries.is_empty() {
             return Ok(false);
@@ -1251,10 +1236,10 @@ impl FileSessionInbox {
             {
                 continue;
             }
-            let envelope = Self::wake_envelope(&wrapper, &session.id)?;
+            let envelope = Self::owned_envelope(wrapper.body.clone(), &session.id)?;
             if !InputFilter::Ordinary.accepts(&envelope, &wrapper.body, intent.as_ref())
                 || envelope.waits_for_successor_of_run(run)
-                || Self::admitted_receipt(&dir, &envelope).await?.is_some()
+                || Enqueue.admitted(&dir, &envelope).await?.is_some()
             {
                 continue;
             }
@@ -1264,7 +1249,7 @@ impl FileSessionInbox {
                 .any(|m| bamboo_domain::is_matching_session_message(m, &envelope));
             let Some(bytes) = budget
                 .admission_bytes(&envelope, replay)
-                .map_err(|_| invalid("invalid Inbox outcome"))?
+                .map_err(|_| invalid_claim("invalid Inbox outcome"))?
             else {
                 break;
             };
@@ -1285,10 +1270,10 @@ impl FileSessionInbox {
         target: &str,
         child: &str,
     ) -> Result<Vec<SessionMessageEnvelope>, SessionInboxError> {
-        let (dir, filesystem) = self.owned_filesystem(target).await?;
+        let (dir, _filesystem) = self.owned_filesystem(target).await?;
         let (_, versioned) = Self::read_activation_watermark(&dir).await?;
-        let mut entries = Self::queue_entries(&dir, "new", &filesystem, false).await?;
-        entries.extend(Self::queue_entries(&dir, "cur", &filesystem, false).await?);
+        let mut entries = Self::queue_entries(&dir, "new", None).await?;
+        entries.extend(Self::queue_entries(&dir, "cur", None).await?);
         entries.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
         let mut result = Vec::new();
         for (generation, _, path) in entries {
@@ -1296,7 +1281,7 @@ impl FileSessionInbox {
             if wrapper.kind != InboxKind::SessionEnvelope
                 || (lease.is_some() && !Self::owned_enabled(&dir).await?)
             {
-                return Err(invalid("invalid Inbox child lookup transport"));
+                return Err(invalid_claim("invalid Inbox child lookup transport"));
             }
             // This read-only search supplies reuse evidence, not admission.
             // An unrelated invalid body cannot supply that evidence and must
@@ -1311,23 +1296,18 @@ impl FileSessionInbox {
             }
             let intent = Self::activation_intent(&wrapper.body)?;
             if Self::message_activation_intent(&wrapper.body)?.is_some() && !versioned {
-                return Err(invalid("activation intent requires its v2 watermark"));
+                return Err(invalid_claim("activation intent requires its v2 watermark"));
             }
             if envelope.target_session_id != target {
-                return Err(invalid("Inbox target mismatch"));
+                return Err(invalid_claim("Inbox target mismatch"));
             }
             if !matches!(&envelope.body, bamboo_domain::SessionMessageBody::ChildOutcome(outcome)
                 if outcome.child_session_id == child)
             {
                 continue;
             }
-            if let Some(receipt) = Self::admitted_receipt(&dir, &envelope).await? {
-                if receipt.delivery.generation != generation
-                    || receipt.intent != intent
-                    || !StoredLease::same_optional_identity(receipt.lease.as_ref(), lease.as_ref())
-                {
-                    return Err(invalid("Inbox terminal lease mismatch"));
-                }
+            if let Some(receipt) = Enqueue.admitted(&dir, &envelope).await? {
+                receipt.validate_lease(generation, intent.as_ref(), lease.as_ref())?;
                 continue;
             }
             result.push(envelope);
@@ -1339,13 +1319,14 @@ impl FileSessionInbox {
         intent: Option<SessionInboxActivationIntent>,
         policy: SessionActivationPolicy,
     ) -> Result<(), SessionInboxError> {
-        if intent.is_some_and(|intent| {
-            intent.delivery().is_some()
-                && (intent.is_queue_only()
-                    || policy == SessionActivationPolicy::InterruptSpecificWait)
-        }) {
-            return Err(invalid("explicit peer delivery intent cannot be promoted"));
-        }
+        invalid_claim_if(
+            intent.is_some_and(|intent| {
+                intent.delivery().is_some()
+                    && (intent.is_queue_only()
+                        || policy == SessionActivationPolicy::InterruptSpecificWait)
+            }),
+            "explicit peer delivery intent cannot be promoted",
+        )?;
         Ok(())
     }
 
@@ -1375,22 +1356,21 @@ impl FileSessionInbox {
         #[cfg(test)]
         let _scope_drop = ScopeDrop(self.owned_scope_drop.clone());
         let (dir, filesystem) = self.owned_filesystem(target).await?;
-        if receipt.generation == 0 {
-            return Err(invalid(
-                "message activation requires a delivered generation",
-            ));
-        }
+        invalid_claim_if(
+            receipt.generation == 0,
+            "message activation requires a delivered generation",
+        )?;
         // A permanent receipt wins even when cur still exists after an ACK
         // crash. Promotion must never create work over that terminal proof.
         match tokio::fs::read(Self::admitted_path(&dir, &receipt.id)).await {
             Ok(bytes) => {
                 let terminal: serde_json::Value = serde_json::from_slice(&bytes)
-                    .map_err(|_| invalid("invalid Inbox admitted receipt"))?;
-                if terminal["id"].as_str() != Some(receipt.id.as_str())
-                    || terminal["generation"].as_u64() != Some(receipt.generation)
-                {
-                    return Err(invalid("message activation receipt identity mismatch"));
-                }
+                    .map_err(|_| invalid_claim("invalid Inbox admitted receipt"))?;
+                invalid_claim_if(
+                    terminal["id"].as_str() != Some(receipt.id.as_str())
+                        || terminal["generation"].as_u64() != Some(receipt.generation),
+                    "message activation receipt identity mismatch",
+                )?;
                 let CoordinatorGrant::Activate(policy) = grant else {
                     return Ok(false);
                 };
@@ -1404,7 +1384,7 @@ impl FileSessionInbox {
             Err(error) => return Err(SessionInboxError::Storage(error.to_string())),
         }
         for queue in ["new", "cur"] {
-            let entries = Self::owned_queue_entries(&dir, queue, &filesystem).await?;
+            let entries = Self::queue_entries(&dir, queue, Some(&filesystem)).await?;
             let count = entries.len();
             for (generation, _, path) in entries {
                 if generation != receipt.generation {
@@ -1414,26 +1394,25 @@ impl FileSessionInbox {
                 if wrapper.kind != InboxKind::SessionEnvelope
                     || (lease.is_some() && !Self::owned_enabled(&dir).await?)
                 {
-                    return Err(invalid("invalid Inbox activation transport"));
+                    return Err(invalid_claim("invalid Inbox activation transport"));
                 }
                 let envelope: SessionMessageEnvelope = serde_json::from_value(wrapper.body.clone())
-                    .map_err(|_| invalid("invalid Inbox activation envelope"))?;
+                    .map_err(|_| invalid_claim("invalid Inbox activation envelope"))?;
                 envelope
                     .validate()
-                    .map_err(|_| invalid("invalid Inbox activation envelope"))?;
+                    .map_err(|_| invalid_claim("invalid Inbox activation envelope"))?;
                 if envelope.id != receipt.id || envelope.target_session_id != target {
                     continue;
                 }
                 let current = Self::message_activation_intent(&wrapper.body)?;
                 let (prefix, versioned) = Self::read_activation_watermark(&dir).await?;
                 if current.is_some() && !versioned {
-                    return Err(invalid("activation intent requires its v2 watermark"));
+                    return Err(invalid_claim("activation intent requires its v2 watermark"));
                 }
                 // Only the coordinator's own staged success can use a mutable
                 // queue-only grant. An original delivery intent is immutable.
                 let staged_child = wrapper.body.get(ACTIVATION_INTENT_KEY).is_none()
-                    && matches!(&envelope.source, SessionMessageSource::Runtime { subsystem }
-                        if subsystem == "child_completion_coordinator")
+                    && envelope.source.is_runtime("child_completion_coordinator")
                     && matches!(&envelope.body, bamboo_domain::SessionMessageBody::ChildOutcome(outcome)
                         if outcome.status == "completed" && outcome.error.is_none());
                 let deferred = SessionInboxActivationIntent::with_delivery(
@@ -1458,7 +1437,7 @@ impl FileSessionInbox {
                         // the next batch or storage boundary, whichever is first.
                         let limit = self.limits.max_claim_batch.min(self.limits.max_backlog);
                         if count >= limit
-                            || Self::owned_queue_entries(&dir, "cur", &filesystem)
+                            || Self::queue_entries(&dir, "cur", Some(&filesystem))
                                 .await?
                                 .len()
                                 >= limit - count
@@ -1485,11 +1464,11 @@ impl FileSessionInbox {
                 wrapper
                     .body
                     .as_object_mut()
-                    .ok_or_else(|| invalid("invalid Inbox activation envelope"))?
+                    .ok_or_else(|| invalid_claim("invalid Inbox activation envelope"))?
                     .insert(
                         COORDINATOR_INTENT_KEY.into(),
                         serde_json::to_value(next)
-                            .map_err(|_| invalid("encode Inbox activation intent"))?,
+                            .map_err(|_| invalid_claim("encode Inbox activation intent"))?,
                     );
                 if !versioned {
                     // Fence legacy readers before a per-message permission is
@@ -1505,20 +1484,21 @@ impl FileSessionInbox {
                     }
                     None => {
                         let bytes = serde_json::to_vec_pretty(&wrapper)
-                            .map_err(|_| invalid("encode Inbox activation transport"))?;
-                        if bytes.len() > self.max_transport_bytes() {
-                            return Err(invalid("Inbox activation transport exceeds byte limit"));
-                        }
+                            .map_err(|_| invalid_claim("encode Inbox activation transport"))?;
+                        invalid_claim_if(
+                            bytes.len() > self.max_transport_bytes(),
+                            "Inbox activation transport exceeds byte limit",
+                        )?;
                         filesystem
                             .write(&path, &bytes)
                             .await
-                            .map_err(|error| SessionInboxError::Storage(error.to_string()))
+                            .map_err_text(SessionInboxError::Storage)
                     }
                 }?;
                 return Ok(true);
             }
         }
-        Err(invalid(
+        Err(invalid_claim(
             "message activation receipt is not pending or admitted",
         ))
     }
@@ -1531,13 +1511,14 @@ impl FileSessionInbox {
         filesystem: &OwnedFilesystem,
     ) -> Result<(), SessionInboxError> {
         let mut value =
-            serde_json::to_value(wrapper).map_err(|_| invalid("encode Inbox wrapper"))?;
+            serde_json::to_value(wrapper).map_err(|_| invalid_claim("encode Inbox wrapper"))?;
         value["kind"] = serde_json::json!(OWNED_KIND);
         value[LEASE_KEY] =
-            serde_json::to_value(lease).map_err(|_| invalid("encode Inbox lease"))?;
-        let bytes = serde_json::to_vec_pretty(&value).map_err(|_| invalid("encode Inbox lease"))?;
+            serde_json::to_value(lease).map_err(|_| invalid_claim("encode Inbox lease"))?;
+        let bytes =
+            serde_json::to_vec_pretty(&value).map_err(|_| invalid_claim("encode Inbox lease"))?;
         if bytes.len() > self.max_transport_bytes() {
-            return Err(invalid("Inbox lease transport exceeds byte limit"));
+            return Err(invalid_claim("Inbox lease transport exceeds byte limit"));
         }
         filesystem
             .write(path, &bytes)
@@ -1552,6 +1533,16 @@ impl FileSessionInbox {
         )
     }
 
+    fn claim_envelope(
+        wrapper: InboxMessage,
+        target: &str,
+    ) -> Result<SessionMessageEnvelope, SessionInboxError> {
+        if wrapper.kind != InboxKind::SessionEnvelope {
+            return Err(invalid_claim("unexpected Inbox kind"));
+        }
+        Self::owned_envelope(wrapper.body, target)
+    }
+
     fn owned_claim(
         wrapper: InboxMessage,
         generation: u64,
@@ -1559,17 +1550,7 @@ impl FileSessionInbox {
         lease: StoredLease,
         target: &str,
     ) -> Result<SessionInboxOwnedClaim, SessionInboxError> {
-        if wrapper.kind != InboxKind::SessionEnvelope {
-            return Err(invalid("unexpected Inbox kind"));
-        }
-        let envelope: SessionMessageEnvelope =
-            serde_json::from_value(wrapper.body).map_err(|_| invalid("invalid Inbox envelope"))?;
-        envelope
-            .validate()
-            .map_err(|_| invalid("invalid Inbox envelope"))?;
-        if envelope.target_session_id != target {
-            return Err(invalid("Inbox target mismatch"));
-        }
+        let envelope = Self::claim_envelope(wrapper, target)?;
         Ok(SessionInboxOwnedClaim {
             claim: SessionInboxClaim {
                 envelope,
@@ -1588,7 +1569,7 @@ impl FileSessionInbox {
         consumer: &SessionInboxConsumerId,
     ) -> Result<SessionInboxLeaseRequest, SessionInboxError> {
         if self.root_owner.is_none() && self.child_owner.is_none() {
-            return Err(invalid("Actor Inbox owner missing"));
+            return Err(invalid_claim("Actor Inbox owner missing"));
         }
         let consumer = consumer.clone();
         filesystem
@@ -1612,11 +1593,7 @@ impl FileSessionInbox {
     ) -> bool {
         self.sessions.root_sessions_directory() == sessions
             && self.child_owner.is_none()
-            && self.root_owner.as_ref().is_some_and(|bound| {
-                bound.fence == owner.fence
-                    && bound.created_at == owner.created_at
-                    && bound.conversation_generation == owner.conversation_generation
-            })
+            && self.root_owner.as_ref() == Some(owner)
     }
 
     // Read-only empty observation. The caller retains the matching Actor
@@ -1677,42 +1654,39 @@ impl FileSessionInbox {
         target: &str,
         limit: usize,
         run: Option<&str>,
-        timing: LeaseTiming<'_>,
+        mut timing: LeaseTiming<'_>,
         receipt: Option<&SessionInboxReceipt>,
         filter: InputFilter,
     ) -> Result<Vec<SessionInboxOwnedClaim>, SessionInboxError> {
         if receipt.is_some_and(|receipt| receipt.generation == 0) {
-            return Err(invalid("Inbox receipt generation must be nonzero"));
+            return Err(invalid_claim("Inbox receipt generation must be nonzero"));
         }
-        if receipt.is_some()
-            && self
-                .root_owner
+        invalid_claim_if(
+            receipt.is_some()
+                && self
+                    .root_owner
+                    .as_ref()
+                    .is_some_and(|owner| run != Some(owner.fence.run_id.as_str())),
+            "Root Inbox run differs from its execution capability",
+        )?;
+        invalid_claim_if(
+            self.child_owner
                 .as_ref()
-                .is_some_and(|owner| run != Some(owner.fence.run_id.as_str()))
-        {
-            return Err(invalid(
-                "Root Inbox run differs from its execution capability",
-            ));
-        }
-        if self
-            .child_owner
-            .as_ref()
-            .is_some_and(|owner| run != Some(owner.fence.run_id.as_str()))
-        {
-            return Err(invalid(
-                "Child Inbox run differs from its execution capability",
-            ));
-        }
-        let absolute = match &timing {
-            LeaseTiming::Absolute(request) => Some((*request, request.expires_at()?)),
+                .is_some_and(|owner| run != Some(owner.fence.run_id.as_str())),
+            "Child Inbox run differs from its execution capability",
+        )?;
+        let absolute = match &mut timing {
+            LeaseTiming::Absolute(request) => {
+                let deadline = request.expires_at()?;
+                Some((request, deadline))
+            }
             LeaseTiming::ActorInput { .. } => None,
         };
         #[cfg(test)]
         let _scope_drop = ScopeDrop(self.owned_scope_drop.clone());
-        let (dir, filesystem) = self.owned_filesystem(target).await?;
-        let (filesystem, absolute_request) = if let Some((request, deadline)) = absolute {
-            let filesystem = self.root_lease_filesystem(filesystem, deadline)?;
-            let mut request = request.clone();
+        let (dir, mut filesystem) = self.owned_filesystem(target).await?;
+        if let Some((request, deadline)) = absolute {
+            filesystem = self.root_lease_filesystem(filesystem, deadline)?;
             if self.root_owner.is_some() || self.child_owner.is_some() {
                 request.now = Utc::now();
                 if deadline <= request.now {
@@ -1721,10 +1695,7 @@ impl FileSessionInbox {
                 }
                 request.duration = deadline - request.now;
             }
-            (filesystem, Some(request))
-        } else {
-            (filesystem, None)
-        };
+        }
         for queue in ["new", "cur", "corrupt", DEAD_LETTER_DIR] {
             filesystem.create_dir(&dir.join(queue)).await?;
         }
@@ -1733,14 +1704,14 @@ impl FileSessionInbox {
             .await?;
         let prefix = Self::read_activation_generation(&dir).await?;
         let interrupt = Self::read_interrupt_generation(&dir).await?;
-        let mut entries = Self::owned_queue_entries(&dir, "cur", &filesystem).await?;
-        entries.extend(Self::owned_queue_entries(&dir, "new", &filesystem).await?);
+        let mut entries = Self::queue_entries(&dir, "cur", Some(&filesystem)).await?;
+        entries.extend(Self::queue_entries(&dir, "new", Some(&filesystem)).await?);
         entries.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
         if entries.is_empty() {
             return Ok(Vec::new());
         }
         let (request, mut selected) = match timing {
-            LeaseTiming::Absolute(_) => (absolute_request.expect("validated absolute lease"), None),
+            LeaseTiming::Absolute(request) => (request, None),
             LeaseTiming::ActorInput { consumer, selected } => {
                 // All canonical writer and Inbox guards, including the
                 // cross-process lock, are held before the lease clock starts.
@@ -1783,14 +1754,7 @@ impl FileSessionInbox {
             if !Self::eligible(generation, prefix, activation.clone()) {
                 continue;
             }
-            let envelope: SessionMessageEnvelope = serde_json::from_value(wrapper.body.clone())
-                .map_err(|_| invalid("invalid Inbox envelope"))?;
-            envelope
-                .validate()
-                .map_err(|_| invalid("invalid Inbox envelope"))?;
-            if envelope.target_session_id != target {
-                return Err(invalid("Inbox target mismatch"));
-            }
+            let envelope = Self::owned_envelope(wrapper.body.clone(), target)?;
             if receipt.is_some_and(|receipt| receipt.id != envelope.id) {
                 continue;
             }
@@ -1809,24 +1773,11 @@ impl FileSessionInbox {
             }
             // Receipt publication is terminal even if a process stopped before
             // removing cur. Never mint a successor over this admitted input.
-            if let Some(receipt) = Self::admitted_receipt(&dir, &envelope).await? {
-                if receipt.delivery.generation != generation
-                    || receipt.intent != intent
-                    || !StoredLease::same_optional_identity(receipt.lease.as_ref(), stored.as_ref())
-                {
-                    return Err(invalid("Inbox terminal lease mismatch"));
-                }
-                let terminal_filesystem = if let Some(owner) = &self.root_owner {
-                    let proof = self.sessions.root_inbox_terminal_check(owner, &envelope);
-                    filesystem.clone().with_check(proof)
-                } else if let Some(owner) = &self.child_owner {
-                    filesystem
-                        .clone()
-                        .with_check(self.sessions.child_inbox_terminal_check(owner, &envelope))
-                } else {
-                    filesystem.clone()
-                };
-                terminal_filesystem.remove(&path).await?;
+            if let Some(receipt) = Enqueue.admitted(&dir, &envelope).await? {
+                receipt.validate_lease(generation, intent.as_ref(), stored.as_ref())?;
+                self.terminal_filesystem(filesystem.clone(), &envelope)
+                    .remove(&path)
+                    .await?;
                 continue;
             }
             if let Some(handle) = envelope.background_exec_completion_handle() {
@@ -1859,14 +1810,7 @@ impl FileSessionInbox {
                 }
             }
             if let Some(lease) = stored.as_ref() {
-                if lease.dead_lettered_at.is_some() && lease.retry_requested_at.is_none() {
-                    return Err(invalid("dead-letter marker outside claimed queue"));
-                }
-                if lease.retry_requested_at.is_some()
-                    && path.parent() != Some(dir.join("new").as_path())
-                {
-                    return Err(invalid("Inbox manual retry outside pending queue"));
-                }
+                lease.validate_queue(&dir, &path)?;
                 if lease
                     .retry_after
                     .is_some_and(|deadline| deadline > request.now)
@@ -1900,7 +1844,7 @@ impl FileSessionInbox {
                         epoch: previous
                             .as_ref()
                             .map_or(Some(1), |lease| lease.token.epoch.checked_add(1))
-                            .ok_or_else(|| invalid("Inbox lease epoch exhausted"))?,
+                            .ok_or_else(|| invalid_claim("Inbox lease epoch exhausted"))?,
                         expires_at,
                         incarnation: uuid::Uuid::new_v4().to_string(),
                     },
@@ -1919,7 +1863,7 @@ impl FileSessionInbox {
                             lease
                                 .reclaim_count()
                                 .checked_add(1)
-                                .ok_or_else(|| invalid("Inbox reclaim counter exhausted"))?
+                                .ok_or_else(|| invalid_claim("Inbox reclaim counter exhausted"))?
                         }
                         Some(lease) => lease.reclaim_count(),
                         None => 0,
@@ -1928,7 +1872,7 @@ impl FileSessionInbox {
                         Some(lease) if lease.retry_requested_at.is_some() => lease
                             .manual_retry_count
                             .checked_add(1)
-                            .ok_or_else(|| invalid("Inbox manual retry counter exhausted"))?,
+                            .ok_or_else(|| invalid_claim("Inbox manual retry counter exhausted"))?,
                         Some(lease) => lease.manual_retry_count,
                         None => 0,
                     },
@@ -1960,7 +1904,7 @@ impl FileSessionInbox {
                 .await?;
             #[cfg(test)]
             if self.owned_after_write_failure {
-                return Err(invalid("injected Inbox lease rename failure"));
+                return Err(invalid_claim("injected Inbox lease rename failure"));
             }
             if path != canonical {
                 #[cfg(feature = "test-utils")]
@@ -1970,7 +1914,7 @@ impl FileSessionInbox {
                 )
                 .await;
                 if tokio::fs::try_exists(&canonical).await? {
-                    return Err(invalid("Inbox lease incarnation already exists"));
+                    return Err(invalid_claim("Inbox lease incarnation already exists"));
                 }
                 lease_filesystem
                     .rotate(&path, &canonical)
@@ -2022,49 +1966,47 @@ impl FileSessionInbox {
             let file = File::open(path).map_err(storage)?;
             let limit = self.max_transport_bytes();
             if !file.metadata().map_err(storage)?.is_file() {
-                return Err(invalid("invalid owned input file"));
+                return Err(invalid_claim("invalid owned input file"));
             }
             let mut bytes = Vec::new();
             file.take(limit as u64 + 1)
                 .read_to_end(&mut bytes)
                 .map_err(storage)?;
             if bytes.len() > limit {
-                return Err(invalid("Inbox lease transport exceeds byte limit"));
+                return Err(invalid_claim("Inbox lease transport exceeds byte limit"));
             }
             Ok(bytes)
         };
         Self::validate_claim_name(&claim.claim.claim_id)?;
         let activation: VersionedActivationWatermark =
             serde_json::from_slice(&read(&dir.join(ACTIVATION_GENERATION_FILE))?)
-                .map_err(|_| invalid("invalid owned activation watermark"))?;
+                .map_err(|_| invalid_claim("invalid owned activation watermark"))?;
         let interrupt: VersionedActivationWatermark =
             serde_json::from_slice(&read(&dir.join(INTERRUPT_GENERATION_FILE))?)
-                .map_err(|_| invalid("invalid owned interrupt watermark"))?;
+                .map_err(|_| invalid_claim("invalid owned interrupt watermark"))?;
         if activation.version != 3
             || activation.interrupt_snapshot.is_none()
             || interrupt.version != 3
         {
-            return Err(invalid("owned input requires v3 watermarks"));
+            return Err(invalid_claim("owned input requires v3 watermarks"));
         }
         let (wrapper, stored) =
             Self::decode_owned_wrapper(&read(&dir.join("cur").join(&claim.claim.claim_id))?)?;
-        let stored = stored.ok_or_else(|| invalid("Inbox lease missing"))?;
+        let stored = stored.ok_or_else(|| invalid_claim("Inbox lease missing"))?;
         let intent = Self::activation_intent(&wrapper.body)?;
         let activation_intent = Self::message_activation_intent(&wrapper.body)?;
         let message_policy = activation_intent
             .as_ref()
             .map(|intent| intent.policy())
             .transpose()?;
-        if !stored.same_identity(&claim.lease)
-            || stored.policy != claim.claim.activation_policy
-            || Self::owned_name(claim.claim.generation, &stored.token) != claim.claim.claim_id
+        if !stored.matches_claim(claim)
             || !Self::eligible(
                 claim.claim.generation,
                 activation.generation,
                 activation_intent,
             )
         {
-            return Err(invalid("Inbox claim lost or ineligible"));
+            return Err(invalid_claim("Inbox claim lost or ineligible"));
         }
         if stored.token.expires_at <= now {
             return Err(SessionInboxError::OwnedLeaseExpired);
@@ -2076,31 +2018,36 @@ impl FileSessionInbox {
                 value
                     .as_str()
                     .map(str::to_owned)
-                    .ok_or_else(|| invalid("invalid Work peer binding"))
+                    .ok_or_else(|| invalid_claim("invalid Work peer binding"))
             })
             .transpose()?;
-        let actual = Self::owned_claim(
-            wrapper,
-            claim.claim.generation,
-            claim.claim.claim_id.clone(),
-            stored,
-            target,
-        )?;
-        if actual.claim != claim.claim {
-            return Err(invalid("Inbox claim mismatch"));
-        }
-        match std::fs::symlink_metadata(Self::admitted_path(dir, &actual.claim.envelope.id)) {
-            Ok(_) if !allow_terminal => return Err(invalid("Inbox claim is already terminal")),
+        let envelope = Self::claim_envelope(wrapper, target)?;
+        invalid_claim_if(envelope != claim.claim.envelope, "Inbox claim mismatch")?;
+        match std::fs::symlink_metadata(Self::admitted_path(dir, &envelope.id)) {
+            Ok(_) if !allow_terminal => {
+                return Err(invalid_claim("Inbox claim is already terminal"))
+            }
             Ok(_) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(SessionInboxError::Storage(error.to_string())),
         }
         Ok(LockedInput {
-            envelope: actual.claim.envelope,
+            envelope,
             intent,
             message_policy,
             work_peer_binding,
         })
+    }
+
+    fn validate_owned_target(
+        target: &str,
+        claim: &SessionInboxOwnedClaim,
+    ) -> Result<(), SessionInboxError> {
+        Self::validate_claim_name(&claim.claim.claim_id)?;
+        if claim.claim.envelope.target_session_id != target {
+            return Err(invalid_claim("Inbox target mismatch"));
+        }
+        Ok(())
     }
 
     async fn current_owned(
@@ -2110,36 +2057,20 @@ impl FileSessionInbox {
         claim: &SessionInboxOwnedClaim,
         now: DateTime<Utc>,
     ) -> Result<(InboxMessage, StoredLease), SessionInboxError> {
-        Self::validate_claim_name(&claim.claim.claim_id)?;
-        if claim.claim.envelope.target_session_id != target {
-            return Err(invalid("Inbox target mismatch"));
-        }
+        Self::validate_owned_target(target, claim)?;
         if !Self::owned_enabled(dir).await? {
-            return Err(invalid("owned lease requires v3 watermarks"));
+            return Err(invalid_claim("owned lease requires v3 watermarks"));
         }
         let (wrapper, stored) = self
             .read_owned_transport(&dir.join("cur").join(&claim.claim.claim_id))
             .await?;
-        let stored = stored.ok_or_else(|| invalid("Inbox lease missing"))?;
-        if !stored.same_identity(&claim.lease)
-            || stored.policy != claim.claim.activation_policy
-            || Self::owned_name(claim.claim.generation, &stored.token) != claim.claim.claim_id
-        {
-            return Err(invalid("Inbox lease lost"));
-        }
+        let stored = stored.ok_or_else(|| invalid_claim("Inbox lease missing"))?;
+        invalid_claim_if(!stored.matches_claim(claim), "Inbox lease lost")?;
         if stored.token.expires_at <= now {
             return Err(SessionInboxError::OwnedLeaseExpired);
         }
-        let actual = Self::owned_claim(
-            wrapper.clone(),
-            claim.claim.generation,
-            claim.claim.claim_id.clone(),
-            stored.clone(),
-            target,
-        )?;
-        if actual.claim != claim.claim {
-            return Err(invalid("Inbox claim mismatch"));
-        }
+        let envelope = Self::claim_envelope(wrapper.clone(), target)?;
+        invalid_claim_if(envelope != claim.claim.envelope, "Inbox claim mismatch")?;
         Ok((wrapper, stored))
     }
 
@@ -2151,21 +2082,19 @@ impl FileSessionInbox {
     ) -> Result<SessionInboxOwnedClaim, SessionInboxError> {
         let expires_at = request.expires_at()?;
         if request.consumer != claim.lease.consumer {
-            return Err(invalid("Inbox lease consumer mismatch"));
+            return Err(invalid_claim("Inbox lease consumer mismatch"));
         }
         #[cfg(test)]
         let _scope_drop = ScopeDrop(self.owned_scope_drop.clone());
         let (dir, filesystem) = self.owned_filesystem(target).await?;
         let filesystem = self.root_lease_filesystem(filesystem, expires_at)?;
-        let filesystem = if self.root_owner.is_some() || self.child_owner.is_some() {
-            self.exact_claim_filesystem(filesystem, &dir, target, claim, false)
+        let (filesystem, now) = if self.root_owner.is_some() || self.child_owner.is_some() {
+            (
+                self.exact_claim_filesystem(filesystem, &dir, target, claim, false),
+                Utc::now(),
+            )
         } else {
-            filesystem
-        };
-        let now = if self.root_owner.is_some() || self.child_owner.is_some() {
-            Utc::now()
-        } else {
-            request.now
+            (filesystem, request.now)
         };
         let (wrapper, mut stored) = self.current_owned(&dir, target, claim, now).await?;
         #[cfg(test)]
@@ -2198,28 +2127,23 @@ impl FileSessionInbox {
         now: DateTime<Utc>,
     ) -> Result<(), SessionInboxError> {
         if bamboo_domain::is_scoped_loop_control(&claim.claim.envelope) {
-            return Err(invalid("Loop controls require checkpoint-before-ACK"));
+            return Err(invalid_claim("Loop controls require checkpoint-before-ACK"));
         }
-        Self::validate_claim_name(&claim.claim.claim_id)?;
-        if claim.claim.envelope.target_session_id != target {
-            return Err(invalid("Inbox target mismatch"));
-        }
+        Self::validate_owned_target(target, claim)?;
         #[cfg(test)]
         let _scope_drop = ScopeDrop(self.owned_scope_drop.clone());
         let (dir, filesystem) = self.owned_filesystem(target).await?;
         // Check the terminal proof first; an exact ACK retry remains terminal
         // even after the lease would expire. A stale epoch cannot borrow it.
-        if let Some(receipt) = Self::admitted_receipt(&dir, &claim.claim.envelope).await? {
-            if receipt.delivery.generation != claim.claim.generation
-                || receipt.lease.as_ref().is_none_or(|lease| {
-                    !lease.same_identity(&claim.lease)
-                        || lease.policy != claim.claim.activation_policy
+        if let Some(receipt) = Enqueue.admitted(&dir, &claim.claim.envelope).await? {
+            let lease = receipt
+                .lease
+                .as_ref()
+                .filter(|lease| {
+                    receipt.delivery.generation == claim.claim.generation
+                        && lease.matches_claim(claim)
                 })
-                || Self::owned_name(claim.claim.generation, &claim.lease) != claim.claim.claim_id
-            {
-                return Err(invalid("Inbox terminal lease mismatch"));
-            }
-            let lease = receipt.lease.as_ref().expect("validated terminal lease");
+                .ok_or_else(|| invalid_claim("Inbox terminal lease mismatch"))?;
             return self
                 .ack_unlocked(
                     &dir,
@@ -2233,19 +2157,7 @@ impl FileSessionInbox {
                 )
                 .await;
         }
-        let filesystem = if let Some(owner) = &self.root_owner {
-            filesystem.with_check(
-                self.sessions
-                    .root_inbox_terminal_check(owner, &claim.claim.envelope),
-            )
-        } else if let Some(owner) = &self.child_owner {
-            filesystem.with_check(
-                self.sessions
-                    .child_inbox_terminal_check(owner, &claim.claim.envelope),
-            )
-        } else {
-            filesystem
-        };
+        let filesystem = self.terminal_filesystem(filesystem, &claim.claim.envelope);
         self.ack_owned_with_filesystem(&dir, target, claim, now, filesystem, None)
             .await
     }
@@ -2259,15 +2171,13 @@ impl FileSessionInbox {
         filesystem: OwnedFilesystem,
         post_receipt_cleanup: Option<&OwnedFilesystem>,
     ) -> Result<(), SessionInboxError> {
-        let filesystem = if self.root_owner.is_some() || self.child_owner.is_some() {
-            self.exact_claim_filesystem(filesystem, dir, target, claim, true)
+        let (filesystem, now) = if self.root_owner.is_some() || self.child_owner.is_some() {
+            (
+                self.exact_claim_filesystem(filesystem, dir, target, claim, true),
+                Utc::now(),
+            )
         } else {
-            filesystem
-        };
-        let now = if self.root_owner.is_some() || self.child_owner.is_some() {
-            Utc::now()
-        } else {
-            now
+            (filesystem, now)
         };
         let (_, stored) = self.current_owned(dir, target, claim, now).await?;
         #[cfg(test)]
@@ -2286,6 +2196,20 @@ impl FileSessionInbox {
             },
         )
         .await
+    }
+
+    fn terminal_filesystem(
+        &self,
+        filesystem: OwnedFilesystem,
+        envelope: &SessionMessageEnvelope,
+    ) -> OwnedFilesystem {
+        if let Some(owner) = &self.root_owner {
+            filesystem.with_check(self.sessions.root_inbox_terminal_check(owner, envelope))
+        } else if let Some(owner) = &self.child_owner {
+            filesystem.with_check(self.sessions.child_inbox_terminal_check(owner, envelope))
+        } else {
+            filesystem
+        }
     }
 
     fn root_lease_filesystem(
@@ -2353,17 +2277,18 @@ impl FileSessionInbox {
         report.validate()?;
         let (dir, filesystem) = self.owned_filesystem(target).await?;
         let (wrapper, mut stored) = self.current_owned(&dir, target, claim, report.now).await?;
-        if Self::admitted_receipt(&dir, &claim.claim.envelope)
+        if Enqueue
+            .admitted(&dir, &claim.claim.envelope)
             .await?
             .is_some()
         {
-            return Err(invalid("Inbox claim is already terminal"));
+            return Err(invalid_claim("Inbox claim is already terminal"));
         }
         stored.failure_count = stored
             .failure_count
             .checked_add(1)
             .filter(|count| *count <= MAX_EXPLICIT_FAILURES)
-            .ok_or_else(|| invalid("Inbox failure limit exhausted"))?;
+            .ok_or_else(|| invalid_claim("Inbox failure limit exhausted"))?;
         stored.last_error_code = Some(report.error_code.clone());
         // Writing a changed token first fences any ACK already holding this
         // claim. The path stays in cur until a retry becomes eligible.
@@ -2385,7 +2310,7 @@ impl FileSessionInbox {
             let retry_after = report
                 .now
                 .checked_add_signed(delay)
-                .ok_or_else(|| invalid("Inbox retry deadline overflow"))?;
+                .ok_or_else(|| invalid_claim("Inbox retry deadline overflow"))?;
             stored.retry_after = Some(retry_after);
             SessionInboxFailureOutcome::RetryScheduled {
                 failure_count: stored.failure_count,
@@ -2399,7 +2324,9 @@ impl FileSessionInbox {
             filesystem.create_dir(&dead_dir).await?;
             let destination = dead_dir.join(&claim.claim.claim_id);
             if tokio::fs::try_exists(&destination).await? {
-                return Err(invalid("Inbox dead-letter incarnation already exists"));
+                return Err(invalid_claim(
+                    "Inbox dead-letter incarnation already exists",
+                ));
             }
             filesystem.rotate(&path, &destination).await?;
         }
@@ -2416,7 +2343,7 @@ impl FileSessionInbox {
         self.authorize_administration(target, principal).await?;
         self.recover_dead_letter_rotations(&dir, target, &filesystem)
             .await?;
-        let mut entries = Self::owned_queue_entries(&dir, DEAD_LETTER_DIR, &filesystem).await?;
+        let mut entries = Self::queue_entries(&dir, DEAD_LETTER_DIR, Some(&filesystem)).await?;
         entries.sort_by_key(|entry| entry.0);
         let mut result = Vec::new();
         for (generation, _, path) in entries {
@@ -2424,12 +2351,12 @@ impl FileSessionInbox {
                 break;
             }
             let (wrapper, stored) = self.read_owned_transport(&path).await?;
-            let stored = stored.ok_or_else(|| invalid("dead letter has no owned lease"))?;
+            let stored = stored.ok_or_else(|| invalid_claim("dead letter has no owned lease"))?;
             let claim = Self::owned_claim(
                 wrapper,
                 generation,
                 path.file_name()
-                    .ok_or_else(|| invalid("dead letter has no filename"))?
+                    .ok_or_else(|| invalid_claim("dead letter has no filename"))?
                     .to_string_lossy()
                     .into_owned(),
                 stored.clone(),
@@ -2437,14 +2364,14 @@ impl FileSessionInbox {
             )?;
             let dead_lettered_at = stored
                 .dead_lettered_at
-                .ok_or_else(|| invalid("dead letter has no terminal marker"))?;
+                .ok_or_else(|| invalid_claim("dead letter has no terminal marker"))?;
             result.push(SessionInboxDeadLetterInspection {
                 id: claim.claim.envelope.id,
                 generation,
                 failure_count: stored.failure_count,
                 last_error_code: stored
                     .last_error_code
-                    .ok_or_else(|| invalid("dead letter has no error code"))?,
+                    .ok_or_else(|| invalid_claim("dead letter has no error code"))?,
                 dead_lettered_at,
             });
         }
@@ -2459,22 +2386,20 @@ impl FileSessionInbox {
         now: DateTime<Utc>,
         principal: &SessionInboxAdministrationPrincipal,
     ) -> Result<SessionInboxReceipt, SessionInboxError> {
-        if generation == 0 {
-            return Err(invalid("invalid dead-letter generation"));
-        }
+        invalid_claim_if(generation == 0, "invalid dead-letter generation")?;
         let (dir, filesystem) = self.owned_filesystem(target).await?;
         self.authorize_administration(target, principal).await?;
         self.recover_dead_letter_rotations(&dir, target, &filesystem)
             .await?;
         let mut selected = None;
         for (candidate_generation, name, path) in
-            Self::owned_queue_entries(&dir, DEAD_LETTER_DIR, &filesystem).await?
+            Self::queue_entries(&dir, DEAD_LETTER_DIR, Some(&filesystem)).await?
         {
             if candidate_generation != generation {
                 continue;
             }
             let (wrapper, stored) = self.read_owned_transport(&path).await?;
-            let stored = stored.ok_or_else(|| invalid("dead letter has no owned lease"))?;
+            let stored = stored.ok_or_else(|| invalid_claim("dead letter has no owned lease"))?;
             let claim = Self::owned_claim(
                 wrapper.clone(),
                 generation,
@@ -2485,21 +2410,19 @@ impl FileSessionInbox {
             if claim.claim.envelope.id != *id {
                 continue;
             }
-            if selected.is_some() {
-                return Err(invalid("duplicate dead-letter message id"));
-            }
+            invalid_claim_if(selected.is_some(), "duplicate dead-letter message id")?;
             selected = Some((name, path, wrapper, stored, claim.claim.envelope));
         }
         let (name, path, wrapper, mut stored, envelope) =
-            selected.ok_or_else(|| invalid("dead letter not found"))?;
-        if Self::admitted_receipt(&dir, &envelope).await?.is_some() {
-            return Err(invalid("dead letter is already terminal"));
+            selected.ok_or_else(|| invalid_claim("dead letter not found"))?;
+        if Enqueue.admitted(&dir, &envelope).await?.is_some() {
+            return Err(invalid_claim("dead letter is already terminal"));
         }
         let dead_at = stored
             .dead_lettered_at
-            .ok_or_else(|| invalid("dead letter has no terminal marker"))?;
+            .ok_or_else(|| invalid_claim("dead letter has no terminal marker"))?;
         if now < dead_at || stored.failure_count != MAX_EXPLICIT_FAILURES {
-            return Err(invalid("dead letter retry has invalid history"));
+            return Err(invalid_claim("dead letter retry has invalid history"));
         }
         if stored.retry_requested_at.is_none() {
             stored.retry_requested_at = Some(now);
@@ -2510,7 +2433,7 @@ impl FileSessionInbox {
         }
         let destination = dir.join("new").join(name);
         if tokio::fs::try_exists(&destination).await? {
-            return Err(invalid("Inbox retry incarnation already exists"));
+            return Err(invalid_claim("Inbox retry incarnation already exists"));
         }
         filesystem.rotate(&path, &destination).await?;
         Ok(SessionInboxReceipt {
@@ -2528,8 +2451,8 @@ impl FileSessionInbox {
         #[cfg(test)]
         let _scope_drop = ScopeDrop(self.owned_scope_drop.clone());
         let (dir, filesystem) = self.owned_filesystem(target).await?;
-        let mut entries = Self::owned_queue_entries(&dir, "cur", &filesystem).await?;
-        entries.extend(Self::owned_queue_entries(&dir, "new", &filesystem).await?);
+        let mut entries = Self::queue_entries(&dir, "cur", Some(&filesystem)).await?;
+        entries.extend(Self::queue_entries(&dir, "new", Some(&filesystem)).await?);
         entries.sort_by_key(|entry| entry.0);
         let mut result = Vec::new();
         for (generation, _, path) in entries {
@@ -2539,7 +2462,7 @@ impl FileSessionInbox {
             let (_, lease) = self.read_owned_transport(&path).await?;
             if let Some(lease) = lease {
                 if !Self::owned_enabled(&dir).await? {
-                    return Err(invalid("owned lease requires v3 watermarks"));
+                    return Err(invalid_claim("owned lease requires v3 watermarks"));
                 }
                 result.push(SessionInboxLeaseInspection {
                     generation,
@@ -2557,17 +2480,17 @@ impl FileSessionInbox {
         Ok(result)
     }
 
-    fn wake_envelope(
-        wrapper: &InboxMessage,
+    fn owned_envelope(
+        body: serde_json::Value,
         target: &str,
     ) -> Result<SessionMessageEnvelope, SessionInboxError> {
-        let envelope: SessionMessageEnvelope = serde_json::from_value(wrapper.body.clone())
-            .map_err(|_| invalid("invalid Inbox envelope"))?;
+        let envelope: SessionMessageEnvelope =
+            serde_json::from_value(body).map_err(|_| invalid_claim("invalid Inbox envelope"))?;
         envelope
             .validate()
-            .map_err(|_| invalid("invalid Inbox envelope"))?;
+            .map_err(|_| invalid_claim("invalid Inbox envelope"))?;
         if envelope.target_session_id != target {
-            return Err(invalid("Inbox target mismatch"));
+            return Err(invalid_claim("Inbox target mismatch"));
         }
         Ok(envelope)
     }
@@ -2589,7 +2512,7 @@ impl FileSessionInbox {
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .ok_or_else(|| invalid("invalid background exec receipt filename"))?;
+                .ok_or_else(|| invalid_claim("invalid background exec receipt filename"))?;
             // Retain the result bytes as an existing Inbox tombstone while
             // retiring this receipt from scheduling and model admission.
             filesystem.cancel_if_absent(dir, path, name).await?;
@@ -2615,7 +2538,7 @@ impl FileSessionInbox {
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
-            .ok_or_else(|| invalid("invalid MCP task completion receipt filename"))?;
+            .ok_or_else(|| invalid_claim("invalid MCP task completion receipt filename"))?;
         filesystem.cancel_if_absent(dir, path, name).await?;
         Ok(None)
     }
@@ -2641,7 +2564,7 @@ impl FileSessionInbox {
         } else {
             return Ok(None);
         };
-        birth.map_err(|error| SessionInboxError::Storage(error.to_string()))
+        birth.map_err_text(SessionInboxError::Storage)
     }
 
     pub(super) async fn inspect_runtime_startup_impl(
@@ -2653,8 +2576,8 @@ impl FileSessionInbox {
             return Ok(None);
         }
         let (dir, filesystem) = self.owned_filesystem(target).await?;
-        let mut entries = Self::owned_queue_entries(&dir, "cur", &filesystem).await?;
-        entries.extend(Self::owned_queue_entries(&dir, "new", &filesystem).await?);
+        let mut entries = Self::queue_entries(&dir, "cur", Some(&filesystem)).await?;
+        entries.extend(Self::queue_entries(&dir, "new", Some(&filesystem)).await?);
         let mut matches = entries
             .into_iter()
             .filter(|(found, _, _)| *found == generation);
@@ -2662,17 +2585,17 @@ impl FileSessionInbox {
             return Ok(None);
         };
         if matches.next().is_some() {
-            return Err(invalid("ambiguous Inbox startup generation"));
+            return Err(invalid_claim("ambiguous Inbox startup generation"));
         }
         let (wrapper, _) = self.read_owned_transport(&path).await?;
-        let envelope = Self::wake_envelope(&wrapper, target)?;
+        let envelope = Self::owned_envelope(wrapper.body.clone(), target)?;
         let original_intent = Self::activation_intent(&wrapper.body)?;
         let coordinator_policy =
             Self::activation_intent_field(&wrapper.body, COORDINATOR_INTENT_KEY)?
                 .map(|intent| intent.policy())
                 .transpose()?;
         if let Some(handle) = envelope.background_exec_completion_handle() {
-            if Self::admitted_receipt(&dir, &envelope).await?.is_some() {
+            if Enqueue.admitted(&dir, &envelope).await?.is_some() {
                 return Ok(None);
             }
             let target = self
@@ -2698,7 +2621,7 @@ impl FileSessionInbox {
                 .as_ref()
                 .and_then(|intent| intent.delivery())
                 != Some(SessionMessageDeliveryIntent::TriggerTurn)
-                || Self::admitted_receipt(&dir, &envelope).await?.is_some()
+                || Enqueue.admitted(&dir, &envelope).await?.is_some()
             {
                 return Ok(None);
             }
@@ -2716,7 +2639,7 @@ impl FileSessionInbox {
         if target_created_at.is_none() && envelope.is_child_wait_expiry_notice() {
             // This generation belongs to the expiry protocol even if its
             // durable disposition is missing or a newer wait superseded it.
-            return Err(invalid(
+            return Err(invalid_claim(
                 "child wait expiry startup lacks a current disposition",
             ));
         }
@@ -2752,8 +2675,8 @@ impl FileSessionInbox {
             .await?;
         let prefix = Self::read_activation_generation(&dir).await?;
         let interrupt = Self::read_interrupt_generation(&dir).await?;
-        let mut entries = Self::owned_queue_entries(&dir, "cur", &filesystem).await?;
-        entries.extend(Self::owned_queue_entries(&dir, "new", &filesystem).await?);
+        let mut entries = Self::queue_entries(&dir, "cur", Some(&filesystem)).await?;
+        entries.extend(Self::queue_entries(&dir, "new", Some(&filesystem)).await?);
         entries.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
         let mut result = SessionInboxWakeReadiness::default();
         for (generation, _, path) in entries {
@@ -2763,14 +2686,9 @@ impl FileSessionInbox {
             if !Self::wake_eligible(generation, prefix, activation.clone()) {
                 continue;
             }
-            let envelope = Self::wake_envelope(&wrapper, target)?;
-            if let Some(receipt) = Self::admitted_receipt(&dir, &envelope).await? {
-                if receipt.delivery.generation != generation
-                    || receipt.intent != intent
-                    || !StoredLease::same_optional_identity(receipt.lease.as_ref(), stored.as_ref())
-                {
-                    return Err(invalid("Inbox terminal lease mismatch"));
-                }
+            let envelope = Self::owned_envelope(wrapper.body.clone(), target)?;
+            if let Some(receipt) = Enqueue.admitted(&dir, &envelope).await? {
+                receipt.validate_lease(generation, intent.as_ref(), stored.as_ref())?;
                 continue;
             }
             let exec_target = if let Some(handle) = envelope.background_exec_completion_handle() {
@@ -2786,14 +2704,7 @@ impl FileSessionInbox {
             };
             let (policy, lease_epoch, ready_after) = match stored.as_ref() {
                 Some(lease) => {
-                    if lease.dead_lettered_at.is_some() && lease.retry_requested_at.is_none() {
-                        return Err(invalid("dead-letter marker outside claimed queue"));
-                    }
-                    if lease.retry_requested_at.is_some()
-                        && path.parent() != Some(dir.join("new").as_path())
-                    {
-                        return Err(invalid("Inbox manual retry outside pending queue"));
-                    }
+                    lease.validate_queue(&dir, &path)?;
                     let ready_after = lease.retry_requested_at.unwrap_or_else(|| {
                         lease.retry_after.map_or(lease.token.expires_at, |retry| {
                             retry.max(lease.token.expires_at)

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     app_state::AppState,
     error::AppError,
-    handlers::settings::credential_action::{credential_status_view, CredentialAction},
+    handlers::settings::credential_action::{indexed_credentials, CredentialAction},
 };
 
 #[derive(Debug, Deserialize)]
@@ -44,34 +44,32 @@ struct ConnectPlatformMutation {
     app_secret_change: Option<CredentialAction>,
 }
 
-fn existing_platform<'a>(
+pub(super) fn existing_platform<'a>(
     current: &'a bamboo_config::ConnectConfig,
-    candidate: &ConnectPlatformMutation,
+    id: Option<&str>,
+    platform_type: &str,
     index: usize,
 ) -> Option<&'a bamboo_config::ConnectPlatformConfig> {
-    candidate
-        .id
-        .as_deref()
-        .and_then(|id| {
-            current
-                .platforms
-                .iter()
-                .find(|platform| platform.id.as_deref() == Some(id))
-        })
-        .or_else(|| {
-            current
-                .platforms
-                .get(index)
-                .filter(|platform| platform.platform_type == candidate.platform_type)
-        })
-        .or_else(|| {
-            let mut matches = current
-                .platforms
-                .iter()
-                .filter(|platform| platform.platform_type == candidate.platform_type);
-            let first = matches.next();
-            first.filter(|_| matches.next().is_none())
-        })
+    id.and_then(|id| {
+        current
+            .platforms
+            .iter()
+            .find(|platform| platform.id.as_deref() == Some(id))
+    })
+    .or_else(|| {
+        current
+            .platforms
+            .get(index)
+            .filter(|platform| platform.platform_type == platform_type)
+    })
+    .or_else(|| {
+        let mut matches = current
+            .platforms
+            .iter()
+            .filter(|platform| platform.platform_type == platform_type);
+        let first = matches.next();
+        first.filter(|_| matches.next().is_none())
+    })
 }
 
 fn apply_action(
@@ -94,32 +92,22 @@ fn connect_response(
     statuses: Vec<bamboo_config::CredentialStatus>,
     credential_health: bamboo_config::CredentialStoreHealth,
 ) -> serde_json::Value {
-    let statuses = statuses
-        .into_iter()
-        .map(|status| (status.credential_ref.clone(), status))
-        .collect::<BTreeMap<_, _>>();
+    let view = indexed_credentials(&statuses, &credential_health);
     let active_refs = config
         .connect
         .platforms
         .iter()
         .flat_map(|platform| {
             [
-                platform.token_credential_ref.clone(),
-                platform.app_secret_credential_ref.clone(),
+                platform.token_credential_ref.as_ref(),
+                platform.app_secret_credential_ref.as_ref(),
             ]
         })
         .flatten()
         .collect::<BTreeSet<_>>();
     let credentials = active_refs
         .into_iter()
-        .map(|reference| {
-            credential_status_view(
-                Some(&reference),
-                true,
-                statuses.get(&reference),
-                &credential_health,
-            )
-        })
+        .map(|reference| view(Some(reference), true))
         .collect::<Vec<_>>();
     let credential_status = config
         .connect
@@ -131,30 +119,17 @@ fn connect_response(
                 .id
                 .clone()
                 .unwrap_or_else(|| format!("index-{index}"));
-            let token_status = platform
-                .token_credential_ref
-                .as_ref()
-                .and_then(|reference| statuses.get(reference));
-            let app_secret_status = platform
-                .app_secret_credential_ref
-                .as_ref()
-                .and_then(|reference| statuses.get(reference));
+            let token = view(
+                platform.token_credential_ref.as_ref(),
+                platform.token_configured,
+            );
+            let app_secret = view(
+                platform.app_secret_credential_ref.as_ref(),
+                platform.app_secret_configured,
+            );
             (
                 key,
-                serde_json::json!({
-                    "token": credential_status_view(
-                        platform.token_credential_ref.as_ref(),
-                        platform.token_configured,
-                        token_status,
-                        &credential_health,
-                    ),
-                    "app_secret": credential_status_view(
-                        platform.app_secret_credential_ref.as_ref(),
-                        platform.app_secret_configured,
-                        app_secret_status,
-                        &credential_health,
-                    ),
-                }),
+                serde_json::json!({"token": token, "app_secret": app_secret}),
             )
         })
         .collect::<BTreeMap<_, _>>();
@@ -192,20 +167,17 @@ pub async fn put_connect_config(
     let mut ids = BTreeSet::new();
     let mut intents = bamboo_config::patch::ConnectSecretIntents::default();
     for (index, platform) in payload.data.platforms.iter().enumerate() {
-        if platform
-            .id
-            .as_deref()
-            .is_some_and(|id| id.trim().is_empty() || !ids.insert(id.to_string()))
-        {
-            return Err(AppError::bad_request(
-                "connect platform ids must be nonempty and unique",
-            ));
-        }
-        if platform.platform_type.trim().is_empty() {
-            return Err(AppError::bad_request(
-                "connect platform type must be nonempty",
-            ));
-        }
+        AppError::bad_request_if(
+            platform
+                .id
+                .as_deref()
+                .is_some_and(|id| id.trim().is_empty() || !ids.insert(id.to_string())),
+            "connect platform ids must be nonempty and unique",
+        )?;
+        AppError::bad_request_if(
+            platform.platform_type.trim().is_empty(),
+            "connect platform type must be nonempty",
+        )?;
         for (label, action, target) in [
             (
                 "connect token",
@@ -231,10 +203,11 @@ pub async fn put_connect_config(
     let data = payload.data;
     let (config, _, metadata, section) = app_state
         .update_connect_credentials(expected_revision, intents, move |config| {
-            let current = config.connect.clone();
+            let current = &config.connect;
             let mut platforms = Vec::with_capacity(data.platforms.len());
             for (index, input) in data.platforms.into_iter().enumerate() {
-                let existing = existing_platform(&current, &input, index);
+                let existing =
+                    existing_platform(current, input.id.as_deref(), &input.platform_type, index);
                 let (token, token_credential_ref, token_configured) = apply_action(
                     input.token_change.as_ref(),
                     existing.and_then(|platform| platform.token.clone()),

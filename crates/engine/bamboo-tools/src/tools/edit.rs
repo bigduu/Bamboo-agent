@@ -1,11 +1,11 @@
 use async_trait::async_trait;
-use bamboo_agent_core::{Tool, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::{Tool, ToolCtx, ToolError, ToolOutcome};
+use bamboo_domain::ResultContext;
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 
-use super::read_tracker::ReadState;
 use super::{content_diagnostics, file_change, read_tracker};
 
 mod whitespace;
@@ -17,7 +17,6 @@ const MAX_SAFE_EDIT_SCOPE_LINES: usize = 120;
 const MAX_SAFE_REPLACE_ALL_OCCURRENCES: usize = 8;
 const MAX_SAFE_REPLACE_ALL_SCOPE_LINES: usize = 80;
 const MIN_REPLACE_ALL_NON_WHITESPACE_CHARS: usize = 2;
-const MIN_REPLACE_ALL_LINES: usize = 1;
 
 #[derive(Debug, Deserialize)]
 struct EditArgs {
@@ -36,16 +35,22 @@ struct EditArgs {
 
 pub struct EditTool;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct ReplacementCandidate {
     start: usize,
     matched_len: usize,
-    replacement: String,
+    replacement: Arc<str>,
     start_line: usize,
     end_line: usize,
 }
 
-#[derive(Debug, Clone)]
+impl ReplacementCandidate {
+    fn apply(&self, content: &mut String) {
+        content.replace_range(self.start..self.start + self.matched_len, &self.replacement);
+    }
+}
+
+#[derive(Debug)]
 struct AppliedEdit {
     updated: String,
     replacements: usize,
@@ -82,32 +87,17 @@ impl EditTool {
         line_starts.partition_point(|line_start| *line_start <= offset)
     }
 
-    fn has_candidate_containing_line(
-        candidates: &[ReplacementCandidate],
-        line_number: usize,
-    ) -> bool {
-        candidates.iter().any(|candidate| {
-            candidate.start_line <= line_number && line_number <= candidate.end_line
-        })
-    }
-
     fn validate_replace_all_scope(old_string: &str) -> Result<(), ToolError> {
-        let non_whitespace_chars = old_string.chars().filter(|ch| !ch.is_whitespace()).count();
+        let non_whitespace_chars = old_string
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .take(MIN_REPLACE_ALL_NON_WHITESPACE_CHARS)
+            .count();
         if non_whitespace_chars < MIN_REPLACE_ALL_NON_WHITESPACE_CHARS {
             return Err(ToolError::InvalidArguments(format!(
                 "replace_all requires old_string to contain at least {} non-whitespace characters",
                 MIN_REPLACE_ALL_NON_WHITESPACE_CHARS
             )));
-        }
-
-        let non_empty_lines = old_string
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .count();
-        if non_empty_lines < MIN_REPLACE_ALL_LINES {
-            return Err(ToolError::invalid_arguments(
-                "replace_all requires old_string to contain at least one non-empty line",
-            ));
         }
 
         Ok(())
@@ -156,20 +146,18 @@ impl EditTool {
         old_text: &str,
         new_text: &str,
     ) -> Vec<(String, String)> {
-        let mut variants: Vec<(String, String)> = Vec::new();
-        let mut seen_variants: HashSet<(String, String)> = HashSet::new();
-        let mut push_variant = |search: String, replace: String| {
-            if seen_variants.insert((search.clone(), replace.clone())) {
-                variants.push((search, replace));
+        // At most three variants. Deduplicate the pair, since identical search
+        // text can still produce distinct replacements in a mixed-EOL file.
+        let mut variants = vec![(old_text.to_owned(), new_text.to_owned())];
+        let mut push = |variant| {
+            if !variants.contains(&variant) {
+                variants.push(variant);
             }
         };
-
-        push_variant(old_text.to_string(), new_text.to_string());
-        push_variant(Self::to_lf(old_text), Self::to_lf(new_text));
+        push((Self::to_lf(old_text), Self::to_lf(new_text)));
         if content.contains("\r\n") {
-            push_variant(Self::to_crlf(old_text), Self::to_crlf(new_text));
+            push((Self::to_crlf(old_text), Self::to_crlf(new_text)));
         }
-
         variants
     }
 
@@ -181,28 +169,23 @@ impl EditTool {
         let variants = Self::replacement_variants(content, old_text, new_text);
         let line_starts = Self::line_starts(content);
         let mut out: Vec<ReplacementCandidate> = Vec::new();
-        let mut seen_matches: HashSet<(usize, usize, String)> = HashSet::new();
-
+        // Equal offsets and lengths imply the same search bytes. The variant
+        // list already excludes duplicate search/replacement pairs.
         for (search, replacement) in variants {
             if search.is_empty() {
                 continue;
             }
-            for (start, _) in content.match_indices(&search) {
-                let matched_len = search.len();
-                let end = start + matched_len - 1;
-                let candidate = ReplacementCandidate {
+            let replacement: Arc<str> = replacement.into();
+            for (start, matched) in content.match_indices(&search) {
+                out.push(ReplacementCandidate {
                     start,
-                    matched_len,
+                    matched_len: matched.len(),
                     replacement: replacement.clone(),
                     start_line: Self::line_for_offset(&line_starts, start),
-                    end_line: Self::line_for_offset(&line_starts, end),
-                };
-                if seen_matches.insert((start, matched_len, candidate.replacement.clone())) {
-                    out.push(candidate);
-                }
+                    end_line: Self::line_for_offset(&line_starts, start + matched.len() - 1),
+                });
             }
         }
-
         out.sort_by_key(|candidate| candidate.start);
         out
     }
@@ -217,42 +200,54 @@ impl EditTool {
         lines.join(", ")
     }
 
-    fn choose_candidate_with_line_hint(
+    fn choose_candidate(
         candidates: &[ReplacementCandidate],
-        line_number: usize,
-    ) -> Option<ReplacementCandidate> {
-        let containing = candidates
-            .iter()
-            .filter(|candidate| {
-                candidate.start_line <= line_number && line_number <= candidate.end_line
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-
-        if containing.is_empty() {
-            return None;
+        hint: Option<usize>,
+        block: Option<usize>,
+    ) -> Result<&ReplacementCandidate, ToolError> {
+        let count = candidates.len();
+        // A lone patch match does not require the hint to be inside that block.
+        if count == 1 && (block.is_some() || hint.is_none()) {
+            return Ok(&candidates[0]);
         }
+        let Some(line) = hint else {
+            return Err(ToolError::Execution(match block {
+                Some(n) => format!("Patch block {n} SEARCH content matched {count} times; set line_number or add more context to make it unique"),
+                None => format!("old_string matched {count} times; provide a more specific old_string, set line_number, or use patch mode with additional context"),
+            }));
+        };
 
-        let mut best: Option<ReplacementCandidate> = None;
-        let mut best_distance = usize::MAX;
-        let mut tie = false;
-
-        for candidate in containing {
-            let distance = candidate.start_line.abs_diff(line_number);
-            if distance < best_distance {
-                best_distance = distance;
-                best = Some(candidate);
-                tie = false;
-            } else if distance == best_distance {
-                tie = true;
+        // Sorted by byte offset. The last covering candidate starts closest
+        // to the requested line; only another on that line can tie with it.
+        let mut covering = candidates
+            .iter()
+            .rev()
+            .filter(|c| (c.start_line..=c.end_line).contains(&line));
+        let closest = covering.next();
+        if let Some(best) = closest {
+            if covering
+                .next()
+                .is_none_or(|other| other.start_line != best.start_line)
+            {
+                return Ok(best);
             }
         }
-
-        if tie {
-            None
-        } else {
-            best
-        }
+        let starts = Self::candidate_line_summary(candidates);
+        let reason = match (block, closest.is_some()) {
+            (None, true) => format!(
+                "old_string matched {count} times and line_number={line} was not unique among candidates containing that line; candidate start lines: {starts}. Provide a more specific old_string or patch context"
+            ),
+            (None, false) => format!(
+                "line_number={line} did not match any old_string candidate; candidate start lines: {starts}. Provide a line_number within the target match or use patch context"
+            ),
+            (Some(n), true) => format!(
+                "Patch block {n} SEARCH content matched {count} times and line_number={line} was not unique among candidates containing that line; candidate start lines: {starts}. Add more context to make it unique"
+            ),
+            (Some(n), false) => format!(
+                "Patch block {n} line_number={line} did not match any SEARCH candidate; candidate start lines: {starts}. Add more context or use a line within the target block"
+            ),
+        };
+        Err(ToolError::Execution(reason))
     }
 
     fn apply_single_replacement(
@@ -262,90 +257,45 @@ impl EditTool {
         replace_all: bool,
         line_number: Option<usize>,
     ) -> Result<AppliedEdit, ToolError> {
-        if old_string == new_string {
-            return Err(ToolError::invalid_arguments(
-                "new_string must be different from old_string",
-            ));
-        }
-        if old_string.is_empty() {
-            return Err(ToolError::invalid_arguments("old_string must be non-empty"));
-        }
+        ToolError::invalid_if(
+            old_string == new_string,
+            "new_string must be different from old_string",
+        )?;
+        ToolError::invalid_if(old_string.is_empty(), "old_string must be non-empty")?;
 
         if let Some(line) = line_number {
-            if line == 0 {
-                return Err(ToolError::invalid_arguments("line_number must be >= 1"));
-            }
-            if replace_all {
-                return Err(ToolError::invalid_arguments(
-                    "line_number cannot be combined with replace_all=true",
-                ));
-            }
+            ToolError::invalid_if(line == 0, "line_number must be >= 1")?;
+            ToolError::invalid_if(
+                replace_all,
+                "line_number cannot be combined with replace_all=true",
+            )?;
         }
 
-        let candidates = Self::collect_candidates(content, old_string, new_string);
-
-        if candidates.is_empty() {
-            return Err(ToolError::execution("old_string not found in target file"));
-        }
-
-        if !replace_all && candidates.len() != 1 && line_number.is_none() {
-            return Err(ToolError::Execution(format!(
-                "old_string matched {} times; provide a more specific old_string, set line_number, or use patch mode with additional context",
-                candidates.len()
-            )));
-        }
-
+        const NOT_FOUND: &str = "old_string not found in target file";
         if replace_all {
-            Self::validate_replace_all_scope(old_string)?;
-            let variants = Self::replacement_variants(content, old_string, new_string);
-            for (search, replacement) in variants {
-                let matches = content.match_indices(&search).count();
-                if matches > 0 {
+            // Preserve first-matching newline policy and error precedence without
+            // constructing a candidate (or a replacement string) for every hit.
+            for (search, replacement) in Self::replacement_variants(content, old_string, new_string)
+            {
+                let replacements = content.matches(&search).count();
+                if replacements != 0 {
+                    Self::validate_replace_all_scope(old_string)?;
                     return Ok(AppliedEdit {
                         updated: content.replace(&search, &replacement),
-                        replacements: matches,
+                        replacements,
                     });
                 }
             }
-
-            return Ok(AppliedEdit {
-                updated: content.to_string(),
-                replacements: 0,
-            });
+            return Err(ToolError::execution(NOT_FOUND));
         }
 
-        let chosen = if let Some(line) = line_number {
-            match Self::choose_candidate_with_line_hint(&candidates, line) {
-                Some(candidate) => candidate,
-                None if Self::has_candidate_containing_line(&candidates, line) => {
-                    return Err(ToolError::Execution(format!(
-                        "old_string matched {} times and line_number={} was not unique among candidates containing that line; candidate start lines: {}. Provide a more specific old_string or patch context",
-                        candidates.len(),
-                        line,
-                        Self::candidate_line_summary(&candidates),
-                    )));
-                }
-                None => {
-                    return Err(ToolError::Execution(format!(
-                        "line_number={} did not match any old_string candidate; candidate start lines: {}. Provide a line_number within the target match or use patch context",
-                        line,
-                        Self::candidate_line_summary(&candidates),
-                    )));
-                }
-            }
-        } else {
-            candidates[0].clone()
-        };
-
-        let mut next = String::with_capacity(
-            content.len().saturating_sub(chosen.matched_len) + chosen.replacement.len(),
-        );
-        next.push_str(&content[..chosen.start]);
-        next.push_str(&chosen.replacement);
-        next.push_str(&content[chosen.start + chosen.matched_len..]);
-
+        let candidates = Self::collect_candidates(content, old_string, new_string);
+        ToolError::fail_if(candidates.is_empty(), NOT_FOUND)?;
+        let chosen = Self::choose_candidate(&candidates, line_number, None)?;
+        let mut updated = content.to_owned();
+        chosen.apply(&mut updated);
         Ok(AppliedEdit {
-            updated: next,
+            updated,
             replacements: 1,
         })
     }
@@ -356,9 +306,7 @@ impl EditTool {
         const REPLACE: &str = ">>>>>>> REPLACE";
 
         let normalized = patch.replace("\r\n", "\n");
-        if normalized.trim().is_empty() {
-            return Err(ToolError::invalid_arguments("patch must be non-empty"));
-        }
+        ToolError::invalid_if(normalized.trim().is_empty(), "patch must be non-empty")?;
         if normalized.len() > MAX_PATCH_BYTES {
             return Err(ToolError::InvalidArguments(format!(
                 "patch exceeds max size of {} bytes",
@@ -400,11 +348,7 @@ impl EditTool {
             };
             let old_block = read_part(SEP)?;
             let new_block = read_part(REPLACE)?;
-            if old_block.is_empty() {
-                return Err(ToolError::invalid_arguments(
-                    "Patch SEARCH block must be non-empty",
-                ));
-            }
+            ToolError::invalid_if(old_block.is_empty(), "Patch SEARCH block must be non-empty")?;
             if old_block.len() > MAX_PATCH_BLOCK_BYTES || new_block.len() > MAX_PATCH_BLOCK_BYTES {
                 return Err(ToolError::InvalidArguments(format!(
                     "Patch block exceeds max block size of {} bytes",
@@ -423,73 +367,32 @@ impl EditTool {
         line_number: Option<usize>,
     ) -> Result<AppliedEdit, ToolError> {
         if let Some(line) = line_number {
-            if line == 0 {
-                return Err(ToolError::invalid_arguments("line_number must be >= 1"));
-            }
+            ToolError::invalid_if(line == 0, "line_number must be >= 1")?;
         }
         let blocks = Self::parse_patch_blocks(patch)?;
         let mut updated = content.to_string();
-        let mut replacements = 0usize;
+        let replacements = blocks.len();
         let mut remaining_whitespace_work = whitespace::MAX_SCAN_WORK;
-
         for (idx, (old_block, new_block)) in blocks.iter().enumerate() {
-            let candidates = Self::collect_candidates(&updated, old_block, new_block);
-
-            let chosen = if candidates.is_empty() {
-                whitespace::find_unique(
+            let block = idx + 1;
+            let mut candidates = Self::collect_candidates(&updated, old_block, new_block);
+            if candidates.is_empty() {
+                let matched = whitespace::find_unique(
                     &updated,
                     old_block,
                     new_block,
-                    idx + 1,
+                    block,
                     &mut remaining_whitespace_work,
                 )?
                 .ok_or_else(|| {
                     ToolError::Execution(format!(
-                        "Patch block {} SEARCH content not found in target file",
-                        idx + 1
+                        "Patch block {block} SEARCH content not found in target file"
                     ))
-                })?
-            } else if candidates.len() == 1 {
-                candidates[0].clone()
-            } else if let Some(line) = line_number {
-                match Self::choose_candidate_with_line_hint(&candidates, line) {
-                    Some(candidate) => candidate,
-                    None if Self::has_candidate_containing_line(&candidates, line) => {
-                        return Err(ToolError::Execution(format!(
-                            "Patch block {} SEARCH content matched {} times and line_number={} was not unique among candidates containing that line; candidate start lines: {}. Add more context to make it unique",
-                            idx + 1,
-                            candidates.len(),
-                            line,
-                            Self::candidate_line_summary(&candidates),
-                        )));
-                    }
-                    None => {
-                        return Err(ToolError::Execution(format!(
-                            "Patch block {} line_number={} did not match any SEARCH candidate; candidate start lines: {}. Add more context or use a line within the target block",
-                            idx + 1,
-                            line,
-                            Self::candidate_line_summary(&candidates),
-                        )));
-                    }
-                }
-            } else {
-                return Err(ToolError::Execution(format!(
-                    "Patch block {} SEARCH content matched {} times; set line_number or add more context to make it unique",
-                    idx + 1,
-                    candidates.len()
-                )));
-            };
-
-            let mut next = String::with_capacity(
-                updated.len().saturating_sub(chosen.matched_len) + chosen.replacement.len(),
-            );
-            next.push_str(&updated[..chosen.start]);
-            next.push_str(&chosen.replacement);
-            next.push_str(&updated[chosen.start + chosen.matched_len..]);
-            updated = next;
-            replacements += 1;
+                })?;
+                candidates.push(matched);
+            }
+            Self::choose_candidate(&candidates, line_number, Some(block))?.apply(&mut updated);
         }
-
         Ok(AppliedEdit {
             updated,
             replacements,
@@ -505,13 +408,10 @@ impl Default for EditTool {
 
 #[async_trait]
 impl Tool for EditTool {
-    fn name(&self) -> &str {
-        "Edit"
-    }
-
-    fn description(&self) -> &str {
-        "Edit existing files via exact replacements or SEARCH/REPLACE patch blocks. IMPORTANT: call Read first in this session or Edit will fail."
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "Edit",
+        "Edit existing files via exact replacements or SEARCH/REPLACE patch blocks. IMPORTANT: call Read first in this session or Edit will fail.",
+    );
 
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -555,39 +455,30 @@ impl Tool for EditTool {
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
         let parsed: EditArgs = serde_json::from_value(args)
-            .map_err(|e| ToolError::InvalidArguments(format!("Invalid Edit args: {}", e)))?;
+            .map_err_context("Invalid Edit args", ToolError::InvalidArguments)?;
 
         let file_path = parsed.file_path.trim();
         let path = Path::new(file_path);
-        if !path.is_absolute() {
-            return Err(ToolError::invalid_arguments(
-                "file_path must be an absolute path",
-            ));
-        }
+        ToolError::invalid_if(!path.is_absolute(), "file_path must be an absolute path")?;
 
-        let session_id = ctx.session_id().map(str::to_owned);
-        let validated_read = if let Some(session_id) = session_id.as_deref() {
-            match read_tracker::read_if_fresh(session_id, file_path).await {
-                Ok(validated) => Some(validated),
-                Err(ReadState::Unread) => return Err(read_tracker::missing_snapshot_error()),
-                Err(ReadState::Stale) => {
-                    return Err(ToolError::execution(
-                        "Target file changed after last Read; call Read again before Edit",
-                    ));
-                }
-                Err(ReadState::Fresh) => unreachable!("Fresh is returned as a validated read"),
-            }
+        let (content, slot) = if let Some(session) = ctx.session_id() {
+            let (bytes, slot) = read_tracker::require_fresh_read(
+                session,
+                file_path,
+                self.name(),
+                read_tracker::missing_snapshot_error,
+            )
+            .await?;
+            (
+                String::from_utf8(bytes)
+                    .map_err_context("Failed to read file", ToolError::Execution)?,
+                Some(slot),
+            )
         } else {
-            None
-        };
-
-        let content = if let Some(validated) = validated_read.as_ref() {
-            String::from_utf8(validated.bytes().to_vec())
-                .map_err(|e| ToolError::Execution(format!("Failed to read file: {}", e)))?
-        } else {
-            tokio::fs::read_to_string(path)
+            let content = tokio::fs::read_to_string(path)
                 .await
-                .map_err(|e| ToolError::Execution(format!("Failed to read file: {}", e)))?
+                .map_err_context("Failed to read file", ToolError::Execution)?;
+            (content, None)
         };
 
         let patch = parsed
@@ -605,14 +496,12 @@ impl Tool for EditTool {
             updated,
             replacements,
         } = if let Some(patch_text) = patch {
-            if Self::has_meaningful_optional_text(old_string)
-                || Self::has_meaningful_optional_text(new_string)
-                || requested_replace_all
-            {
-                return Err(ToolError::invalid_arguments(
-                    "patch mode cannot be combined with old_string/new_string/replace_all",
-                ));
-            }
+            ToolError::invalid_if(
+                Self::has_meaningful_optional_text(old_string)
+                    || Self::has_meaningful_optional_text(new_string)
+                    || requested_replace_all,
+                "patch mode cannot be combined with old_string/new_string/replace_all",
+            )?;
             Self::apply_patch_mode(&content, patch_text, parsed.line_number)?
         } else {
             let old = old_string.ok_or_else(|| {
@@ -634,34 +523,17 @@ impl Tool for EditTool {
         Self::ensure_safe_scope(requested_replace_all, replacements, &diff)?;
         let touched_lines = diff.touched_lines();
 
-        let mut checkpoint = file_change::create_checkpoint(path, Some(content.as_bytes())).await?;
-
-        let write_expectation = validated_read.as_ref().map_or(
-            file_change::AtomicWriteExpectation::Unchecked,
-            |validated| file_change::AtomicWriteExpectation::Exact(validated.bytes()),
-        );
-        file_change::atomic_write_text_with_expectation(path, &updated, write_expectation).await?;
-
-        read_tracker::verify_committed_write(
-            "Edit",
+        let checkpoint = file_change::commit_text(
+            &ctx,
+            self.name(),
             file_path,
-            validated_read.as_ref().map(|read| read.slot()),
-            updated.as_bytes(),
+            Some(content.as_bytes()),
+            slot.as_ref(),
+            &updated,
         )
         .await?;
-
         let changed_bytes = updated.len().abs_diff(content.len());
         let changed_lines = updated.lines().count().abs_diff(content.lines().count());
-
-        file_change::receipt::record(
-            &ctx,
-            "Edit",
-            path,
-            Some(content.as_bytes()),
-            updated.as_bytes(),
-            &mut checkpoint,
-        )
-        .await;
         let mut payload = diff.payload(
             "Edit",
             path,
@@ -686,8 +558,10 @@ impl Tool for EditTool {
         }
         content_diagnostics::attach_file_diagnostics(&mut payload, path, &updated);
 
-        Ok(ToolOutcome::Completed(
-            ToolResult::text(true, payload.to_string()).with_display_preference("Default"),
+        Ok(ToolOutcome::text_with_display(
+            true,
+            payload.to_string(),
+            "Default",
         ))
     }
 }
@@ -696,6 +570,7 @@ impl Tool for EditTool {
 mod tests {
     use super::*;
     use crate::tools::ReadTool;
+    use bamboo_agent_core::ToolResult;
     use serde_json::json;
 
     fn ctx(session_id: &str) -> ToolCtx {
@@ -714,6 +589,17 @@ mod tests {
 
     fn patch_block(search: &str, replacement: &str) -> String {
         format!("<<<<<<< SEARCH\n{search}\n=======\n{replacement}\n>>>>>>> REPLACE")
+    }
+
+    #[test]
+    fn mixed_endings_keep_distinct_replacements_at_the_same_offset() {
+        let apply =
+            |all, hint| EditTool::apply_single_replacement("xy\r\n", "xy", "n\n", all, hint);
+        let error = apply(false, Some(1)).unwrap_err();
+        assert!(error.to_string().contains("not unique"));
+        let edited = apply(true, None).unwrap();
+        assert_eq!(edited.replacements, 1);
+        assert_eq!(edited.updated, "n\n\r\n");
     }
 
     #[tokio::test]

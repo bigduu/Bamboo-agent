@@ -1,3 +1,4 @@
+use bamboo_domain::JsonFields;
 use std::collections::{BTreeSet, HashMap};
 
 use bamboo_agent_core::tools::{
@@ -326,7 +327,7 @@ pub(super) fn tool_policy_key(
     let Some(object) = args.as_object() else {
         return ToolCircuitKey::Tool(name);
     };
-    let compact_inspection = object.get("intent").and_then(|value| value.as_str())
+    let compact_inspection = object.str_field("intent")
         == Some("inspect")
         // Match the compact facade's exact omission sentinels. Providers
         // can materialize unused fields even on a read-only request.
@@ -337,12 +338,10 @@ pub(super) fn tool_policy_key(
             "until" | "write_paths" => value.is_null(),
             _ => false,
         });
-    let legacy_inspection = matches!(
-        object.get("action").and_then(|value| value.as_str()),
-        Some("get" | "list_models")
-    ) && ["intent", "target", "role", "reply_to"]
-        .iter()
-        .all(|key| !object.contains_key(*key));
+    let legacy_inspection = matches!(object.str_field("action"), Some("get" | "list_models"))
+        && ["intent", "target", "role", "reply_to"]
+            .iter()
+            .all(|key| !object.contains_key(*key));
     if compact_inspection || legacy_inspection {
         ToolCircuitKey::SubAgentInspection
     } else {
@@ -376,12 +375,7 @@ pub(super) fn validate_tool_call_arguments_for_execution(
 
     if normalized_tool_name.eq_ignore_ascii_case("memory") {
         let (parsed, parse_warning) = parse_tool_args_best_effort(&tool_call.function.arguments);
-        if parse_warning.is_some()
-            && parsed
-                .as_object()
-                .map(|map| map.is_empty())
-                .unwrap_or(false)
-        {
+        if parse_warning.is_some() && parsed.as_object().is_some_and(|map| map.is_empty()) {
             return Err(format!(
                 "Tool policy blocked '{}' due to invalid JSON arguments: unable to recover arguments. Rewrite the {} call with a valid JSON object, for example {{\"action\":\"session_read\",\"topic\":\"default\"}}.",
                 normalized_tool_name, normalized_tool_name,

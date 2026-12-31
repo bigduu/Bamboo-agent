@@ -1,3 +1,4 @@
+use crate::JsonFields;
 use std::collections::{HashMap, HashSet};
 
 use crate::{
@@ -365,7 +366,7 @@ fn validate_execution_bindings(
             } => {
                 let schema =
                     reference_schema("<choice>", condition, definition, steps, available, items)?;
-                if schema.get("type").and_then(serde_json::Value::as_str) != Some("boolean") {
+                if schema.str_field("type") != Some("boolean") {
                     return Err(WorkflowCompileError::InvalidStep {
                         step: "<choice>".to_string(),
                         message: "choice condition schema must declare type boolean".to_string(),
@@ -528,8 +529,8 @@ fn collect_value_step_refs(step: &WorkflowStepDefinition, mut found: impl FnMut(
     fn walk(value: &serde_json::Value, found: &mut impl FnMut(&str)) {
         match value {
             serde_json::Value::Object(object) => {
-                if object.get("from").and_then(serde_json::Value::as_str) == Some("step") {
-                    if let Some(step) = object.get("step").and_then(serde_json::Value::as_str) {
+                if object.str_field("from") == Some("step") {
+                    if let Some(step) = object.str_field("step") {
                         found(step);
                     }
                 }

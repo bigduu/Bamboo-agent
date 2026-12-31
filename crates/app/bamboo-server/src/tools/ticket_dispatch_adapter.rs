@@ -52,14 +52,11 @@ impl ChildSessionAdapter {
         preflight: futures::future::BoxFuture<'_, std::result::Result<(), String>>,
     ) -> Result<DispatchObservation> {
         let mut dispatch = ticket_runtime::dispatch_binding(&service, key, spec)?;
-        if policy.max_rounds == Some(0) {
-            return Err(Error::invalid("zero Host round ceiling"));
-        }
-        if policy.max_rounds.is_some() && !self.supports_native_ticket_budget() {
-            return Err(Error::denied(
-                "Ready Work requires the assembled native Tokio backend",
-            ));
-        }
+        Error::invalid_if(policy.max_rounds == Some(0), "zero Host round ceiling")?;
+        Error::deny_if(
+            policy.max_rounds.is_some() && !self.supports_native_ticket_budget(),
+            "Ready Work requires the assembled native Tokio backend",
+        )?;
         dispatch.max_rounds = policy.max_rounds;
         let (binding, parent) = ticket_runtime::verified_scope_binding_for_service(
             self.storage.as_ref(),
@@ -67,17 +64,12 @@ impl ChildSessionAdapter {
             &dispatch.binding.supervisor_session_id,
         )
         .await?;
-        if binding != dispatch.binding {
-            return Err(Error::denied("Supervisor binding changed"));
-        }
-        if !policy.enabled {
-            return Err(Error::unavailable("Ticket dispatch feature is disabled"));
-        }
-        if policy.worker_role.is_empty() || policy.workspace.is_empty() {
-            return Err(Error::invalid(
-                "Ticket dispatch requires a configured local worker and workspace",
-            ));
-        }
+        Error::deny_if(binding != dispatch.binding, "Supervisor binding changed")?;
+        Error::unavailable_if(!policy.enabled, "Ticket dispatch feature is disabled")?;
+        Error::invalid_if(
+            policy.worker_role.is_empty() || policy.workspace.is_empty(),
+            "Ticket dispatch requires a configured local worker and workspace",
+        )?;
         let scheduler = self
             .scheduler
             .acquire()
@@ -91,11 +83,10 @@ impl ChildSessionAdapter {
         ) {
             let canonical = ticket_runtime::read_dispatch(&child)?
                 .ok_or_else(|| Error::denied("canonical dispatch ceiling missing"))?;
-            if canonical.max_rounds.is_none_or(|old| old == 0 || old > cap) {
-                return Err(Error::denied(
-                    "pending dispatch does not retain the Host round ceiling",
-                ));
-            }
+            Error::deny_if(
+                canonical.max_rounds.is_none_or(|old| old == 0 || old > cap),
+                "pending dispatch does not retain the Host round ceiling",
+            )?;
         }
         match self.query_ticket_dispatch(&service, key, spec).await? {
             DispatchObservation::Missing => {

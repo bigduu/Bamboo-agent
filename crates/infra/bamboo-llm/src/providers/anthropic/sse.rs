@@ -2,6 +2,8 @@ use super::{capture::NativeCapture, stream_retry, usage::AnthropicUsageSnapshot}
 use crate::provider::{CompletionDiagnostics, LLMError, LLMStream, Result};
 use crate::providers::common::log_identity;
 use crate::types::LLMChunk;
+use bamboo_domain::poison::recover_silently;
+use bamboo_domain::JsonFields;
 use bamboo_domain::ReasoningEffort;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -51,9 +53,7 @@ pub(in crate::providers) fn anthropic_response_stream(
     let parser_state = Arc::clone(&state);
     let stream =
         crate::providers::common::sse::llm_stream_from_sse_multi(response, move |event, data| {
-            let mut state = parser_state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = recover_silently(parser_state.lock());
             parse_anthropic_sse_event_multi(&mut state, event, data)
         });
     finish_anthropic_stream(stream, state)
@@ -78,9 +78,7 @@ pub(super) fn finish_anthropic_stream(
                 Some(Err(error)) => Some(error),
                 None => None,
             };
-            let snapshot = state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            let snapshot = recover_silently(state.lock())
                 .usage_snapshot
                 .take_terminal();
             if let Some(snapshot) = snapshot {
@@ -108,8 +106,7 @@ impl AnthropicStreamState {
 
     fn capture_block(&mut self, event_type: &str, value: &Value) {
         let index = value
-            .get("index")
-            .and_then(Value::as_u64)
+            .u64_field("index")
             .and_then(|value| usize::try_from(value).ok());
 
         if event_type == "content_block_delta" {
@@ -257,7 +254,7 @@ fn block_start(
     // aggregators): skip the malformed event instead of returning a
     // stream error, which would discard the whole already-streamed
     // assistant turn. (#237)
-    let Some(index) = v.get("index").and_then(|i| i.as_u64()) else {
+    let Some(index) = v.u64_field("index") else {
         tracing::warn!(target: super::LOG_TARGET,
             "Anthropic content_block_start missing index; skipping payload_len={}",
             payload_len
@@ -273,10 +270,7 @@ fn block_start(
         return None;
     };
 
-    let block_type = content_block
-        .get("type")
-        .and_then(|t| t.as_str())
-        .unwrap_or_default();
+    let block_type = content_block.str_field("type").unwrap_or_default();
     if block_type == "server_tool_use" || block_type.ends_with("_tool_result") {
         if let Some(diagnostics) = &state.completion_diagnostics {
             diagnostics.record_provider_tool();
@@ -316,7 +310,7 @@ fn block_start(
         return None;
     }
 
-    let Some(id) = content_block.get("id").and_then(|s| s.as_str()) else {
+    let Some(id) = content_block.str_field("id") else {
         tracing::warn!(target: super::LOG_TARGET,
             "Anthropic tool_use content_block missing id; skipping index={} payload_len={}",
             index,
@@ -324,7 +318,7 @@ fn block_start(
         );
         return None;
     };
-    let Some(name) = content_block.get("name").and_then(|s| s.as_str()) else {
+    let Some(name) = content_block.str_field("name") else {
         tracing::warn!(target: super::LOG_TARGET,
             "Anthropic tool_use content_block missing name; skipping index={} payload_len={}",
             index,
@@ -355,24 +349,18 @@ fn block_delta(
     payload_len: usize,
 ) -> Option<LLMChunk> {
     let delta = v.get("delta")?;
-    let delta_type = delta
-        .get("type")
-        .and_then(|t| t.as_str())
-        .unwrap_or_default();
+    let delta_type = delta.str_field("type").unwrap_or_default();
 
     match delta_type {
         "text_delta" => {
-            let text = delta
-                .get("text")
-                .and_then(|t| t.as_str())
-                .unwrap_or_default();
+            let text = delta.str_field("text").unwrap_or_default();
             Some(LLMChunk::Token(text.to_string()))
         }
         "input_json_delta" => {
             // Skip (don't abort the turn) on benign deviations — e.g. an
             // aggregator streaming an input_json_delta for an index it
             // never announced via content_block_start. (#237)
-            let Some(index) = v.get("index").and_then(|i| i.as_u64()) else {
+            let Some(index) = v.u64_field("index") else {
                 tracing::warn!(target: super::LOG_TARGET,
                     "Anthropic input_json_delta missing index; skipping payload_len={} partial_len={}",
                     payload_len,
@@ -384,10 +372,7 @@ fn block_delta(
                 );
                 return None;
             };
-            let partial = delta
-                .get("partial_json")
-                .and_then(|p| p.as_str())
-                .unwrap_or_default();
+            let partial = delta.str_field("partial_json").unwrap_or_default();
 
             let index = index as usize;
 
@@ -418,9 +403,8 @@ fn block_delta(
             let index = usize::try_from(v.get("index")?.as_u64()?).ok()?;
             state.thinking.get(&index)?;
             let text = delta
-                .get("thinking")
-                .and_then(Value::as_str)
-                .or_else(|| delta.get("text").and_then(Value::as_str))
+                .str_field("thinking")
+                .or_else(|| delta.str_field("text"))
                 .unwrap_or_default();
             state.saw_thinking_signal = true;
             state.thinking_chars_streamed =

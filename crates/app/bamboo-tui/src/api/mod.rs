@@ -157,13 +157,18 @@ pub struct SessionMutationFailure {
     message: String,
 }
 
+fn mutation_rejection(operation: &str, status: reqwest::StatusCode, body: &str) -> String {
+    let detail = body.trim();
+    if detail.is_empty() {
+        format!("{operation} failed ({status})")
+    } else {
+        format!("{operation} failed ({status}): {detail}")
+    }
+}
+
 impl SessionMutationFailure {
     fn transport(error: reqwest::Error) -> Self {
-        Self {
-            conflict: false,
-            current_version: None,
-            message: format!("session update transport failed: {error}"),
-        }
+        Self::protocol(format!("session update transport failed: {error}"))
     }
 
     pub(crate) fn protocol(message: impl Into<String>) -> Self {
@@ -175,15 +180,10 @@ impl SessionMutationFailure {
     }
 
     fn rejected(status: reqwest::StatusCode, body: String, etag: Option<u64>) -> Self {
-        let body = body.trim();
         Self {
             conflict: status == reqwest::StatusCode::PRECONDITION_FAILED,
             current_version: etag,
-            message: if body.is_empty() {
-                format!("session update failed ({status})")
-            } else {
-                format!("session update failed ({status}): {body}")
-            },
+            message: mutation_rejection("session update", status, &body),
         }
     }
 
@@ -216,10 +216,7 @@ pub struct PermissionMutationFailure {
 
 impl PermissionMutationFailure {
     fn transport(error: reqwest::Error) -> Self {
-        Self {
-            conflict: false,
-            message: format!("permission policy transport failed: {error}"),
-        }
+        Self::protocol(format!("permission policy transport failed: {error}"))
     }
 
     fn protocol(message: impl Into<String>) -> Self {
@@ -230,14 +227,9 @@ impl PermissionMutationFailure {
     }
 
     fn rejected(status: reqwest::StatusCode, body: String) -> Self {
-        let body = body.trim();
         Self {
             conflict: status == reqwest::StatusCode::CONFLICT,
-            message: if body.is_empty() {
-                format!("permission policy update failed ({status})")
-            } else {
-                format!("permission policy update failed ({status}): {body}")
-            },
+            message: mutation_rejection("permission policy update", status, &body),
         }
     }
 
@@ -276,14 +268,9 @@ pub struct RespondFailure {
 
 impl RespondFailure {
     fn transport(error: reqwest::Error) -> Self {
-        Self {
-            // Once the POST has been sent, a transport failure leaves its
-            // outcome unknown: the server may have consumed the question and
-            // resumed before the response was lost. Reconcile authoritative
-            // state instead of enabling a blind duplicate submission.
-            refresh_question: true,
-            message: format!("answer response transport failed: {error}"),
-        }
+        // A lost POST response can follow a committed answer. Reconcile the
+        // pending question before letting the user submit the answer again.
+        Self::protocol(format!("answer response transport failed: {error}"))
     }
 
     fn protocol(message: impl Into<String>) -> Self {
@@ -552,6 +539,14 @@ impl BambooClient {
 
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
+    }
+
+    async fn get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        on_error: ErrorBody,
+    ) -> Result<T> {
+        read_json(self.client.get(self.url(path)), on_error).await
     }
 
     // ── Command catalog ──
@@ -879,11 +874,8 @@ impl BambooClient {
     }
 
     pub async fn get_subagent_snapshot(&self) -> Result<SubagentSnapshotResponse> {
-        read_json(
-            self.client.get(self.url("/api/v1/subagents/snapshot")),
-            Trimmed("sub-agent snapshot"),
-        )
-        .await
+        self.get_json("/api/v1/subagents/snapshot", Trimmed("sub-agent snapshot"))
+            .await
     }
 
     // ── Session resume ──
@@ -891,9 +883,8 @@ impl BambooClient {
     /// `GET /api/v1/history/{session_id}` — full message history, used to
     /// replay a resumed session's transcript into the Chat tab.
     pub async fn get_history(&self, session_id: &str) -> Result<HistoryResponse> {
-        read_json(
-            self.client
-                .get(self.url(&format!("/api/v1/history/{session_id}"))),
+        self.get_json(
+            &format!("/api/v1/history/{session_id}"),
             Verbatim("get history"),
         )
         .await
@@ -949,9 +940,8 @@ impl BambooClient {
     /// the question modal) and by the Ctrl+Q recovery path when no dismissed
     /// question is cached locally.
     pub async fn get_pending_question(&self, session_id: &str) -> Result<PendingQuestion> {
-        read_json(
-            self.client
-                .get(self.url(&format!("/api/v1/respond/{session_id}/pending"))),
+        self.get_json(
+            &format!("/api/v1/respond/{session_id}/pending"),
             Verbatim("get pending question"),
         )
         .await
@@ -987,12 +977,12 @@ impl BambooClient {
     /// envelope. Used by session resume to get the model + `is_running` /
     /// `has_pending_question` flags the history endpoint doesn't carry.
     pub async fn get_session(&self, session_id: &str) -> Result<SessionSummary> {
-        let envelope: GetSessionEnvelope = read_json(
-            self.client
-                .get(self.url(&format!("/api/v1/sessions/{session_id}"))),
-            Verbatim("get session"),
-        )
-        .await?;
+        let envelope: GetSessionEnvelope = self
+            .get_json(
+                &format!("/api/v1/sessions/{session_id}"),
+                Verbatim("get session"),
+            )
+            .await?;
         Ok(envelope.session)
     }
 
@@ -1000,9 +990,8 @@ impl BambooClient {
     /// explicit refresh. Child session IDs are resolved to their shared root
     /// list by the server.
     pub async fn get_task_list(&self, session_id: &str) -> Result<TaskListResponse> {
-        read_json(
-            self.client
-                .get(self.url(&format!("/api/v1/sessions/{session_id}/task"))),
+        self.get_json(
+            &format!("/api/v1/sessions/{session_id}/task"),
             Verbatim("get task list"),
         )
         .await
@@ -1025,12 +1014,12 @@ impl BambooClient {
     /// Relationship-rich detail lookup used to discover the active session's
     /// durable root before the paginated tree is assembled.
     pub async fn get_session_tree(&self, session_id: &str) -> Result<SessionTreeSummary> {
-        let envelope: GetSessionTreeEnvelope = read_json(
-            self.client
-                .get(self.url(&format!("/api/v1/sessions/{session_id}"))),
-            Verbatim("get child-session root"),
-        )
-        .await?;
+        let envelope: GetSessionTreeEnvelope = self
+            .get_json(
+                &format!("/api/v1/sessions/{session_id}"),
+                Verbatim("get child-session root"),
+            )
+            .await?;
         Ok(envelope.session)
     }
 
@@ -1137,8 +1126,8 @@ impl BambooClient {
     /// `GET /v1/bamboo/provider-catalog` — note the `/v1` prefix (like
     /// `get_config`/`set_config` below), not `/api/v1`.
     pub async fn get_provider_catalog(&self) -> Result<ProviderCatalog> {
-        read_json(
-            self.client.get(self.url("/v1/bamboo/provider-catalog")),
+        self.get_json(
+            "/v1/bamboo/provider-catalog",
             Trimmed("get provider catalog"),
         )
         .await
@@ -1167,37 +1156,29 @@ impl BambooClient {
     // ── MCP ──
 
     pub async fn list_mcp_servers(&self) -> Result<Vec<McpServer>> {
-        read_json(
-            self.client.get(self.url("/api/v1/mcp/servers")),
-            Verbatim("list mcp servers"),
-        )
-        .await
+        self.get_json("/api/v1/mcp/servers", Verbatim("list mcp servers"))
+            .await
+    }
+
+    async fn mcp_action(&self, id: &str, action: &str, operation: &'static str) -> Result<()> {
+        let request = self
+            .client
+            .post(self.url(&format!("/api/v1/mcp/servers/{id}/{action}")));
+        checked(request, Trimmed(operation)).await?;
+        Ok(())
     }
 
     pub async fn connect_mcp(&self, id: &str) -> Result<()> {
-        checked(
-            self.client
-                .post(self.url(&format!("/api/v1/mcp/servers/{id}/connect"))),
-            Trimmed("connect mcp"),
-        )
-        .await?;
-        Ok(())
+        self.mcp_action(id, "connect", "connect mcp").await
     }
 
     pub async fn disconnect_mcp(&self, id: &str) -> Result<()> {
-        checked(
-            self.client
-                .post(self.url(&format!("/api/v1/mcp/servers/{id}/disconnect"))),
-            Trimmed("disconnect mcp"),
-        )
-        .await?;
-        Ok(())
+        self.mcp_action(id, "disconnect", "disconnect mcp").await
     }
 
     pub async fn get_mcp_tools(&self, id: &str) -> Result<Vec<ToolInfo>> {
-        read_json(
-            self.client
-                .get(self.url(&format!("/api/v1/mcp/servers/{id}/tools"))),
+        self.get_json(
+            &format!("/api/v1/mcp/servers/{id}/tools"),
             Verbatim("get mcp tools"),
         )
         .await
@@ -1561,29 +1542,19 @@ impl BambooClient {
     // ── Skills ──
 
     pub async fn list_skills(&self) -> Result<Vec<Skill>> {
-        read_json(
-            self.client.get(self.url("/v1/skills")),
-            Verbatim("list skills"),
-        )
-        .await
+        self.get_json("/v1/skills", Verbatim("list skills")).await
     }
 
     pub async fn get_skill(&self, id: &str) -> Result<SkillDetail> {
-        read_json(
-            self.client.get(self.url(&format!("/v1/skills/{id}"))),
-            Verbatim("get skill"),
-        )
-        .await
+        self.get_json(&format!("/v1/skills/{id}"), Verbatim("get skill"))
+            .await
     }
 
     // ── Config ──
 
     pub async fn get_config(&self) -> Result<serde_json::Value> {
-        read_json(
-            self.client.get(self.url("/v1/bamboo/config")),
-            Verbatim("get config"),
-        )
-        .await
+        self.get_json("/v1/bamboo/config", Verbatim("get config"))
+            .await
     }
 
     pub async fn set_config(&self, config: &serde_json::Value) -> Result<()> {
@@ -1598,8 +1569,8 @@ impl BambooClient {
     // ── Permission policy ──
 
     pub async fn get_permission_policy(&self) -> Result<PermissionPolicyResponse> {
-        read_json(
-            self.client.get(self.url("/v1/bamboo/permission/policy")),
+        self.get_json(
+            "/v1/bamboo/permission/policy",
             Trimmed("get permission policy"),
         )
         .await

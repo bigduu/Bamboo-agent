@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_domain::ResultContext;
 use serde::Deserialize;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -170,17 +171,11 @@ fn render_directory_entries(entries: &[String], offset: usize, limit: Option<usi
 
 #[async_trait]
 impl Tool for ReadTool {
-    fn name(&self) -> &str {
-        "Read"
-    }
-
-    fn description(&self) -> &str {
-        "Read a local file or directory with line-numbered output (supports offset/limit). Use this before Edit/Write on existing files. Safe for text files and directories; binary files are omitted and blocking device paths are rejected."
-    }
-
-    fn classify(&self, _args: &serde_json::Value) -> ToolClass {
-        ToolClass::READONLY_PARALLEL
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "Read",
+        "Read a local file or directory with line-numbered output (supports offset/limit). Use this before Edit/Write on existing files. Safe for text files and directories; binary files are omitted and blocking device paths are rejected.",
+        ToolClass::READONLY_PARALLEL,
+    );
 
     fn parameters_schema(&self) -> serde_json::Value {
         parameter_schema::for_arguments::<ReadArgs>()
@@ -192,14 +187,10 @@ impl Tool for ReadTool {
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
         let parsed: ReadArgs = serde_json::from_value(args)
-            .map_err(|e| ToolError::InvalidArguments(format!("Invalid Read args: {}", e)))?;
+            .map_err_context("Invalid Read args", ToolError::InvalidArguments)?;
 
         let path = Path::new(parsed.file_path.trim());
-        if !path.is_absolute() {
-            return Err(ToolError::invalid_arguments(
-                "file_path must be an absolute path",
-            ));
-        }
+        ToolError::invalid_if(!path.is_absolute(), "file_path must be an absolute path")?;
         if Self::is_blocked_device_path(path) {
             return Err(ToolError::InvalidArguments(format!(
                 "Refusing to read blocking or unbounded device path: {}",
@@ -219,13 +210,13 @@ impl Tool for ReadTool {
             while let Some(entry) = dir
                 .next_entry()
                 .await
-                .map_err(|e| ToolError::Execution(format!("Failed to iterate directory: {}", e)))?
+                .map_err_context("Failed to iterate directory", ToolError::Execution)?
             {
                 let mut name = entry.file_name().to_string_lossy().to_string();
                 if entry
                     .file_type()
                     .await
-                    .map_err(|e| ToolError::Execution(format!("Failed to inspect entry: {}", e)))?
+                    .map_err_context("Failed to inspect entry", ToolError::Execution)?
                     .is_dir()
                 {
                     name.push('/');
@@ -236,8 +227,10 @@ impl Tool for ReadTool {
 
             let rendered =
                 render_directory_entries(&entries, parsed.offset.unwrap_or(0), parsed.limit);
-            return Ok(ToolOutcome::Completed(
-                ToolResult::text(true, rendered).with_display_preference("Collapsible"),
+            return Ok(ToolOutcome::text_with_display(
+                true,
+                rendered,
+                "Collapsible",
             ));
         }
 

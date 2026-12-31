@@ -1,5 +1,6 @@
 //! Bounded, process-local observations, independent of Actor replay and execution.
 //! Readers see the latest window after a change, never a queue of tool payloads.
+use bamboo_domain::poison::recover_silently;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -218,7 +219,7 @@ impl ActivityHub {
         let Some(scope) = Scope::from_source(source) else {
             return;
         };
-        let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        let mut windows = recover_silently(self.windows.lock());
         // Remember a lifecycle even before the first tool. A late event
         // from an earlier worker epoch must not create the first row.
         let entry = match tool.as_ref().map(|item| &item.phase) {
@@ -231,12 +232,12 @@ impl ActivityHub {
     }
 
     pub(crate) fn subscribe(&self, scope: Scope) -> Option<watch::Receiver<()>> {
-        let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        let mut windows = recover_silently(self.windows.lock());
         Some(window(&mut windows, scope)?.changed.subscribe())
     }
 
     pub(crate) fn snapshot(&self, scope: &Scope) -> Option<Snapshot> {
-        let windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        let windows = recover_silently(self.windows.lock());
         let entry = windows.get(scope)?;
         Some(Snapshot {
             kind: "child_activity",

@@ -1,7 +1,7 @@
 //! Exercise the owner route against the real session and project stores.
 use super::super::tests::{exchange, fixture};
 use super::*;
-use actix_web::test;
+use actix_web::{http::StatusCode, test};
 use bamboo_domain::Session;
 use bamboo_memory::memory_store::MemoryStore;
 use serde_json::{json, Value};

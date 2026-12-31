@@ -124,11 +124,7 @@ pub(super) fn source_runtime(
         facts.push_str("\nEarlier live assistant text was omitted.");
     }
 
-    if let Some(task_list) = source
-        .task_list
-        .as_ref()
-        .filter(|list| list.session_id == source.id)
-    {
+    if let Some(task_list) = source.own_task_list() {
         for item in task_list
             .items
             .iter()
@@ -153,8 +149,7 @@ pub(super) fn source_runtime(
         .into_iter()
         .flat_map(|run| &run.visible_messages)
         .filter(|message| !source.messages.iter().any(|saved| saved.id == message.id))
-        .map(|message| message.content.trim())
-        .filter(|text| !text.is_empty())
+        .filter_map(|message| bamboo_domain::trim_nonempty(&message.content))
         .map(str::to_owned)
         .collect();
 

@@ -5,6 +5,7 @@ use super::*;
 use bamboo_agent_core::tools::{
     ToolCall, ToolError, ToolExecutionContext, ToolExecutor, ToolOutcome, ToolResult, ToolSchema,
 };
+use bamboo_domain::JsonFields;
 use bamboo_subagent::executor::HostBridge;
 use bamboo_tickets::{FileOperation, FileReply};
 use serde::Deserialize;
@@ -270,14 +271,12 @@ impl FileEndpoint {
             ToolError::execution("local Ticket files require an owned execution scope")
         })?;
         let identity = resources.identity();
-        if identity.session_id != child.id
-            || identity.run_id != *run_id
-            || identity.child_birth != child.created_at
-        {
-            return Err(ToolError::execution(
-                "local Ticket resource identity changed",
-            ));
-        }
+        ToolError::fail_if(
+            identity.session_id != child.id
+                || identity.run_id != *run_id
+                || identity.child_birth != child.created_at,
+            "local Ticket resource identity changed",
+        )?;
         Ok(Some(resources))
     }
 
@@ -391,11 +390,10 @@ impl FileCallState {
             // Only a new proposal needs a cached Read. A retained Write
             // retries its exact callback, even after the Read cache rotates.
             if let Some(source) = args.proposal {
-                if self.hashes.get(&source.file_path) != Some(&source.sha256) {
-                    return Err(ToolError::invalid_arguments(
-                        "Read the exact patch source and use its current SHA-256 first",
-                    ));
-                }
+                ToolError::invalid_if(
+                    self.hashes.get(&source.file_path) != Some(&source.sha256),
+                    "Read the exact patch source and use its current SHA-256 first",
+                )?;
             }
         }
         if matches!(read_mode, ReadMode::Paged) && request.tool == "Read" {
@@ -495,8 +493,7 @@ impl ToolExecutor for RemoteFileExecutor {
             return Ok(outcome);
         }
         let path = args
-            .get("file_path")
-            .and_then(Value::as_str)
+            .str_field("file_path")
             .ok_or_else(|| ToolError::invalid_arguments("file_path missing"))?;
         let hash = if call.function.name == "Write" {
             self.state
@@ -536,10 +533,10 @@ impl ToolExecutor for RemoteFileExecutor {
             .expect("file retry state")
             .hashes
             .insert(path.into(), reply.sha256.clone());
-        Ok(ToolOutcome::Completed(ToolResult::text(
+        Ok(ToolOutcome::text(
             true,
             serde_json::to_string(&reply).map_err(ToolError::execution)?,
-        )))
+        ))
     }
     async fn execute_with_context(
         &self,
@@ -663,8 +660,7 @@ impl LocalFileExecutor {
         let mut bound = call.clone();
         if matches!(name, "Edit" | "Read") {
             let relative = args
-                .get("file_path")
-                .and_then(Value::as_str)
+                .str_field("file_path")
                 .and_then(|path| {
                     std::path::Path::new(path)
                         .strip_prefix(&workspace.worktree)

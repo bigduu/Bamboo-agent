@@ -1,3 +1,6 @@
+use bamboo_agent_core::agent::tool_event_display::is_browser_tool_name;
+use bamboo_agent_core::tools::result_handler::{browser_download_preview, browser_eval_preview};
+use bamboo_domain::JsonFields;
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
@@ -106,12 +109,7 @@ fn parse_warning_log_details<'a>(
 }
 
 fn is_browser_download_action(tool_name: &str, args: &serde_json::Value) -> bool {
-    tool_name
-        .trim()
-        .rsplit("::")
-        .next()
-        .is_some_and(|name| name.eq_ignore_ascii_case("browser"))
-        && args.get("action").and_then(serde_json::Value::as_str) == Some("download")
+    is_browser_tool_name(tool_name) && args.str_field("action") == Some("download")
 }
 
 fn approval_tool_name_for_display(tool_name: &str) -> String {
@@ -127,13 +125,14 @@ fn approval_permission_description(
     args: &serde_json::Value,
     permission_type: crate::permission::PermissionType,
 ) -> &'static str {
-    if canonical_tool_name(tool_name) == "personal_followup"
+    let canonical = canonical_tool_name(tool_name);
+    if canonical == "personal_followup"
         && args["action"] == "propose"
         && permission_type == crate::permission::PermissionType::WriteFile
     {
         "save a follow-up proposal for the user to review"
-    } else if canonical_tool_name(tool_name).eq_ignore_ascii_case("session_control")
-        && args.get("action").and_then(serde_json::Value::as_str) == Some("cancel")
+    } else if canonical.eq_ignore_ascii_case("session_control")
+        && args.str_field("action") == Some("cancel")
         && permission_type == crate::permission::PermissionType::ExecuteCommand
     {
         // The existing high-risk permission is retained, but this operation
@@ -153,27 +152,16 @@ fn approval_parameters_for_display(tool_name: &str, args: &serde_json::Value) ->
     }
     if ["session_message", "session_coordination", "session_loop"]
         .iter()
-        .any(|name| canonical_tool_name(tool_name).eq_ignore_ascii_case(name))
+        .any(|name| canonical.eq_ignore_ascii_case(name))
     {
         // Private prompts and routing identifiers stay out of approval events.
         return serde_json::json!({"action": args.get("action")});
     }
-    if canonical_tool_name(tool_name).eq_ignore_ascii_case("browser_eval") {
-        return serde_json::json!({
-            "code":"[redacted]",
-            "expected_url":"[redacted]",
-            "expected_epoch":args.get("expected_epoch").and_then(serde_json::Value::as_u64),
-        });
+    if canonical.eq_ignore_ascii_case("browser_eval") {
+        return browser_eval_preview(args);
     }
     if is_browser_download_action(tool_name, args) {
-        let mut display = serde_json::json!({"action":"download"});
-        if let Some(epoch) = args
-            .get("expected_epoch")
-            .and_then(serde_json::Value::as_u64)
-        {
-            display["expected_epoch"] = serde_json::json!(epoch);
-        }
-        return display;
+        return browser_download_preview(args);
     }
     if crate::permission::is_private_browser_file_input(tool_name, args) {
         return serde_json::json!({"action":"set_file_input","file":"[redacted]"});
@@ -193,73 +181,8 @@ fn approval_parameters_for_display(tool_name: &str, args: &serde_json::Value) ->
     display
 }
 
-fn copy_legacy_arg_if_missing(
-    args: &mut serde_json::Map<String, serde_json::Value>,
-    from: &str,
-    to: &str,
-) {
-    if args.contains_key(to) {
-        return;
-    }
-    if let Some(value) = args.get(from).cloned() {
-        args.insert(to.to_string(), value);
-    }
-}
-
-fn normalize_legacy_builtin_args(
-    raw_tool_name: &str,
-    args: &mut serde_json::Map<String, serde_json::Value>,
-) {
-    match raw_tool_name {
-        "read_file" | "write_file" | "Read" | "Write" | "apply_patch" => {
-            copy_legacy_arg_if_missing(args, "path", "file_path");
-        }
-        "list_directory" | "Glob" => {
-            let should_default_pattern = raw_tool_name == "list_directory"
-                || args.contains_key("path")
-                || args.contains_key("recursive");
-            if should_default_pattern && !args.contains_key("pattern") {
-                let recursive = args
-                    .get("recursive")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                let pattern = if recursive { "**/*" } else { "*" };
-                args.insert(
-                    "pattern".to_string(),
-                    serde_json::Value::String(pattern.to_string()),
-                );
-            }
-            args.remove("recursive");
-        }
-        _ => {}
-    }
-}
-
 fn resolve_registered_tool_name(registry: &ToolRegistry, reference: &str) -> Option<String> {
     resolve_tool_reference_name(reference, |candidate| registry.contains(candidate))
-}
-
-/// Apply compatibility argument aliases only after the registry identity and
-/// its framework-owned implementation provenance are resolved. Exact custom
-/// tools whose names merely resemble a builtin or alias (for example an exact
-/// `Read` or `apply_patch`) must receive their original arguments.
-fn normalize_resolved_builtin_args(
-    reference: &str,
-    execution_name: &str,
-    args: &mut serde_json::Value,
-) {
-    if !matches!(execution_name, "Read" | "Write" | "Edit" | "Glob") {
-        return;
-    }
-    let unqualified = reference
-        .trim()
-        .rsplit("::")
-        .next()
-        .unwrap_or(reference)
-        .trim();
-    if let Some(args_obj) = args.as_object_mut() {
-        normalize_legacy_builtin_args(unqualified, args_obj);
-    }
 }
 
 /// Built-in tool executor that uses ToolRegistry for dynamic dispatch
@@ -281,27 +204,16 @@ impl BuiltinToolExecutor {
 
     /// Creates a new executor with all built-in tools registered
     pub fn new() -> Self {
-        let registry = ToolRegistry::new();
-        let framework_builtin_tools = Self::register_builtin_tools(&registry);
-        Self {
-            registry,
-            permission_checker: None,
-            framework_builtin_tools,
-            native_tool_ceiling: None,
-            tool_event_publisher: Self::default_tool_event_publisher(),
-        }
+        BuiltinToolExecutorBuilder::new()
+            .with_default_tools()
+            .build()
     }
 
     /// Creates a new executor with a permission checker
     pub fn new_with_permissions(permission_checker: Arc<dyn PermissionChecker>) -> Self {
-        let registry = ToolRegistry::new();
-        let framework_builtin_tools = Self::register_builtin_tools(&registry);
         Self {
-            registry,
             permission_checker: Some(permission_checker),
-            framework_builtin_tools,
-            native_tool_ceiling: None,
-            tool_event_publisher: Self::default_tool_event_publisher(),
+            ..Self::new()
         }
     }
 
@@ -341,11 +253,8 @@ impl BuiltinToolExecutor {
         permission_checker: Arc<dyn PermissionChecker>,
     ) -> Self {
         Self {
-            registry,
             permission_checker: Some(permission_checker),
-            framework_builtin_tools: BTreeMap::new(),
-            native_tool_ceiling: None,
-            tool_event_publisher: Self::default_tool_event_publisher(),
+            ..Self::with_registry(registry)
         }
     }
 
@@ -407,59 +316,6 @@ impl BuiltinToolExecutor {
         let _ = catch_unwind(AssertUnwindSafe(|| publisher.try_publish(event)));
     }
 
-    /// Registers all built-in tools to the given registry
-    fn register_builtin_tools(registry: &ToolRegistry) -> BTreeMap<String, Arc<dyn Tool>> {
-        let mut framework_tools = BTreeMap::new();
-        // NOTE: apply_patch is now an alias for Edit – no separate registration.
-        if let Ok((name, tool)) = Self::register_tracked_builtin(registry, ExecCommandTool::new()) {
-            framework_tools.insert(name, tool);
-        }
-        if let Ok((name, tool)) = Self::register_tracked_builtin(registry, WriteStdinTool::new()) {
-            framework_tools.insert(name, tool);
-        }
-        if let Ok((name, tool)) = Self::register_tracked_builtin(registry, EditTool::new()) {
-            framework_tools.insert(name, tool);
-        }
-        let _ = registry.register(ExitPlanModeTool::new());
-        let _ = registry.register(GetFileInfoTool::new());
-        if let Ok((name, tool)) = Self::register_tracked_builtin(registry, GlobTool::new()) {
-            framework_tools.insert(name, tool);
-        }
-        let _ = registry.register(GrepTool::new());
-        let _ = registry.register(UpdateGoalTool::new());
-        let _ = registry.register(LoopControlTool::new());
-        let _ = registry.register(SessionMemoryTool::new());
-        if let Ok((name, tool)) = Self::register_tracked_builtin(registry, ReadTool::new()) {
-            framework_tools.insert(name, tool);
-        }
-        let _ = registry.register(RequestPermissionsTool::new());
-        let _ = registry.register(SleepTool::new());
-        if let Ok((name, tool)) = Self::register_tracked_builtin(registry, TaskTool::new()) {
-            framework_tools.insert(name, tool);
-        }
-        if let Ok((name, tool)) = Self::register_tracked_builtin(registry, ViewImageTool::new()) {
-            framework_tools.insert(name, tool);
-        }
-        let _ = registry.register(WebFetchTool::new());
-        let _ = registry.register(WorkspaceTool::new());
-        if let Ok((name, tool)) = Self::register_tracked_builtin(registry, WriteTool::new()) {
-            framework_tools.insert(name, tool);
-        }
-        framework_tools
-    }
-
-    fn register_tracked_builtin<T: Tool + 'static>(
-        registry: &ToolRegistry,
-        tool: T,
-    ) -> Result<(String, Arc<dyn Tool>), ToolError> {
-        let name = tool.name().to_string();
-        let tool: Arc<dyn Tool> = Arc::new(tool);
-        registry
-            .register_shared(tool.clone())
-            .map_err(ToolError::execution)?;
-        Ok((name, tool))
-    }
-
     fn is_framework_builtin_instance(&self, execution_name: &str, tool: &Arc<dyn Tool>) -> bool {
         self.framework_builtin_tools
             .get(execution_name)
@@ -494,12 +350,12 @@ impl BuiltinToolExecutor {
     /// Install an immutable positive ceiling. Reinstallation can only narrow it.
     pub fn with_native_tool_ceiling(mut self, names: Vec<String>) -> Result<Self, ToolError> {
         let set: BTreeSet<_> = names.iter().cloned().collect();
-        if set.len() != names.len()
-            || names.len() > Self::NATIVE_TOOL_NAMES.len()
-            || names.iter().any(|name| !self.eligible_native_tool(name))
-        {
-            return Err(ToolError::execution("native_tool_ceiling_invalid"));
-        }
+        ToolError::fail_if(
+            set.len() != names.len()
+                || names.len() > Self::NATIVE_TOOL_NAMES.len()
+                || names.iter().any(|name| !self.eligible_native_tool(name)),
+            "native_tool_ceiling_invalid",
+        )?;
         self.native_tool_ceiling = Some(set);
         Ok(self)
     }
@@ -513,6 +369,8 @@ impl BuiltinToolExecutor {
         Ok(())
     }
 
+    /// Preserve exact custom tools' arguments even if their names shadow a
+    /// builtin or a legacy alias. Only framework instances get path aliases.
     fn normalize_registered_builtin_args(
         &self,
         reference: &str,
@@ -520,16 +378,44 @@ impl BuiltinToolExecutor {
         tool: &Arc<dyn Tool>,
         args: &mut serde_json::Value,
     ) {
-        if self.is_framework_builtin_instance(execution_name, tool) {
-            normalize_resolved_builtin_args(reference, execution_name, args);
+        if !self.is_framework_builtin_instance(execution_name, tool)
+            || !matches!(execution_name, "Read" | "Write" | "Edit" | "Glob")
+        {
+            return;
+        }
+        let Some(args) = args.as_object_mut() else {
+            return;
+        };
+        let raw_tool_name = bamboo_domain::tool_name_suffix(reference).trim();
+        match raw_tool_name {
+            "read_file" | "write_file" | "Read" | "Write" | "apply_patch" => {
+                if !args.contains_key("file_path") {
+                    if let Some(path) = args.get("path").cloned() {
+                        args.insert("file_path".into(), path);
+                    }
+                }
+            }
+            "list_directory" | "Glob" => {
+                let should_default_pattern = raw_tool_name == "list_directory"
+                    || args.contains_key("path")
+                    || args.contains_key("recursive");
+                if should_default_pattern && !args.contains_key("pattern") {
+                    let recursive = args.bool_field("recursive").unwrap_or(false);
+                    let pattern = if recursive { "**/*" } else { "*" };
+                    args.insert(
+                        "pattern".to_string(),
+                        serde_json::Value::String(pattern.to_string()),
+                    );
+                }
+                args.remove("recursive");
+            }
+            _ => {}
         }
     }
 
     /// Returns all built-in tool schemas
     pub fn tool_schemas() -> Vec<ToolSchema> {
-        let registry = ToolRegistry::new();
-        let _ = Self::register_builtin_tools(&registry);
-        registry.list_tools()
+        Self::new().registry.list_tools()
     }
 
     /// Registers a custom tool to this executor
@@ -554,6 +440,20 @@ impl BuiltinToolExecutor {
             return None;
         }
         self.registry.get_guide(tool_name)
+    }
+
+    fn registered_tool_class(&self, name: &str) -> Option<bamboo_agent_core::ToolClass> {
+        let resolved = resolve_registered_tool_name(&self.registry, name);
+        if self.native_tool_ceiling.is_some()
+            && resolved
+                .as_deref()
+                .is_none_or(|name| !self.eligible_native_tool(name))
+        {
+            return Some(bamboo_agent_core::ToolClass::MUTATING_SERIAL);
+        }
+        self.registry
+            .get(resolved.as_deref()?)
+            .map(|tool| tool.classify(&serde_json::Value::Null))
     }
 
     fn parse_execution_args(
@@ -769,7 +669,7 @@ impl BuiltinToolExecutor {
                 execution_name,
                 &args,
             );
-        let action = args.get("action").and_then(serde_json::Value::as_str);
+        let action = args.str_field("action");
         let send_contract =
             crate::scoped_session_send_permission::framework_session_send_contract(execution_name);
         let framework_scoped_send = crate::scoped_session_send_permission::requires_framework_send_check(
@@ -782,9 +682,7 @@ impl BuiltinToolExecutor {
                     execution_name,
                     &args,
                 ));
-        if ctx.auto_approve_permissions && tool_name.eq_ignore_ascii_case("request_permissions") {
-            return Err(ToolError::execution("Auto mode cannot request expanded permissions; operate within existing hard boundaries"));
-        }
+        ToolError::fail_if(ctx.auto_approve_permissions && tool_name.eq_ignore_ascii_case("request_permissions"), "Auto mode cannot request expanded permissions; operate within existing hard boundaries")?;
         // The local Child owner checks its own assignment reader here before
         // serving data itself. No registry tool with that name can inherit it.
         let brief_check = tool_name == "read_assignment_brief"
@@ -811,16 +709,14 @@ impl BuiltinToolExecutor {
             )));
         }
         let Some(permission_checker) = &self.permission_checker else {
-            if framework_session_loop {
-                return Err(ToolError::execution(
-                    "Current-session loop requires the Host permission policy",
-                ));
-            }
-            if framework_scoped_send {
-                return Err(ToolError::execution(
-                    "scoped_session_send_permission_config_unsupported",
-                ));
-            }
+            ToolError::fail_if(
+                framework_session_loop,
+                "Current-session loop requires the Host permission policy",
+            )?;
+            ToolError::fail_if(
+                framework_scoped_send,
+                "scoped_session_send_permission_config_unsupported",
+            )?;
             return Ok(None);
         };
         let hook_permission_override = crate::current_hook_permission_override(&call.id);
@@ -917,9 +813,7 @@ impl BuiltinToolExecutor {
                 let config = permission_checker.permission_config();
                 let proxy = crate::approval::current_approval_proxy();
                 let request = if let Some(config) = config.as_ref() {
-                    if proactive_permission_request && proxy.is_some() {
-                        return Err(ToolError::execution("request_permissions requires the local typed decision protocol; a boolean approval relay cannot create remembered authority"));
-                    }
+                    ToolError::fail_if(proactive_permission_request && proxy.is_some(), "request_permissions requires the local typed decision protocol; a boolean approval relay cannot create remembered authority")?;
                     // A boolean approval relay can only honor one-shot choices.
                     // Interactive local sessions support all typed scopes; the
                     // evaluator omits workspace when no stable identity is known.
@@ -998,22 +892,16 @@ impl BuiltinToolExecutor {
                         crate::permission::PermissionOutcome::Ask(request) => request,
                     }
                 } else {
-                    if framework_session_loop {
-                        return Err(ToolError::execution(
-                            "Current-session loop requires the Host permission policy",
-                        ));
-                    }
-                    if framework_scoped_send {
-                        return Err(ToolError::execution(
-                            "scoped_session_send_permission_config_unsupported",
-                        ));
-                    }
-                    if proactive_permission_request {
-                        return Err(ToolError::execution("request_permissions requires a typed PermissionConfig and cannot fall back to a display-string approval"));
-                    }
-                    if private {
-                        return Err(ToolError::execution("Read requires a typed checker"));
-                    }
+                    ToolError::fail_if(
+                        framework_session_loop,
+                        "Current-session loop requires the Host permission policy",
+                    )?;
+                    ToolError::fail_if(
+                        framework_scoped_send,
+                        "scoped_session_send_permission_config_unsupported",
+                    )?;
+                    ToolError::fail_if(proactive_permission_request, "request_permissions requires a typed PermissionConfig and cannot fall back to a display-string approval")?;
+                    ToolError::fail_if(private, "Read requires a typed checker")?;
                     // Compatibility path for custom checkers that do not expose a
                     // typed config. It remains one-shot only and fail-closed.
                     if let Some(reason) = platform_hard_deny {
@@ -1111,11 +999,10 @@ impl BuiltinToolExecutor {
                     }
                 };
 
-                if !bamboo_agent_core::tools::suspension_allowed() {
-                    return Err(ToolError::execution(
-                        "suspension_disabled: permission approval is unavailable in this execution",
-                    ));
-                }
+                ToolError::fail_if(
+                    !bamboo_agent_core::tools::suspension_allowed(),
+                    "suspension_disabled: permission approval is unavailable in this execution",
+                )?;
 
                 // A worker/external relay gets the same typed request but only
                 // one-shot decisions are advertised until its protocol supports
@@ -1197,9 +1084,10 @@ impl BuiltinToolExecutor {
                         }
                         config.register_pending_request(request.clone());
                     }
-                    return Ok(Some(ToolOutcome::Completed(
-                        ToolResult::text(true, payload.to_string())
-                            .with_display_preference("request_permissions"),
+                    return Ok(Some(ToolOutcome::text_with_display(
+                        true,
+                        payload.to_string(),
+                        "request_permissions",
                     )));
                 }
 
@@ -1320,11 +1208,7 @@ impl ToolExecutor for BuiltinToolExecutor {
         let reference = call.function.name.trim();
         let tool_name = resolve_registered_tool_name(&self.registry, reference)
             .unwrap_or_else(|| canonical_tool_name(reference));
-        let mut args = if let Some(pre_parsed) = ctx.pre_parsed_args {
-            pre_parsed.clone()
-        } else {
-            parse_tool_args_best_effort(&call.function.arguments).0
-        };
+        let mut args = ctx.arguments_for(call).into_owned();
         if let Some(tool) = self.registry.get(&tool_name) {
             self.normalize_registered_builtin_args(reference, &tool_name, &tool, &mut args);
         }
@@ -1342,11 +1226,7 @@ impl ToolExecutor for BuiltinToolExecutor {
             .registry
             .get(execution_name)
             .ok_or_else(|| ToolError::NotFound(format!("Tool '{}' not found", execution_name)))?;
-        let mut args = if let Some(pre_parsed) = ctx.pre_parsed_args {
-            pre_parsed.clone()
-        } else {
-            parse_tool_args_best_effort(&call.function.arguments).0
-        };
+        let mut args = ctx.arguments_for(call).into_owned();
         self.normalize_registered_builtin_args(
             call.function.name.trim(),
             execution_name,
@@ -1417,12 +1297,7 @@ impl ToolExecutor for BuiltinToolExecutor {
     }
 
     fn local_execution_contract(&self, name: &str) -> Option<&'static str> {
-        if !self.owns_exact_tool(name) {
-            return None;
-        }
-        self.registry
-            .get(name)
-            .and_then(|tool| tool.execution_contract())
+        self.local_tool_instance(name)?.execution_contract()
     }
 
     fn local_tool_instance(
@@ -1435,18 +1310,8 @@ impl ToolExecutor for BuiltinToolExecutor {
     }
 
     fn tool_mutability(&self, tool_name: &str) -> crate::ToolMutability {
-        let resolved = resolve_registered_tool_name(&self.registry, tool_name);
-        if self.native_tool_ceiling.is_some()
-            && resolved
-                .as_deref()
-                .is_none_or(|name| !self.eligible_native_tool(name))
-        {
-            return crate::ToolMutability::Mutating;
-        }
-        resolved
-            .as_deref()
-            .and_then(|name| self.registry.get(name))
-            .map(|tool| tool.classify(&serde_json::Value::Null).mutability)
+        self.registered_tool_class(tool_name)
+            .map(|class| class.mutability)
             .unwrap_or_else(|| crate::classify_tool(&canonical_tool_name(tool_name)))
     }
 
@@ -1455,18 +1320,8 @@ impl ToolExecutor for BuiltinToolExecutor {
     }
 
     fn tool_concurrency_safe(&self, tool_name: &str) -> bool {
-        let resolved = resolve_registered_tool_name(&self.registry, tool_name);
-        if self.native_tool_ceiling.is_some()
-            && resolved
-                .as_deref()
-                .is_none_or(|name| !self.eligible_native_tool(name))
-        {
-            return false;
-        }
-        resolved
-            .as_deref()
-            .and_then(|name| self.registry.get(name))
-            .map(|tool| tool.classify(&serde_json::Value::Null).parallel_safe)
+        self.registered_tool_class(tool_name)
+            .map(|class| class.parallel_safe)
             .unwrap_or_else(|| self.tool_mutability(tool_name) == crate::ToolMutability::ReadOnly)
     }
 
@@ -1504,102 +1359,100 @@ impl ToolExecutor for BuiltinToolExecutor {
 
 /// Builder for constructing a BuiltinToolExecutor with custom tool configurations
 pub struct BuiltinToolExecutorBuilder {
-    registry: ToolRegistry,
-    permission_checker: Option<Arc<dyn PermissionChecker>>,
-    framework_builtin_tools: BTreeMap<String, Arc<dyn Tool>>,
-    tool_event_publisher: Arc<dyn ToolEventPublisher>,
+    executor: BuiltinToolExecutor,
 }
 
 impl BuiltinToolExecutorBuilder {
     /// Creates a new builder with no tools registered
     pub fn new() -> Self {
         Self {
-            registry: ToolRegistry::new(),
-            permission_checker: None,
-            framework_builtin_tools: BTreeMap::new(),
-            tool_event_publisher: BuiltinToolExecutor::default_tool_event_publisher(),
+            executor: BuiltinToolExecutor::with_registry(ToolRegistry::new()),
         }
     }
 
-    /// Registers all default built-in tools
+    fn register_tracked<T: Tool + 'static>(&mut self, tool: T) -> Result<(), ToolError> {
+        let name = tool.name().to_string();
+        let tool: Arc<dyn Tool> = Arc::new(tool);
+        // Only a successful registration can establish a native instance.
+        self.executor
+            .registry
+            .register_shared(tool.clone())
+            .map_err(ToolError::execution)?;
+        self.executor.framework_builtin_tools.insert(name, tool);
+        Ok(())
+    }
+
+    /// Registers all default built-in tools, keeping any existing registrations.
     pub fn with_default_tools(mut self) -> Self {
-        self.framework_builtin_tools
-            .extend(BuiltinToolExecutor::register_builtin_tools(&self.registry));
+        let _ = self.register_tracked(ExecCommandTool::new());
+        let _ = self.register_tracked(WriteStdinTool::new());
+        let _ = self.register_tracked(EditTool::new());
+        let _ = self.executor.registry.register(ExitPlanModeTool::new());
+        let _ = self.executor.registry.register(GetFileInfoTool::new());
+        let _ = self.register_tracked(GlobTool::new());
+        let _ = self.executor.registry.register(GrepTool::new());
+        let _ = self.executor.registry.register(UpdateGoalTool::new());
+        let _ = self.executor.registry.register(LoopControlTool::new());
+        let _ = self.executor.registry.register(SessionMemoryTool::new());
+        let _ = self.register_tracked(ReadTool::new());
+        let _ = self
+            .executor
+            .registry
+            .register(RequestPermissionsTool::new());
+        let _ = self.executor.registry.register(SleepTool::new());
+        let _ = self.register_tracked(TaskTool::new());
+        let _ = self.register_tracked(ViewImageTool::new());
+        let _ = self.executor.registry.register(WebFetchTool::new());
+        let _ = self.executor.registry.register(WorkspaceTool::new());
+        let _ = self.register_tracked(WriteTool::new());
         self
     }
 
     /// Registers a specific filesystem tool by name
     pub fn with_filesystem_tool(mut self, name: &str) -> Result<Self, ToolError> {
-        let (name, tool) = match name {
-            "ViewImage" => {
-                BuiltinToolExecutor::register_tracked_builtin(&self.registry, ViewImageTool::new())?
-            }
-            "Read" => {
-                BuiltinToolExecutor::register_tracked_builtin(&self.registry, ReadTool::new())?
-            }
-            "Write" => {
-                BuiltinToolExecutor::register_tracked_builtin(&self.registry, WriteTool::new())?
-            }
-            // apply_patch is now an alias for Edit
-            "Edit" | "apply_patch" => {
-                BuiltinToolExecutor::register_tracked_builtin(&self.registry, EditTool::new())?
-            }
+        match name {
+            "ViewImage" => self.register_tracked(ViewImageTool::new())?,
+            "Read" => self.register_tracked(ReadTool::new())?,
+            "Write" => self.register_tracked(WriteTool::new())?,
+            "Edit" | "apply_patch" => self.register_tracked(EditTool::new())?,
             _ => return Err(ToolError::NotFound(format!("Unknown tool: {}", name))),
-        };
-        self.framework_builtin_tools.insert(name, tool);
+        }
         Ok(self)
     }
 
     /// Registers a specific command tool by name
     pub fn with_command_tool(mut self, name: &str) -> Result<Self, ToolError> {
-        if name == "Task" {
-            self.registry
-                .register(TaskTool::new())
-                .map_err(ToolError::execution)?;
-            return Ok(self);
-        }
-        let (name, tool) = match name {
-            "exec_command" => BuiltinToolExecutor::register_tracked_builtin(
-                &self.registry,
-                ExecCommandTool::new(),
-            )?,
-            "write_stdin" => BuiltinToolExecutor::register_tracked_builtin(
-                &self.registry,
-                WriteStdinTool::new(),
-            )?,
+        match name {
+            // The compatibility Task registration does not claim native ownership.
+            "Task" => return self.with_tool(TaskTool::new()),
+            "exec_command" => self.register_tracked(ExecCommandTool::new())?,
+            "write_stdin" => self.register_tracked(WriteStdinTool::new())?,
             _ => return Err(ToolError::NotFound(format!("Unknown tool: {}", name))),
-        };
-        self.framework_builtin_tools.insert(name, tool);
+        }
         Ok(self)
     }
 
     /// Registers a custom tool
     pub fn with_tool<T: Tool + 'static>(self, tool: T) -> Result<Self, ToolError> {
-        self.registry.register(tool).map_err(ToolError::execution)?;
+        self.executor.register_tool(tool)?;
         Ok(self)
     }
 
     /// Sets a permission checker for this executor
     pub fn with_permission_checker(mut self, checker: Arc<dyn PermissionChecker>) -> Self {
-        self.permission_checker = Some(checker);
+        self.executor.permission_checker = Some(checker);
         self
     }
 
     /// Sets the instance-local tool-event publisher.
     pub fn with_tool_event_publisher(mut self, publisher: Arc<dyn ToolEventPublisher>) -> Self {
-        self.tool_event_publisher = publisher;
+        self.executor = self.executor.with_tool_event_publisher(publisher);
         self
     }
 
     /// Builds the executor
     pub fn build(self) -> BuiltinToolExecutor {
-        BuiltinToolExecutor {
-            registry: self.registry,
-            permission_checker: self.permission_checker,
-            framework_builtin_tools: self.framework_builtin_tools,
-            native_tool_ceiling: None,
-            tool_event_publisher: self.tool_event_publisher,
-        }
+        self.executor
     }
 }
 

@@ -749,9 +749,7 @@ pub fn apply_retrieval_window_plan_with_event_id(
     if session.conversation_summary.is_some() && !session.can_retain_summary_for_retrieval() {
         return Err(RetrievalWindowApplyError::PreExistingConversationSummary);
     }
-    validate_current_policy(plan, current_policy)?;
-    validate_current_token_budget(plan, current_budget)?;
-    validate_current_token_accounting(plan, current_accounting)?;
+    validate_current_inputs(plan, current_policy, current_budget, current_accounting)?;
 
     let candidate_indexes = resolve_candidate_indexes(session, plan)?;
     let active_count = candidate_indexes
@@ -784,7 +782,7 @@ pub fn apply_retrieval_window_plan_with_event_id(
         }
     }
 
-    validate_active_plan_structure(session, plan)?;
+    validate_active_plan_structure(session, plan, &candidate_indexes)?;
     validate_plan_evidence(plan)?;
 
     let mut event = CompressionEvent::new(
@@ -844,8 +842,7 @@ pub fn apply_retrieval_window_plan_with_event_id(
     let previous_cache_read_input_tokens = session
         .token_usage
         .as_ref()
-        .map(|usage| usage.cache_read_input_tokens)
-        .unwrap_or(0);
+        .map_or(0, |usage| usage.cache_read_input_tokens);
     let previous_provider_prompt_usage = session
         .token_usage
         .as_ref()
@@ -876,45 +873,54 @@ pub fn apply_retrieval_window_plan_with_event_id(
     })
 }
 
+fn stale_if(condition: bool, invariant: &'static str) -> Result<(), RetrievalWindowApplyError> {
+    if condition {
+        Err(RetrievalWindowApplyError::StalePlan { invariant })
+    } else {
+        Ok(())
+    }
+}
+
+fn inconsistent_if(condition: bool, field: &'static str) -> Result<(), RetrievalWindowApplyError> {
+    if condition {
+        Err(RetrievalWindowApplyError::InconsistentPlan { field })
+    } else {
+        Ok(())
+    }
+}
+
 fn validate_apply_plan_arithmetic(
     plan: &RetrievalWindowCandidatePlan,
 ) -> Result<ValidatedRetrievalWindowUsage, RetrievalWindowApplyError> {
     if plan.message_ids_to_archive.is_empty() {
         return Err(RetrievalWindowApplyError::EmptyCandidateSet);
     }
-    if plan.archive_message_count != plan.message_ids_to_archive.len() {
-        return Err(RetrievalWindowApplyError::InconsistentPlan {
-            field: "archive_message_count",
-        });
-    }
-    if plan.archive_group_count == 0 || plan.archive_group_count > plan.archive_message_count {
-        return Err(RetrievalWindowApplyError::InconsistentPlan {
-            field: "archive_group_count",
-        });
-    }
-    if plan.archive_user_turn_count > plan.archive_group_count {
-        return Err(RetrievalWindowApplyError::InconsistentPlan {
-            field: "archive_user_turn_count",
-        });
-    }
-    if plan.active_message_count < plan.archive_message_count {
-        return Err(RetrievalWindowApplyError::InconsistentPlan {
-            field: "active_message_count",
-        });
-    }
-    if !(1..=100).contains(&plan.target_usage_percent) {
-        return Err(RetrievalWindowApplyError::InconsistentPlan {
-            field: "target_usage_percent",
-        });
-    }
-    if plan.context_window_tokens == 0
-        || plan.request_input_limit_tokens == 0
-        || plan.request_input_limit_tokens > plan.context_window_tokens
-    {
-        return Err(RetrievalWindowApplyError::InconsistentPlan {
-            field: "request_input_limit_tokens",
-        });
-    }
+    inconsistent_if(
+        plan.archive_message_count != plan.message_ids_to_archive.len(),
+        "archive_message_count",
+    )?;
+    inconsistent_if(
+        plan.archive_group_count == 0 || plan.archive_group_count > plan.archive_message_count,
+        "archive_group_count",
+    )?;
+    inconsistent_if(
+        plan.archive_user_turn_count > plan.archive_group_count,
+        "archive_user_turn_count",
+    )?;
+    inconsistent_if(
+        plan.active_message_count < plan.archive_message_count,
+        "active_message_count",
+    )?;
+    inconsistent_if(
+        !(1..=100).contains(&plan.target_usage_percent),
+        "target_usage_percent",
+    )?;
+    inconsistent_if(
+        plan.context_window_tokens == 0
+            || plan.request_input_limit_tokens == 0
+            || plan.request_input_limit_tokens > plan.context_window_tokens,
+        "request_input_limit_tokens",
+    )?;
     let expected_target = effective_target_tokens(
         plan.context_window_tokens,
         plan.request_input_limit_tokens,
@@ -928,46 +934,39 @@ fn validate_apply_plan_arithmetic(
         .ok_or(RetrievalWindowApplyError::TokenAccountingOverflow)?;
     let exact_fit = plan.target_tokens <= plan.request_input_limit_tokens
         && plan.projected_active_tokens_after == plan.target_tokens;
-    if plan.target_tokens > expected_target && !exact_fit {
-        return Err(RetrievalWindowApplyError::InconsistentPlan {
-            field: "target_tokens",
-        });
-    }
-    if plan.active_tokens_before <= plan.target_tokens
-        || plan.projected_active_tokens_after > plan.target_tokens
-        || plan.archive_message_tokens == 0
-        || plan
-            .active_tokens_before
-            .checked_sub(plan.boundary_reclaimable_tokens)
-            .and_then(|tokens| tokens.checked_sub(plan.archive_message_tokens))
-            != Some(plan.projected_active_tokens_after)
-    {
-        return Err(RetrievalWindowApplyError::InconsistentPlan {
-            field: "active_token_arithmetic",
-        });
-    }
-    if plan.retained_recent_user_turn_count > plan.retained_user_turn_count {
-        return Err(RetrievalWindowApplyError::InconsistentPlan {
-            field: "retained_recent_user_turn_count",
-        });
-    }
-    if plan.protected_active_tokens < plan.system_message_tokens {
-        return Err(RetrievalWindowApplyError::InconsistentPlan {
-            field: "protected_active_tokens",
-        });
-    }
+    inconsistent_if(
+        plan.target_tokens > expected_target && !exact_fit,
+        "target_tokens",
+    )?;
+    inconsistent_if(
+        plan.active_tokens_before <= plan.target_tokens
+            || plan.projected_active_tokens_after > plan.target_tokens
+            || plan.archive_message_tokens == 0
+            || plan
+                .active_tokens_before
+                .checked_sub(plan.boundary_reclaimable_tokens)
+                .and_then(|tokens| tokens.checked_sub(plan.archive_message_tokens))
+                != Some(plan.projected_active_tokens_after),
+        "active_token_arithmetic",
+    )?;
+    inconsistent_if(
+        plan.retained_recent_user_turn_count > plan.retained_user_turn_count,
+        "retained_recent_user_turn_count",
+    )?;
+    inconsistent_if(
+        plan.protected_active_tokens < plan.system_message_tokens,
+        "protected_active_tokens",
+    )?;
 
     let system_tokens = plan
         .fixed_prompt_tokens
         .checked_add(plan.system_message_tokens)
         .ok_or(RetrievalWindowApplyError::TokenAccountingOverflow)?;
-    if system_tokens > plan.projected_active_tokens_after
-        || protected_with_fixed > plan.projected_active_tokens_after
-    {
-        return Err(RetrievalWindowApplyError::InconsistentPlan {
-            field: "projected_active_tokens_after",
-        });
-    }
+    inconsistent_if(
+        system_tokens > plan.projected_active_tokens_after
+            || protected_with_fixed > plan.projected_active_tokens_after,
+        "projected_active_tokens_after",
+    )?;
     let window_tokens = plan
         .projected_active_tokens_after
         .checked_sub(system_tokens)
@@ -983,54 +982,49 @@ fn resolve_candidate_indexes(
     session: &Session,
     plan: &RetrievalWindowCandidatePlan,
 ) -> Result<Vec<usize>, RetrievalWindowApplyError> {
-    let mut candidate_ids = HashSet::new();
+    // Validate candidate identity before scanning the session. Keep one slot
+    // per requested ID so duplicate and missing errors follow plan order.
+    let mut indexes_by_id = HashMap::with_capacity(plan.message_ids_to_archive.len());
     for (index, message_id) in plan.message_ids_to_archive.iter().enumerate() {
         if message_id.is_empty() {
             return Err(RetrievalWindowApplyError::EmptyCandidateId { index });
         }
-        if !candidate_ids.insert(message_id.as_str()) {
+        if indexes_by_id
+            .insert(message_id.as_str(), (0usize, 0usize))
+            .is_some()
+        {
             return Err(RetrievalWindowApplyError::DuplicateCandidateId {
                 message_id: message_id.clone(),
             });
         }
     }
-
-    let mut indexes_by_id: HashMap<&str, Vec<usize>> = HashMap::new();
     for (index, message) in session.messages.iter().enumerate() {
-        if candidate_ids.contains(message.id.as_str()) {
-            indexes_by_id
-                .entry(message.id.as_str())
-                .or_default()
-                .push(index);
+        if let Some((count, position)) = indexes_by_id.get_mut(message.id.as_str()) {
+            *count += 1;
+            *position = index;
         }
     }
 
     let mut indexes = Vec::with_capacity(plan.archive_message_count);
-    let mut previous_index = None;
     for message_id in &plan.message_ids_to_archive {
-        let matches = indexes_by_id
-            .get(message_id.as_str())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let index = match matches {
-            [] => {
+        let index = match indexes_by_id[message_id.as_str()] {
+            (0, _) => {
                 return Err(RetrievalWindowApplyError::MissingCandidateMessage {
                     message_id: message_id.clone(),
                 });
             }
-            [index] => *index,
+            (1, index) => index,
             _ => {
                 return Err(RetrievalWindowApplyError::DuplicateSessionMessageId {
                     message_id: message_id.clone(),
                 });
             }
         };
-        if previous_index.is_some_and(|previous| previous >= index) {
+        if indexes.last().is_some_and(|&previous| previous >= index) {
             return Err(RetrievalWindowApplyError::CandidateOrderMismatch {
                 message_id: message_id.clone(),
             });
         }
-        previous_index = Some(index);
         indexes.push(index);
     }
     Ok(indexes)
@@ -1050,9 +1044,7 @@ const PLAN_EVIDENCE_DIGEST_DOMAIN: &[u8] = b"bamboo.retrieval-window.plan-eviden
 
 fn active_state_sha256(session: &Session) -> String {
     let active_state = session
-        .messages
-        .iter()
-        .filter(|message| !message.compressed)
+        .uncompressed_messages()
         .map(|message| {
             serde_json::json!([
                 message.id,
@@ -1109,89 +1101,66 @@ fn plan_evidence_sha256(plan: &RetrievalWindowCandidatePlan) -> String {
 fn validate_plan_evidence(
     plan: &RetrievalWindowCandidatePlan,
 ) -> Result<(), RetrievalWindowApplyError> {
-    if plan_evidence_sha256(plan) != plan.evidence_sha256 {
-        return Err(RetrievalWindowApplyError::StalePlan {
-            invariant: "plan_evidence_sha256",
-        });
-    }
-    Ok(())
+    stale_if(
+        plan_evidence_sha256(plan) != plan.evidence_sha256,
+        "plan_evidence_sha256",
+    )
 }
 
-fn validate_current_token_accounting(
-    plan: &RetrievalWindowCandidatePlan,
-    current_accounting: &RetrievalWindowTokenAccounting,
-) -> Result<(), RetrievalWindowApplyError> {
-    if current_accounting.fixed_prompt_tokens != plan.fixed_prompt_tokens
-        || token_accounting_sha256(current_accounting) != plan.token_accounting_sha256
-    {
-        return Err(RetrievalWindowApplyError::StalePlan {
-            invariant: "token_accounting_sha256",
-        });
-    }
-    Ok(())
-}
-
-fn validate_current_policy(
+fn validate_current_inputs(
     plan: &RetrievalWindowCandidatePlan,
     current_policy: RetrievalWindowPolicy,
-) -> Result<(), RetrievalWindowApplyError> {
-    if current_policy.min_recent_user_turns != plan.min_recent_user_turns
-        || current_policy.target_usage_percent != plan.target_usage_percent
-    {
-        return Err(RetrievalWindowApplyError::StalePlan {
-            invariant: "retrieval_window_policy",
-        });
-    }
-    Ok(())
-}
-
-fn validate_current_token_budget(
-    plan: &RetrievalWindowCandidatePlan,
     current_budget: &TokenBudget,
+    current_accounting: &RetrievalWindowTokenAccounting,
 ) -> Result<(), RetrievalWindowApplyError> {
-    if current_budget.compression_window_tokens() != plan.context_window_tokens
-        || current_budget.max_request_input_tokens() != plan.request_input_limit_tokens
-    {
-        return Err(RetrievalWindowApplyError::StalePlan {
-            invariant: "token_budget",
-        });
-    }
-    Ok(())
+    stale_if(
+        current_policy.min_recent_user_turns != plan.min_recent_user_turns
+            || current_policy.target_usage_percent != plan.target_usage_percent,
+        "retrieval_window_policy",
+    )?;
+    stale_if(
+        current_budget.compression_window_tokens() != plan.context_window_tokens
+            || current_budget.max_request_input_tokens() != plan.request_input_limit_tokens,
+        "token_budget",
+    )?;
+    stale_if(
+        current_accounting.fixed_prompt_tokens != plan.fixed_prompt_tokens
+            || token_accounting_sha256(current_accounting) != plan.token_accounting_sha256,
+        "token_accounting_sha256",
+    )
 }
 
 fn validate_active_plan_structure(
     session: &Session,
     plan: &RetrievalWindowCandidatePlan,
+    candidate_indexes: &[usize],
 ) -> Result<(), RetrievalWindowApplyError> {
-    let candidate_ids = plan
-        .message_ids_to_archive
-        .iter()
-        .map(String::as_str)
-        .collect::<HashSet<_>>();
     let (_, mut groups, active_message_count) = build_logical_groups(session);
     if plan.adaptive_retention {
         protect_evidence(&mut groups);
     }
-    if active_message_count != plan.active_message_count {
-        return Err(RetrievalWindowApplyError::StalePlan {
-            invariant: "active_message_count",
-        });
-    }
-    if plan.provider_message_token_override_count > active_message_count {
-        return Err(RetrievalWindowApplyError::InconsistentPlan {
-            field: "provider_message_token_override_count",
-        });
-    }
+    stale_if(
+        active_message_count != plan.active_message_count,
+        "active_message_count",
+    )?;
+    inconsistent_if(
+        plan.provider_message_token_override_count > active_message_count,
+        "provider_message_token_override_count",
+    )?;
 
     let incomplete_protocol_group_count =
         groups.iter().filter(|group| !group.protocol_safe).count();
 
+    // Both streams are in session order. Candidate resolution rejected
+    // missing, duplicate and out-of-order IDs; all candidates are active
+    // non-system rows before the group check starts.
+    let mut candidates = candidate_indexes.iter().copied().peekable();
     let mut selected_group_indexes = HashSet::new();
     for (group_index, group) in groups.iter().enumerate() {
         let selected_message_count = group
             .messages
             .iter()
-            .filter(|indexed| candidate_ids.contains(indexed.message.id.as_str()))
+            .filter(|indexed| candidates.next_if_eq(&indexed.session_index).is_some())
             .count();
         if selected_message_count == 0 {
             continue;
@@ -1208,80 +1177,68 @@ fn validate_active_plan_structure(
         selected_group_indexes.insert(group_index);
     }
 
-    if incomplete_protocol_group_count != plan.incomplete_protocol_group_count {
-        return Err(RetrievalWindowApplyError::StalePlan {
-            invariant: "incomplete_protocol_group_count",
-        });
-    }
+    stale_if(
+        incomplete_protocol_group_count != plan.incomplete_protocol_group_count,
+        "incomplete_protocol_group_count",
+    )?;
 
-    if selected_group_indexes.len() != plan.archive_group_count {
-        return Err(RetrievalWindowApplyError::StalePlan {
-            invariant: "archive_group_count",
-        });
-    }
+    stale_if(
+        selected_group_indexes.len() != plan.archive_group_count,
+        "archive_group_count",
+    )?;
     let selected_ids_in_session_order = groups
         .iter()
         .enumerate()
         .filter(|(index, _)| selected_group_indexes.contains(index))
         .flat_map(|(_, group)| &group.messages)
         .map(|indexed| &indexed.message.id);
-    if selected_ids_in_session_order.ne(&plan.message_ids_to_archive) {
-        return Err(RetrievalWindowApplyError::StalePlan {
-            invariant: "candidate_group_order",
-        });
-    }
+    stale_if(
+        selected_ids_in_session_order.ne(&plan.message_ids_to_archive),
+        "candidate_group_order",
+    )?;
 
     let Some(&last_selected_group_index) = selected_group_indexes.iter().max() else {
         return Err(RetrievalWindowApplyError::IncompleteLogicalGroup);
     };
-    if groups
-        .iter()
-        .enumerate()
-        .take(last_selected_group_index + 1)
-        .any(|(index, group)| !group.protected && !selected_group_indexes.contains(&index))
-    {
-        return Err(RetrievalWindowApplyError::StalePlan {
-            invariant: "oldest_first_selection",
-        });
-    }
+    stale_if(
+        groups
+            .iter()
+            .enumerate()
+            .take(last_selected_group_index + 1)
+            .any(|(index, group)| !group.protected && !selected_group_indexes.contains(&index)),
+        "oldest_first_selection",
+    )?;
 
     let archive_user_turn_count = selected_group_indexes
         .iter()
         .filter(|index| groups[**index].user_message_id.is_some())
         .count();
-    if archive_user_turn_count != plan.archive_user_turn_count {
-        return Err(RetrievalWindowApplyError::StalePlan {
-            invariant: "archive_user_turn_count",
-        });
-    }
+    stale_if(
+        archive_user_turn_count != plan.archive_user_turn_count,
+        "archive_user_turn_count",
+    )?;
     let retained = retained_window(&groups, &selected_group_indexes, plan.min_recent_user_turns);
-    if plan.retained_recent_user_turn_count != retained.recent_user_turn_count {
-        return Err(RetrievalWindowApplyError::InconsistentPlan {
-            field: "retained_recent_user_turn_count",
-        });
-    }
-    if retained.user_turn_count != plan.retained_user_turn_count {
-        return Err(RetrievalWindowApplyError::StalePlan {
-            invariant: "retained_user_turn_count",
-        });
-    }
+    inconsistent_if(
+        plan.retained_recent_user_turn_count != retained.recent_user_turn_count,
+        "retained_recent_user_turn_count",
+    )?;
+    stale_if(
+        retained.user_turn_count != plan.retained_user_turn_count,
+        "retained_user_turn_count",
+    )?;
 
-    if retained.oldest_message_id != plan.oldest_retained_message_id.as_deref() {
-        return Err(RetrievalWindowApplyError::StalePlan {
-            invariant: "oldest_retained_message_id",
-        });
-    }
-    if retained.oldest_user_message_id != plan.oldest_retained_user_message_id.as_deref() {
-        return Err(RetrievalWindowApplyError::StalePlan {
-            invariant: "oldest_retained_user_message_id",
-        });
-    }
-    if active_state_sha256(session) != plan.active_state_sha256 {
-        return Err(RetrievalWindowApplyError::StalePlan {
-            invariant: "active_state_sha256",
-        });
-    }
-    Ok(())
+    stale_if(
+        retained.oldest_message_id != plan.oldest_retained_message_id.as_deref(),
+        "oldest_retained_message_id",
+    )?;
+    stale_if(
+        retained.oldest_user_message_id != plan.oldest_retained_user_message_id.as_deref(),
+        "oldest_retained_user_message_id",
+    )?;
+    stale_if(
+        active_state_sha256(session) != plan.active_state_sha256,
+        "active_state_sha256",
+    )
 }
 
 fn validate_idempotent_replay(
@@ -1303,12 +1260,11 @@ fn validate_idempotent_replay(
         return Err(RetrievalWindowApplyError::MixedArchiveEvents);
     }
 
-    let matching_events = session
+    let mut matches = session
         .compression_events
         .iter()
-        .filter(|event| event.id == event_id)
-        .collect::<Vec<_>>();
-    let [event] = matching_events.as_slice() else {
+        .filter(|event| event.id == event_id);
+    let (Some(event), None) = (matches.next(), matches.next()) else {
         return Err(RetrievalWindowApplyError::MissingOrDuplicateArchiveEvent {
             event_id: event_id.to_string(),
         });
@@ -1319,217 +1275,74 @@ fn validate_idempotent_replay(
         });
     }
 
-    let correlated_message_ids = session
+    let correlated = session
         .messages
         .iter()
         .filter(|message| message.compressed_by_event_id.as_deref() == Some(event_id))
-        .map(|message| message.id.as_str())
-        .collect::<Vec<_>>();
-    if correlated_message_ids
-        != plan
-            .message_ids_to_archive
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-    {
+        .map(|message| &message.id);
+    if correlated.ne(&plan.message_ids_to_archive) {
         return Err(replay_evidence_mismatch(event_id, "message_correlation"));
     }
 
+    // Validate in wire error order. Use the field itself as the diagnostic
+    // name, including when comparing borrowed values or exact float bits.
     macro_rules! require_event_evidence {
-        ($actual:expr, $expected:expr, $field:literal) => {
-            if $actual != $expected {
-                return Err(replay_evidence_mismatch(event_id, $field));
-            }
+        ($($field:ident $(.$view:ident())? => $expected:expr),+ $(,)?) => {
+            $(if event.$field $(.$view())? != $expected {
+                return Err(replay_evidence_mismatch(event_id, stringify!($field)));
+            })+
         };
     }
-
-    require_event_evidence!(
-        event.messages_compressed,
-        plan.archive_message_count,
-        "messages_compressed"
-    );
-    require_event_evidence!(
-        event.segments_removed,
-        plan.archive_group_count,
-        "segments_removed"
-    );
-    require_event_evidence!(event.summary_tokens, 0, "summary_tokens");
-    require_event_evidence!(event.actual_summary_tokens, 0, "actual_summary_tokens");
-    require_event_evidence!(&event.trigger_type, trigger_type, "trigger_type");
-    require_event_evidence!(
-        event.compression_ratio.to_bits(),
-        0.0f64.to_bits(),
-        "compression_ratio"
-    );
-    require_event_evidence!(event.model_used.as_ref(), None, "model_used");
-    require_event_evidence!(event.latency_ms, 0, "latency_ms");
-    require_event_evidence!(
-        event.source_tokens,
-        plan.archive_message_tokens,
-        "source_tokens"
-    );
-    require_event_evidence!(
-        event.fixed_prompt_tokens,
-        plan.fixed_prompt_tokens,
-        "fixed_prompt_tokens"
-    );
-    require_event_evidence!(event.target_summary_tokens, 0, "target_summary_tokens");
-    require_event_evidence!(
-        event.summary_target_ratio.to_bits(),
-        0.0f64.to_bits(),
-        "summary_target_ratio"
-    );
-    require_event_evidence!(
-        event.actual_summary_ratio.to_bits(),
-        0.0f64.to_bits(),
-        "actual_summary_ratio"
-    );
-    require_event_evidence!(
-        event.summary_budget_clamped,
-        false,
-        "summary_budget_clamped"
-    );
-    require_event_evidence!(
-        event.summary_budget_clamp_reason.as_ref(),
-        None,
-        "summary_budget_clamp_reason"
-    );
-    require_event_evidence!(event.compressed_less, false, "compressed_less");
-    require_event_evidence!(event.summarization_map_calls, 0, "summarization_map_calls");
-    require_event_evidence!(
-        event.summarization_reduce_calls,
-        0,
-        "summarization_reduce_calls"
-    );
-    require_event_evidence!(
-        event.summarization_fallback_used,
-        false,
-        "summarization_fallback_used"
-    );
-    require_event_evidence!(
-        event.retrieval_active_tokens_before,
-        plan.active_tokens_before,
-        "retrieval_active_tokens_before"
-    );
-    require_event_evidence!(
-        event.retrieval_active_message_count_before,
-        plan.active_message_count,
-        "retrieval_active_message_count_before"
-    );
-    require_event_evidence!(
-        event.retrieval_active_state_sha256.as_deref(),
-        Some(plan.active_state_sha256.as_str()),
-        "retrieval_active_state_sha256"
-    );
-    require_event_evidence!(
-        event.retrieval_token_accounting_sha256.as_deref(),
-        Some(plan.token_accounting_sha256.as_str()),
-        "retrieval_token_accounting_sha256"
-    );
-    require_event_evidence!(
-        event.retrieval_active_tokens_after,
-        plan.projected_active_tokens_after,
-        "retrieval_active_tokens_after"
-    );
-    require_event_evidence!(
-        event.retrieval_target_tokens,
-        plan.target_tokens,
-        "retrieval_target_tokens"
-    );
-    require_event_evidence!(
-        event.retrieval_target_usage_percent,
-        plan.target_usage_percent,
-        "retrieval_target_usage_percent"
-    );
-    require_event_evidence!(
-        event.retrieval_archived_group_count,
-        plan.archive_group_count,
-        "retrieval_archived_group_count"
-    );
-    require_event_evidence!(
-        event.retrieval_archived_user_turn_count,
-        plan.archive_user_turn_count,
-        "retrieval_archived_user_turn_count"
-    );
-    require_event_evidence!(
-        event.retrieval_archived_message_tokens,
-        plan.archive_message_tokens,
-        "retrieval_archived_message_tokens"
-    );
-    require_event_evidence!(
-        event.retrieval_boundary_reclaimed_tokens,
-        plan.boundary_reclaimable_tokens,
-        "retrieval_boundary_reclaimed_tokens"
-    );
-    require_event_evidence!(
-        event.retrieval_system_message_tokens,
-        plan.system_message_tokens,
-        "retrieval_system_message_tokens"
-    );
-    require_event_evidence!(
-        event.retrieval_context_window_tokens,
-        plan.context_window_tokens,
-        "retrieval_context_window_tokens"
-    );
-    require_event_evidence!(
-        event.retrieval_request_input_limit_tokens,
-        plan.request_input_limit_tokens,
-        "retrieval_request_input_limit_tokens"
-    );
-    require_event_evidence!(
-        event.retrieval_min_recent_user_turns,
-        plan.min_recent_user_turns,
-        "retrieval_min_recent_user_turns"
-    );
-    require_event_evidence!(
-        event.retrieval_retained_recent_user_turn_count,
-        plan.retained_recent_user_turn_count,
-        "retrieval_retained_recent_user_turn_count"
-    );
-    require_event_evidence!(
-        event.retrieval_retained_user_turn_count,
-        plan.retained_user_turn_count,
-        "retrieval_retained_user_turn_count"
-    );
-    require_event_evidence!(
-        event.retrieval_oldest_retained_message_id.as_ref(),
-        plan.oldest_retained_message_id.as_ref(),
-        "retrieval_oldest_retained_message_id"
-    );
-    require_event_evidence!(
-        event.retrieval_oldest_retained_user_message_id.as_ref(),
-        plan.oldest_retained_user_message_id.as_ref(),
-        "retrieval_oldest_retained_user_message_id"
-    );
-    require_event_evidence!(
-        event.retrieval_provider_message_token_override_count,
-        plan.provider_message_token_override_count,
-        "retrieval_provider_message_token_override_count"
-    );
-    require_event_evidence!(
-        event.retrieval_protected_active_tokens,
-        plan.protected_active_tokens,
-        "retrieval_protected_active_tokens"
-    );
-    require_event_evidence!(
-        event.retrieval_incomplete_protocol_group_count,
-        plan.incomplete_protocol_group_count,
-        "retrieval_incomplete_protocol_group_count"
-    );
-    require_event_evidence!(
-        event.usage_before_percent.to_bits(),
-        usage_percentage(plan.active_tokens_before, plan.context_window_tokens).to_bits(),
-        "usage_before_percent"
-    );
-    require_event_evidence!(
-        event.usage_after_percent.to_bits(),
-        usage_percentage(
-            plan.projected_active_tokens_after,
-            plan.context_window_tokens
-        )
-        .to_bits(),
-        "usage_after_percent"
-    );
+    require_event_evidence! {
+        messages_compressed => plan.archive_message_count,
+        segments_removed => plan.archive_group_count,
+        summary_tokens => 0,
+        actual_summary_tokens => 0,
+        trigger_type => *trigger_type,
+        compression_ratio.to_bits() => 0.0f64.to_bits(),
+        model_used.as_ref() => None,
+        latency_ms => 0,
+        source_tokens => plan.archive_message_tokens,
+        fixed_prompt_tokens => plan.fixed_prompt_tokens,
+        target_summary_tokens => 0,
+        summary_target_ratio.to_bits() => 0.0f64.to_bits(),
+        actual_summary_ratio.to_bits() => 0.0f64.to_bits(),
+        summary_budget_clamped => false,
+        summary_budget_clamp_reason.as_ref() => None,
+        compressed_less => false,
+        summarization_map_calls => 0,
+        summarization_reduce_calls => 0,
+        summarization_fallback_used => false,
+        retrieval_active_tokens_before => plan.active_tokens_before,
+        retrieval_active_message_count_before => plan.active_message_count,
+        retrieval_active_state_sha256.as_deref() => Some(plan.active_state_sha256.as_str()),
+        retrieval_token_accounting_sha256.as_deref() =>
+            Some(plan.token_accounting_sha256.as_str()),
+        retrieval_active_tokens_after => plan.projected_active_tokens_after,
+        retrieval_target_tokens => plan.target_tokens,
+        retrieval_target_usage_percent => plan.target_usage_percent,
+        retrieval_archived_group_count => plan.archive_group_count,
+        retrieval_archived_user_turn_count => plan.archive_user_turn_count,
+        retrieval_archived_message_tokens => plan.archive_message_tokens,
+        retrieval_boundary_reclaimed_tokens => plan.boundary_reclaimable_tokens,
+        retrieval_system_message_tokens => plan.system_message_tokens,
+        retrieval_context_window_tokens => plan.context_window_tokens,
+        retrieval_request_input_limit_tokens => plan.request_input_limit_tokens,
+        retrieval_min_recent_user_turns => plan.min_recent_user_turns,
+        retrieval_retained_recent_user_turn_count => plan.retained_recent_user_turn_count,
+        retrieval_retained_user_turn_count => plan.retained_user_turn_count,
+        retrieval_oldest_retained_message_id.as_ref() => plan.oldest_retained_message_id.as_ref(),
+        retrieval_oldest_retained_user_message_id.as_ref() =>
+            plan.oldest_retained_user_message_id.as_ref(),
+        retrieval_provider_message_token_override_count =>
+            plan.provider_message_token_override_count,
+        retrieval_protected_active_tokens => plan.protected_active_tokens,
+        retrieval_incomplete_protocol_group_count => plan.incomplete_protocol_group_count,
+        usage_before_percent.to_bits() =>
+            usage_percentage(plan.active_tokens_before, plan.context_window_tokens).to_bits(),
+        usage_after_percent.to_bits() =>
+            usage_percentage(plan.projected_active_tokens_after, plan.context_window_tokens).to_bits(),
+    }
 
     Ok(RetrievalWindowApplyResult {
         event_id: event_id.to_string(),
@@ -1764,11 +1577,7 @@ fn mark_protocol_safety(groups: &mut [LogicalGroup<'_>]) {
                     }
                 }
                 Role::Tool => {
-                    if message
-                        .tool_calls
-                        .as_ref()
-                        .is_some_and(|calls| !calls.is_empty())
-                    {
+                    if message.has_tool_calls() {
                         group.protocol_safe = false;
                     }
                     match message.tool_call_id.as_deref() {
@@ -1788,10 +1597,7 @@ fn mark_protocol_safety(groups: &mut [LogicalGroup<'_>]) {
                 Role::User => {
                     if !pending_call_ids.is_empty()
                         || message.tool_call_id.is_some()
-                        || message
-                            .tool_calls
-                            .as_ref()
-                            .is_some_and(|calls| !calls.is_empty())
+                        || message.has_tool_calls()
                     {
                         group.protocol_safe = false;
                         pending_call_ids.clear();

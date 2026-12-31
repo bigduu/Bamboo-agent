@@ -17,6 +17,20 @@ pub(crate) use agent::plugin_scope;
 pub use bamboo_v1::bamboo_v1_routes;
 pub use provider::{anthropic_routes, gemini_routes, openai_prefixed_routes};
 
+/// Share only the path prefix. Register each method directly on the same
+/// config so path precedence and fallthrough stay unchanged.
+fn routes_under<'a>(
+    cfg: &'a mut web::ServiceConfig,
+    prefix: &'static str,
+) -> impl FnMut(&str, actix_web::Route) + 'a {
+    let mut path = prefix.to_owned();
+    move |suffix, route| {
+        path.truncate(prefix.len());
+        path.push_str(suffix);
+        cfg.route(&path, route);
+    }
+}
+
 fn native_scope(prefix: &str, routes: fn(&mut web::ServiceConfig)) -> impl HttpServiceFactory {
     web::scope(prefix)
         .wrap(from_fn(enforce_access_password_middleware))

@@ -1,5 +1,6 @@
 //! SQLite authority for the derived V2 session list. The JSON file is an idle
 //! snapshot for readers that consume the legacy index format.
+use bamboo_domain::io_error::would_block;
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -304,10 +305,7 @@ fn open_index(directory: &Path) -> io::Result<(DatabaseState, SessionsIndex)> {
             FileExt::unlock(&lifetime)?;
             FileExt::try_lock_exclusive(&lifetime).map_err(|error| {
                 if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
-                    io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "session list index recovery waits for other stores to close",
-                    )
+                    would_block("session list index recovery waits for other stores to close")
                 } else {
                     error
                 }

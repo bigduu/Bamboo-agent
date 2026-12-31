@@ -1,6 +1,6 @@
 //! Owner review of local evidence. Only an explicit classification request
 //! may send the two indexed human messages to the configured fast provider.
-use super::{owner_authorized, resolve, AppState, CorrectionError, Resolved};
+use super::{owner_denial, resolve, AppState, CorrectionError, Resolved};
 use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
 use bamboo_domain::storage::{DerivedSessionScope, RepairCase};
 use bamboo_engine::session_app::correction_intent::{classify, Intent};
@@ -68,11 +68,8 @@ async fn review(
     id: String,
     action: Option<Action>,
 ) -> HttpResponse {
-    if !owner_authorized(&state, &http).await {
-        return crate::error::json_error(
-            StatusCode::UNAUTHORIZED,
-            "Host owner authentication required",
-        );
+    if let Some(response) = owner_denial(&state, &http).await {
+        return response;
     }
     let page = if action.is_none() && !http.query_string().is_empty() {
         match web::Query::<Page>::from_query(http.query_string()) {
@@ -83,9 +80,7 @@ async fn review(
         None
     };
     match decide(&state, &id, action, page).await {
-        Ok(body) => HttpResponse::Ok()
-            .insert_header(("Cache-Control", "no-store"))
-            .json(body),
+        Ok(body) => crate::handlers::no_store_json(body),
         Err(error) => error.response(),
     }
 }

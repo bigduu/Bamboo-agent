@@ -1,4 +1,5 @@
 use actix_web::{web, HttpResponse, Result};
+use bamboo_domain::ResultContext;
 use serde::{Deserialize, Serialize};
 
 use crate::app_state::AppState;
@@ -32,9 +33,10 @@ pub async fn regenerate_session_title(
         .storage
         .load_session(&session_id)
         .await
-        .map_err(|error| {
-            crate::error::json_internal_server_error(format!("Failed to load session: {error}"))
-        })?;
+        .map_err_context(
+            "Failed to load session",
+            crate::error::json_internal_server_error,
+        )?;
     let Some(session) = session else {
         return Ok(session_not_found(&session_id));
     };

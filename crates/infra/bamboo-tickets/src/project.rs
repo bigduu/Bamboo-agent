@@ -41,10 +41,7 @@ pub struct ProjectContextSnapshot {
 }
 
 pub(crate) fn associate(snapshot: &mut Snapshot, id: &str, project_id: &ProjectId) -> Result<()> {
-    let ticket = snapshot
-        .tickets
-        .get(id)
-        .ok_or_else(|| Error::invalid("ticket not found"))?;
+    let ticket = snapshot.tickets.get(id).or_invalid("ticket not found")?;
     if let Some(existing) = snapshot.project.links.get(id) {
         return if existing == project_id {
             Ok(())
@@ -53,23 +50,20 @@ pub(crate) fn associate(snapshot: &mut Snapshot, id: &str, project_id: &ProjectI
         };
     }
     // Never retrofit historical executions or implicitly move a subtree.
-    if ticket.generation != 0
-        || ticket.active_assignment.is_some()
-        || !matches!(ticket.state, WorkState::Draft | WorkState::Ready)
-        || snapshot
-            .tickets
-            .values()
-            .any(|child| child.parent.as_deref() == Some(id))
-    {
-        return Err(Error::invalid(
-            "associate a new or unexecuted leaf Ticket only",
-        ));
-    }
+    Error::invalid_if(
+        ticket.generation != 0
+            || ticket.active_assignment.is_some()
+            || !matches!(ticket.state, WorkState::Draft | WorkState::Ready)
+            || snapshot
+                .tickets
+                .values()
+                .any(|child| child.parent.as_deref() == Some(id)),
+        "associate a new or unexecuted leaf Ticket only",
+    )?;
     snapshot.project.links.insert(id.into(), project_id.clone());
     snapshot.schema = snapshot.schema.max(5);
     let ticket = snapshot.tickets.get_mut(id).expect("checked");
-    ticket.record_revision += 1;
-    ticket.updated_seq = snapshot.seq;
+    ticket.touch(snapshot.seq);
     Ok(())
 }
 
@@ -78,10 +72,7 @@ pub(crate) fn set_context(
     id: &str,
     context: &ProjectContextSnapshot,
 ) -> Result<()> {
-    let work = snapshot
-        .tickets
-        .get(id)
-        .ok_or_else(|| Error::invalid("work not found"))?;
+    let work = snapshot.tickets.get(id).or_invalid("work not found")?;
     if work.kind != TicketKind::Work || work.archived {
         return Err(Error::invalid("context requires an unarchived Work"));
     }
@@ -97,18 +88,17 @@ pub(crate) fn set_context(
             .filter(|_| matches!(work.state, WorkState::Active | WorkState::Blocked))
             .and_then(|id| snapshot.project.assignment_contexts.get(id))
             .and_then(|hash| snapshot.project.contexts.get(hash))
-            .ok_or_else(|| Error::invalid("context adoption requires stopped Draft/Ready Work"))?;
-        if !same_execution_inputs(adopted, context) {
-            return Err(Error::invalid(
-                "running context inputs require a confirmed stop",
-            ));
-        }
+            .or_invalid("context adoption requires stopped Draft/Ready Work")?;
+        Error::invalid_if(
+            !same_execution_inputs(adopted, context),
+            "running context inputs require a confirmed stop",
+        )?;
         let current = snapshot
             .project
             .work_contexts
             .get(id)
             .and_then(|hash| snapshot.project.contexts.get(hash))
-            .ok_or_else(|| Error::invalid("current context missing"))?;
+            .or_invalid("current context missing")?;
         if context.project_revision < current.project_revision
             || context.resource_revision < current.resource_revision
         {
@@ -130,8 +120,7 @@ pub(crate) fn set_context(
     snapshot.project.work_contexts.insert(id.into(), hash);
     snapshot.schema = snapshot.schema.max(5);
     let work = snapshot.tickets.get_mut(id).expect("checked");
-    work.record_revision += 1;
-    work.updated_seq = snapshot.seq;
+    work.touch(snapshot.seq);
     Ok(())
 }
 
@@ -176,29 +165,25 @@ pub(crate) fn context_for_start(
         .project
         .work_contexts
         .get(&work.id)
-        .ok_or_else(|| Error::invalid("linked Work requires explicit Project context"))?;
+        .or_invalid("linked Work requires explicit Project context")?;
     let context = snapshot
         .project
         .contexts
         .get(hash)
-        .ok_or_else(|| Error::invalid("context missing"))?;
-    if &context.project_id != project_id
-        || context.contract_revision != work.contract_revision
-        || context.contract != work.contract
-    {
-        return Err(Error::invalid(
-            "Project context is stale; adopt at a stopped boundary",
-        ));
-    }
-    let workspace =
-        workspace.ok_or_else(|| Error::invalid("linked Work requires one execution workspace"))?;
+        .or_invalid("context missing")?;
+    Error::invalid_if(
+        &context.project_id != project_id
+            || context.contract_revision != work.contract_revision
+            || context.contract != work.contract,
+        "Project context is stale; adopt at a stopped boundary",
+    )?;
+    let workspace = workspace.or_invalid("linked Work requires one execution workspace")?;
     // Repository selection is fixed. Worktree grants and canonical resource claims
     // are independently checked by Start and the trusted host admission path.
-    if workspace.repo != context.workspace_binding.path {
-        return Err(Error::invalid(
-            "execution repository differs from adopted binding",
-        ));
-    }
+    Error::invalid_if(
+        workspace.repo != context.workspace_binding.path,
+        "execution repository differs from adopted binding",
+    )?;
     Ok(Some(hash.clone()))
 }
 
@@ -210,29 +195,26 @@ pub(crate) fn validate(snapshot: &Snapshot) -> Result<()> {
         let ticket = snapshot
             .tickets
             .get(id)
-            .ok_or_else(|| Error::invalid("dangling Project link"))?;
-        if ticket
-            .parent
-            .as_ref()
-            .is_some_and(|p| snapshot.project.links.get(p) != Some(project))
-            || ticket
-                .depends_on
-                .iter()
-                .any(|d| snapshot.project.links.get(d) != Some(project))
-        {
-            return Err(Error::invalid(
-                "cross-Project or unlinked containment/dependency",
-            ));
-        }
+            .or_invalid("dangling Project link")?;
+        Error::invalid_if(
+            ticket
+                .parent
+                .as_ref()
+                .is_some_and(|p| snapshot.project.links.get(p) != Some(project))
+                || ticket
+                    .depends_on
+                    .iter()
+                    .any(|d| snapshot.project.links.get(d) != Some(project)),
+            "cross-Project or unlinked containment/dependency",
+        )?;
     }
     // Unlinked children/dependents cannot bridge into a linked tree either.
     for ticket in snapshot.tickets.values() {
         for other in ticket.parent.iter().chain(ticket.depends_on.iter()) {
-            if snapshot.project.links.get(&ticket.id) != snapshot.project.links.get(other) {
-                return Err(Error::invalid(
-                    "Project membership must match related Tickets",
-                ));
-            }
+            Error::invalid_if(
+                snapshot.project.links.get(&ticket.id) != snapshot.project.links.get(other),
+                "Project membership must match related Tickets",
+            )?;
         }
     }
     for (hash, context) in &snapshot.project.contexts {
@@ -246,7 +228,7 @@ pub(crate) fn validate(snapshot: &Snapshot) -> Result<()> {
             .project
             .contexts
             .get(hash)
-            .ok_or_else(|| Error::invalid("missing Work context"))?;
+            .or_invalid("missing Work context")?;
         if snapshot.project.links.get(id) != Some(&context.project_id) {
             return Err(Error::invalid("Work context Project mismatch"));
         }
@@ -255,12 +237,12 @@ pub(crate) fn validate(snapshot: &Snapshot) -> Result<()> {
         let assignment = snapshot
             .assignments
             .get(id)
-            .ok_or_else(|| Error::invalid("missing context Assignment"))?;
+            .or_invalid("missing context Assignment")?;
         let context = snapshot
             .project
             .contexts
             .get(hash)
-            .ok_or_else(|| Error::invalid("missing adopted context"))?;
+            .or_invalid("missing adopted context")?;
         if snapshot
             .intents
             .get(&assignment.dispatch_key)
@@ -303,8 +285,7 @@ fn stage(ticket: &Ticket) -> Option<ProjectBoardStage> {
         ticket
             .blocked
             .as_ref()
-            .map(|b| b.resume_state)
-            .unwrap_or(WorkState::Blocked)
+            .map_or(WorkState::Blocked, |b| b.resume_state)
     } else {
         ticket.state
     };
@@ -423,9 +404,7 @@ impl TicketService {
         // Board rows include private current-generation context. Worker
         // dependency capabilities must keep using the redacted inspect API.
         authority.supervisor()?;
-        if !(1..=100).contains(&request.limit) {
-            return Err(Error::invalid("board limit 1..100"));
-        }
+        Error::invalid_if(!(1..=100).contains(&request.limit), "board limit 1..100")?;
         let overdue_as_of = request
             .overdue_as_of
             .as_deref()
@@ -536,10 +515,7 @@ impl TicketService {
             rows.push(ProjectBoardRow {
                 ticket: ticket.clone(),
                 stage: column,
-                context: snapshot
-                    .project
-                    .work_contexts
-                    .get(&ticket.id)
+                context: candidate_hash
                     .and_then(|h| snapshot.project.contexts.get(h))
                     .cloned(),
                 adopted_context: adopted_hash
@@ -558,26 +534,16 @@ impl TicketService {
             commit,
             &snapshot,
             authority,
-            &rows,
+            rows,
             request.limit,
             request.cursor.as_ref(),
             hash,
-        )?;
-        Ok((
-            ReadEnvelope {
-                snapshot: page.snapshot,
-                index_seq: page.index_seq,
-                coverage: page.coverage,
-                truncated: page.truncated,
-                omitted_count: page.omitted_count,
-                next_cursor: page.next_cursor,
-                data: ProjectBoard {
-                    project_id: request.project_id.clone(),
-                    counts,
-                    rows: page.data,
-                },
+            |rows| ProjectBoard {
+                project_id: request.project_id.clone(),
+                counts,
+                rows,
             },
-            snapshot,
-        ))
+        )?;
+        Ok((page, snapshot))
     }
 }

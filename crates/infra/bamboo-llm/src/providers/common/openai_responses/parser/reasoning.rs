@@ -1,5 +1,6 @@
 use crate::providers::common::log_identity;
 use crate::types::LLMChunk;
+use bamboo_domain::JsonFields;
 use bamboo_domain::ReasoningEffort;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -149,10 +150,7 @@ impl Reasoning {
                 out.push_str(text);
             } else if let Some(parts) = summary.as_array() {
                 for part in parts {
-                    let maybe_text = part
-                        .get("text")
-                        .and_then(|value| value.as_str())
-                        .or_else(|| part.as_str());
+                    let maybe_text = part.str_field("text").or_else(|| part.as_str());
                     let Some(text) = maybe_text else {
                         continue;
                     };
@@ -168,7 +166,7 @@ impl Reasoning {
         }
 
         if out.is_empty() {
-            if let Some(text) = item.get("text").and_then(|value| value.as_str()) {
+            if let Some(text) = item.str_field("text") {
                 out.push_str(text);
             }
         }
@@ -181,16 +179,12 @@ impl Reasoning {
             .get("part")
             .or_else(|| v.get("summary_part"))
             .unwrap_or(&Value::Null);
-        let part_type = part
-            .get("type")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
+        let part_type = part.str_field("type").unwrap_or("");
         if part_type != "summary_text" {
             return String::new();
         }
-        part.get("text")
-            .and_then(|value| value.as_str())
-            .or_else(|| part.get("delta").and_then(|value| value.as_str()))
+        part.str_field("text")
+            .or_else(|| part.str_field("delta"))
             .unwrap_or("")
             .to_string()
     }

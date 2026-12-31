@@ -39,11 +39,10 @@ pub(super) struct ForwardedRequest {
 
 pub(super) fn parse_model(model: &str) -> Result<(Option<String>, String), AppError> {
     let model = model.trim();
-    if model.is_empty() || model == "default" {
-        return Err(AppError::bad_request(
-            "model is required (do not use 'default')",
-        ));
-    }
+    AppError::bad_request_if(
+        model.is_empty() || model == "default",
+        "model is required (do not use 'default')",
+    )?;
     Ok(match model.split_once('/') {
         Some((provider, name)) if !provider.is_empty() && !name.is_empty() => {
             (Some(provider.to_owned()), name.to_owned())

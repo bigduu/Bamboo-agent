@@ -103,9 +103,7 @@ async fn respond(install: bool) -> HttpResponse {
     static JOB: LazyLock<Mutex<Installer>> = LazyLock::new(Mutex::default);
     let dir = minilm::model_dir().map_err(|_| Failure::Storage);
     let report = JOB.lock().await.report(dir, install).await;
-    HttpResponse::Ok()
-        .insert_header(("Cache-Control", "no-store"))
-        .json(report)
+    crate::handlers::no_store_json(report)
 }
 
 pub(crate) async fn status() -> HttpResponse {

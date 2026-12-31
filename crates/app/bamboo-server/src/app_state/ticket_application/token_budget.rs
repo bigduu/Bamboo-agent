@@ -101,7 +101,7 @@ impl TicketApplication {
         owner(&principal)?;
         self.require_ticket_mutation().await?;
         let (service, authority) = self.authority(principal).await?;
-        if service.published()?.1.binding != request.binding {
+        if service.published_binding()? != request.binding {
             return Err(Error::denied("scope binding changed"));
         }
         let receipt = service.configure_work_token_accounting_at_epoch(

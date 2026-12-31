@@ -19,7 +19,7 @@ pub(super) async fn handle_chunk_result(
                 session_id,
                 response_id
             );
-            state.set_response_id(response_id);
+            state.output.response_id = Some(response_id);
             Ok(())
         }
         Ok(LLMChunk::ResponsesEvent { event_type, data }) => {
@@ -27,7 +27,7 @@ pub(super) async fn handle_chunk_result(
             Ok(())
         }
         Ok(LLMChunk::ProviderTranscriptItem(item)) => {
-            state.push_provider_transcript_item(item);
+            state.output.provider_transcript_items.push(item);
             Ok(())
         }
         Ok(LLMChunk::Token(token)) => {
@@ -76,7 +76,7 @@ pub(super) async fn handle_chunk_result(
             Ok(())
         }
         Ok(LLMChunk::ReasoningToken(token)) => {
-            state.append_reasoning_token(&token);
+            state.output.reasoning_content.push_str(&token);
             if let Some(event_tx) = event_tx {
                 if event_tx
                     .send(AgentEvent::ReasoningToken { content: token })
@@ -108,7 +108,7 @@ pub(super) async fn handle_chunk_result(
                 session_id,
                 partial_calls.len()
             );
-            state.extend_tool_calls(partial_calls);
+            state.tool_calls.extend(partial_calls);
             Ok(())
         }
         Ok(LLMChunk::ToolCallsIndexed(partial_calls)) => {
@@ -117,7 +117,7 @@ pub(super) async fn handle_chunk_result(
                 session_id,
                 partial_calls.len()
             );
-            state.extend_tool_calls_indexed(partial_calls);
+            state.tool_calls.extend_indexed(partial_calls);
             Ok(())
         }
         Ok(LLMChunk::Done) => {
@@ -136,7 +136,7 @@ pub(super) async fn handle_chunk_result(
                 cache_read_input_tokens,
                 input_tokens
             );
-            state.record_cache(
+            state.output.record_cache(
                 cache_creation_input_tokens,
                 cache_read_input_tokens,
                 input_tokens,
@@ -144,7 +144,7 @@ pub(super) async fn handle_chunk_result(
             Ok(())
         }
         Ok(LLMChunk::ProviderUsageReplace(usage)) => {
-            state.replace_provider_usage(usage);
+            state.output.replace_provider_usage(usage);
             Ok(())
         }
         Ok(LLMChunk::ProviderUsage {
@@ -168,15 +168,17 @@ pub(super) async fn handle_chunk_result(
                 cache_read_input_tokens,
                 cache_write_input_tokens
             );
-            state.record_provider_usage(
-                input_tokens,
-                output_tokens,
-                total_tokens,
-                reasoning_tokens,
-                cache_creation_input_tokens,
-                cache_read_input_tokens,
-                cache_write_input_tokens,
-            );
+            state
+                .output
+                .record_provider_usage(super::ProviderUsageSnapshot {
+                    input_tokens,
+                    output_tokens,
+                    total_tokens,
+                    reasoning_tokens,
+                    cache_creation_input_tokens,
+                    cache_read_input_tokens,
+                    cache_write_input_tokens,
+                });
             Ok(())
         }
         Ok(LLMChunk::UsageSummary {
@@ -189,7 +191,7 @@ pub(super) async fn handle_chunk_result(
                 output_tokens,
                 thinking_tokens
             );
-            state.record_usage(output_tokens, thinking_tokens);
+            state.output.record_usage(output_tokens, thinking_tokens);
             Ok(())
         }
         Err(error) => {

@@ -13,6 +13,7 @@
 //! new message. A pushed-but-unacked message stays in `cur/` and is re-pushed on
 //! the next `subscribe` — consumers dedupe by [`MsgId`].
 
+use bamboo_domain::ResultContext;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -258,9 +259,8 @@ impl BrokerCore {
                 let root = self.root.clone();
                 tokio::task::spawn_blocking(move || -> BrokerResult<String> {
                     use std::io::Write;
-                    std::fs::create_dir_all(&root).map_err(|error| {
-                        BrokerError::Transport(format!("broker identity directory: {error}"))
-                    })?;
+                    std::fs::create_dir_all(&root)
+                        .map_err_context("broker identity directory", BrokerError::Transport)?;
                     let path = root.join(".broker-maildir-identity-v1");
                     if !path.exists() {
                         let candidate = uuid::Uuid::new_v4().to_string();
@@ -272,11 +272,10 @@ impl BrokerCore {
                             .write(true)
                             .create_new(true)
                             .open(&temporary)
-                            .map_err(|error| {
-                                BrokerError::Transport(format!(
-                                    "broker identity temp create: {error}"
-                                ))
-                            })?;
+                            .map_err_context(
+                                "broker identity temp create",
+                                BrokerError::Transport,
+                            )?;
                         let write_result = file
                             .write_all(candidate.as_bytes())
                             .and_then(|_| file.sync_all());
@@ -305,19 +304,16 @@ impl BrokerCore {
                     #[cfg(unix)]
                     std::fs::File::open(&root)
                         .and_then(|directory| directory.sync_all())
-                        .map_err(|error| {
-                            BrokerError::Transport(format!("broker identity sync: {error}"))
-                        })?;
-                    let raw = std::fs::read_to_string(&path).map_err(|error| {
-                        BrokerError::Transport(format!("broker identity read: {error}"))
-                    })?;
+                        .map_err_context("broker identity sync", BrokerError::Transport)?;
+                    let raw = std::fs::read_to_string(&path)
+                        .map_err_context("broker identity read", BrokerError::Transport)?;
                     let parsed = uuid::Uuid::parse_str(&raw).map_err(|_| {
                         BrokerError::Protocol("invalid persistent broker identity".into())
                     })?;
                     Ok(parsed.to_string())
                 })
                 .await
-                .map_err(|error| BrokerError::Transport(format!("broker identity task: {error}")))?
+                .map_err_context("broker identity task", BrokerError::Transport)?
             })
             .await
             .cloned()

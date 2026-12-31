@@ -158,6 +158,23 @@ pub struct ProcessRegistrationConfig {
     pub model: String,
 }
 
+impl ProcessRegistrationConfig {
+    fn into_process_info(self) -> ProcessInfo {
+        ProcessInfo {
+            run_id: self.run_id,
+            process_type: ProcessType::AgentRun {
+                agent_id: self.agent_id,
+                agent_name: self.agent_name,
+            },
+            pid: self.pid,
+            started_at: Utc::now(),
+            project_path: self.project_path,
+            task: self.task,
+            model: self.model,
+        }
+    }
+}
+
 /// Internal handle to a registered process
 ///
 /// Combines process metadata with runtime resources needed to
@@ -305,31 +322,12 @@ impl ProcessRegistry {
         config: ProcessRegistrationConfig,
         child: Child,
     ) -> Result<(), String> {
-        let ProcessRegistrationConfig {
-            run_id,
-            agent_id,
-            agent_name,
-            pid,
-            project_path,
-            task,
-            model,
-        } = config;
-
-        let process_info = ProcessInfo {
-            run_id,
-            process_type: ProcessType::AgentRun {
-                agent_id,
-                agent_name,
-            },
-            pid,
-            started_at: Utc::now(),
-            project_path,
-            task,
-            model,
-        };
-
-        self.register_process_internal(run_id, process_info, child)
-            .await
+        self.register_process_internal(
+            config.into_process_info(),
+            Arc::new(Mutex::new(Some(child))),
+        )
+        .await;
+        Ok(())
     }
 
     /// Register a sidecar process without a direct child handle
@@ -352,38 +350,8 @@ impl ProcessRegistry {
         &self,
         config: ProcessRegistrationConfig,
     ) -> Result<(), String> {
-        let ProcessRegistrationConfig {
-            run_id,
-            agent_id,
-            agent_name,
-            pid,
-            project_path,
-            task,
-            model,
-        } = config;
-
-        let process_info = ProcessInfo {
-            run_id,
-            process_type: ProcessType::AgentRun {
-                agent_id,
-                agent_name,
-            },
-            pid,
-            started_at: Utc::now(),
-            project_path,
-            task,
-            model,
-        };
-
-        let mut processes = self.processes.lock().await;
-
-        let process_handle = ProcessHandle {
-            info: process_info,
-            child: Arc::new(Mutex::new(None)),
-            live_output: Arc::new(Mutex::new(String::new())),
-        };
-
-        processes.insert(run_id, process_handle);
+        self.register_process_internal(config.into_process_info(), Arc::new(Mutex::new(None)))
+            .await;
         Ok(())
     }
 
@@ -426,35 +394,19 @@ impl ProcessRegistry {
             model,
         };
 
-        let mut processes = self.processes.lock().await;
-
-        let process_handle = ProcessHandle {
-            info: process_info,
-            child,
-            live_output: Arc::new(Mutex::new(String::new())),
-        };
-
-        processes.insert(run_id, process_handle);
+        self.register_process_internal(process_info, child).await;
         Ok(run_id)
     }
 
-    /// Internal helper to register a process in the map
-    async fn register_process_internal(
-        &self,
-        run_id: i64,
-        process_info: ProcessInfo,
-        child: Child,
-    ) -> Result<(), String> {
-        let mut processes = self.processes.lock().await;
-
-        let process_handle = ProcessHandle {
-            info: process_info,
-            child: Arc::new(Mutex::new(Some(child))),
-            live_output: Arc::new(Mutex::new(String::new())),
-        };
-
-        processes.insert(run_id, process_handle);
-        Ok(())
+    async fn register_process_internal(&self, info: ProcessInfo, child: Arc<Mutex<Option<Child>>>) {
+        self.processes.lock().await.insert(
+            info.run_id,
+            ProcessHandle {
+                info,
+                child,
+                live_output: Arc::new(Mutex::new(String::new())),
+            },
+        );
     }
 
     /// Get all running interactive session processes
@@ -470,14 +422,9 @@ impl ProcessRegistry {
     ///
     /// Returns an error if the process map lock fails.
     pub async fn get_running_sessions(&self) -> Result<Vec<ProcessInfo>, String> {
-        let processes = self.processes.lock().await;
-        Ok(processes
-            .values()
-            .filter_map(|handle| match &handle.info.process_type {
-                ProcessType::ClaudeSession { .. } => Some(handle.info.clone()),
-                _ => None,
-            })
-            .collect())
+        Ok(self
+            .process_snapshot(|kind| matches!(kind, ProcessType::ClaudeSession { .. }))
+            .await)
     }
 
     /// Find an interactive session by its session ID
@@ -572,11 +519,16 @@ impl ProcessRegistry {
     /// Returns an error if the process map lock fails.
     #[allow(dead_code)]
     pub async fn get_running_processes(&self) -> Result<Vec<ProcessInfo>, String> {
+        Ok(self.process_snapshot(|_| true).await)
+    }
+
+    async fn process_snapshot(&self, include: impl Fn(&ProcessType) -> bool) -> Vec<ProcessInfo> {
         let processes = self.processes.lock().await;
-        Ok(processes
+        processes
             .values()
+            .filter(|handle| include(&handle.info.process_type))
             .map(|handle| handle.info.clone())
-            .collect())
+            .collect()
     }
 
     /// Get all running agent run processes
@@ -592,14 +544,9 @@ impl ProcessRegistry {
     ///
     /// Returns an error if the process map lock fails.
     pub async fn get_running_agent_processes(&self) -> Result<Vec<ProcessInfo>, String> {
-        let processes = self.processes.lock().await;
-        Ok(processes
-            .values()
-            .filter_map(|handle| match &handle.info.process_type {
-                ProcessType::AgentRun { .. } => Some(handle.info.clone()),
-                _ => None,
-            })
-            .collect())
+        Ok(self
+            .process_snapshot(|kind| matches!(kind, ProcessType::AgentRun { .. }))
+            .await)
     }
 
     /// Get process information by run ID
@@ -655,14 +602,15 @@ impl ProcessRegistry {
     pub async fn kill_process(&self, run_id: i64) -> Result<bool, String> {
         use tracing::{error, info, warn};
 
-        let (pid, child_arc) = {
-            let processes = self.processes.lock().await;
-            if let Some(handle) = processes.get(&run_id) {
-                (handle.info.pid, handle.child.clone())
-            } else {
-                warn!("Process {} not found in registry", run_id);
-                return Ok(false);
-            }
+        let Some((pid, child_arc)) = self
+            .processes
+            .lock()
+            .await
+            .get(&run_id)
+            .map(|handle| (handle.info.pid, handle.child.clone()))
+        else {
+            warn!("Process {} not found in registry", run_id);
+            return Ok(false);
         };
 
         info!(
@@ -709,32 +657,25 @@ impl ProcessRegistry {
 
         let wait_result = tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
             loop {
-                let status = {
-                    let mut child_guard = child_arc.lock().map_err(|e| e.to_string())?;
-                    if let Some(child) = child_guard.as_mut() {
-                        match child.try_wait() {
-                            Ok(Some(status)) => {
-                                info!("Process {} exited with status: {:?}", run_id, status);
-                                *child_guard = None;
-                                Some(Ok::<(), String>(()))
-                            }
-                            Ok(None) => None,
-                            Err(e) => {
-                                error!("Error checking process status: {}", e);
-                                Some(Err(e.to_string()))
-                            }
+                {
+                    let mut guard = child_arc.lock().map_err(|e| e.to_string())?;
+                    let Some(child) = guard.as_mut() else {
+                        return Ok::<(), String>(());
+                    };
+                    match child.try_wait() {
+                        Ok(None) => {}
+                        Ok(Some(status)) => {
+                            info!("Process {} exited with status: {:?}", run_id, status);
+                            *guard = None;
+                            return Ok(());
                         }
-                    } else {
-                        Some(Ok(()))
-                    }
-                };
-
-                match status {
-                    Some(result) => return result,
-                    None => {
-                        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+                        Err(e) => {
+                            error!("Error checking process status: {}", e);
+                            return Err(e.to_string());
+                        }
                     }
                 }
+                tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
             }
         })
         .await;
@@ -787,8 +728,8 @@ impl ProcessRegistry {
 
         info!("Attempting to kill process {} by PID {}", run_id, pid);
 
+        let pid_str = pid.to_string();
         let kill_result = if cfg!(target_os = "windows") {
-            let pid_str = pid.to_string();
             crate::process::process_utils::trace_windows_command(
                 "process_registry.kill_process_by_pid",
                 "taskkill",
@@ -798,41 +739,31 @@ impl ProcessRegistry {
             crate::process::process_utils::hide_window_for_std_command(&mut command);
             command.args(["/F", "/PID", &pid_str]).output()
         } else {
-            let term_result = std::process::Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .output();
-
-            match &term_result {
-                Ok(output) if output.status.success() => {
-                    info!("Sent SIGTERM to PID {}", pid);
-                    tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-
-                    let check_result = std::process::Command::new("kill")
-                        .args(["-0", &pid.to_string()])
-                        .output();
-
-                    if let Ok(output) = check_result {
-                        if output.status.success() {
-                            warn!(
-                                "Process {} still running after SIGTERM, sending SIGKILL",
-                                pid
-                            );
-                            std::process::Command::new("kill")
-                                .args(["-KILL", &pid.to_string()])
-                                .output()
-                        } else {
-                            term_result
-                        }
-                    } else {
-                        term_result
-                    }
+            let signal = |flag: &str| {
+                std::process::Command::new("kill")
+                    .args([flag, pid_str.as_str()])
+                    .output()
+            };
+            let term = signal("-TERM");
+            let escalate = if term.as_ref().is_ok_and(|output| output.status.success()) {
+                info!("Sent SIGTERM to PID {}", pid);
+                tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+                let running = signal("-0").is_ok_and(|output| output.status.success());
+                if running {
+                    warn!(
+                        "Process {} still running after SIGTERM, sending SIGKILL",
+                        pid
+                    );
                 }
-                _ => {
-                    warn!("SIGTERM failed for PID {}, trying SIGKILL", pid);
-                    std::process::Command::new("kill")
-                        .args(["-KILL", &pid.to_string()])
-                        .output()
-                }
+                running
+            } else {
+                warn!("SIGTERM failed for PID {}, trying SIGKILL", pid);
+                true
+            };
+            if escalate {
+                signal("-KILL")
+            } else {
+                term
             }
         };
 
@@ -873,31 +804,23 @@ impl ProcessRegistry {
     /// Returns an error if lock acquisition fails.
     #[allow(dead_code)]
     pub async fn is_process_running(&self, run_id: i64) -> Result<bool, String> {
-        let processes = self.processes.lock().await;
-
-        if let Some(handle) = processes.get(&run_id) {
-            let child_arc = handle.child.clone();
-            drop(processes);
-
-            let mut child_guard = child_arc.lock().map_err(|e| e.to_string())?;
-            if let Some(ref mut child) = child_guard.as_mut() {
-                match child.try_wait() {
-                    Ok(Some(_)) => {
-                        *child_guard = None;
-                        Ok(false)
-                    }
-                    Ok(None) => Ok(true),
-                    Err(_) => {
-                        *child_guard = None;
-                        Ok(false)
-                    }
-                }
-            } else {
-                Ok(false)
-            }
-        } else {
-            Ok(false)
+        let Some(child) = self
+            .processes
+            .lock()
+            .await
+            .get(&run_id)
+            .map(|handle| handle.child.clone())
+        else {
+            return Ok(false);
+        };
+        let mut guard = child.lock().map_err(|e| e.to_string())?;
+        let running = guard
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+        if !running {
+            *guard = None;
         }
+        Ok(running)
     }
 
     /// Append output to a process's live output buffer

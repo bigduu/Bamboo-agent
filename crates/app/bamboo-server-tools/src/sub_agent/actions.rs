@@ -45,25 +45,21 @@ impl SubAgentTool {
             .map_err(reject_read)?;
             return bounded_child_result(view, value).map(ToolOutcome::Completed);
         }
-        if has_result_selectors
-            || expected_child_created_at.is_some()
-            || expected_assignment_sha256.is_some()
-        {
-            return Err(ToolError::invalid_arguments(
-                "result selectors require view=typed_result",
-            ));
-        }
+        ToolError::invalid_if(
+            has_result_selectors
+                || expected_child_created_at.is_some()
+                || expected_assignment_sha256.is_some(),
+            "result selectors require view=typed_result",
+        )?;
         let result = match view.as_deref().unwrap_or("overview") {
             "overview" => {
-                if cursor.is_some()
-                    || message_id.is_some()
-                    || limit.is_some()
-                    || max_bytes.is_some()
-                {
-                    return Err(ToolError::invalid_arguments(
-                        "overview does not accept cursor, message_id, limit, or max_bytes",
-                    ));
-                }
+                ToolError::invalid_if(
+                    cursor.is_some()
+                        || message_id.is_some()
+                        || limit.is_some()
+                        || max_bytes.is_some(),
+                    "overview does not accept cursor, message_id, limit, or max_bytes",
+                )?;
                 child_session::get_child_action(
                     self.sessions.as_ref(),
                     parent_session_id,
@@ -82,7 +78,9 @@ impl SubAgentTool {
                     parent_session_id,
                     child_session_id,
                     cursor.as_deref(),
-                    |page| facade::message_page_fits(page, cap, &counter),
+                    |page| {
+                        facade::projection_fits(facade::Projection::Messages, page, cap, &counter)
+                    },
                 )
                 .await
             }

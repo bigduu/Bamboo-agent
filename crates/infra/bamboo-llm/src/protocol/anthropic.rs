@@ -91,6 +91,13 @@ impl ToProvider<AnthropicRequest> for Vec<Message> {
 impl ToProvider<AnthropicMessage> for Message {
     fn to_provider(&self) -> ProtocolResult<AnthropicMessage> {
         let role = convert_internal_role_to_anthropic(&self.role);
+        let content_blocks = || {
+            self.content_parts
+                .iter()
+                .flatten()
+                .filter_map(content_part_to_anthropic_block)
+                .collect::<Vec<_>>()
+        };
 
         let content = match self.role {
             Role::System => {
@@ -98,14 +105,7 @@ impl ToProvider<AnthropicMessage> for Message {
                 AnthropicContent::Text(self.content.clone())
             }
             Role::User => {
-                let mut blocks = Vec::new();
-                if let Some(parts) = self.content_parts.as_ref() {
-                    for part in parts {
-                        if let Some(block) = content_part_to_anthropic_block(part) {
-                            blocks.push(block);
-                        }
-                    }
-                }
+                let mut blocks = content_blocks();
                 if blocks.is_empty() {
                     blocks.push(AnthropicContentBlock::Text {
                         text: self.content.clone(),
@@ -114,21 +114,13 @@ impl ToProvider<AnthropicMessage> for Message {
                 AnthropicContent::Blocks(blocks)
             }
             Role::Assistant => {
-                let mut blocks: Vec<AnthropicContentBlock> = Vec::new();
-
-                if let Some(parts) = self.content_parts.as_ref() {
-                    for part in parts {
-                        if let Some(block) = content_part_to_anthropic_block(part) {
-                            blocks.push(block);
-                        }
-                    }
-                } else if !self.content.is_empty() {
+                let mut blocks = content_blocks();
+                // Assistant parts are authoritative even when explicitly empty.
+                if self.content_parts.is_none() && !self.content.is_empty() {
                     blocks.push(AnthropicContentBlock::Text {
                         text: self.content.clone(),
                     });
                 }
-
-                // Add tool calls as tool_use blocks
                 if let Some(tool_calls) = &self.tool_calls {
                     for tc in tool_calls {
                         let raw_arguments = tc.function.arguments.trim();
@@ -250,22 +242,21 @@ fn content_part_to_anthropic_block(
         bamboo_domain::MessagePart::Text { text } => {
             Some(AnthropicContentBlock::Text { text: text.clone() })
         }
-        bamboo_domain::MessagePart::ImageUrl { image_url } => {
-            let trimmed = image_url.url.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            if let Some((media_type, data)) = parse_data_url_base64(trimmed) {
-                return Some(AnthropicContentBlock::Image {
-                    source: AnthropicImageSource::Base64 { media_type, data },
-                });
-            }
-            Some(AnthropicContentBlock::Image {
-                source: AnthropicImageSource::Url {
-                    url: trimmed.to_string(),
-                },
-            })
-        }
+        bamboo_domain::MessagePart::ImageUrl { image_url } => Some(AnthropicContentBlock::Image {
+            source: AnthropicImageSource::from_url(&image_url.url)?,
+        }),
+    }
+}
+
+impl AnthropicImageSource {
+    pub(crate) fn from_url(url: &str) -> Option<Self> {
+        let url = bamboo_domain::trim_nonempty(url)?;
+        Some(match parse_data_url_base64(url) {
+            Some((media_type, data)) => Self::Base64 { media_type, data },
+            None => Self::Url {
+                url: url.to_owned(),
+            },
+        })
     }
 }
 
@@ -302,6 +293,21 @@ mod tests {
                 );
             }
             _ => panic!("Expected Blocks content"),
+        }
+    }
+
+    #[test]
+    fn empty_parts_fall_back_only_for_users() {
+        for (mut message, expected) in [
+            (Message::user("text"), 1),
+            (Message::assistant("text", None), 0),
+        ] {
+            message.content_parts = Some(vec![]);
+            let converted: AnthropicMessage = message.to_provider().unwrap();
+            let AnthropicContent::Blocks(blocks) = converted.content else {
+                panic!("expected blocks")
+            };
+            assert_eq!(blocks.len(), expected);
         }
     }
 

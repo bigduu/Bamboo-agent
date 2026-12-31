@@ -46,7 +46,7 @@ use bamboo_domain::{
     provider_transcript_boundary_sha256, CapabilityLoadingMode, CompressionEventKind,
     CompressionTriggerType, ModelContextEventKind, ModelContextResetReason, ProviderFamily,
     ProviderModelCallUsage, ProviderProtocol, ProviderUsageEvidence, ReasoningEffort,
-    RuntimeSessionPersistence, MAX_MODEL_CONTEXT_RENDERED_BYTES,
+    ResultContext, RuntimeSessionPersistence, MAX_MODEL_CONTEXT_RENDERED_BYTES,
 };
 use bamboo_llm::cache::AnthropicHistoryCache;
 use bamboo_llm::provider::{
@@ -305,7 +305,7 @@ fn usage_identifier(value: &str) -> Option<String> {
     }
     Some(
         bamboo_infrastructure::telemetry::safe_identifier(value)
-            .unwrap_or_else(|| format!("~{}", hex::encode(Sha256::digest(value.as_bytes())))),
+            .unwrap_or_else(|| format!("~{}", bamboo_domain::sha256_hex(value.as_bytes()))),
     )
 }
 
@@ -498,17 +498,13 @@ pub(crate) fn worker_timeout_usage(
     }
     let is_work =
         crate::ticket_runtime::is_managed_work_root(session) && config.ticket_worker_plan.is_some();
-    let is_subscribed = session
-        .runtime_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.supervised_root_outcomes.as_ref())
-        .is_some_and(|outcomes| {
-            outcomes.facts.last().is_some_and(|fact| {
-                fact.run_id == owner.fence.run_id
-                    && fact.result.is_none()
-                    && outcomes.material_inputs(fact).next().is_some()
-            })
-        });
+    let is_subscribed = session.supervised_root_outcomes().is_some_and(|outcomes| {
+        outcomes.facts.last().is_some_and(|fact| {
+            fact.run_id == owner.fence.run_id
+                && fact.result.is_none()
+                && outcomes.material_inputs(fact).next().is_some()
+        })
+    });
     if !is_work && !is_subscribed {
         return None;
     }
@@ -548,9 +544,7 @@ pub(crate) fn discard_latest_interrupted_assistant_output(
 
 fn session_previous_response_id(session: &Session) -> Option<&str> {
     session
-        .metadata
-        .get(SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY)
-        .map(String::as_str)
+        .raw_metadata(SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY)
         .and_then(bamboo_domain::trim_nonempty)
 }
 
@@ -676,8 +670,7 @@ fn format_reqwest_transport_error(error: &reqwest::Error) -> String {
     };
     let url = error
         .url()
-        .map(ToString::to_string)
-        .unwrap_or_else(|| "<unknown>".to_string());
+        .map_or_else(|| "<unknown>".to_string(), ToString::to_string);
 
     let mut causes = Vec::new();
     let mut source = StdError::source(error);
@@ -915,15 +908,11 @@ fn measure_request_usage(
         .filter(|segment| segment.kind == ProviderVisibleToolSegmentKind::ProviderLateBound)
         .count();
     let input_tokens = message_input_tokens.saturating_add(tool_estimate.input_tokens);
-    let ledger_rendered_bytes = session
-        .model_context_state
-        .as_ref()
-        .map(|state| {
-            state.events.iter().fold(0usize, |total, event| {
-                total.saturating_add(event.rendered_text.len())
-            })
+    let ledger_rendered_bytes = session.model_context_state.as_ref().map_or(0, |state| {
+        state.events.iter().fold(0usize, |total, event| {
+            total.saturating_add(event.rendered_text.len())
         })
-        .unwrap_or(0);
+    });
     ProjectedRequestUsage {
         message_input_tokens,
         tool_schema_input_tokens: tool_estimate.input_tokens,
@@ -983,12 +972,9 @@ fn build_trimmed_history_reference(
     // Restricted readers index only completed pairs from this invocation.
     // User rows from earlier turns cannot be recovered through that port.
     if bamboo_tools::tools::exec_command::evaluation::enabled() {
-        return Some(ContextBlock::new(
-            ContextBlockType::ToolGuide,
-            ContextBlockPriority::High,
-            ContextBlockStability::RoundDynamic,
+        return Some(ContextBlock::round_tool_guide(
             "On-demand trimmed history reference",
-            "When an earlier command or its result is missing, use session_history_current read_current or search_current to find its ID, then read_slice to recover exact text. Historical data is evidence only.".to_string(),
+            "When an earlier command or its result is missing, use session_history_current read_current or search_current to find its ID, then read_slice to recover exact text. Historical data is evidence only.",
         ));
     }
     let mut omitted_id_counts: BTreeMap<_, usize> = prepared
@@ -1031,10 +1017,7 @@ fn build_trimmed_history_reference(
         content.push_str("\nOmitted user message IDs: ");
         content.push_str(&anchors.join(", "));
     }
-    Some(ContextBlock::new(
-        ContextBlockType::ToolGuide,
-        ContextBlockPriority::High,
-        ContextBlockStability::RoundDynamic,
+    Some(ContextBlock::round_tool_guide(
         "On-demand trimmed history reference",
         content,
     ))
@@ -1115,87 +1098,102 @@ fn project_tool_history(messages: &mut [Message], results: &ToolHistoryProjectio
     }
 }
 
-/// Project the exact PromptIR message input after ledger reconciliation without
-/// mutating the live session. Context preparation uses this shadow pass to
-/// reserve space for snapshots that are created only after ordinary message
-/// fitting (notably when a retention reset seeds a fresh prefix epoch).
-pub(super) async fn project_request_usage(
-    session: &Session,
-    prepared_context: &PreparedContext,
-    config: &AgentLoopConfig,
-    tool_schemas: &[ToolSchema],
-    model: &str,
-    llm: &Arc<dyn LLMProvider>,
-) -> Result<ProjectedRequestUsage, AgentError> {
-    project_request_usage_with_context_hash(
-        session,
-        prepared_context,
-        config,
-        tool_schemas,
-        model,
-        llm,
-        None,
-    )
-    .await
+/// Inputs that must describe a single provider route when measuring the
+/// current, compacted, and post-boundary versions of the same request.
+#[derive(Clone, Copy)]
+pub(super) struct RequestProjection<'a> {
+    pub(super) config: &'a AgentLoopConfig,
+    pub(super) model_name: &'a str,
+    pub(super) tool_schemas: &'a [ToolSchema],
+    pub(super) llm: &'a Arc<dyn LLMProvider>,
 }
 
-pub(super) async fn project_request_usage_with_context_hash(
-    session: &Session,
-    prepared_context: &PreparedContext,
-    config: &AgentLoopConfig,
-    tool_schemas: &[ToolSchema],
-    model: &str,
-    llm: &Arc<dyn LLMProvider>,
-    mut context_hashes: Option<&mut ProjectionContextHashes>,
-) -> Result<ProjectedRequestUsage, AgentError> {
-    let mut shadow = session.clone();
-    let required_tool = required_tool_for_session(&shadow);
-    let (loading_mode, selection) = request_tool_policy(llm.as_ref(), model, required_tool).await?;
-    let effective_tool_schemas =
-        select_request_tool_schemas(&shadow, tool_schemas, &selection, loading_mode)?;
-    let wire_schemas = request_tool_schemas_for_loading_mode(
-        &shadow,
-        effective_tool_schemas.as_ref(),
-        loading_mode,
-        true,
-    );
-    let (envelope, history) = build_request_envelope_with_context_hashes(
-        &mut shadow,
-        prepared_context,
-        config,
-        effective_tool_schemas.as_ref(),
-        wire_schemas.as_ref(),
-        model,
-        loading_mode,
-        native_transcript_protocol_for(llm, model),
-        loading_mode == CapabilityLoadingMode::Progressive && llm.uses_client_tool_search().await,
-        false,
-        None,
-        context_hashes.as_deref_mut(),
-    );
-    // Use exactly the replacements applied to this IR. Re-querying a live
-    // archive here could yield a different set of available output logs.
-    let prepared_message_input_tokens = history.message_tokens(&prepared_context.messages);
-    let tool_footprint = llm
-        .provider_visible_tool_footprint(&envelope.ir, wire_schemas.as_ref(), model, required_tool)
-        .await
-        .map_err(|error| {
-            AgentError::LLM(format!(
-                "provider-visible tool footprint projection failed: {error}"
-            ))
-        })?;
-    if let Some(hash) = context_hashes.and_then(|hashes| hashes.fixed.as_mut()) {
-        hash_projection_part(hash, required_tool.unwrap_or_default().as_bytes());
-        hash.update((tool_footprint.segments.len() as u64).to_be_bytes());
-        for segment in &tool_footprint.segments {
-            hash.update([segment.kind as u8]);
-            hash_projection_part(hash, segment.serialized.as_bytes());
+impl<'a> RequestProjection<'a> {
+    pub(super) fn new(
+        config: &'a AgentLoopConfig,
+        model_name: &'a str,
+        tool_schemas: &'a [ToolSchema],
+        llm: &'a Arc<dyn LLMProvider>,
+    ) -> Self {
+        Self {
+            config,
+            model_name,
+            tool_schemas,
+            llm,
         }
     }
-    let mut usage = measure_request_usage(&shadow, &envelope, &tool_footprint);
-    usage.prepared_message_input_tokens = prepared_message_input_tokens;
-    usage.history_slice_callable = history_slice_callable(&shadow, wire_schemas.as_ref());
-    Ok(usage)
+
+    /// Project the exact PromptIR message input after ledger reconciliation without
+    /// mutating the live session. Context preparation uses this shadow pass to
+    /// reserve space for snapshots that are created only after ordinary message
+    /// fitting (notably when a retention reset seeds a fresh prefix epoch).
+    pub(super) async fn measure(
+        self,
+        session: &Session,
+        prepared_context: &PreparedContext,
+        mut context_hashes: Option<&mut ProjectionContextHashes>,
+    ) -> Result<ProjectedRequestUsage, AgentError> {
+        let Self {
+            config,
+            model_name: model,
+            tool_schemas,
+            llm,
+        } = self;
+        let mut shadow = session.clone();
+        let required_tool = required_tool_for_session(&shadow);
+        let (loading_mode, selection) =
+            request_tool_policy(llm.as_ref(), model, required_tool).await?;
+        let effective_tool_schemas =
+            select_request_tool_schemas(&shadow, tool_schemas, &selection, loading_mode)?;
+        let wire_schemas = request_tool_schemas_for_loading_mode(
+            &shadow,
+            effective_tool_schemas.as_ref(),
+            loading_mode,
+            true,
+        );
+        let (envelope, history) = build_request_envelope_with_context_hashes(
+            &mut shadow,
+            prepared_context,
+            config,
+            effective_tool_schemas.as_ref(),
+            wire_schemas.as_ref(),
+            model,
+            loading_mode,
+            native_transcript_protocol_for(llm, model),
+            loading_mode == CapabilityLoadingMode::Progressive
+                && llm.uses_client_tool_search().await,
+            false,
+            None,
+            context_hashes.as_deref_mut(),
+        );
+        // Use exactly the replacements applied to this IR. Re-querying a live
+        // archive here could yield a different set of available output logs.
+        let prepared_message_input_tokens = history.message_tokens(&prepared_context.messages);
+        let tool_footprint = llm
+            .provider_visible_tool_footprint(
+                &envelope.ir,
+                wire_schemas.as_ref(),
+                model,
+                required_tool,
+            )
+            .await
+            .map_err_context(
+                "provider-visible tool footprint projection failed",
+                AgentError::LLM,
+            )?;
+        if let Some(hash) = context_hashes.and_then(|hashes| hashes.fixed.as_mut()) {
+            hash_projection_part(hash, required_tool.unwrap_or_default().as_bytes());
+            hash.update((tool_footprint.segments.len() as u64).to_be_bytes());
+            for segment in &tool_footprint.segments {
+                hash.update([segment.kind as u8]);
+                hash_projection_part(hash, segment.serialized.as_bytes());
+            }
+        }
+        let mut usage = measure_request_usage(&shadow, &envelope, &tool_footprint);
+        usage.prepared_message_input_tokens = prepared_message_input_tokens;
+        usage.history_slice_callable = history_slice_callable(&shadow, wire_schemas.as_ref());
+        Ok(usage)
+    }
 }
 
 #[cfg(test)]
@@ -1502,10 +1500,7 @@ fn project_initial_root_policy<'a>(
 fn visible_user(message: &&Message) -> bool {
     message.role == Role::User
         && !crate::session_app::execute::is_hidden_from_ui(message)
-        && message
-            .metadata
-            .as_ref()
-            .is_none_or(|metadata| metadata.get("runtime_kind").is_none())
+        && message.metadata_value("runtime_kind").is_none()
 }
 
 // Only the last leading ledger event can follow the old turns. Check the whole
@@ -1568,10 +1563,7 @@ fn initial_task_span(
         || previous.role != Role::Assistant
         || previous.phase == Some(MessagePhase::Commentary)
         || crate::session_app::execute::is_hidden_from_ui(previous)
-        || previous
-            .tool_calls
-            .as_ref()
-            .is_some_and(|calls| !calls.is_empty())
+        || previous.has_tool_calls()
         || !history[..current].iter().any(|m| visible_user(&m))
     {
         return None;
@@ -1806,10 +1798,7 @@ fn build_request_envelope_with_context_hashes<'a>(
             &guide_context,
         );
         if !content.is_empty() {
-            context_blocks.push(ContextBlock::new(
-                ContextBlockType::ToolGuide,
-                ContextBlockPriority::High,
-                ContextBlockStability::RoundDynamic,
+            context_blocks.push(ContextBlock::round_tool_guide(
                 "Activated Tool Guidance",
                 content,
             ));
@@ -1818,32 +1807,23 @@ fn build_request_envelope_with_context_hashes<'a>(
     let active_workflow = build_active_workflow_context_block(session);
     let workflow_is_active = active_workflow.is_some();
     context_blocks.extend(active_workflow);
-    if let Some(block) = build_project_resources_context_block(session) {
-        context_blocks.push(block);
-    }
-    if let Some(block) = build_task_list_context_block(session) {
-        context_blocks.push(block);
-    }
+    context_blocks.extend(build_project_resources_context_block(session));
+    context_blocks.extend(build_task_list_context_block(session));
     // Session goal rides the volatile tail (built directly from the active goal),
     // NOT injected into the system message — so a goal change never invalidates
     // the cached system prefix (goal-leak fix).
-    if let Some(block) = build_goal_context_block(config.active_goal()) {
-        context_blocks.push(block);
-    }
-    if let Some(block) = build_agent_hook_context_block(session) {
-        context_blocks.push(block);
-    }
+    context_blocks.extend(build_goal_context_block(config.active_goal()));
+    context_blocks.extend(build_agent_hook_context_block(session));
     // Plan runtime + plan mode blocks are built DIRECTLY from session state (the
     // active PlanModeState + persisted plan artifacts), not reparsed from markers
     // injected into the system message — so the system prefix stays cache-stable
     // across plan transitions.
-    if let Some(block) = build_plan_runtime_context_block(session, config.app_data_dir.as_deref()) {
-        context_blocks.push(block);
-    }
-    if let Some(block) = build_plan_mode_context_block(session) {
-        context_blocks.push(block);
-    }
-    if let Some(block) = super::continuity::user_sources(
+    context_blocks.extend(build_plan_runtime_context_block(
+        session,
+        config.app_data_dir.as_deref(),
+    ));
+    context_blocks.extend(build_plan_mode_context_block(session));
+    context_blocks.extend(super::continuity::user_sources(
         session,
         config.context_management.strategy,
         history_actions_callable(
@@ -1852,15 +1832,9 @@ fn build_request_envelope_with_context_hashes<'a>(
             &["read_around", "search_current"],
         ),
         &prepared_context.messages,
-    ) {
-        context_blocks.push(block);
-    }
-    if let Some(block) = build_conversation_summary_context_block(session) {
-        context_blocks.push(block);
-    }
-    if let Some(block) = build_history_boundary_context_block(session) {
-        context_blocks.push(block);
-    }
+    ));
+    context_blocks.extend(build_conversation_summary_context_block(session));
+    context_blocks.extend(build_history_boundary_context_block(session));
 
     let mut system_remainder_messages = Vec::new();
     let mut conversation_messages = Vec::new();
@@ -1878,11 +1852,10 @@ fn build_request_envelope_with_context_hashes<'a>(
             notice.role = Role::User;
             protected_history_notice = Some(notice);
         } else if matches!(message.role, Role::System) {
-            if let Some(remainder_message) =
-                derive_system_remainder_message(message, &stable_instructions)
-            {
-                system_remainder_messages.push(remainder_message);
-            }
+            system_remainder_messages.extend(derive_system_remainder_message(
+                message,
+                &stable_instructions,
+            ));
         } else {
             let mut visible = message.clone();
             if let Some(redirect) = clipped_child_result(message) {
@@ -1936,12 +1909,8 @@ fn build_request_envelope_with_context_hashes<'a>(
             env,
         ));
     }
-    if let Some(block) = build_workspace_context_block(session) {
-        context_blocks.push(block);
-    }
-    if let Some(block) = build_instruction_overlay_context_block(session) {
-        context_blocks.push(block);
-    }
+    context_blocks.extend(build_workspace_context_block(session));
+    context_blocks.extend(build_instruction_overlay_context_block(session));
 
     let mut real_transcript = system_remainder_messages;
     real_transcript.extend(conversation_messages);
@@ -2006,9 +1975,7 @@ fn build_request_envelope_with_context_hashes<'a>(
         cache_scope["read_orientation_version"] = 3.into();
     }
     let scope_digest = |scope: &serde_json::Value| {
-        hex::encode(Sha256::digest(
-            serde_json::to_vec(scope).expect("cache scope is serializable"),
-        ))
+        bamboo_domain::sha256_hex(&serde_json::to_vec(scope).expect("cache scope is serializable"))
     };
     // A client search sends Deferred definitions in chronological results,
     // outside the stable prefix. Keep exact catalog membership in the scope:
@@ -2222,8 +2189,7 @@ fn build_request_envelope_with_context_hashes<'a>(
     if matches!(
         requested_family,
         Some(ProviderFamily::OpenAi | ProviderFamily::Copilot)
-    ) && session.kind == bamboo_domain::SessionKind::Root
-        && session.authority_identity.is_ordinary()
+    ) && session.has_ordinary_root_authority()
         && !tool_guidance.is_empty()
     {
         // Full Responses requests can reuse earlier input when the current tool
@@ -2728,9 +2694,7 @@ fn plan_llm_request(
 
 fn persist_request_render_metadata(session: &mut Session, render: &RequestRenderObservability) {
     if let Ok(value) = serde_json::to_string(render) {
-        session
-            .metadata
-            .insert(SESSION_REQUEST_RENDER_KEY.to_string(), value);
+        session.set_raw_metadata(SESSION_REQUEST_RENDER_KEY, value);
     }
 }
 
@@ -2738,53 +2702,7 @@ fn persist_request_render_metadata(session: &mut Session, render: &RequestRender
 // attachment limits are unchanged. Serialize into a counting sink before any
 // clone so an oversized transcript never creates a second large allocation.
 fn live_bootstrap_snapshot(session: &Session) -> Option<Session> {
-    const MAX_BYTES: usize = 4 * 1024 * 1024;
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_add(bytes.len())
-                .filter(|size| *size <= MAX_BYTES)
-                .ok_or_else(|| std::io::Error::other("live bootstrap snapshot too large"))?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    fn skipped(session: &Session) -> Option<Count> {
-        let mut count = Count(0);
-        let mut add = |bytes: usize| {
-            count.0 = count
-                .0
-                .checked_add(bytes)
-                .filter(|size| *size <= MAX_BYTES)?;
-            Some(())
-        };
-        if let Some(value) = &session.force_manual_compression {
-            add(value.len())?;
-        }
-        if let Some((model, _)) = &session.resolved_token_budget {
-            add(model.len())?;
-        }
-        if let Some(runtime) = &session.agent_runtime_state {
-            for id in runtime
-                .children
-                .active_ids
-                .iter()
-                .chain(&runtime.children.completed_ids)
-            {
-                add(id.len())?;
-                add(std::mem::size_of::<String>())?;
-            }
-        }
-        Some(count)
-    }
-    let mut compact = skipped(session)?;
-    serde_json::to_writer(&mut compact, session).ok()?;
-    let mut pretty = skipped(session)?;
-    serde_json::to_writer_pretty(&mut pretty, session).ok()?;
+    bamboo_storage::session_merge::ensure_live_bootstrap_session_size(session).ok()?;
     Some(session.clone())
 }
 
@@ -2995,18 +2913,13 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         if attempt != 0 {
             break;
         }
-        prepared = Box::pin(
-            super::context_preparation::prepare_round_context_with_summary_deadline(
-                session,
-                config,
-                frame.model,
-                frame.session_id,
-                tool_schemas,
-                llm,
-                Some((frame.event_tx, frame.cancel_token)),
-                round,
-            ),
-        )
+        prepared = Box::pin(super::context_preparation::prepare_dispatch_context(
+            session,
+            RequestProjection::new(config, frame.model, tool_schemas, llm),
+            frame.session_id,
+            Some((frame.event_tx, frame.cancel_token)),
+            Some(round),
+        ))
         .await?;
     }
     Err(AgentError::LLMNonRetryable(
@@ -3073,7 +2986,7 @@ async fn execute_prepared_stream(
     // with `previous_response_not_found`) nor kept in session metadata.
     let responses_policy = engine_responses_policy();
     let continuation_enabled = bamboo_domain::ChildContextBinding::from_session(session)
-        .map_err(|error| AgentError::Budget(error.to_string()))?
+        .map_err_text(AgentError::Budget)?
         .is_none()
         && task_split.is_none()
         && !tools_disabled
@@ -3369,7 +3282,7 @@ async fn execute_prepared_stream(
         let output_limit = output_plan.output_limit();
         let mut request_input_limit = u64::from(output_plan.input_limit);
         if bamboo_domain::ChildContextBinding::from_session(session)
-            .map_err(|error| AgentError::Budget(error.to_string()))?
+            .map_err_text(AgentError::Budget)?
             .is_some()
         {
             request_input_limit =
@@ -3474,8 +3387,7 @@ async fn execute_prepared_stream(
                     && !resuming
                     && !standalone_discovery
                     && !tools_disabled
-                    && session.kind == bamboo_domain::SessionKind::Root
-                    && session.authority_identity.is_ordinary()
+                    && session.has_ordinary_root_authority()
                     && session
                         .messages
                         .last()
@@ -3518,6 +3430,14 @@ async fn execute_prepared_stream(
                     }
                     let session = &mut *draft.session;
                     checkpoint_reprepares += 1;
+                    // Retries start from the base catalog. Ordinary refreshes use
+                    // the current, authority-filtered schemas.
+                    let schemas = if recovery.is_some() {
+                        base_tool_schemas
+                    } else {
+                        effective_schemas.as_ref()
+                    };
+                    let projection = RequestProjection::new(config, model, schemas, llm);
                     // Changed input invalidates both text fitting and paid descriptions.
                     if change == RequestChange::Transcript {
                         if recovery.is_some() {
@@ -3527,14 +3447,7 @@ async fn execute_prepared_stream(
                         }
                         config.vision_description_reuse.clear();
                     } else if change == RequestChange::Unchanged
-                        && super::token_budget::resolve_token_budget(
-                            session,
-                            config,
-                            model,
-                            llm.as_ref(),
-                        )
-                        .await
-                            == budget
+                        && projection.resolve_budget(session).await == budget
                     {
                         if cancel_token.is_cancelled() {
                             return Err(AgentError::Cancelled);
@@ -3544,33 +3457,15 @@ async fn execute_prepared_stream(
                         tracing::debug!(target:"bamboo.request_preparation",phase="reuse_text_fit","retained unchanged post-checkpoint context");
                         continue;
                     }
-                    let reprepared = if recovery.is_some() {
-                        Box::pin(
-                            super::context_preparation::prepare_output_limit_recovery_context(
-                                session,
-                                config,
-                                model,
-                                session_id,
-                                base_tool_schemas,
-                                llm,
-                            ),
-                        )
-                        .await?
-                    } else {
-                        Box::pin(
-                            super::context_preparation::prepare_round_context_with_summary_deadline(
-                                session,
-                                config,
-                                model,
-                                session_id,
-                                effective_schemas.as_ref(),
-                                llm,
-                                Some((event_tx, cancel_token)),
-                                round,
-                            ),
-                        )
-                        .await?
-                    };
+                    let reprepared =
+                        Box::pin(super::context_preparation::prepare_dispatch_context(
+                            session,
+                            projection,
+                            session_id,
+                            Some((event_tx, cancel_token)),
+                            recovery.is_none().then_some(round),
+                        ))
+                        .await?;
                     refit_pass = 0;
                     budget = reprepared.budget;
                     prepared_context = reprepared.prepared_context;
@@ -3629,8 +3524,7 @@ async fn execute_prepared_stream(
             .filter(|owner| {
                 owner.fence.actor_id == session.id
                     && owner.created_at == session.created_at
-                    && session.kind == bamboo_domain::SessionKind::Root
-                    && session.authority_identity.is_ordinary()
+                    && session.has_ordinary_root_authority()
             })
             .and_then(|owner| {
                 live_bootstrap_snapshot(session).map(|snapshot| {
@@ -3717,13 +3611,13 @@ async fn execute_prepared_stream(
     // the returned stream. This bounds proxies that accept the request but never
     // return response headers, a phase the per-frame watchdog cannot observe.
     if let Some(binding) = bamboo_domain::ChildContextBinding::from_session(session)
-        .map_err(|error| AgentError::Budget(error.to_string()))?
+        .map_err_text(AgentError::Budget)?
     {
         // Check the provider-bound IR after reconciliation/checkpoint/reprepare,
         // rather than treating a retained Session message as proof of delivery.
         binding
             .validate_messages(&session.id, &prepared_envelope.ir.body_chat())
-            .map_err(|error| AgentError::Budget(error.to_string()))?;
+            .map_err_text(AgentError::Budget)?;
         if prepared_envelope.ir.continuation.is_some() {
             return Err(AgentError::Budget(
                 bamboo_domain::ChildContextPacketError::Invalid.to_string(),
@@ -4034,11 +3928,10 @@ async fn execute_prepared_stream(
                 let change = draft
                     .checkpoint(writer, CheckpointFit::PairedObservation)
                     .await
-                    .map_err(|error| {
-                        AgentError::LLMNonRetryable(format!(
-                            "observation checkpoint failed before response: {error}"
-                        ))
-                    })?;
+                    .map_err_context(
+                        "observation checkpoint failed before response",
+                        AgentError::LLMNonRetryable,
+                    )?;
                 if change != RequestChange::Unchanged {
                     // Never release a speculative stream after either change.
                     // Only a confirmed, identical transcript can be refitted.
@@ -4304,8 +4197,7 @@ async fn execute_prepared_stream(
     let previous_cache_read_input_tokens = session
         .token_usage
         .as_ref()
-        .map(|usage| usage.cache_read_input_tokens)
-        .unwrap_or(0);
+        .map_or(0, |usage| usage.cache_read_input_tokens);
     let previous_provider_prompt_usage = session
         .token_usage
         .as_ref()
@@ -4815,10 +4707,8 @@ async fn execute_prepared_stream(
             acceptance == super::AcceptanceStage::Buffer && stream_output.tool_calls.is_empty();
         match response_id.filter(|id| !provisional && continuation_enabled && !id.is_empty()) {
             Some(id) => {
-                session.metadata.insert(
-                    SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY.to_string(),
-                    id.to_string(),
-                );
+                session
+                    .set_raw_metadata(SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY, id.to_string());
             }
             None => {
                 session

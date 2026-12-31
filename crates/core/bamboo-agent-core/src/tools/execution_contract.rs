@@ -28,14 +28,12 @@ impl RetainedToolExecution {
         contract_known: bool,
         execution_contract: Option<&str>,
     ) -> Result<Self, ToolError> {
-        if execution_name.trim().is_empty()
-            || execution_contract.is_some_and(|id| !valid_execution_contract(id))
-            || (!contract_known && execution_contract.is_some())
-        {
-            return Err(ToolError::execution(
-                "retained tool execution provenance is malformed",
-            ));
-        }
+        ToolError::fail_if(
+            execution_name.trim().is_empty()
+                || execution_contract.is_some_and(|id| !valid_execution_contract(id))
+                || (!contract_known && execution_contract.is_some()),
+            "retained tool execution provenance is malformed",
+        )?;
         Ok(Self {
             tool_call: tool_call.clone(),
             execution_name: execution_name.into(),
@@ -115,14 +113,12 @@ pub fn retained_tool_execution_for(
     execution_name: &str,
 ) -> Result<Option<RetainedToolExecution>, ToolError> {
     let retained = retained_tool_execution_for_call(call)?;
-    if retained
-        .as_ref()
-        .is_some_and(|retained| retained.execution_name != execution_name)
-    {
-        return Err(ToolError::execution(
-            "retained tool call or exact owner changed before dispatch",
-        ));
-    }
+    ToolError::fail_if(
+        retained
+            .as_ref()
+            .is_some_and(|retained| retained.execution_name != execution_name),
+        "retained tool call or exact owner changed before dispatch",
+    )?;
     Ok(retained)
 }
 
@@ -137,11 +133,10 @@ pub fn retained_tool_execution_for_call(
         .flatten();
     match retained {
         Some(retained) if retained.tool_call.id == call.id => {
-            if retained.tool_call != *call {
-                return Err(ToolError::execution(
-                    "retained tool call or exact owner changed before dispatch",
-                ));
-            }
+            ToolError::fail_if(
+                retained.tool_call != *call,
+                "retained tool call or exact owner changed before dispatch",
+            )?;
             Ok(Some(retained))
         }
         _ => Ok(None),

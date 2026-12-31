@@ -196,26 +196,23 @@ pub(crate) fn validate_migration(snapshot: &Snapshot) -> Result<()> {
         .as_ref()
         .and_then(|r| r.supervisor_snapshot.as_ref())
     {
-        if !is_lowercase_hex_64(&a.sha256)
-            || a.uri != format!("{}{}", crate::store::MANAGED_ARTIFACT_PREFIX, a.sha256)
-        {
-            return Err(Error::unavailable("Supervisor snapshot Artifact invalid"));
-        }
+        Error::unavailable_if(
+            !is_lowercase_hex_64(&a.sha256)
+                || a.uri != format!("{}{}", crate::store::MANAGED_ARTIFACT_PREFIX, a.sha256),
+            "Supervisor snapshot Artifact invalid",
+        )?;
     }
     Ok(())
 }
 
 fn require_stopped(snapshot: &Snapshot) -> Result<()> {
-    if snapshot.assignments.values().any(|a| {
-        !a.process_stopped
-            || a.effects
-                .values()
-                .any(|e| matches!(e.state, EffectState::Started | EffectState::OutcomeUnknown))
-    }) {
-        return Err(Error::blocked(
-            "owned executions or external effects are not confirmed stopped/reconciled",
-        ));
-    }
+    Error::block_if(
+        snapshot
+            .assignments
+            .values()
+            .any(|a| !a.resources_settled()),
+        "owned executions or external effects are not confirmed stopped/reconciled",
+    )?;
     Ok(())
 }
 
@@ -250,7 +247,7 @@ fn verify_receipt(
 pub fn canonical_migration_destination(path: &Path) -> Result<String> {
     let name = path
         .file_name()
-        .ok_or_else(|| Error::invalid("destination needs a directory name"))?;
+        .or_invalid("destination needs a directory name")?;
     if path.exists() {
         if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
             return Err(Error::denied("migration destination is a symlink"));
@@ -290,11 +287,10 @@ impl TicketService {
         binding: ScopeBinding,
         preserve_supervisor_revision: bool,
     ) -> Result<Self> {
-        if !root.join("HEAD").exists() {
-            return Err(Error::unavailable(
-                "offline inspection requires existing HEAD",
-            ));
-        }
+        Error::unavailable_if(
+            !root.join("HEAD").exists(),
+            "offline inspection requires existing HEAD",
+        )?;
         let mut store = if preserve_supervisor_revision {
             FileStore::open_supervisor_mode_compatible(root, binding)?
         } else {
@@ -318,24 +314,21 @@ impl TicketService {
         request: &MigrationRequest,
         proof: &StoppedScopeProof,
     ) -> Result<OperationReceipt> {
-        let mut store = self.inner.lock().expect("store mutex");
+        let mut store = self.lock_store();
         let (commit, snapshot) = store.require_published("no published snapshot")?;
         require_subject(authority, &snapshot.binding, proof)?;
-        if request.binding != snapshot.binding
-            || request.source_root != store.root().to_string_lossy()
-        {
-            return Err(Error::denied("migration source/binding"));
-        }
-        let request_hash = content_hash(&canonical_bytes(request)?);
-        if let Some(receipt) = snapshot.receipts.get(&request.operation_id) {
-            if receipt.principal != authority.identity() {
-                return Err(Error::denied("migration receipt subject"));
-            }
-            return if receipt.request_hash == request_hash {
-                Ok(receipt.clone())
-            } else {
-                Err(Error::IdempotencyConflict)
-            };
+        Error::deny_if(
+            request.binding != snapshot.binding
+                || request.source_root != store.root().to_string_lossy(),
+            "migration source/binding",
+        )?;
+        let input = crate::service::ReceiptInput::new(
+            authority,
+            &request.operation_id,
+            canonical_bytes(request)?,
+        );
+        if let Some(receipt) = input.replay(snapshot, "migration receipt subject")? {
+            return Ok(receipt.clone());
         }
         if snapshot
             .migration
@@ -344,11 +337,10 @@ impl TicketService {
         {
             return Err(Error::unavailable("authority already retired"));
         }
-        if !store.offline_original_writable {
-            return Err(Error::unavailable(
-                "source is not a stopped writable original",
-            ));
-        }
+        Error::unavailable_if(
+            !store.offline_original_writable,
+            "source is not a stopped writable original",
+        )?;
         if request.expected_commit != *commit
             || request.expected_seq != snapshot.seq
             || request.expected_epoch != snapshot.authority_epoch
@@ -360,15 +352,13 @@ impl TicketService {
             .authority_epoch
             .checked_add(1)
             .ok_or(Error::RevisionConflict)?;
-        if request.destination_root
-            != canonical_migration_destination(Path::new(&request.destination_root))?
-            || request.destination_root == request.source_root
-            || Path::new(&request.destination_root).exists()
-        {
-            return Err(Error::invalid(
-                "migration requires one new canonical destination",
-            ));
-        }
+        Error::invalid_if(
+            request.destination_root
+                != canonical_migration_destination(Path::new(&request.destination_root))?
+                || request.destination_root == request.source_root
+                || Path::new(&request.destination_root).exists(),
+            "migration requires one new canonical destination",
+        )?;
         require_stopped(snapshot)?;
         if request.supervisor_snapshot_hash.as_ref()
             != proof
@@ -392,10 +382,11 @@ impl TicketService {
         } else {
             None
         };
+        let receipt = input.record(&mut next, Default::default());
         let record = MigrationReceipt {
             request: request.clone(),
-            principal: authority.identity(),
-            request_hash: request_hash.clone(),
+            principal: receipt.principal.clone(),
+            request_hash: receipt.request_hash.clone(),
             stage: MigrationStage::SourceRetired,
             retired_seq: next.seq,
             source_retired_commit: None,
@@ -403,17 +394,6 @@ impl TicketService {
             activated_seq: None,
             supervisor_snapshot,
         };
-        let receipt = OperationReceipt {
-            operation_id: request.operation_id.clone(),
-            principal: authority.identity(),
-            request_hash,
-            canonical_request: String::from_utf8(canonical_bytes(request)?)
-                .expect("canonical JSON"),
-            committed_seq: next.seq,
-            ids: Default::default(),
-        };
-        next.receipts
-            .insert(request.operation_id.clone(), receipt.clone());
         next.migration = Some(record);
         validate_snapshot(&next)?;
         store.publish_offline(next)?;
@@ -429,21 +409,19 @@ impl TicketService {
         request: &MigrationRequest,
         proof: &StoppedScopeProof,
     ) -> Result<String> {
-        let store = self.inner.lock().expect("store mutex");
+        let store = self.lock_store();
         let (_, snapshot) = store.require_published("no published snapshot")?;
         require_subject(authority, &snapshot.binding, proof)?;
         let r = snapshot
             .migration
             .as_ref()
-            .ok_or_else(|| Error::invalid("source must be retired first"))?;
+            .or_invalid("source must be retired first")?;
         verify_receipt(r, authority, request)?;
-        if r.stage != MigrationStage::SourceRetired
-            || request.source_root != store.root().to_string_lossy()
-        {
-            return Err(Error::invalid(
-                "migration copy is already consumed or has wrong source",
-            ));
-        }
+        Error::invalid_if(
+            r.stage != MigrationStage::SourceRetired
+                || request.source_root != store.root().to_string_lossy(),
+            "migration copy is already consumed or has wrong source",
+        )?;
         require_stopped(snapshot)?;
         store.export_migration(Path::new(&request.destination_root), &r.request_hash)
     }
@@ -470,13 +448,13 @@ impl TicketService {
         let r = source_snapshot
             .migration
             .as_ref()
-            .ok_or_else(|| Error::invalid("original was not retired"))?;
+            .or_invalid("original was not retired")?;
         verify_receipt(r, authority, request)?;
-        if r.stage == MigrationStage::DestinationActivated
-            || request.source_root != original.root().to_string_lossy()
-        {
-            return Err(Error::denied("original retirement proof required"));
-        }
+        Error::deny_if(
+            r.stage == MigrationStage::DestinationActivated
+                || request.source_root != original.root().to_string_lossy(),
+            "original retirement proof required",
+        )?;
         require_stopped(&source_snapshot)?;
         let mut destination = self.inner.lock().expect("destination store mutex");
         if request.destination_root != destination.root().to_string_lossy() {
@@ -490,16 +468,16 @@ impl TicketService {
         let copied = snapshot
             .migration
             .as_ref()
-            .ok_or_else(|| Error::invalid("ordinary backups remain read-only"))?;
+            .or_invalid("ordinary backups remain read-only")?;
         verify_receipt(copied, authority, request)?;
         let retired_commit = r.source_retired_commit.clone().unwrap_or(source_commit);
         if copied.stage == MigrationStage::SourceRetired {
-            if r.stage != MigrationStage::SourceRetired
-                || commit != retired_commit
-                || !destination.root().join("BACKUP_READ_ONLY").exists()
-            {
-                return Err(Error::denied("copy is not the full retired HEAD"));
-            }
+            Error::deny_if(
+                r.stage != MigrationStage::SourceRetired
+                    || commit != retired_commit
+                    || !destination.root().join("BACKUP_READ_ONLY").exists(),
+                "copy is not the full retired HEAD",
+            )?;
             require_stopped(&snapshot)?;
             snapshot.seq = snapshot.seq.checked_add(1).ok_or(Error::RevisionConflict)?;
             snapshot.authority_epoch = snapshot

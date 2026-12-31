@@ -57,12 +57,12 @@ pub fn publish_resolved_workspace_for_execution(
     session.set_workspace_path_meta(bamboo_config::paths::path_to_display_string(
         &final_workspace,
     ));
-    session.metadata.insert(
-        WORKSPACE_SOURCE_METADATA_KEY.to_string(),
+    session.set_raw_metadata(
+        WORKSPACE_SOURCE_METADATA_KEY,
         workspace.source.as_str().to_string(),
     );
-    session.metadata.insert(
-        WORKSPACE_BINDING_STATUS_METADATA_KEY.to_string(),
+    session.set_raw_metadata(
+        WORKSPACE_BINDING_STATUS_METADATA_KEY,
         workspace.binding_status.as_str().to_string(),
     );
 }
@@ -123,12 +123,8 @@ pub async fn prepare_external_session_for_execution(
     let workspace = ProjectContextResolver::resolve_workspace_candidate(session, None)
         .map_err(|error| AgentError::ProjectContext(error.to_string()))?;
     if let Some(workspace) = workspace.as_deref() {
-        let source = WorkspaceSource::from_metadata(
-            session
-                .metadata
-                .get(WORKSPACE_SOURCE_METADATA_KEY)
-                .map(String::as_str),
-        );
+        let source =
+            WorkspaceSource::from_metadata(session.raw_metadata(WORKSPACE_SOURCE_METADATA_KEY));
         publish_resolved_workspace_for_execution(
             session,
             ResolvedExecutionWorkspace {

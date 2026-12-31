@@ -474,10 +474,7 @@ fn put_in_transaction(
     let runtime = runtime_bytes(session)?;
     let proof = canonical(&HistoryProof {
         provider_transcript: session.provider_transcript.clone(),
-        admission: session
-            .runtime_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.session_inbox_admission.clone()),
+        admission: session.session_inbox_admission().cloned(),
     })?;
     let changes = changed_messages(tx, session)?;
     let history_changed = changes.truncate

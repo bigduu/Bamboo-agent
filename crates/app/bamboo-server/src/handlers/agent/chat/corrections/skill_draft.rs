@@ -1,7 +1,7 @@
 //! Transient owner review only. Render inert fields without creating an
 //! installable bundle, invoking tools or recording evidence.
-use super::{owner_authorized, resolve, AppState, CorrectionError};
-use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
+use super::{owner_denial, resolve, AppState, CorrectionError};
+use actix_web::{web, HttpRequest, HttpResponse};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::ErrorKind;
@@ -35,17 +35,12 @@ async fn review(
     id: String,
     selection: Option<Selection>,
 ) -> HttpResponse {
-    if !owner_authorized(&state, &request).await {
-        return crate::error::json_error(
-            StatusCode::UNAUTHORIZED,
-            "Host owner authentication required",
-        );
+    if let Some(response) = owner_denial(&state, &request).await {
+        return response;
     }
     let _guard = state.persistence.acquire_lock(&id).await;
     match render(&state, &id, selection).await {
-        Ok(body) => HttpResponse::Ok()
-            .insert_header(("Cache-Control", "no-store"))
-            .json(body),
+        Ok(body) => crate::handlers::no_store_json(body),
         Err(error) => error.response(),
     }
 }

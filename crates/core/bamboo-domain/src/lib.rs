@@ -2,12 +2,24 @@
 
 // From bamboo-shared-types
 pub mod bounded_dedup;
+pub mod browser_input;
 pub mod capability_discovery;
 pub mod capability_loading;
 pub mod child_context_packet;
+mod error_context;
 pub mod future;
 pub mod host_session_create;
 pub mod host_session_scope;
+pub mod io_error;
+mod json_fields;
+pub mod json_size;
+#[cfg(unix)]
+pub mod unix_path;
+#[cfg(windows)]
+pub mod windows_path;
+mod wire_enum;
+pub use error_context::ResultContext;
+pub use json_fields::JsonFields;
 pub mod llm_request_diagnostic;
 pub mod model_usage;
 pub mod observer_subscription;
@@ -79,6 +91,15 @@ pub fn is_lowercase_hex_64(value: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Keep at most `limit` Unicode scalar values, appending three ASCII dots only
+/// when text was omitted. The dots do not count against the limit.
+pub fn truncate_with_dots(value: &str, limit: usize) -> String {
+    match value.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}...", &value[..end]),
+        None => value.to_owned(),
+    }
+}
+
 /// Trim surrounding whitespace and treat a whitespace-only value as absent.
 pub fn trim_nonempty(value: &str) -> Option<&str> {
     let value = value.trim();
@@ -88,4 +109,15 @@ pub fn trim_nonempty(value: &str) -> Option<&str> {
 /// Owned counterpart of [`trim_nonempty`] for values kept beyond the input's lifetime.
 pub fn trim_nonempty_owned(value: &str) -> Option<String> {
     trim_nonempty(value).map(str::to_owned)
+}
+
+/// Normalize an optional string, reusing its allocation when no trim is needed.
+pub fn trim_optional_string(value: Option<String>) -> Option<String> {
+    let value = value?;
+    let trimmed = trim_nonempty(&value)?;
+    if trimmed.len() == value.len() {
+        Some(value)
+    } else {
+        Some(trimmed.to_owned())
+    }
 }

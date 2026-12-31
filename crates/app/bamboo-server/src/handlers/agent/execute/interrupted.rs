@@ -113,11 +113,7 @@ async fn eligible(state: &AppState, session: &Session) -> bool {
 fn complete_active_tool_chains(session: &Session) -> bool {
     let mut seen = HashSet::new();
     let mut pending = HashSet::new();
-    for message in session
-        .messages
-        .iter()
-        .filter(|message| !message.compressed)
-    {
+    for message in session.uncompressed_messages() {
         if let Some(calls) = &message.tool_calls {
             for call in calls {
                 if message.role != Role::Assistant

@@ -1,5 +1,6 @@
 use async_trait::async_trait;
-use bamboo_agent_core::{Tool, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::{Tool, ToolCtx, ToolError, ToolOutcome};
+use bamboo_domain::ResultContext;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -26,13 +27,10 @@ impl Default for ExitPlanModeTool {
 
 #[async_trait]
 impl Tool for ExitPlanModeTool {
-    fn name(&self) -> &str {
-        "ExitPlanMode"
-    }
-
-    fn description(&self) -> &str {
-        "Prompt the user to confirm exiting plan mode and moving to implementation"
-    }
+    bamboo_agent_core::static_tool_metadata!(
+        "ExitPlanMode",
+        "Prompt the user to confirm exiting plan mode and moving to implementation",
+    );
 
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -57,9 +55,8 @@ impl Tool for ExitPlanModeTool {
         args: serde_json::Value,
         _ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
-        let parsed: ExitPlanModeArgs = serde_json::from_value(args).map_err(|e| {
-            ToolError::InvalidArguments(format!("Invalid ExitPlanMode args: {}", e))
-        })?;
+        let parsed: ExitPlanModeArgs = serde_json::from_value(args)
+            .map_err_context("Invalid ExitPlanMode args", ToolError::InvalidArguments)?;
 
         // Build options based on suggested exit_mode
         let options = match parsed.exit_mode.as_deref() {
@@ -110,9 +107,10 @@ impl Tool for ExitPlanModeTool {
             "exit_mode": parsed.exit_mode,
         });
 
-        Ok(ToolOutcome::Completed(
-            ToolResult::text(true, payload.to_string())
-                .with_display_preference("conclusion_with_options"),
+        Ok(ToolOutcome::text_with_display(
+            true,
+            payload.to_string(),
+            "conclusion_with_options",
         ))
     }
 }

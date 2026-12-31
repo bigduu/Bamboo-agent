@@ -2,7 +2,7 @@
 //! last API precondition across processes and restarts, never the settings.
 //! All operations here run under the corresponding section's file lock.
 use super::*;
-use crate::config_store::invalid_config;
+use crate::config_store::{invalid_if, RequiredConfig};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -36,7 +36,7 @@ fn check_bindings(
     let mut origins = BTreeMap::<String, BTreeSet<String>>::new();
     let mut collect = |kind: &str, provider: &Value| {
         let origin = crate::provider_instance::provider_origin(provider["base_url"].as_str());
-        let hash = hex::encode(Sha256::digest(format!("{kind}\0{origin}")));
+        let hash = bamboo_domain::sha256_hex(format!("{kind}\0{origin}").as_bytes());
         if let Some(reference) = provider["credential_ref"].as_str() {
             origins
                 .entry(reference.into())
@@ -50,7 +50,7 @@ fn check_bindings(
                 .insert(hash);
         }
     };
-    for kind in ["openai", "anthropic", "gemini", "bodhi"] {
+    for kind in crate::provider_instance::PROVIDER_ALIASES {
         collect(kind, &value[kind]);
     }
     if let Some(instances) = value["provider_instances"].as_object() {
@@ -63,7 +63,7 @@ fn check_bindings(
     if origins.is_empty() {
         return Ok(());
     }
-    let credentials: Value = crate::credential_migration::read_section_attestation_target(
+    let credentials: Value = crate::credential_migration::read_optional_target(
         &path.with_file_name("credentials.json"),
     )?
     .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -71,16 +71,15 @@ fn check_bindings(
     for (reference, origins) in origins {
         let ciphertext_hash = credentials["data"]["entries"][&reference]["ciphertext"]
             .as_str()
-            .map(|s| hex::encode(Sha256::digest(s.as_bytes())));
+            .map(|s| bamboo_domain::sha256_hex(s.as_bytes()));
         if let Some(bound) = state.bindings.get(&reference) {
             let replaced = transaction
                 && ciphertext_hash.is_some()
                 && ciphertext_hash != bound.ciphertext_hash;
-            if !replaced && !origins.is_subset(&bound.origins) {
-                return Err(invalid_config(
-                    "Changing provider origin requires a new API key",
-                ));
-            }
+            invalid_if(
+                !replaced && !origins.is_subset(&bound.origins),
+                "Changing provider origin requires a new API key",
+            )?;
             if !replaced && ciphertext_hash.is_none() {
                 continue;
             }
@@ -99,7 +98,7 @@ fn check_bindings(
 fn digest(value: &Value) -> ConfigStoreResult<String> {
     let mut canonical = value.clone();
     canonical.sort_all_objects();
-    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&canonical)?)))
+    Ok(bamboo_domain::sha256_hex(&serde_json::to_vec(&canonical)?))
 }
 
 pub(super) fn state_path(path: &Path) -> PathBuf {
@@ -110,7 +109,7 @@ pub(super) fn state_path(path: &Path) -> PathBuf {
 }
 
 fn previous(path: &Path) -> ConfigStoreResult<Option<Observation>> {
-    crate::credential_migration::read_section_attestation_target(&state_path(path))?
+    crate::credential_migration::read_optional_target(&state_path(path))?
         .map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into))
         .transpose()
 }
@@ -164,7 +163,7 @@ fn observation(
         state.revision = state
             .revision
             .checked_add(1)
-            .ok_or_else(|| invalid_config("revision counter exhausted"))?;
+            .required("revision counter exhausted")?;
     }
     state.digest = digest;
     state.revision = floor.max(state.revision);
@@ -260,9 +259,7 @@ pub(super) fn install(
     let (mut state, _) = observation(file.path(), data, 0, false)?;
     state.revision = revision;
     file.install_checked(file.path(), &bytes, None, || {
-        if crate::credential_migration::read_section_attestation_target(file.path())?.as_deref()
-            != expected
-        {
+        if crate::credential_migration::read_optional_target(file.path())?.as_deref() != expected {
             return Err(ConfigStoreError::Conflict {
                 expected: revision.saturating_sub(1),
                 actual: revision,
@@ -305,7 +302,7 @@ fn migrate_locked(
     publishing: bool,
 ) -> ConfigStoreResult<()> {
     let file = AtomicFileStore::new(path);
-    let Some(bytes) = crate::credential_migration::read_section_attestation_target(path)? else {
+    let Some(bytes) = crate::credential_migration::read_optional_target(path)? else {
         return Ok(());
     };
     let Ok(revision) = crate::section_facade::validate_section_envelope(name, &bytes, 0) else {
@@ -321,12 +318,10 @@ fn migrate_locked(
 pub(crate) fn exact_input(path: &Path, bytes: &[u8]) -> ConfigStoreResult<u64> {
     let file = AtomicFileStore::new(path);
     let _lock = file.lock()?;
-    if crate::credential_migration::read_section_attestation_target(path)?.as_deref() != Some(bytes)
-    {
-        return Err(invalid_config(
-            "settings changed while planning a transaction",
-        ));
-    }
+    invalid_if(
+        crate::credential_migration::read_optional_target(path)?.as_deref() != Some(bytes),
+        "settings changed while planning a transaction",
+    )?;
     observe_bytes(
         path,
         bytes,

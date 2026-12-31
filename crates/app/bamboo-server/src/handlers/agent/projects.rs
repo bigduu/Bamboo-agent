@@ -5,10 +5,10 @@
 //! responses are counts/revisions only and never include file contents,
 //! environment values, headers, or credentials.
 
+use crate::error::or_respond;
 use crate::error::ResponseResult;
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::{self, Write};
 use std::path::Path;
 
 use actix_web::{
@@ -125,37 +125,13 @@ const MAX_SIDEBAR_SECTIONS: usize = 256;
 const MAX_SIDEBAR_ASSIGNMENTS: usize = 10_000;
 const MAX_SIDEBAR_JSON_BYTES: usize = 1024 * 1024;
 
-struct SidebarByteBudget {
-    remaining: usize,
-}
-
-impl Write for SidebarByteBudget {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.remaining = self
-            .remaining
-            .checked_sub(bytes.len())
-            .ok_or_else(|| io::Error::other("sidebar snapshot byte limit exceeded"))?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 fn sidebar_request_within_limits(sidebar: &ProjectSidebarSnapshotRequest) -> bool {
     if sidebar.sections.len() > MAX_SIDEBAR_SECTIONS
         || sidebar.session_sections.len() > MAX_SIDEBAR_ASSIGNMENTS
     {
         return false;
     }
-    serde_json::to_writer(
-        SidebarByteBudget {
-            remaining: MAX_SIDEBAR_JSON_BYTES,
-        },
-        sidebar,
-    )
-    .is_ok()
+    bamboo_domain::json_size::fits(sidebar, MAX_SIDEBAR_JSON_BYTES)
 }
 
 fn clear_removed_sidebar_assignments(
@@ -448,29 +424,23 @@ fn parse_project_edit(raw_id: &str, request: &HttpRequest) -> ResponseResult<(Pr
 
 fn project_error(error: ProjectStoreError) -> HttpResponse {
     if let ProjectStoreError::NotArchived(project_id) = &error {
-        return HttpResponse::Conflict().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "project_not_archived",
-                "message": "Project is not archived"
-            },
+        return HttpResponse::Conflict().json(crate::error::api_error_body!(
+            "project_not_archived",
+            "Project is not archived",
             "project_id": project_id,
-        }));
+        ));
     }
     if let ProjectStoreError::ProjectPathUnbindConflict {
         project_id,
         project_path,
     } = &error
     {
-        return HttpResponse::Conflict().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "project_path_unbind_conflict",
-                "message": "Select another Project path before unbinding the current primary folder"
-            },
+        return HttpResponse::Conflict().json(crate::error::api_error_body!(
+            "project_path_unbind_conflict",
+            "Select another Project path before unbinding the current primary folder",
             "project_id": project_id,
             "project_path": project_path,
-        }));
+        ));
     }
     let (status, message) = match error {
         ProjectStoreError::AmbiguousWorkspace(error) => {
@@ -490,10 +460,10 @@ fn project_error(error: ProjectStoreError) -> HttpResponse {
         ProjectStoreError::Io(ref cause) if cause.kind() == std::io::ErrorKind::WouldBlock => {
             return HttpResponse::ServiceUnavailable()
                 .insert_header(("Retry-After", "1"))
-                .json(serde_json::json!({"error": {
-                    "type":"api_error", "code":"project_admission_busy",
-                    "message":"The Project is finishing a Session operation. Retry shortly."
-                }}));
+                .json(crate::error::api_error_body!(
+                    "project_admission_busy",
+                    "The Project is finishing a Session operation. Retry shortly.",
+                ));
         }
         ProjectStoreError::Io(_) | ProjectStoreError::Json(_) => {
             tracing::error!(%error, "Project registry operation failed");
@@ -514,28 +484,22 @@ fn project_path_validation_error(
             code,
             workspace,
             message,
-        } => HttpResponse::Conflict().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": code,
-                "message": message
-            },
+        } => HttpResponse::Conflict().json(crate::error::api_error_body!(
+            code,
+            message,
             "project_path": workspace,
-        })),
+        )),
         crate::project_context::ProjectWorkspaceValidationError::Conflict {
             workspace,
             owner_project_id,
             session_project_id,
-        } => HttpResponse::Conflict().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "project_path_conflict",
-                "message": "Project path belongs to another Project"
-            },
+        } => HttpResponse::Conflict().json(crate::error::api_error_body!(
+            "project_path_conflict",
+            "Project path belongs to another Project",
             "project_path": workspace,
             "owner_project_id": owner_project_id,
             "project_id": session_project_id,
-        })),
+        )),
         crate::project_context::ProjectWorkspaceValidationError::Store(error) => {
             project_error(error)
         }
@@ -702,10 +666,7 @@ pub async fn get_project(
     path: web::Path<String>,
     request: HttpRequest,
 ) -> Result<HttpResponse> {
-    let id = match parse_id(&path) {
-        Ok(id) => id,
-        Err(response) => return Ok(*response),
-    };
+    let id = or_respond!(parse_id(&path));
     match state.project_store.get(&id) {
         Ok(project) => {
             let owner_read = super::tickets::user(&state, &request).await.is_ok();
@@ -721,10 +682,7 @@ pub async fn project_session_categories(
     state: web::Data<AppState>,
     path: web::Path<String>,
 ) -> Result<HttpResponse> {
-    let id = match parse_id(&path) {
-        Ok(id) => id,
-        Err(response) => return Ok(*response),
-    };
+    let id = or_respond!(parse_id(&path));
     if let Err(error) = state.project_store.get(&id) {
         return Ok(project_error(error));
     }
@@ -753,10 +711,7 @@ pub async fn patch_project(
     http_request: HttpRequest,
     request: web::Json<PatchProjectRequest>,
 ) -> Result<HttpResponse> {
-    let (id, expected) = match parse_project_edit(&path, &http_request) {
-        Ok(edit) => edit,
-        Err(response) => return Ok(*response),
-    };
+    let (id, expected) = or_respond!(parse_project_edit(&path, &http_request));
     for sidebar in request
         .sidebar
         .as_ref()
@@ -893,10 +848,7 @@ pub async fn bind_workspace(
     http_request: HttpRequest,
     request: web::Json<WorkspaceMutationRequest>,
 ) -> Result<HttpResponse> {
-    let (id, expected) = match parse_project_edit(&path, &http_request) {
-        Ok(edit) => edit,
-        Err(response) => return Ok(*response),
-    };
+    let (id, expected) = or_respond!(parse_project_edit(&path, &http_request));
     let workspace = match crate::project_context::validate_project_path_candidate_with_resolver(
         &state.project_store,
         Some(&id),
@@ -924,10 +876,7 @@ pub async fn unbind_workspace(
     http_request: HttpRequest,
     request: web::Json<WorkspaceMutationRequest>,
 ) -> Result<HttpResponse> {
-    let (id, expected) = match parse_project_edit(&path, &http_request) {
-        Ok(edit) => edit,
-        Err(response) => return Ok(*response),
-    };
+    let (id, expected) = or_respond!(parse_project_edit(&path, &http_request));
     let result = state
         .project_store
         .unbind_workspace(&id, expected, &request.path);
@@ -938,10 +887,7 @@ pub async fn project_resources(
     state: web::Data<AppState>,
     path: web::Path<String>,
 ) -> Result<HttpResponse> {
-    let id = match parse_id(&path) {
-        Ok(id) => id,
-        Err(response) => return Ok(*response),
-    };
+    let id = or_respond!(parse_id(&path));
     match state.project_store.resource_summary(&id) {
         Ok(summary) => Ok(HttpResponse::Ok().json(summary)),
         Err(error) => Ok(project_error(error)),
@@ -953,10 +899,7 @@ pub async fn archive_project(
     path: web::Path<String>,
     http_request: HttpRequest,
 ) -> Result<HttpResponse> {
-    let (id, expected) = match parse_project_edit(&path, &http_request) {
-        Ok(edit) => edit,
-        Err(response) => return Ok(*response),
-    };
+    let (id, expected) = or_respond!(parse_project_edit(&path, &http_request));
     let result = state.project_store.archive(&id, expected);
     Ok(ProjectChange::Archived.response(&state, result))
 }
@@ -966,10 +909,7 @@ pub async fn unarchive_project(
     path: web::Path<String>,
     http_request: HttpRequest,
 ) -> Result<HttpResponse> {
-    let (id, expected) = match parse_project_edit(&path, &http_request) {
-        Ok(edit) => edit,
-        Err(response) => return Ok(*response),
-    };
+    let (id, expected) = or_respond!(parse_project_edit(&path, &http_request));
     let result = state.project_store.unarchive(&id, expected);
     Ok(ProjectChange::Updated.response(&state, result))
 }

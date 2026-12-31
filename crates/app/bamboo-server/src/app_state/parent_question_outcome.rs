@@ -8,7 +8,7 @@ use bamboo_domain::{
     Session, SessionMessageEnvelope, PARENT_QUESTION_RESOLUTION_KEY,
 };
 
-use super::persistence::{is_canonical_session_message, mutate_existing_session};
+use super::persistence::mutate_existing_session;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum State {
@@ -65,8 +65,8 @@ pub(super) async fn expire(
         }
         let resolution =
             ParentQuestionResolution::expired(question, chrono::Utc::now()).ok_or(())?;
-        child.metadata.insert(
-            PARENT_QUESTION_RESOLUTION_KEY.into(),
+        child.set_raw_metadata(
+            PARENT_QUESTION_RESOLUTION_KEY,
             serde_json::to_string(&resolution).map_err(|_| ())?,
         );
         wrote = true;
@@ -146,20 +146,15 @@ async fn block_at_deadline(
         if terminal.is_none() {
             let expired =
                 ParentQuestionResolution::expired(question, chrono::Utc::now()).ok_or(())?;
-            child.metadata.insert(
-                PARENT_QUESTION_RESOLUTION_KEY.into(),
+            child.set_raw_metadata(
+                PARENT_QUESTION_RESOLUTION_KEY,
                 serde_json::to_string(&expired).map_err(|_| ())?,
             );
         }
         child.clear_pending_question();
         child.metadata.remove("clarification_resume_pending");
-        child.metadata.insert(
-            "runtime.suspend_reason".into(),
-            "blocked_needs_input".into(),
-        );
-        child
-            .metadata
-            .insert(marker_key.into(), question.id.to_string());
+        child.set_raw_metadata("runtime.suspend_reason", "blocked_needs_input");
+        child.set_raw_metadata(marker_key, question.id.to_string());
         Ok(())
     })
     .await?;
@@ -176,7 +171,7 @@ pub(super) fn terminal_recorded(
     let mut terminal_found = false;
     for message in &parent.messages {
         if message.id == request.id.as_str() {
-            if request_found || !is_canonical_session_message(message, &request) {
+            if request_found || !request.matches_exact_provider_message(message) {
                 return Err(());
             }
             request_found = true;
@@ -188,7 +183,7 @@ pub(super) fn terminal_recorded(
             let marker = message.metadata_value("session_message").ok_or(())?;
             let envelope: SessionMessageEnvelope =
                 serde_json::from_value(marker.clone()).map_err(|_| ())?;
-            if !is_canonical_session_message(message, &envelope)
+            if !envelope.matches_exact_provider_message(message)
                 || ParentQuestionResolution::from_terminal(&request, &envelope)
                     != Some(resolution.clone())
             {
@@ -263,11 +258,7 @@ async fn finish(
         }
         let Some(pending) = child.pending_question.as_ref() else {
             let expected = if answered {
-                child
-                    .metadata
-                    .get("clarification_resume_pending")
-                    .map(String::as_str)
-                    == Some("true")
+                child.raw_metadata("clarification_resume_pending") == Some("true")
             } else {
                 child.suspend_reason() == Some("blocked_needs_input")
             };
@@ -281,18 +272,13 @@ async fn finish(
         child.clear_pending_question();
         if answered {
             child.metadata.remove("runtime.suspend_reason");
-            child
-                .metadata
-                .insert("clarification_resume_pending".into(), "true".into());
-            child.metadata.insert(
-                "execute.startup_handoff_at".into(),
+            child.set_raw_metadata("clarification_resume_pending", "true");
+            child.set_raw_metadata(
+                "execute.startup_handoff_at",
                 chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             );
         } else {
-            child.metadata.insert(
-                "runtime.suspend_reason".into(),
-                "blocked_needs_input".into(),
-            );
+            child.set_raw_metadata("runtime.suspend_reason", "blocked_needs_input");
         }
         Ok(())
     })

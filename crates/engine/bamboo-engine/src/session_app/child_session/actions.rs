@@ -2,11 +2,13 @@
 
 use bamboo_domain::{
     AdmissionGate, ChildDeliveryWaitAttempt, ChildDeliveryWaitOutcome, ChildDeliveryWaitUpdate,
-    ChildSteeringInput, ChildSteeringPhase, ChildSteeringRecord, IdleChildDraftCall, Session,
+    ChildSteeringInput, ChildSteeringPhase, ChildSteeringRecord, IdleChildDraftCall, ResultContext,
+    Session,
 };
 use chrono::Utc;
 use serde_json::json;
 use std::{future::Future, pin::Pin};
+use ChildSessionError::InvalidArguments;
 
 use crate::execution::child_completion::{
     is_local_chat_delegation_parent, LOCAL_CHAT_DELEGATION_ROLE,
@@ -52,7 +54,7 @@ pub async fn create_idle_child_draft_action(
         (_, Some(_)) => false,
     };
     if input.auto_run || !valid_lifecycle || input.child_id != call.child_id() {
-        return Err(ChildSessionError::InvalidArguments(
+        return Err(InvalidArguments(
             "idle draft creation requires a fresh Child of the caller".into(),
         ));
     }
@@ -69,7 +71,7 @@ async fn create_unbound_child(
         .runtime_metadata
         .contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY)
     {
-        return Err(ChildSessionError::InvalidArguments(
+        return Err(InvalidArguments(
             "Ticket LocalPlan binding requires the trusted work-child entry point".into(),
         ));
     }
@@ -99,20 +101,20 @@ pub async fn create_ticket_child_action(
     }
     let packet = service
         .child_context_packet(authority, assignment_id, 65536)
-        .map_err(|e| ChildSessionError::Execution(e.to_string()))?;
+        .map_err_text(ChildSessionError::Execution)?;
     if input.parent_session.id != packet.binding.supervisor_session_id
         || input.auto_run
         || input.lifecycle.as_deref() == Some("resident")
         || input.context_fork.unwrap_or(0) > 0
     {
-        return Err(ChildSessionError::InvalidArguments(
+        return Err(InvalidArguments(
             "Ticket child requires fresh one-shot, exact Supervisor and explicit dispatch".into(),
         ));
     }
     // Required human text keeps its per-line and aggregate bounds. Preserve
     // the complete Host packet without making all of its fields one line.
-    let packet_text = serde_json::to_string_pretty(&packet)
-        .map_err(|e| ChildSessionError::Execution(e.to_string()))?;
+    let packet_text =
+        serde_json::to_string_pretty(&packet).map_err_text(ChildSessionError::Execution)?;
     input.assignment_prompt = packet_text.clone();
     input.runtime_metadata.insert(
         crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY.into(),
@@ -139,8 +141,7 @@ pub async fn create_ticket_child_action(
     };
     input.runtime_metadata.insert(
         bamboo_domain::CHILD_PACKET_INPUT_KEY.into(),
-        serde_json::to_string(&required_packet)
-            .map_err(|e| ChildSessionError::Execution(e.to_string()))?,
+        serde_json::to_string(&required_packet).map_err_text(ChildSessionError::Execution)?,
     );
     create_child_action_inner(port, input, Some(packet), None, false, None, None).await
 }
@@ -154,9 +155,7 @@ pub(super) async fn create_profile_child_action(
         .runtime_metadata
         .contains_key(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY)
     {
-        return Err(ChildSessionError::InvalidArguments(
-            "invalid Workflow child input".into(),
-        ));
+        return Err(InvalidArguments("invalid Workflow child input".into()));
     }
     create_child_action_inner(port, input, None, Some(profile), false, None, None).await
 }
@@ -249,9 +248,7 @@ async fn create_child_action_inner(
             ));
         }
         if !local {
-            return Err(ChildSessionError::InvalidArguments(
-                UNSUPPORTED_CHILD_TOTAL.into(),
-            ));
+            return Err(InvalidArguments(UNSUPPORTED_CHILD_TOTAL.into()));
         }
         // The local-actor label alone can also select a legacy executor.
         // Named profiles already require this preflight with their packet below.
@@ -265,7 +262,7 @@ async fn create_child_action_inner(
                 if explicit_model {
                     ChildSessionError::ModelNotAdmitted(error.to_string())
                 } else {
-                    ChildSessionError::InvalidArguments(UNSUPPORTED_CHILD_TOTAL.into())
+                    InvalidArguments(UNSUPPORTED_CHILD_TOTAL.into())
                 }
             })?;
         }
@@ -284,7 +281,7 @@ async fn create_child_action_inner(
             || input.resident_name.is_some()
             || input.context_fork.unwrap_or_default() > 0
         {
-            return Err(ChildSessionError::InvalidArguments(
+            return Err(InvalidArguments(
                 "named_profile_requires_fresh_local_child".into(),
             ));
         }
@@ -293,11 +290,7 @@ async fn create_child_action_inner(
                 &input.parent_session.metadata,
             )
             .is_some_and(|audit| audit.resolution.effective == bamboo_domain::PermissionMode::Plan)
-            || input
-                .parent_session
-                .agent_runtime_state
-                .as_ref()
-                .is_some_and(|r| r.read_only || r.plan_mode.is_some());
+            || input.parent_session.runtime_read_only_or_planning();
         if let Some(model) = profile.model().filter(|_| {
             !input
                 .runtime_metadata
@@ -314,9 +307,8 @@ async fn create_child_action_inner(
             let packet = super::ticket_creator::draft_context(&parent)?;
             input.runtime_metadata.insert(
                 bamboo_domain::CHILD_PACKET_INPUT_KEY.into(),
-                serde_json::to_string(&packet).map_err(|_| {
-                    ChildSessionError::InvalidArguments("invalid_ticket_creator_context".into())
-                })?,
+                serde_json::to_string(&packet)
+                    .map_err(|_| InvalidArguments("invalid_ticket_creator_context".into()))?,
             );
         } else if !input
             .runtime_metadata
@@ -325,9 +317,8 @@ async fn create_child_action_inner(
             let packet = super::named_profile::default_context();
             input.runtime_metadata.insert(
                 bamboo_domain::CHILD_PACKET_INPUT_KEY.into(),
-                serde_json::to_string(&packet).map_err(|_| {
-                    ChildSessionError::InvalidArguments("invalid_child_context_packet".into())
-                })?,
+                serde_json::to_string(&packet)
+                    .map_err(|_| InvalidArguments("invalid_child_context_packet".into()))?,
             );
         }
         if let Some(raw) = input.parent_session.metadata.get("disabled_tools") {
@@ -355,38 +346,36 @@ async fn create_child_action_inner(
         if input.lifecycle.as_deref() == Some("resident")
             || input.context_fork.unwrap_or_default() > 0
         {
-            return Err(ChildSessionError::InvalidArguments(
+            return Err(InvalidArguments(
                 "required_child_context_unsupported: fresh one-shot only".into(),
             ));
         }
         if raw.len() > bamboo_domain::MAX_CHILD_PACKET_INPUT_BYTES {
-            return Err(ChildSessionError::InvalidArguments(
+            return Err(InvalidArguments(
                 bamboo_domain::ChildContextPacketError::Budget.to_string(),
             ));
         }
         let packet: bamboo_domain::ChildContextPacket =
             serde_json::from_str(raw).map_err(|_| {
-                ChildSessionError::InvalidArguments(
-                    bamboo_domain::ChildContextPacketError::Invalid.to_string(),
-                )
+                InvalidArguments(bamboo_domain::ChildContextPacketError::Invalid.to_string())
             })?;
         if [&input.title, &input.responsibility, &input.subagent_type]
             .into_iter()
             .any(|text| text.lines().any(|line| line.len() > 2048))
         {
-            return Err(ChildSessionError::InvalidArguments(
+            return Err(InvalidArguments(
                 bamboo_domain::ChildContextPacketError::Budget.to_string(),
             ));
         }
         let parent = port.load_parent_session(&input.parent_session.id).await?;
         if parent.created_at != input.parent_session.created_at {
-            return Err(ChildSessionError::InvalidArguments(
+            return Err(InvalidArguments(
                 "invalid_child_context_packet: parent lifetime changed".into(),
             ));
         }
         let binding = opening
             .bind_required(&input, &parent, &packet)
-            .map_err(|error| ChildSessionError::InvalidArguments(error.to_string()))?;
+            .map_err_text(InvalidArguments)?;
         port.validate_required_child_context_route(&input.runtime_metadata, &input.subagent_type)
             .await?;
         Assignment::Required(Box::new(binding))
@@ -394,20 +383,7 @@ async fn create_child_action_inner(
         Assignment::Plain(opening.render(&input, &input.assignment_prompt))
     };
 
-    let inherited_project_id =
-        match crate::project_context::ProjectContextResolver::session_project_identity(
-            &input.parent_session,
-        ) {
-            crate::project_context::SessionProjectIdentity::Assigned(project_id) => {
-                Some(project_id)
-            }
-            crate::project_context::SessionProjectIdentity::Unassigned => None,
-            crate::project_context::SessionProjectIdentity::Invalid { raw, message } => {
-                return Err(ChildSessionError::InvalidArguments(format!(
-                    "parent session carries an invalid Project identity '{raw}': {message}"
-                )));
-            }
-        };
+    let inherited_project_id = super::parent_project_id(&input.parent_session)?;
     // A native Work retains the Supervisor's tree identity. Its explicit
     // execution workspace is authorized by the frozen Work Project instead.
     let ticket_workspace = ticket_context
@@ -424,10 +400,10 @@ async fn create_child_action_inner(
             .is_some_and(|id| id != &context.project_id)
             || std::path::Path::new(&input.workspace)
                 .canonicalize()
-                .map_err(|error| ChildSessionError::Execution(error.to_string()))?
+                .map_err_text(ChildSessionError::Execution)?
                 != std::path::Path::new(&workspace.worktree)
         {
-            return Err(ChildSessionError::InvalidArguments(
+            return Err(InvalidArguments(
                 "Work workspace differs from its frozen Project or execution path".into(),
             ));
         }
@@ -446,7 +422,7 @@ async fn create_child_action_inner(
             || actual.canonicalize().ok().as_deref()
                 != Some(std::path::Path::new(&workspace.worktree))
     }) {
-        return Err(ChildSessionError::InvalidArguments(
+        return Err(InvalidArguments(
             "Work workspace validation relocated the frozen execution path".into(),
         ));
     }
@@ -479,9 +455,7 @@ async fn create_child_action_inner(
 
     if let Some(model_ref) = input.model_ref_override.clone() {
         child.model_ref = Some(model_ref.clone());
-        child
-            .metadata
-            .insert("provider_name".to_string(), model_ref.provider);
+        child.set_raw_metadata("provider_name", model_ref.provider);
     } else if let Some(mut parent_model_ref) = input.parent_session.model_ref.clone() {
         // A legacy bare override inherits provider identity, not the parent's
         // model ID. Keep the structured ref aligned with the actual spawn model.
@@ -556,7 +530,7 @@ async fn create_child_action_inner(
         ),
         Some(&Utc::now().to_rfc3339()),
     )
-    .map_err(|error| ChildSessionError::Execution(error.to_string()))?;
+    .map_err_text(ChildSessionError::Execution)?;
 
     // #73: children inherit "no interactive human approver" too — if the run has
     // no human to answer approvals (headless / scheduled / deployed), neither do
@@ -574,30 +548,21 @@ async fn create_child_action_inner(
             .no_human_approver = true;
     }
 
-    child
-        .metadata
-        .insert("spawned_by".to_string(), "SubAgent".to_string());
+    child.set_raw_metadata("spawned_by", "SubAgent");
     child.set_subagent_type(input.subagent_type.clone());
-    child
-        .metadata
-        .insert("responsibility".to_string(), input.responsibility.clone());
-    child.metadata.insert(
-        "assignment_prompt".to_string(),
-        input.assignment_prompt.clone(),
-    );
+    child.set_raw_metadata("responsibility", input.responsibility.clone());
+    child.set_raw_metadata("assignment_prompt", input.assignment_prompt.clone());
     // Resident-agent tagging (plain metadata, like `responsibility` above). Only
     // a resident carries these; their presence is how a later create reuses this
     // session instead of minting a new one. Mirrored into the session index so
     // the lookup + the frontend can read them without loading session.json.
     if input.lifecycle.as_deref() == Some("resident") {
-        child
-            .metadata
-            .insert("lifecycle".to_string(), "resident".to_string());
+        child.set_raw_metadata("lifecycle", "resident");
         if let Some(name) = input.resident_name.clone().filter(|n| !n.trim().is_empty()) {
-            child.metadata.insert("resident_name".to_string(), name);
+            child.set_raw_metadata("resident_name", name);
         }
-        child.metadata.insert(
-            "resident_context".to_string(),
+        child.set_raw_metadata(
+            "resident_context",
             input
                 .resident_context
                 .clone()
@@ -629,9 +594,7 @@ async fn create_child_action_inner(
     port.validate_child_model(&child)
         .await
         .map_err(|error| match error {
-            ChildSessionError::InvalidArguments(detail) => {
-                ChildSessionError::ModelNotAdmitted(detail)
-            }
+            InvalidArguments(detail) => ChildSessionError::ModelNotAdmitted(detail),
             other => other,
         })?;
 
@@ -658,8 +621,8 @@ async fn create_child_action_inner(
     child.set_workspace_path_meta(bamboo_config::paths::path_to_display_string(
         &stored_workspace,
     ));
-    child.metadata.insert(
-        crate::project_context::WORKSPACE_SOURCE_METADATA_KEY.to_string(),
+    child.set_raw_metadata(
+        crate::project_context::WORKSPACE_SOURCE_METADATA_KEY,
         input.workspace_source.as_str().to_string(),
     );
 
@@ -682,9 +645,7 @@ async fn create_child_action_inner(
     };
     let system_prompt = opening.system(&base_prompt);
 
-    child
-        .metadata
-        .insert("base_system_prompt".to_string(), system_prompt.clone());
+    child.set_raw_metadata("base_system_prompt", system_prompt.clone());
 
     let mut system_message = Message::system(&system_prompt);
     if workflow_usage_requested {
@@ -708,10 +669,8 @@ async fn create_child_action_inner(
         Assignment::Required(mut binding) => {
             binding
                 .bind_host_budget(&child)
-                .map_err(|error| ChildSessionError::InvalidArguments(error.to_string()))?;
-            binding
-                .install(&mut child)
-                .map_err(|error| ChildSessionError::InvalidArguments(error.to_string()))?;
+                .map_err_text(InvalidArguments)?;
+            binding.install(&mut child).map_err_text(InvalidArguments)?;
             child.add_message(binding.assignment_message());
             for message in binding.background_messages() {
                 child.add_message(message);
@@ -744,10 +703,9 @@ async fn create_child_action_inner(
                 crate::ticket_worker_plan::TICKET_PLAN_PACKET_KEY.into(),
                 json!(ticket_context),
             );
-        child.metadata.insert(
-            "ticket.work_contract_ref.v1".into(),
-            serde_json::to_string(ticket_context)
-                .map_err(|e| ChildSessionError::Execution(e.to_string()))?,
+        child.set_raw_metadata(
+            "ticket.work_contract_ref.v1",
+            serde_json::to_string(ticket_context).map_err_text(ChildSessionError::Execution)?,
         );
     }
 
@@ -756,8 +714,8 @@ async fn create_child_action_inner(
     // read-only Guardian reviewer). Most children add no child-specific denylist.
     if let Some(ref disabled) = input.disabled_tools {
         if !disabled.is_empty() {
-            child.metadata.insert(
-                "disabled_tools".to_string(),
+            child.set_raw_metadata(
+                "disabled_tools",
                 serde_json::to_string(disabled).unwrap_or_default(),
             );
         }
@@ -1099,7 +1057,7 @@ pub async fn update_child_action_with_background(
         && update.model_ref_override.is_none()
         && update.reasoning_effort.is_none()
     {
-        return Err(ChildSessionError::InvalidArguments(
+        return Err(InvalidArguments(
             "update requires at least one field: title/responsibility/prompt/subagent_type/model/reasoning_effort"
                 .to_string(),
         ));
@@ -1174,15 +1132,15 @@ pub fn apply_child_session_update(
             || update.model_ref_override.is_some()
             || update.reasoning_effort.is_some())
     {
-        return Err(ChildSessionError::InvalidArguments(
+        return Err(InvalidArguments(
             "named_profile_contract_is_frozen; create a new Child to select another profile or model".into()));
     }
     if (should_refresh_assignment || update.assignment_background.is_some())
         && bamboo_domain::ChildContextBinding::from_session(child)
-            .map_err(|error| ChildSessionError::Execution(error.to_string()))?
+            .map_err_text(ChildSessionError::Execution)?
             .is_some()
     {
-        return Err(ChildSessionError::InvalidArguments(
+        return Err(InvalidArguments(
             "required_child_context_unsupported: immutable assignment cannot be updated in place; create a new Child".into()));
     }
 
@@ -1225,16 +1183,9 @@ pub fn apply_child_session_update(
             "prompt",
         )?;
 
-        child.metadata.insert(
-            "responsibility".to_string(),
-            effective_responsibility.clone(),
-        );
-        child
-            .metadata
-            .insert("subagent_type".to_string(), effective_subagent_type.clone());
-        child
-            .metadata
-            .insert("assignment_prompt".to_string(), effective_prompt.clone());
+        child.set_raw_metadata("responsibility", effective_responsibility.clone());
+        child.set_raw_metadata("subagent_type", effective_subagent_type.clone());
+        child.set_raw_metadata("assignment_prompt", effective_prompt.clone());
         child.set_last_run_status("pending");
         child.advance_child_launch_generation().ok_or_else(|| {
             ChildSessionError::Execution("child launch generation exhausted".into())
@@ -1244,7 +1195,7 @@ pub fn apply_child_session_update(
         // Reset against the previous input before appending a new assignment
         // after an immutable Inbox receipt. A draft may have no input yet.
         if update.reset_after_update.unwrap_or(true) {
-            if let Some(index) = super::helpers::last_user_index(child) {
+            if let Some(index) = child.last_user_message_index() {
                 messages_removed = truncate_after_index(child, index);
             }
         }
@@ -1286,7 +1237,7 @@ fn apply_model_ref_override(
     let provider = model_ref.provider.trim();
     let model = model_ref.model.trim();
     if provider.is_empty() || model.is_empty() {
-        return Err(ChildSessionError::InvalidArguments(
+        return Err(InvalidArguments(
             "model provider and id must both be non-empty".to_string(),
         ));
     }
@@ -1475,7 +1426,7 @@ async fn send_message_to_child(
         .metadata
         .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY)
     {
-        return Err(ChildSessionError::InvalidArguments(
+        return Err(InvalidArguments(
             "tracked_work: use the Ticket for this Child".into(),
         ));
     }
@@ -1484,9 +1435,7 @@ async fn send_message_to_child(
     // validate before any runner query or interrupt. Ordinary corrective
     // content stays byte-for-byte raw through draft and SessionInbox paths.
     if message.trim().is_empty() {
-        return Err(ChildSessionError::InvalidArguments(
-            "message must be non-empty".to_string(),
-        ));
+        return Err(InvalidArguments("message must be non-empty".to_string()));
     }
 
     let should_auto_run = auto_run.unwrap_or(true);
@@ -1612,9 +1561,7 @@ async fn deliver_child_message(
                     || wait == DeliveryWait::BackgroundChat
                     || (wait_if_queued
                         && parent
-                            .agent_runtime_state
-                            .as_ref()
-                            .and_then(|rt| rt.waiting_for_children.as_ref())
+                            .child_wait()
                             .and_then(|wait| wait.provisional_deliveries.get(&child.id))
                             .is_some_and(|items| {
                                 items.iter().any(|item| {

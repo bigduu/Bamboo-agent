@@ -1,3 +1,5 @@
+use bamboo_domain::io_error;
+use bamboo_domain::io_error::would_block;
 use std::io;
 use std::sync::Arc;
 
@@ -418,11 +420,11 @@ impl HostRoutes {
 }
 
 fn busy(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::WouldBlock, message)
+    would_block(message)
 }
 
 fn unsupported(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, message)
+    io_error::unsupported(message)
 }
 
 #[cfg(test)]

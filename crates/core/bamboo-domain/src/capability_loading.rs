@@ -299,15 +299,12 @@ pub fn resolve_tool_reference_name(
     reference: &str,
     mut contains_registered_name: impl FnMut(&str) -> bool,
 ) -> Option<String> {
-    let exact = reference.trim();
-    if exact.is_empty() {
-        return None;
-    }
+    let exact = crate::trim_nonempty(reference)?;
     if contains_registered_name(exact) {
         return Some(exact.to_string());
     }
 
-    let unqualified = exact.rsplit("::").next().unwrap_or(exact).trim();
+    let unqualified = crate::tool_name_suffix(exact).trim();
     if unqualified != exact && contains_registered_name(unqualified) {
         return Some(unqualified.to_string());
     }

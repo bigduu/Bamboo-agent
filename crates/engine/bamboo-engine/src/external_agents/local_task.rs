@@ -12,7 +12,7 @@ use bamboo_agent_core::tools::ToolExecutor;
 use bamboo_agent_core::{AgentError, AgentEvent, Session};
 use bamboo_domain::{
     ActorActivationClaim, ActorActivationFinish, ActorDirectoryError, ActorDirectoryPort,
-    ChildActorRuntimeWrite, RuntimeSessionPersistence, SessionKind, Storage,
+    ChildActorRuntimeWrite, ResultContext, RuntimeSessionPersistence, SessionKind, Storage,
 };
 use bamboo_llm::{Config, ProviderModelRouter};
 use bamboo_storage::v2::NATIVE_CHILD_PLACEMENT_KEY;
@@ -157,20 +157,14 @@ impl Execution {
             .persistence
             .load_runtime_control_plane(&self.owner.fence.actor_id)
             .await
-            .map_err(|e| e.to_string())?
+            .stringify_err()?
             .ok_or("Child missing while recording unconfirmed stop")?;
-        let same_observation = current
-            .metadata
-            .get("runtime.local_task.state")
-            .map(String::as_str)
+        let same_observation = current.raw_metadata("runtime.local_task.state")
             == Some("stop_unconfirmed")
             && current.metadata.get("runtime.local_task.run_id") == Some(&self.owner.fence.run_id)
             && current.metadata.get("runtime.local_task.child_birth")
                 == Some(&self.owner.created_at.to_rfc3339())
-            && current
-                .metadata
-                .get("runtime.local_task.reason")
-                .map(String::as_str)
+            && current.raw_metadata("runtime.local_task.reason")
                 == Some("execution_stop_unconfirmed")
             && current
                 .metadata
@@ -183,21 +177,18 @@ impl Execution {
                 self.owner.created_at,
                 "stop_unconfirmed",
             );
-            current.metadata.insert(
-                "runtime.local_task.reason".into(),
-                "execution_stop_unconfirmed".into(),
-            );
+            current.set_raw_metadata("runtime.local_task.reason", "execution_stop_unconfirmed");
         }
         current.metadata.remove("runtime.local_task.instance");
         self.persistence
             .save_runtime_control_plane(&mut current)
             .await
-            .map_err(|e| e.to_string())?;
+            .stringify_err()?;
         let readback = self
             .persistence
             .load_runtime_control_plane(&self.owner.fence.actor_id)
             .await
-            .map_err(|e| e.to_string())?
+            .stringify_err()?
             .ok_or("Child missing after unconfirmed-stop checkpoint")?;
         if LOCAL_TASK_OBSERVATION_KEYS
             .iter()
@@ -381,51 +372,28 @@ fn record_local_task_observation(
     for key in LOCAL_TASK_OBSERVATION_KEYS {
         session.metadata.remove(key);
     }
-    session
-        .metadata
-        .insert("runtime.local_task.state".into(), state.into());
-    session
-        .metadata
-        .insert("runtime.local_task.run_id".into(), run_id.into());
-    session.metadata.insert(
-        "runtime.local_task.child_birth".into(),
-        child_birth.to_rfc3339(),
-    );
-    session.metadata.insert(
-        "runtime.local_task.observed_at".into(),
+    session.set_raw_metadata("runtime.local_task.state", state);
+    session.set_raw_metadata("runtime.local_task.run_id", run_id);
+    session.set_raw_metadata("runtime.local_task.child_birth", child_birth.to_rfc3339());
+    session.set_raw_metadata(
+        "runtime.local_task.observed_at",
         chrono::Utc::now().to_rfc3339(),
     );
 }
 
 fn copy_local_task_observation(from: &Session, to: &mut Session) {
     for key in LOCAL_TASK_OBSERVATION_KEYS {
-        match from.metadata.get(key) {
-            Some(value) => {
-                to.metadata.insert(key.into(), value.clone());
-            }
-            None => {
-                to.metadata.remove(key);
-            }
-        }
+        to.copy_raw_metadata_from(from, key);
     }
 }
 
 fn record_stop_metadata(session: &mut Session, proof: &ConfirmedTaskStop) {
     record_local_task_observation(session, &proof.run_id, proof.child_birth, "stopped");
-    session.metadata.insert(
-        "runtime.local_task.instance".into(),
-        proof.instance_id.to_string(),
-    );
-    session
-        .metadata
-        .insert("runtime.local_task.run_id".into(), proof.run_id.clone());
-    if session
-        .metadata
-        .get(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY)
-        .is_some_and(|v| v == "true")
-    {
-        session.metadata.insert(
-            bamboo_subagent::proto::WORKFLOW_TERMINAL_OBSERVATION_KEY.into(),
+    session.set_raw_metadata("runtime.local_task.instance", proof.instance_id.to_string());
+    session.set_raw_metadata("runtime.local_task.run_id", proof.run_id.clone());
+    if session.raw_metadata(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY) == Some("true") {
+        session.set_raw_metadata(
+            bamboo_subagent::proto::WORKFLOW_TERMINAL_OBSERVATION_KEY,
             proof.run_id.clone(),
         );
     }
@@ -439,10 +407,7 @@ fn reconcile_question_handoff(session: &mut Session, previous_request: Option<&s
     if issued_here {
         // Preserve this run's handoff even if a fast parent answer already
         // cleared pending_question before the Agent returned.
-        session.metadata.insert(
-            "runtime.actor_parent_question_handoff".into(),
-            "true".into(),
-        );
+        session.set_raw_metadata("runtime.actor_parent_question_handoff", "true");
     } else {
         session
             .metadata
@@ -451,7 +416,7 @@ fn reconcile_question_handoff(session: &mut Session, previous_request: Option<&s
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|error| error.into_inner())
+    bamboo_domain::poison::recover_silently(mutex.lock())
 }
 
 impl LocalTaskChildRunner {
@@ -633,7 +598,7 @@ impl LocalTaskChildRunner {
             .resources
             .close_and_drain()
             .await
-            .map_err(|e| e.to_string())?;
+            .stringify_err()?;
         let identity = drained.identity();
         if identity.session_id != session.id
             || identity.run_id != run_id
@@ -937,7 +902,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
     ) -> Result<Option<Arc<dyn RuntimeSessionPersistence>>, String> {
         self.try_prepare_child_execution(session, run_id, cancel)
             .await
-            .map_err(|error| error.to_string())
+            .stringify_err()
     }
 
     async fn try_prepare_child_execution(
@@ -1009,7 +974,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         let durable = store
             .load_session(&session.id)
             .await
-            .map_err(|e| e.to_string())?
+            .stringify_err()?
             .ok_or("canonical Child is missing")?;
         if durable.created_at != session.created_at
             || durable.parent_created_at != session.parent_created_at
@@ -1031,10 +996,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
             _root: root_admission,
             _host: host_admission,
         };
-        store
-            .ensure_actor(&session.id)
-            .await
-            .map_err(|e| e.to_string())?;
+        store.ensure_actor(&session.id).await.stringify_err()?;
         store
             .bind_control_plane(
                 &session.id,
@@ -1044,7 +1006,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
                 },
             )
             .await
-            .map_err(|e| e.to_string())?;
+            .stringify_err()?;
         let locked = inbox
             .parent_question_lock
             .as_ref()
@@ -1073,8 +1035,8 @@ impl ExternalChildRunner for LocalTaskChildRunner {
                 other => other.to_string().into(),
             })?;
         let setup = async {
-            let owner = ChildActorRuntimeWrite::from_session(claimed.fence(), session)
-                .map_err(|e| e.to_string())?;
+            let owner =
+                ChildActorRuntimeWrite::from_session(claimed.fence(), session).stringify_err()?;
             let cache = runtime.sessions_cache.clone();
             let persistence: Arc<dyn RuntimeSessionPersistence> = Arc::new(
                 locked
@@ -1085,12 +1047,12 @@ impl ExternalChildRunner for LocalTaskChildRunner {
                             cache.publish(saved.clone());
                         }),
                     )
-                    .map_err(|e| e.to_string())?,
+                    .stringify_err()?,
             );
             store
                 .start_activation(&owner.fence, now)
                 .await
-                .map_err(|e| e.to_string())?;
+                .stringify_err()?;
             Ok::<_, String>((owner, persistence))
         }
         .await;
@@ -1249,7 +1211,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         if strict || observer { request = request.selected_skill_ids(Vec::new()); }
         else {
             if let Some(ids) = session.metadata.get("selected_skill_ids").and_then(|raw|bamboo_skills::selection::parse_selected_skill_ids_metadata(raw)) { request = request.selected_skill_ids(ids); }
-            if let Some(mode) = session.metadata.get("skill_mode").or_else(||session.metadata.get("mode")).map(|v|v.trim()).filter(|v|!v.is_empty()) { request = request.selected_skill_mode(mode); }
+            if let Some(mode) = session.metadata.get("skill_mode").or_else(||session.metadata.get("mode")).and_then(|v| bamboo_domain::trim_nonempty(v)) { request = request.selected_skill_mode(mode); }
         }
         if let Some(data_dir) = runtime.app_data_dir.clone() {
             request = request.app_data_dir(data_dir);
@@ -1421,17 +1383,17 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         // failure delivery path instead of attempting a success Submission
         // from a summary turn which may contain only more tool calls.
         if output.result.is_ok()
-            && session.metadata.get("runtime.completion_reason").map(String::as_str)
+            && session.raw_metadata("runtime.completion_reason")
                 == Some("max_rounds_reached")
             && crate::ticket_runtime::read_dispatch(session).map_err(failure)?
                 .is_some_and(|dispatch| dispatch.max_rounds.is_some())
         {
             output.result = Err(AgentError::Budget("Ticket run round budget exhausted".into()));
         }
-        if session.metadata.get(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY).is_some_and(|v|v == "true") {
+        if session.raw_metadata(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY)==Some("true") {
             if let Some(runtime) = session.agent_runtime_state.as_ref().filter(|runtime|runtime.run_id == run_id) {
                 let usage = bamboo_subagent::proto::WorkflowAgentUsage { kind: bamboo_subagent::proto::WorkflowAgentUsage::TYPE.into(), activation_run_id: run_id.clone(), child_session_id: session.id.clone(), child_created_at: session.created_at, prompt_tokens: runtime.round.total_prompt_tokens, completion_tokens: runtime.round.total_completion_tokens };
-                session.metadata.insert(bamboo_subagent::proto::WORKFLOW_USAGE_OBSERVATION_KEY.into(), serde_json::to_string(&usage).map_err(failure)?);
+                session.set_raw_metadata(bamboo_subagent::proto::WORKFLOW_USAGE_OBSERVATION_KEY, serde_json::to_string(&usage).map_err(failure)?);
             }
         }
         *lock(&execution.stop) = Some(proof.clone());
@@ -1521,7 +1483,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
             .persistence
             .checkpoint_runtime_session(&mut stopped)
             .await
-            .map_err(|e| e.to_string())?;
+            .stringify_err()?;
         self.finish_child_execution(&stopped, run_id, true).await
     }
 
@@ -1550,7 +1512,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
             let permit = lock(&execution.admission).take();
             let retained_execution = execution.clone();
             let supervisor = tokio::spawn(async move {
-                let mut result = handle.await.map_err(|error| error.to_string());
+                let mut result = handle.await.stringify_err();
                 if !retained_execution.finalized.load(Ordering::Acquire) {
                     // A coordinator exiting does not make an unconfirmed or
                     // unpublished execution eligible for replacement.
@@ -1633,7 +1595,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
             .persistence
             .checkpoint_runtime_session(&mut final_session)
             .await
-            .map_err(|e| e.to_string())?;
+            .stringify_err()?;
         let store = lock(&self.bindings)
             .store
             .clone()
@@ -1641,14 +1603,10 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         let readback = store
             .load_session(&session.id)
             .await
-            .map_err(|e| e.to_string())?
+            .stringify_err()?
             .ok_or("Child missing after terminal checkpoint")?;
         if readback.created_at != session.created_at
-            || readback
-                .metadata
-                .get("runtime.local_task.state")
-                .map(String::as_str)
-                != Some("stopped")
+            || readback.raw_metadata("runtime.local_task.state") != Some("stopped")
             || readback.metadata.get("runtime.local_task.instance")
                 != final_session.metadata.get("runtime.local_task.instance")
             || readback.metadata.get("runtime.local_task.run_id") != Some(&run_id.to_string())
@@ -1671,7 +1629,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
                 run_id,
             )
             .await
-            .map_err(|e| e.to_string())?;
+            .stringify_err()?;
         }
         Ok(())
     }
@@ -1690,7 +1648,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         }
         execution.heartbeat_stop.cancel();
         if let Some(handle) = execution.heartbeat.lock().await.take() {
-            handle.await.map_err(|e| e.to_string())?;
+            handle.await.stringify_err()?;
         }
         let store = lock(&self.bindings)
             .store
@@ -1704,7 +1662,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         store
             .finish_activation(&execution.owner.fence, chrono::Utc::now(), outcome)
             .await
-            .map_err(|e| e.to_string())?;
+            .stringify_err()?;
         lock(&execution.slot).take();
         lock(&self.executions).remove(&session.id);
         execution.finalized.store(true, Ordering::Release);
@@ -1720,7 +1678,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
             .preparations
             .acquire_many(MAX_CHILD_PREPARATIONS)
             .await
-            .map_err(|e| e.to_string())?;
+            .stringify_err()?;
         let executions: Vec<_> = lock(&self.executions).values().cloned().collect();
         for execution in &executions {
             execution.cancel.cancel();

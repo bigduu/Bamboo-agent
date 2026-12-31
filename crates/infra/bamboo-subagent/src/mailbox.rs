@@ -180,6 +180,13 @@ pub struct InboxMessage {
 }
 
 impl InboxMessage {
+    /// Stable Maildir name. The fixed-width timestamp sorts by creation time
+    /// with the message ID breaking ties. Pre-epoch times use the zero prefix.
+    pub fn maildir_name(&self) -> String {
+        let nanos = self.created_at.timestamp_nanos_opt().unwrap_or(0).max(0);
+        format!("{nanos:020}-{}.json", self.id.0)
+    }
+
     /// Stamp an outgoing message after the caller has prepared its ID and payload.
     pub fn new(id: MsgId, from: AgentRef, kind: InboxKind, body: serde_json::Value) -> Self {
         Self {
@@ -258,14 +265,16 @@ impl Mailbox {
 
     // ---- sender side (multi-writer, lock-free) ----------------------------
 
+    fn prepare_delivery(&self, msg: &InboxMessage) -> Result<(PathBuf, Vec<u8>)> {
+        let bytes = serde_json::to_vec_pretty(msg).map_err(|e| StoreError::decode(&self.dir, e))?;
+        Ok((self.new_dir().join(msg.maildir_name()), bytes))
+    }
+
     /// Atomically deliver `msg` into `new/`. Safe under concurrent writers.
     pub async fn deliver(&self, msg: &InboxMessage) -> Result<MsgId> {
-        let bytes = serde_json::to_vec_pretty(msg).map_err(|e| StoreError::decode(&self.dir, e))?;
-        let nanos = msg.created_at.timestamp_nanos_opt().unwrap_or(0).max(0);
-        // 20-digit zero-padded prefix => lexicographic order == time order; msgid breaks ties.
-        let name = format!("{nanos:020}-{}.json", msg.id.0);
+        let (path, bytes) = self.prepare_delivery(msg)?;
         // atomic_write puts its temp in new/ as a hidden `.`-file that drain skips.
-        atomic_write(&self.new_dir().join(&name), &bytes).await?;
+        atomic_write(&path, &bytes).await?;
         Ok(msg.id.clone())
     }
 
@@ -276,22 +285,10 @@ impl Mailbox {
         msg: &InboxMessage,
         gate: &bamboo_domain::AdmissionGate,
     ) -> Result<bamboo_domain::AdmissionCommit<MsgId>> {
-        let bytes = serde_json::to_vec_pretty(msg).map_err(|e| StoreError::decode(&self.dir, e))?;
-        let nanos = msg.created_at.timestamp_nanos_opt().unwrap_or(0).max(0);
-        let name = format!("{nanos:020}-{}.json", msg.id.0);
-        Ok(
-            match atomic_write_with_gate(&self.new_dir().join(name), &bytes, Some(gate)).await? {
-                bamboo_domain::AdmissionCommit::Committed(()) => {
-                    bamboo_domain::AdmissionCommit::Committed(msg.id.clone())
-                }
-                bamboo_domain::AdmissionCommit::AlreadyCommitted => {
-                    bamboo_domain::AdmissionCommit::AlreadyCommitted
-                }
-                bamboo_domain::AdmissionCommit::Cancelled => {
-                    bamboo_domain::AdmissionCommit::Cancelled
-                }
-            },
-        )
+        let (path, bytes) = self.prepare_delivery(msg)?;
+        Ok(atomic_write_with_gate(&path, &bytes, Some(gate))
+            .await?
+            .map(|()| msg.id.clone()))
     }
 
     /// Deliver in an already-started synchronous filesystem job. The caller
@@ -303,27 +300,8 @@ impl Mailbox {
         gate: Option<&bamboo_domain::AdmissionGate>,
         observe: impl Fn(&str, &std::path::Path) -> std::io::Result<()>,
     ) -> Result<bamboo_domain::AdmissionCommit<MsgId>> {
-        let bytes = serde_json::to_vec_pretty(msg).map_err(|e| StoreError::decode(&self.dir, e))?;
-        let nanos = msg.created_at.timestamp_nanos_opt().unwrap_or(0).max(0);
-        let name = format!("{nanos:020}-{}.json", msg.id.0);
-        Ok(
-            match atomic_write_with_gate_blocking(
-                &self.new_dir().join(name),
-                &bytes,
-                gate,
-                observe,
-            )? {
-                bamboo_domain::AdmissionCommit::Committed(()) => {
-                    bamboo_domain::AdmissionCommit::Committed(msg.id.clone())
-                }
-                bamboo_domain::AdmissionCommit::Cancelled => {
-                    bamboo_domain::AdmissionCommit::Cancelled
-                }
-                bamboo_domain::AdmissionCommit::AlreadyCommitted => {
-                    bamboo_domain::AdmissionCommit::AlreadyCommitted
-                }
-            },
-        )
+        let (path, bytes) = self.prepare_delivery(msg)?;
+        Ok(atomic_write_with_gate_blocking(&path, &bytes, gate, observe)?.map(|()| msg.id.clone()))
     }
 
     // ---- receiver side (single reader = the actor) ------------------------

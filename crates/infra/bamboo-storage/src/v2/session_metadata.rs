@@ -81,16 +81,14 @@ impl Presentation {
         let Some(base) = self.base_metadata_version else {
             return Ok(());
         };
-        if self.id != session.id || self.created_at != session.created_at {
-            return Err(crate::invalid_data(
-                "Session metadata identity does not match its canonical files",
-            ));
-        }
-        if session.metadata_version < base || self.metadata_version <= base {
-            return Err(crate::invalid_data(
-                "Session metadata revision does not match its canonical history",
-            ));
-        }
+        crate::invalid_data_if(
+            self.id != session.id || self.created_at != session.created_at,
+            "Session metadata identity does not match its canonical files",
+        )?;
+        crate::invalid_data_if(
+            session.metadata_version < base || self.metadata_version <= base,
+            "Session metadata revision does not match its canonical history",
+        )?;
         if self.metadata_version <= session.metadata_version {
             return Ok(());
         }
@@ -101,14 +99,10 @@ impl Presentation {
         session.title_version = self.title_version;
         session.pinned = self.pinned;
         if let Some(observation) = &self.root_observation {
-            session
-                .metadata
-                .insert(ROOT_OBSERVATION.into(), observation.clone());
+            session.set_raw_metadata(ROOT_OBSERVATION, observation.clone());
         }
         if let Some(category) = &self.category {
-            session
-                .metadata
-                .insert(SESSION_CATEGORY_METADATA_KEY.into(), category.clone());
+            session.set_raw_metadata(SESSION_CATEGORY_METADATA_KEY, category.clone());
         } else {
             session.metadata.remove(SESSION_CATEGORY_METADATA_KEY);
         }
@@ -134,17 +128,13 @@ impl NotificationHint {
     pub fn project(self, session: &Session, canonical: Option<String>) -> Option<String> {
         match self.status {
             NotificationHintStatus::Pending { receipt_id }
-                if !session
-                    .runtime_metadata
-                    .as_ref()
-                    .and_then(|runtime| runtime.supervised_root_outcomes.as_ref())
-                    .is_some_and(|outcomes| {
-                        outcomes.facts.iter().any(|fact| {
-                            fact.inputs
-                                .iter()
-                                .any(|input| input.receipt_id.as_str() == receipt_id)
-                        })
-                    }) =>
+                if !session.supervised_root_outcomes().is_some_and(|outcomes| {
+                    outcomes.facts.iter().any(|fact| {
+                        fact.inputs
+                            .iter()
+                            .any(|input| input.receipt_id.as_str() == receipt_id)
+                    })
+                }) =>
             {
                 Some(receipt_id)
             }
@@ -161,7 +151,7 @@ impl NotificationHint {
         let path = directory.join(NOTIFICATION_HINT_FILE);
         match fs::symlink_metadata(&path).await {
             Ok(file) if file.is_file() => Ok(Some(serde_json::from_slice(&fs::read(path).await?)?)),
-            Ok(_) => Err(other_io_error(
+            Ok(_) => Err(Error::other(
                 "Session notification hint must be a regular file",
             )),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),

@@ -1,3 +1,4 @@
+use bamboo_domain::poison::recover_silently;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -58,9 +59,7 @@ struct RuntimeFence {
 }
 
 fn mutex_lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    recover_silently(mutex.lock())
 }
 
 /// One exact transport connection. Passive snapshots may retain this allocation,
@@ -609,15 +608,11 @@ impl GenerationAuthority {
     }
 
     fn read(&self) -> RwLockReadGuard<'_, Arc<McpRuntimeGeneration>> {
-        self.cell
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        recover_silently(self.cell.read())
     }
 
     fn write(&self) -> RwLockWriteGuard<'_, Arc<McpRuntimeGeneration>> {
-        self.cell
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        recover_silently(self.cell.write())
     }
 
     pub(crate) fn generation(&self) -> Arc<McpRuntimeGeneration> {

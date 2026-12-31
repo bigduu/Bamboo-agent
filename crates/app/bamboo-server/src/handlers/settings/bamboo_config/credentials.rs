@@ -3,6 +3,7 @@ use bamboo_config::{
     ConfigStoreError, CredentialRef, CredentialSource, CredentialStoreHealth, SectionSourceKind,
     SectionStatus,
 };
+use bamboo_domain::poison::recover_silently;
 use serde::{Deserialize, Serialize};
 
 use crate::{app_state::AppState, error::AppError};
@@ -118,16 +119,8 @@ pub async fn get_live_config_health(
     app_state: web::Data<AppState>,
 ) -> Result<HttpResponse, AppError> {
     let _io = app_state.config_io_lock.lock().await;
-    let providers = app_state
-        .config_live_health
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    let mcp = app_state
-        .mcp_config_live_health
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
+    let providers = recover_silently(app_state.config_live_health.read()).clone();
+    let mcp = recover_silently(app_state.mcp_config_live_health.read()).clone();
     let application = app_state.config_application_diagnostics_locked().await;
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "providers": providers,
@@ -166,25 +159,22 @@ async fn reject_managed_credential_ref(
 ) -> Result<(), AppError> {
     reject_reserved_credential_ref(credential_ref)?;
     let config = app_state.config.read().await;
-    if config.proxy_auth_credential_ref.as_ref() == Some(credential_ref) {
-        return Err(AppError::bad_request(
-            "active proxy credentials must be changed through the revisioned proxy-auth API",
-        ));
-    }
-    if config
-        .env_vars
-        .iter()
-        .any(|entry| entry.credential_ref.as_ref() == Some(credential_ref))
-    {
-        return Err(AppError::bad_request(
-            "env credentials must be changed through the revisioned env-vars API",
-        ));
-    }
-    if config.notifications.ntfy.credential_ref.as_ref() == Some(credential_ref)
-        || config.notifications.bark.credential_ref.as_ref() == Some(credential_ref)
-    {
-        return Err(AppError::bad_request("notification credentials must be changed through the revisioned notification config API"));
-    }
+    AppError::bad_request_if(
+        config.proxy_auth_credential_ref.as_ref() == Some(credential_ref),
+        "active proxy credentials must be changed through the revisioned proxy-auth API",
+    )?;
+    AppError::bad_request_if(
+        config
+            .env_vars
+            .iter()
+            .any(|entry| entry.credential_ref.as_ref() == Some(credential_ref)),
+        "env credentials must be changed through the revisioned env-vars API",
+    )?;
+    AppError::bad_request_if(
+        config.notifications.ntfy.credential_ref.as_ref() == Some(credential_ref)
+            || config.notifications.bark.credential_ref.as_ref() == Some(credential_ref),
+        "notification credentials must be changed through the revisioned notification config API",
+    )?;
     if config.connect.platforms.iter().any(|platform| {
         platform.token_credential_ref.as_ref() == Some(credential_ref)
             || platform.app_secret_credential_ref.as_ref() == Some(credential_ref)
@@ -228,14 +218,11 @@ fn is_access_recovery_credential_ref(credential_ref: &CredentialRef) -> bool {
 }
 
 fn reject_reserved_credential_ref(credential_ref: &CredentialRef) -> Result<(), AppError> {
-    if is_cluster_credential_ref(credential_ref) {
-        return Err(AppError::bad_request("cluster credential references are reserved for the dedicated revisioned cluster-fabric API"));
-    }
-    if is_access_recovery_credential_ref(credential_ref) {
-        return Err(AppError::bad_request(
-            "credential reference is reserved for server-owned access recovery",
-        ));
-    }
+    AppError::bad_request_if(is_cluster_credential_ref(credential_ref), "cluster credential references are reserved for the dedicated revisioned cluster-fabric API")?;
+    AppError::bad_request_if(
+        is_access_recovery_credential_ref(credential_ref),
+        "credential reference is reserved for server-owned access recovery",
+    )?;
     Ok(())
 }
 

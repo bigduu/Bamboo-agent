@@ -4,6 +4,7 @@ use actix_web::{test as http_test, App};
 use bamboo_infrastructure::test_support::within_secs;
 use bamboo_plugin::{Platform, RegisteredCapabilities};
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
 
 fn digest(bytes: &[u8]) -> String {

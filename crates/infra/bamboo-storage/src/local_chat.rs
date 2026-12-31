@@ -1,6 +1,7 @@
 //! Canonical append-only transcript for ordinary local text chat. SQLite
 //! projections can be discarded and rebuilt from the complete log records.
 
+use bamboo_domain::io_error::would_block;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
@@ -316,13 +317,12 @@ impl Transcript {
                 ..
             } => {
                 let turn = self.open_turn(message_id)?;
-                if turn
-                    .delegation
-                    .as_ref()
-                    .is_some_and(|task| task.result.is_none())
-                {
-                    return Err(invalid("Local chat turn has an unfinished delegation"));
-                }
+                crate::invalid_data_if(
+                    turn.delegation
+                        .as_ref()
+                        .is_some_and(|task| task.result.is_none()),
+                    "Local chat turn has an unfinished delegation",
+                )?;
                 if let Outcome::Completed { assistant, .. } = outcome {
                     if assistant.role != Role::Assistant {
                         return Err(invalid("Invalid local chat assistant message"));
@@ -353,16 +353,13 @@ impl Transcript {
                 task_id,
                 ..
             } => {
-                if self
-                    .open_turn(message_id)?
-                    .delegation
-                    .as_ref()
-                    .is_none_or(|task| task.task_id != *task_id || task.result.is_some())
-                {
-                    return Err(invalid(
-                        "Local chat delegation result has no matching request",
-                    ));
-                }
+                crate::invalid_data_if(
+                    self.open_turn(message_id)?
+                        .delegation
+                        .as_ref()
+                        .is_none_or(|task| task.task_id != *task_id || task.result.is_some()),
+                    "Local chat delegation result has no matching request",
+                )?;
             }
         }
         Ok(())
@@ -580,12 +577,7 @@ impl Store {
     }
 
     fn path(&self, id: &str) -> io::Result<PathBuf> {
-        if !is_local_chat_id(id) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Invalid local chat ID",
-            ));
-        }
+        crate::invalid_input_if(!is_local_chat_id(id), "Invalid local chat ID")?;
         Ok(self.directory.join(format!("{id}.jsonl")))
     }
 
@@ -701,7 +693,7 @@ impl Store {
         let file = options.open(self.directory.join(format!("{id}.lock")))?;
         FileExt::try_lock_exclusive(&file).map_err(|error| {
             if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
-                io::Error::new(io::ErrorKind::WouldBlock, error)
+                would_block(error)
             } else {
                 error
             }
@@ -750,10 +742,9 @@ impl Store {
     /// Reconcile log lengths on list reads. Unchanged rows come from SQLite;
     /// missing or stale projections replay only the affected logs.
     pub fn list(&self) -> io::Result<Vec<SessionIndexEntry>> {
-        let logs = match fs::read_dir(&self.directory) {
-            Ok(logs) => logs,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error),
+        let Some(logs) = bamboo_domain::io_error::optional_io(fs::read_dir(&self.directory))?
+        else {
+            return Ok(Vec::new());
         };
         let mut db = self.index_connection()?;
         // Concurrent sidebar refreshes must not both take a read snapshot and

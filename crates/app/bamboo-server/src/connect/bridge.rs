@@ -5,6 +5,8 @@
 //! `SessionExecutionArgs` + event-forwarder + reservation pattern is reused
 //! here (see `run_prompt`), rather than inventing a parallel loop.
 
+use bamboo_domain::io_error::unsupported;
+use bamboo_domain::ResultContext;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -324,13 +326,8 @@ fn create_connect_session(
     let mut session = Session::new(session_id.clone(), model.to_string());
     session.title = format!("Connect: {key}");
     session.title_generated = true;
-    session
-        .metadata
-        .insert(CONNECT_SESSION_ORIGIN_KEY.to_string(), key.to_string());
-    session.metadata.insert(
-        "base_system_prompt".to_string(),
-        base_system_prompt.to_string(),
-    );
+    session.set_raw_metadata(CONNECT_SESSION_ORIGIN_KEY, key.to_string());
+    session.set_raw_metadata("base_system_prompt", base_system_prompt.to_string());
     if let Some(project_id) = project_id {
         session.set_project_id_meta(project_id.to_string());
     }
@@ -834,8 +831,7 @@ impl ConnectBridge {
                 .lock()
                 .await
                 .get(key)
-                .map(|state| state.busy)
-                .unwrap_or(false)
+                .is_some_and(|state| state.busy)
         };
         let text = match session_id {
             Some(id) => format!(
@@ -879,9 +875,7 @@ impl ConnectBridge {
                 .flatten(),
             &self.ctx.workspace_resolver,
         )
-        .map_err(|error| {
-            format!("Connect workspace is unavailable; no session was created: {error}")
-        })?;
+        .error_context("Connect workspace is unavailable; no session was created")?;
         let workspace_source = if project_id.is_some() {
             bamboo_engine::project_context::WorkspaceSource::ProjectDefault
         } else {
@@ -893,7 +887,7 @@ impl ConnectBridge {
             final_workspace.as_deref(),
             workspace_source,
         )
-        .map_err(|error| format!("resolve Connect workspace owner: {error}"))?;
+        .error_context("resolve Connect workspace owner")?;
         let mut session = create_connect_session(
             key,
             model,
@@ -916,7 +910,7 @@ impl ConnectBridge {
             .session_repo
             .save(&mut session)
             .await
-            .map_err(|error| format!("Unable to persist the new Connect session: {error}"))?;
+            .error_context("Unable to persist the new Connect session")?;
         if !connect_session_matches_run(&session, resolved) {
             return Err("Connect session model changed while it was saved".to_string());
         }
@@ -972,10 +966,7 @@ impl ConnectBridge {
         let session = match existing_id {
             Some(id) => match self.ctx.session_repo.load_merged(&id).await {
                 Some(session)
-                    if session
-                        .metadata
-                        .get(CONNECT_SESSION_ORIGIN_KEY)
-                        .map(String::as_str)
+                    if session.raw_metadata(CONNECT_SESSION_ORIGIN_KEY)
                         == Some(key) =>
                 {
                     Ok(session)
@@ -1062,10 +1053,7 @@ impl ConnectBridge {
                     .save_bound_startup_session(&mut session, &expected_profile)
                     .await
             }
-            None => Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "Connect startup requires a bound Root writer",
-            )),
+            None => Err(unsupported("Connect startup requires a bound Root writer")),
         };
         if let Err(error) = saved {
             execution_reservation.abandon().await;
@@ -1390,7 +1378,7 @@ impl ConnectBridge {
             .session_repo
             .load_merged_checked(session_id)
             .await
-            .map_err(|error| error.to_string())?
+            .stringify_err()?
             .and_then(|session| session.pending_question);
         Ok(pending.map(|pending| render::PendingAsk {
             tool_call_id: Some(pending.tool_call_id),

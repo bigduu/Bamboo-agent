@@ -1,3 +1,5 @@
+use crate::io_error::invalid_input;
+use crate::JsonFields;
 use std::io;
 
 use sha2::{Digest, Sha256};
@@ -20,16 +22,9 @@ pub struct IdleChildDraftCall {
 
 impl IdleChildDraftCall {
     pub fn is_idle_create_request(args: &serde_json::Value, allow_resident: bool) -> bool {
-        matches!(
-            args.get("action").and_then(serde_json::Value::as_str),
-            None | Some("create")
-        ) && args.get("auto_run").and_then(serde_json::Value::as_bool) == Some(false)
-            && (allow_resident
-                || args
-                    .get("lifecycle")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    != Some("resident"))
+        matches!(args.str_field("action"), None | Some("create"))
+            && args.bool_field("auto_run") == Some(false)
+            && (allow_resident || args.str_field("lifecycle").map(str::trim) != Some("resident"))
     }
 
     pub fn supports_parent(parent: &SessionCallerReference) -> bool {
@@ -46,8 +41,7 @@ impl IdleChildDraftCall {
         args: &serde_json::Value,
     ) -> io::Result<Self> {
         if assistant_message_id.trim().is_empty() || tool_call_id.trim().is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+            return Err(invalid_input(
                 "idle Child draft requires an Assistant message and tool call id",
             ));
         }

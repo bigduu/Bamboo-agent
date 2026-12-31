@@ -2,6 +2,7 @@
 //! The index supplies candidate IDs only; every displayed field comes from a
 //! verified Session. The same reader serves the Root tool and Host worker RPC.
 
+use bamboo_domain::json_size;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use async_trait::async_trait;
@@ -300,9 +301,9 @@ fn page(
     let fingerprint = json!({"caller":caller.id, "birth":caller.created_at,
         "project":caller.project_id_meta(), "metadata_version":caller.metadata_version,
         "canonical_scope":scope_digest, "nodes":nodes});
-    let digest = hex::encode(Sha256::digest(
-        serde_json::to_vec(&fingerprint).map_err(|_| OwnedTreeError::InvalidLineage)?,
-    ));
+    let digest = bamboo_domain::sha256_hex(
+        &serde_json::to_vec(&fingerprint).map_err(|_| OwnedTreeError::InvalidLineage)?,
+    );
     let start = match raw_cursor {
         None => 0,
         Some(raw) => {
@@ -335,9 +336,10 @@ fn page(
         let candidate = json!({"actor_id":caller.id, "nodes":slice,
             "truncated":depth_limited || next.is_some(), "next_cursor":next,
             "observation":"Durable index tree; run statuses are observations, not activation leases."});
-        if serde_json::to_vec(&ToolResult::text(true, candidate.to_string()))
-            .map_or(true, |bytes| bytes.len() > MAX_CHILD_RESULT_BYTES)
-        {
+        if !json_size::fits(
+            &ToolResult::text(true, candidate.to_string()),
+            MAX_CHILD_RESULT_BYTES,
+        ) {
             slice.pop();
             if slice.is_empty() {
                 return Err(OwnedTreeError::ResultTooLarge);

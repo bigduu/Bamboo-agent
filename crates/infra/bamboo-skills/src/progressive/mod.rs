@@ -4,7 +4,6 @@
 use crate::{SkillError, SkillResult, WorkflowSource};
 use bamboo_domain::CapabilityInvocationTarget;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 pub(crate) mod read;
@@ -12,8 +11,8 @@ pub use read::{CachedSkillRead, SelectedSkillPage, SelectedSkillReadCache, Selec
 mod render;
 pub use render::{
     render_skill_catalog, render_skill_usage_instructions, skill_metadata_budget,
-    truncate_skill_utf8_bytes, SkillCatalogRender, SkillCatalogRenderPolicy, SkillMetadataBudget,
-    EXPLICIT_SKILL_PROMPT_BYTES,
+    truncate_catalog_skill_description, truncate_skill_utf8_bytes, SkillCatalogRender,
+    SkillCatalogRenderPolicy, SkillMetadataBudget, EXPLICIT_SKILL_PROMPT_BYTES,
 };
 pub(crate) mod source;
 
@@ -116,7 +115,7 @@ impl SkillCatalogSnapshot {
             .map_err(|error| SkillError::Validation(error.to_string()))?;
         Ok(Self {
             entries,
-            identity: hex::encode(Sha256::digest(bytes)),
+            identity: bamboo_domain::sha256_hex(&bytes),
         })
     }
 }

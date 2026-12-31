@@ -153,8 +153,8 @@ pub(super) async fn check(
 }
 
 fn record_status(session: &mut Session, status: &str, evidence_ids: &[String]) {
-    session.metadata.insert(
-        "runtime.final_evidence_check".to_string(),
+    session.set_raw_metadata(
+        "runtime.final_evidence_check",
         serde_json::json!({"status": status, "evidence_ids": evidence_ids}).to_string(),
     );
 }

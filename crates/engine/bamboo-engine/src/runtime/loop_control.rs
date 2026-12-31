@@ -8,7 +8,6 @@ use std::sync::{
 
 use bamboo_agent_core::{tools::ToolResult, AgentError, Message, Session};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 pub use bamboo_tools::tools::loop_control::LoopControlRequest;
@@ -120,9 +119,8 @@ impl LoopControlConfig {
     pub(crate) async fn validate_current_owner(&self, session: &Session) -> Result<(), AgentError> {
         if !(1..=MAX_LOOP_ITERATIONS).contains(&self.max_iterations)
             || !(self.max_iterations..=MAX_LOOP_ROUNDS).contains(&self.max_total_rounds)
-            || session.kind != bamboo_domain::SessionKind::Root
+            || !session.has_ordinary_root_authority()
             || session.parent_session_id.is_some()
-            || !session.authority_identity.is_ordinary()
             || session.supervisor_incarnation_id().is_some()
             || !self.owner.has_current_owner(session).await
         {
@@ -143,9 +141,8 @@ impl LoopControlConfig {
         {
             return Err(fatal("invalid host ceilings"));
         }
-        if session.kind != bamboo_domain::SessionKind::Root
+        if !session.has_ordinary_root_authority()
             || session.parent_session_id.is_some()
-            || !session.authority_identity.is_ordinary()
             || session.supervisor_incarnation_id().is_some()
             || !self.owner.owns_session(router, session).await
         {
@@ -400,7 +397,7 @@ fn operation_id(command: &LoopControlRequest) -> Option<&str> {
 
 fn fingerprint(command: &LoopControlRequest) -> String {
     let bytes = serde_json::to_vec(command).expect("typed command serializes");
-    hex::encode(Sha256::digest(bytes))
+    bamboo_domain::sha256_hex(&bytes)
 }
 
 fn control_revision(state: Option<&LoopState>) -> u64 {

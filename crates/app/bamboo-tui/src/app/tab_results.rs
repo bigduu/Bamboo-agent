@@ -76,8 +76,7 @@ impl App {
     ) {
         if succeeded
             && self.session_picker.as_ref().is_some_and(|picker| {
-                Some(picker.epoch) == session_picker_epoch
-                    && matches!(picker.mode, SessionPickerMode::Browse)
+                Some(picker.epoch) == session_picker_epoch && picker.edit.is_none()
             })
         {
             self.reload_session_picker();
@@ -226,13 +225,11 @@ mod tests {
                 let epoch = app.picker_epoch;
                 let session_picker_epoch = Some(if origin { epoch } else { epoch.wrapping_sub(1) });
                 if editing {
-                    app.session_picker.as_mut().unwrap().mode = SessionPickerMode::Pinning {
+                    app.session_picker.as_mut().unwrap().edit = Some(SessionEdit {
                         session_id: "other".into(),
-                        target: true,
-                        loading_version: true,
-                        submitting: false,
-                        error: None,
-                    };
+                        change: SessionChange::Pin(true),
+                        state: SessionEditState::Loading,
+                    });
                 }
                 let result = if success {
                     Ok(())
@@ -256,7 +253,10 @@ mod tests {
                 let picker = app.session_picker.as_ref().unwrap();
                 assert_eq!(picker.epoch != epoch, refresh);
                 assert_eq!(
-                    matches!(picker.mode, SessionPickerMode::Pinning { .. }),
+                    matches!(
+                        picker.edit.as_ref().map(|e| &e.change),
+                        Some(SessionChange::Pin(true))
+                    ),
                     editing
                 );
             }

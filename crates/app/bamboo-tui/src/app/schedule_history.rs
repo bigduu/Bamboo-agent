@@ -227,10 +227,7 @@ impl App {
         request_id: u64,
     ) {
         tokio::spawn(async move {
-            let result = client
-                .list_schedule_runs(&schedule_id)
-                .await
-                .map_err(|error| error.to_string());
+            let result = loaded(client.list_schedule_runs(&schedule_id).await);
             let _ = tx.send(AppEvent::ScheduleRunsLoaded {
                 request_id,
                 schedule_id,
@@ -272,18 +269,14 @@ impl App {
         let request_id = pane.request_id;
         pane.cancellations
             .insert(run_id.clone(), ScheduleRunCancelState::Sending);
-        let client = self.client.clone();
-        tokio::spawn(async move {
-            let result = client
-                .cancel_schedule_run(&schedule_id, &run_id)
-                .await
-                .map_err(|error| error.to_string());
-            let _ = tx.send(AppEvent::ScheduleRunCancellationFinished {
+        self.spawn_request(tx, async move |client| {
+            let result = loaded(client.cancel_schedule_run(&schedule_id, &run_id).await);
+            AppEvent::ScheduleRunCancellationFinished {
                 request_id,
                 schedule_id,
                 run_id,
                 result,
-            });
+            }
         });
     }
 
@@ -401,10 +394,7 @@ impl App {
 
         let client = self.client.clone();
         self.schedule_sessions_task = Some(tokio::spawn(async move {
-            let result = client
-                .list_schedule_sessions(&schedule_id)
-                .await
-                .map_err(|error| error.to_string());
+            let result = loaded(client.list_schedule_sessions(&schedule_id).await);
             let _ = tx.send(AppEvent::ScheduleSessionsLoaded {
                 request_id,
                 schedule_id,
@@ -431,9 +421,7 @@ impl App {
 
     pub(super) fn close_schedule_sessions(&mut self) {
         self.cancel_schedule_session_list_open();
-        if let Some(task) = self.schedule_sessions_task.take() {
-            task.abort();
-        }
+        abort_task(&mut self.schedule_sessions_task);
         self.schedule_sessions = None;
     }
 

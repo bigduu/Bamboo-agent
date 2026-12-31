@@ -129,10 +129,9 @@ fn prepare_hybrid_context_with_tool_policy(
     let summary_message = session
         .summary_for_prompt()
         .map(|summary| crate::compression_tooling::compression_summary_message(&summary.content));
-    let summary_tokens = summary_message
-        .as_ref()
-        .map(|message| counter.count_messages(std::slice::from_ref(message)))
-        .unwrap_or(0);
+    let summary_tokens = summary_message.as_ref().map_or(0, |message| {
+        counter.count_messages(std::slice::from_ref(message))
+    });
     let mut active_messages = crate::compression_tooling::active_messages_for_budget(session);
     let total_tokens = counter
         .count_messages(&active_messages)
@@ -280,9 +279,7 @@ fn prepare_hybrid_context_with_tool_policy(
 
     // Inject conversation summary between system messages and the window.
     // This preserves context from earlier (compressed) parts of the conversation.
-    if let Some(summary_message) = summary_message {
-        prepared_messages.push(summary_message);
-    }
+    prepared_messages.extend(summary_message);
 
     // Add selected segments - use take to avoid cloning
     for segment in &mut selected_segments {
@@ -912,10 +909,7 @@ fn maybe_compact_old_assistant_analysis(
             if message.role != Role::Assistant {
                 return message;
             }
-            if message
-                .tool_calls
-                .as_ref()
-                .is_some_and(|calls| !calls.is_empty())
+            if message.has_tool_calls()
             {
                 return message;
             }

@@ -1,6 +1,6 @@
 //! Human decisions only. This surface accepts neither a scope nor an ID
 //! supplied by a tool. Resolve both from a live, persisted Root on every use.
-use crate::{app_state::AppState, error::json_error, handlers::agent::sessions::owner_authorized};
+use crate::{app_state::AppState, error::json_error, handlers::agent::sessions::owner_denial};
 use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
 use bamboo_domain::{Session, SessionCallerReference};
 use bamboo_engine::project_context::{
@@ -121,11 +121,8 @@ pub(crate) async fn list(
     http: HttpRequest,
     path: web::Path<(String, String)>,
 ) -> HttpResponse {
-    if !owner_authorized(&state, &http).await {
-        return json_error(
-            StatusCode::UNAUTHORIZED,
-            "Host owner authentication required",
-        );
+    if let Some(response) = owner_denial(&state, &http).await {
+        return response;
     }
     let (id, reply) = path.into_inner();
     let Resolved { session, store, .. } = match resolve(&state, &id).await {
@@ -133,9 +130,7 @@ pub(crate) async fn list(
         Err(error) => return error.response(),
     };
     match store.corrections_for_reply(&session, &reply).await {
-        Ok(items) => HttpResponse::Ok()
-            .insert_header(("Cache-Control", "no-store"))
-            .json(json!({"items":items})),
+        Ok(items) => crate::handlers::no_store_json(json!({"items":items})),
         Err(_) => CorrectionError::Unavailable.response(),
     }
 }
@@ -146,11 +141,8 @@ pub(crate) async fn apply(
     http: HttpRequest,
     body: web::Json<Decision>,
 ) -> HttpResponse {
-    if !owner_authorized(&state, &http).await {
-        return json_error(
-            StatusCode::UNAUTHORIZED,
-            "Host owner authentication required",
-        );
+    if let Some(response) = owner_denial(&state, &http).await {
+        return response;
     }
     let (id, reply) = path.into_inner();
     let _guard = state.persistence.acquire_lock(&id).await;

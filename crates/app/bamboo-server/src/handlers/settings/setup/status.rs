@@ -40,8 +40,7 @@ pub(super) fn collect_proxy_environment_flags() -> Vec<&'static str> {
         .filter(|key| {
             std::env::var(key)
                 .ok()
-                .map(|value| !value.trim().is_empty())
-                .unwrap_or(false)
+                .is_some_and(|value| !value.trim().is_empty())
         })
         .collect()
 }

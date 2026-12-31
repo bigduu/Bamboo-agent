@@ -55,8 +55,7 @@ impl ProjectStore {
         #[cfg(not(any(unix, windows)))]
         {
             let _ = project_id;
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
+            Err(bamboo_domain::io_error::unsupported(
                 "read-only Project file identity is unsupported on this platform",
             )
             .into())
@@ -167,21 +166,11 @@ mod unix {
         component: &OsStr,
         directory: bool,
     ) -> ProjectStoreResult<File> {
-        use std::os::fd::FromRawFd;
-        let component = name(component)?;
-        let flags = libc::O_RDONLY
-            | libc::O_NOFOLLOW
-            | libc::O_CLOEXEC
-            | libc::O_NONBLOCK
-            | if directory { libc::O_DIRECTORY } else { 0 };
-        // SAFETY: the parent descriptor and NUL-terminated name are live. The
-        // owned parent anchors resolution through replacement ancestors/links.
-        let fd = unsafe { libc::openat(parent.as_raw_fd(), component.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        // SAFETY: openat returned a new owned descriptor, transferred once.
-        Ok(unsafe { File::from_raw_fd(fd) })
+        Ok(bamboo_domain::unix_path::open_read_at(
+            parent,
+            &name(component)?,
+            directory,
+        )?)
     }
 
     pub(super) fn check_at(

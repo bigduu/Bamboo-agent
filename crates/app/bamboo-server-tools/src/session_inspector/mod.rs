@@ -1,4 +1,6 @@
 use async_trait::async_trait;
+use bamboo_domain::JsonFields;
+use bamboo_domain::ResultContext;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -81,12 +83,8 @@ impl SessionInspectorTool {
 
     pub fn new(session_store: Arc<SessionStoreV2>, storage: Arc<dyn Storage>) -> Self {
         Self {
-            session_store,
-            discovery: Arc::new(SupervisorSessionDiscovery::new(storage.clone())),
-            storage,
             access: SessionHistoryAccess::Full,
-            tool_name: SESSION_HISTORY_TOOL_NAME,
-            observer_outcome_inbox: None,
+            ..Self::self_only(session_store, storage)
         }
     }
 
@@ -125,12 +123,8 @@ impl SessionInspectorTool {
     /// registration is the capability-loading and authorization boundary.
     pub fn current(session_store: Arc<SessionStoreV2>, storage: Arc<dyn Storage>) -> Self {
         Self {
-            session_store,
-            discovery: Arc::new(SupervisorSessionDiscovery::new(storage.clone())),
-            storage,
-            access: SessionHistoryAccess::SelfOnly,
             tool_name: SESSION_HISTORY_CURRENT_TOOL_NAME,
-            observer_outcome_inbox: None,
+            ..Self::self_only(session_store, storage)
         }
     }
 
@@ -410,92 +404,37 @@ impl Tool for SessionInspectorTool {
         args: serde_json::Value,
         ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
-        let caller_session_id = ctx.session_id().ok_or_else(|| {
-            ToolError::Execution(format!(
-                "{} requires a session_id in tool context",
-                self.name()
-            ))
-        })?;
+        let caller_session_id = ctx.require_session_id(self.name())?;
 
         if self.name() == SESSION_HISTORY_CURRENT_TOOL_NAME
             && bamboo_tools::tools::exec_command::evaluation::enabled()
         {
             return invocation::read(self, &ctx, caller_session_id, args).await;
         }
-        let action = args.get("action").and_then(serde_json::Value::as_str);
+        let action = args.str_field("action");
         // Preserve the existing ordinary Root self-export. Intrinsic self
         // history is not a fallback from a denied peer scope.
         let legacy_self_export = self.access == SessionHistoryAccess::HostRouted
             && action == Some("export_context")
-            && args.get("session_id").and_then(serde_json::Value::as_str)
-                == Some(caller_session_id)
+            && args.str_field("session_id") == Some(caller_session_id)
             && ctx.executing_supervisor.is_none()
             && caller_session_id != bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID;
+        let routed_supervisor = self.access == SessionHistoryAccess::Full
+            && (ctx.executing_supervisor.is_some()
+                || caller_session_id == bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID);
         let context_route = (self.access == SessionHistoryAccess::HostRouted
             && !legacy_self_export)
-            || (self.access == SessionHistoryAccess::Full
-                && (ctx.executing_supervisor.is_some()
-                    || caller_session_id == bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID));
-        if context_route && matches!(action, Some("export_context" | "read_context")) {
-            if args.as_object().is_some_and(|fields| {
-                fields.keys().any(|key| {
-                    !matches!(key.as_str(), "action" | "session_id")
-                        && (action == Some("export_context")
-                            || !matches!(key.as_str(), "revision" | "file" | "offset" | "limit"))
-                })
-            }) {
-                return Err(ToolError::invalid_arguments("scoped context accepts only target, fixed revision/file and bounded offset/limit; identity and paths are runtime-derived"));
-            }
-            let parsed: SessionInspectorArgs = serde_json::from_value(args).map_err(|e| {
-                ToolError::InvalidArguments(format!("Invalid scoped context args: {e}"))
-            })?;
-            let result = match parsed {
-                SessionInspectorArgs::ExportContext { session_id } => {
-                    scoped_context::export(self, &ctx, &session_id).await?
-                }
-                SessionInspectorArgs::ReadContext {
-                    session_id,
-                    revision,
-                    file,
-                    offset,
-                    limit,
-                } => {
-                    scoped_context::read(self, &ctx, &session_id, &revision, &file, offset, limit)
-                        .await?
-                }
-                _ => unreachable!("fixed context actions checked"),
-            };
-            return Ok(ToolOutcome::Completed(result));
-        }
+            || routed_supervisor;
         let scoped_discovery = matches!(
             self.access,
             SessionHistoryAccess::Authorized | SessionHistoryAccess::HostRouted
-        ) || (self.access == SessionHistoryAccess::Full
-            && (ctx.executing_supervisor.is_some()
-                || caller_session_id == bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID));
-        if self.access == SessionHistoryAccess::Authorized
-            && !matches!(action, Some("list" | "inspect"))
-        {
-            return Err(ToolError::invalid_arguments(
-                "authorized Session discovery permits only list and inspect",
-            ));
-        }
-        if scoped_discovery
-            && matches!(action, Some("list" | "inspect"))
-            && args.as_object().is_some_and(|fields| {
-                fields.keys().any(|key| match action {
-                    Some("list") => {
-                        !matches!(key.as_str(), "action" | "query" | "limit" | "cursor")
-                    }
-                    Some("inspect") => {
-                        !matches!(key.as_str(), "action" | "session_id" | "max_chars")
-                    }
-                    _ => false,
-                })
-            })
-        {
-            return Err(ToolError::invalid_arguments("authorized list accepts only action/query/limit/cursor; inspect accepts only action/session_id/max_chars"));
-        }
+        ) || routed_supervisor;
+        let current = self.tool_name == SESSION_HISTORY_CURRENT_TOOL_NAME;
+        ToolError::invalid_if(
+            self.access == SessionHistoryAccess::Authorized
+                && !matches!(action, Some("list" | "inspect")),
+            "authorized Session discovery permits only list and inspect",
+        )?;
         if action == Some("worker_board") {
             use bamboo_orchestration::managed_session::board::WorkerBoard;
             if self.access != SessionHistoryAccess::SelfOnly
@@ -551,23 +490,6 @@ impl Tool for SessionInspectorTool {
                 bamboo_agent_core::tools::ToolResult::text(true, output.to_string()),
             ));
         }
-        if action == Some("read_slice") {
-            if self.tool_name != SESSION_HISTORY_CURRENT_TOOL_NAME {
-                return Err(ToolError::invalid_arguments(
-                    "read_slice requires the session_history_current tool",
-                ));
-            }
-            if args.as_object().is_some_and(|fields| {
-                fields.keys().any(|key| {
-                    !matches!(
-                        key.as_str(),
-                        "action" | "message_id" | "offset" | "max_chars"
-                    )
-                })
-            }) {
-                return Err(ToolError::invalid_arguments("read_slice only accepts action, message_id, offset, and max_chars; Session scope and history boundary are runtime-derived"));
-            }
-        }
         if self.access == SessionHistoryAccess::SelfOnly
             && !matches!(
                 action,
@@ -579,49 +501,89 @@ impl Tool for SessionInspectorTool {
                 self.name()
             )));
         }
-        if action == Some("search_current")
-            && args.as_object().is_some_and(|fields| {
-                fields.keys().any(|key| match key.as_str() {
-                    "action" | "query" | "limit" => false,
-                    "ranking" => self.tool_name != SESSION_HISTORY_CURRENT_TOOL_NAME,
-                    _ => true,
-                })
-            })
-        {
-            return Err(ToolError::invalid_arguments("search_current only accepts action, query, limit and optional ranking on session_history_current; Session scope and compressed-message inclusion are runtime-derived"));
-        }
-        if action == Some("read_current")
-            && args.as_object().is_some_and(|fields| {
-                fields.keys().any(|key| {
-                    !matches!(
-                        key.as_str(),
-                        "action" | "cursor" | "direction" | "limit" | "max_chars" | "archived_only"
-                    )
-                })
-            })
-        {
-            return Err(ToolError::invalid_arguments("read_current only accepts action, cursor, direction, limit, max_chars, and archived_only; Session scope and history boundary are runtime-derived"));
-        }
-        if action == Some("read_around")
-            && args.as_object().is_some_and(|fields| {
-                fields.keys().any(|key| {
-                    !matches!(
-                        key.as_str(),
-                        "action" | "message_id" | "before_turns" | "after_turns" | "max_chars"
-                    )
-                })
-            })
-        {
-            return Err(ToolError::invalid_arguments("read_around only accepts action, message_id, before_turns, after_turns, and max_chars; Session scope and history boundary are runtime-derived"));
-        }
-        if action == Some("export_context")
-            && args.as_object().is_some_and(|fields| {
-                fields
-                    .keys()
-                    .any(|key| !matches!(key.as_str(), "action" | "session_id"))
-            })
-        {
-            return Err(ToolError::invalid_arguments("export_context only accepts action and session_id; caller identity and output paths are runtime-derived"));
+        let allow = |keys: &[&str], reason| {
+            ToolError::invalid_if(
+                args.as_object().is_some_and(|fields| {
+                    fields
+                        .keys()
+                        .any(|key| key != "action" && !keys.contains(&key.as_str()))
+                }),
+                reason,
+            )
+        };
+        match action {
+            Some("export_context" | "read_context") if context_route => {
+                let keys: &[&str] = if action == Some("export_context") {
+                    &["session_id"]
+                } else {
+                    &["session_id", "revision", "file", "offset", "limit"]
+                };
+                allow(
+                    keys,
+                    "scoped context accepts only target, fixed revision/file and bounded offset/limit; identity and paths are runtime-derived",
+                )?;
+                let parsed: SessionInspectorArgs = serde_json::from_value(args)
+                    .map_err_context("Invalid scoped context args", ToolError::InvalidArguments)?;
+                let result = match parsed {
+                    SessionInspectorArgs::ExportContext { session_id } => {
+                        scoped_context::export(self, &ctx, &session_id).await?
+                    }
+                    SessionInspectorArgs::ReadContext {
+                        session_id,
+                        revision,
+                        file,
+                        offset,
+                        limit,
+                    } => {
+                        scoped_context::read(self, &ctx, &session_id, &revision, &file, offset, limit)
+                            .await?
+                    }
+                    _ => unreachable!("fixed context actions checked"),
+                };
+                return Ok(ToolOutcome::Completed(result));
+            }
+            Some("list" | "inspect") if scoped_discovery => {
+                let keys: &[&str] = if action == Some("list") {
+                    &["query", "limit", "cursor"]
+                } else {
+                    &["session_id", "max_chars"]
+                };
+                allow(
+                    keys,
+                    "authorized list accepts only action/query/limit/cursor; inspect accepts only action/session_id/max_chars",
+                )?;
+            }
+            Some("read_slice") => {
+                ToolError::invalid_if(!current, "read_slice requires the session_history_current tool")?;
+                allow(
+                    &["message_id", "offset", "max_chars"],
+                    "read_slice only accepts action, message_id, offset, and max_chars; Session scope and history boundary are runtime-derived",
+                )?;
+            }
+            Some("search_current") => {
+                let keys: &[&str] = if current {
+                    &["query", "limit", "ranking"]
+                } else {
+                    &["query", "limit"]
+                };
+                allow(
+                    keys,
+                    "search_current only accepts action, query, limit and optional ranking on session_history_current; Session scope and compressed-message inclusion are runtime-derived",
+                )?;
+            }
+            Some("read_current") => allow(
+                &["cursor", "direction", "limit", "max_chars", "archived_only"],
+                "read_current only accepts action, cursor, direction, limit, max_chars, and archived_only; Session scope and history boundary are runtime-derived",
+            )?,
+            Some("read_around") => allow(
+                &["message_id", "before_turns", "after_turns", "max_chars"],
+                "read_around only accepts action, message_id, before_turns, after_turns, and max_chars; Session scope and history boundary are runtime-derived",
+            )?,
+            Some("export_context") => allow(
+                &["session_id"],
+                "export_context only accepts action and session_id; caller identity and output paths are runtime-derived",
+            )?,
+            _ => {}
         }
         let parsed: SessionInspectorArgs = serde_json::from_value(args).map_err(|e| {
             ToolError::InvalidArguments(format!("Invalid {} args: {e}", self.name()))
@@ -647,9 +609,10 @@ impl Tool for SessionInspectorTool {
                 }
                 _ => false,
             };
-            if matches!(&parsed, SessionInspectorArgs::Search { .. }) {
-                return Err(ToolError::execution("session_discovery_bounded_scope: global history search is unavailable; use authorized list/inspect or search_current"));
-            }
+            ToolError::fail_if(
+                matches!(&parsed, SessionInspectorArgs::Search { .. }),
+                "session_discovery_bounded_scope: global history search is unavailable; use authorized list/inspect or search_current",
+            )?;
             if other_target {
                 match &parsed {
                     SessionInspectorArgs::ReadMessages { session_id, .. }
@@ -665,9 +628,7 @@ impl Tool for SessionInspectorTool {
                     }
                     SessionInspectorArgs::GetMeta { .. }
                     | SessionInspectorArgs::ReadMessages { .. } => {
-                        if ctx.executing_supervisor_for(caller_session_id).is_none() {
-                            return Err(ToolError::execution("session_discovery_bounded_scope: use inspect for another Session's metadata"));
-                        }
+                        ToolError::fail_if(ctx.executing_supervisor_for(caller_session_id).is_none(), "session_discovery_bounded_scope: use inspect for another Session's metadata")?;
                         host_discovery::require_current_user_supervisor(
                             self.storage.as_ref(),
                             &ctx,
@@ -716,12 +677,8 @@ impl Tool for SessionInspectorTool {
                 }
                 _ => unreachable!("discovery actions checked"),
             }
-            .map_err(|error| {
-                ToolError::Execution(format!("serialize Session discovery: {error}"))
-            })?;
-            return Ok(ToolOutcome::Completed(
-                bamboo_agent_core::tools::ToolResult::text(true, value.to_string()),
-            ));
+            .map_err_context("serialize Session discovery", ToolError::Execution)?;
+            return Ok(ToolOutcome::text(true, value.to_string()));
         }
 
         if (self.access == SessionHistoryAccess::Full || legacy_supervisor_history)
@@ -745,9 +702,7 @@ impl Tool for SessionInspectorTool {
                 .storage
                 .load_supervisor_managed_session(&original, target)
                 .await
-                .map_err(|error| {
-                    ToolError::Execution(format!("Supervisor history denied: {error}"))
-                })?
+                .map_err_context("Supervisor history denied", ToolError::Execution)?
                 .ok_or_else(|| ToolError::execution("managed history target is missing"))?;
             let result = match parsed {
                 SessionInspectorArgs::ReadMessages { session_id, from_end, offset, limit, truncate_chars, include_system, include_tool, include_tool_calls, include_image_urls } => {
@@ -846,9 +801,7 @@ impl Tool for SessionInspectorTool {
                 offset,
                 cursor,
             } => {
-                if cursor.is_some() {
-                    return Err(ToolError::invalid_arguments("list cursors require an installed authorized Session discovery adapter"));
-                }
+                ToolError::invalid_if(cursor.is_some(), "list cursors require an installed authorized Session discovery adapter")?;
                 handlers::handle_list(
                     self,
                     query,

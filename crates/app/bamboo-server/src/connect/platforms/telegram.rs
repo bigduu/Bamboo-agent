@@ -2,12 +2,12 @@
 //! `editMessageText` + `callback_query` added in issue #458 phase 2): no
 //! public IP, no webhook, no WS — just `getUpdates` over plain HTTPS.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use super::{sanitize_reqwest_error, RateLimiter};
+use tokio::sync::mpsc;
 
 use super::super::platform::{
     Button, CallbackQuery, Capabilities, Inbound, InboundMessage, MessageRef, OutboundMessage,
@@ -68,17 +68,13 @@ struct TelegramCallbackQuery {
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
 struct TelegramMessage {
-    #[serde(default)]
     message_id: i64,
     /// Unix timestamp (seconds) — Telegram's own message send time.
-    #[serde(default)]
     date: i64,
-    #[serde(default)]
     chat: TelegramChat,
-    #[serde(default)]
     from: Option<TelegramUser>,
-    #[serde(default)]
     text: Option<String>,
 }
 
@@ -91,55 +87,6 @@ struct TelegramChat {
 #[derive(Debug, Clone, serde::Deserialize)]
 struct TelegramUser {
     id: i64,
-}
-
-/// Per-chat outgoing token bucket: blocks (never drops) until at least
-/// `min_interval` has elapsed since the last send to that chat. Reserves the
-/// next allowed slot atomically under a short-held lock, then sleeps
-/// OUTSIDE the lock — so a chat waiting on its slot never blocks a send to a
-/// different chat.
-struct RateLimiter {
-    next_allowed: AsyncMutex<HashMap<String, tokio::time::Instant>>,
-    min_interval: Duration,
-}
-
-impl RateLimiter {
-    fn new(min_interval: Duration) -> Self {
-        Self {
-            next_allowed: AsyncMutex::new(HashMap::new()),
-            min_interval,
-        }
-    }
-
-    async fn wait(&self, key: &str) {
-        let now = tokio::time::Instant::now();
-        let scheduled = {
-            let mut guard = self.next_allowed.lock().await;
-            let earliest = guard.get(key).copied().unwrap_or(now);
-            let scheduled = earliest.max(now);
-            guard.insert(key.to_string(), scheduled + self.min_interval);
-            // Bound growth (issue #454 follow-up): without this, the map
-            // gains one entry per distinct chat id for the life of the
-            // process, even after a chat goes permanently idle. Sweep out
-            // every entry whose reserved slot has ALREADY elapsed — safe
-            // because a swept key's next `wait()` falls back to `now` via
-            // `unwrap_or(now)` above, i.e. exactly the value we're
-            // discarding, so this never changes scheduling behavior. The
-            // entry this call just inserted is always `> now` (it's
-            // `scheduled + min_interval` with `scheduled >= now`), so it
-            // always survives its own sweep.
-            guard.retain(|_, next_allowed| *next_allowed > now);
-            scheduled
-        };
-        if scheduled > now {
-            tokio::time::sleep(scheduled - now).await;
-        }
-    }
-
-    #[cfg(test)]
-    async fn tracked_chat_count(&self) -> usize {
-        self.next_allowed.lock().await.len()
-    }
 }
 
 pub struct TelegramPlatform {
@@ -180,22 +127,41 @@ impl TelegramPlatform {
         )
     }
 
-    /// Format a `reqwest::Error` for logs/errors WITHOUT the bot token.
-    ///
-    /// Telegram puts the token in the URL path (`/bot<token>/<method>`), and
-    /// `reqwest::Error`'s `Display` includes the request URL when one is
-    /// attached ("error sending request for url (…)"), so a naive
-    /// `format!("{error}")` on any transient network failure would print the
-    /// live token into ordinary server logs. Strip the URL from the error
-    /// (`without_url`) and, belt-and-braces, redact any literal token
-    /// occurrence in whatever text remains (e.g. proxy errors that embed the
-    /// target URL themselves).
-    fn sanitize_error(&self, error: reqwest::Error) -> String {
-        let text = error.without_url().to_string();
-        if self.token.is_empty() {
-            return text;
+    async fn request<T: serde::de::DeserializeOwned + Default>(
+        &self,
+        method: &str,
+        request: reqwest::RequestBuilder,
+    ) -> PlatformResult<Option<T>> {
+        let failure = |stage: &str, error| {
+            let detail = sanitize_reqwest_error(error, &[&self.token]);
+            PlatformError::other(format!("{method} {stage} failed: {detail}"))
+        };
+        let response = request
+            .send()
+            .await
+            .map_err(|error| failure("request", error))?;
+        // Non-2xx responses can contain Telegram's rejection description.
+        let parsed: TelegramResponse<T> = response
+            .json()
+            .await
+            .map_err(|error| failure("response parse", error))?;
+        if !parsed.ok {
+            return Err(PlatformError::other(
+                parsed
+                    .description
+                    .unwrap_or_else(|| format!("{method} returned ok=false")),
+            ));
         }
-        text.replace(&self.token, "[REDACTED]")
+        Ok(parsed.result)
+    }
+
+    async fn post<T: serde::de::DeserializeOwned + Default>(
+        &self,
+        method: &str,
+        form: &[(&str, String)],
+    ) -> PlatformResult<Option<T>> {
+        self.request(method, http_client().post(self.api_url(method)).form(form))
+            .await
     }
 
     async fn get_updates(
@@ -209,8 +175,9 @@ impl TelegramPlatform {
         // adapter correct even if that default ever changes upstream.
         let allowed_updates =
             serde_json::to_string(&["message", "callback_query"]).unwrap_or_default();
-        let response = http_client()
-            .get(self.api_url("getUpdates"))
+        let method = "getUpdates";
+        let request = http_client()
+            .get(self.api_url(method))
             .query(&[
                 ("offset", offset.to_string()),
                 ("timeout", timeout_secs.to_string()),
@@ -219,38 +186,10 @@ impl TelegramPlatform {
             // Generous margin over Telegram's own long-poll timeout so the
             // HTTP client doesn't time out the connection out from under a
             // legitimately-long-held poll.
-            .timeout(Duration::from_secs(timeout_secs + 15))
-            .send()
-            .await
-            .map_err(|error| {
-                PlatformError::other(format!(
-                    "getUpdates request failed: {}",
-                    self.sanitize_error(error)
-                ))
-            })?;
-
-        let parsed: TelegramResponse<Vec<TelegramUpdate>> =
-            response.json().await.map_err(|error| {
-                PlatformError::other(format!(
-                    "getUpdates response parse failed: {}",
-                    self.sanitize_error(error)
-                ))
-            })?;
-
-        if !parsed.ok {
-            return Err(PlatformError::other(
-                parsed
-                    .description
-                    .unwrap_or_else(|| "getUpdates returned ok=false".to_string()),
-            ));
-        }
-        Ok(parsed.result.unwrap_or_default())
+            .timeout(Duration::from_secs(timeout_secs + 15));
+        Ok(self.request(method, request).await?.unwrap_or_default())
     }
 
-    /// Converts a raw update into a bridge-facing [`InboundMessage`].
-    /// Returns `None` for updates this MVP doesn't handle (no `message`, no
-    /// text, no sender) — the caller still advances the offset for these so
-    /// Telegram never re-delivers them.
     fn to_inbound_message(update: &TelegramUpdate) -> Option<InboundMessage> {
         let message = update.message.as_ref()?;
         let text = message.text.clone()?;
@@ -420,34 +359,10 @@ impl Platform for TelegramPlatform {
                 }
             }
 
-            let response = http_client()
-                .post(self.api_url("sendMessage"))
-                .form(&form)
-                .send()
-                .await
-                .map_err(|error| {
-                    PlatformError::other(format!(
-                        "sendMessage request failed: {}",
-                        self.sanitize_error(error)
-                    ))
-                })?;
-
-            let parsed: TelegramResponse<TelegramMessage> =
-                response.json().await.map_err(|error| {
-                    PlatformError::other(format!(
-                        "sendMessage response parse failed: {}",
-                        self.sanitize_error(error)
-                    ))
-                })?;
-
-            if !parsed.ok {
-                return Err(PlatformError::other(
-                    parsed
-                        .description
-                        .unwrap_or_else(|| "sendMessage returned ok=false".to_string()),
-                ));
-            }
-            last_message_id = parsed.result.map(|m| m.message_id);
+            last_message_id = self
+                .post::<TelegramMessage>("sendMessage", &form)
+                .await?
+                .map(|m| m.message_id);
         }
 
         Ok(MessageRef(serde_json::json!({
@@ -475,33 +390,8 @@ impl Platform for TelegramPlatform {
             form.push(("reply_markup", Self::build_reply_markup(buttons)));
         }
 
-        let response = http_client()
-            .post(self.api_url("editMessageText"))
-            .form(&form)
-            .send()
-            .await
-            .map_err(|error| {
-                PlatformError::other(format!(
-                    "editMessageText request failed: {}",
-                    self.sanitize_error(error)
-                ))
-            })?;
-
-        let parsed: TelegramResponse<TelegramMessage> = response.json().await.map_err(|error| {
-            PlatformError::other(format!(
-                "editMessageText response parse failed: {}",
-                self.sanitize_error(error)
-            ))
-        })?;
-
-        if !parsed.ok {
-            // The caller (`connect::render::StreamingRenderer`) degrades to a
-            // fresh `reply()` on any edit error — a stale/too-old message, an
-            // unchanged-content 400, or anything else Telegram rejects.
-            return Err(PlatformError::other(parsed.description.unwrap_or_else(
-                || "editMessageText returned ok=false".to_string(),
-            )));
-        }
+        self.post::<TelegramMessage>("editMessageText", &form)
+            .await?;
         Ok(())
     }
 
@@ -520,30 +410,7 @@ impl Platform for TelegramPlatform {
             form.push(("text", text.to_string()));
         }
 
-        let response = http_client()
-            .post(self.api_url("answerCallbackQuery"))
-            .form(&form)
-            .send()
-            .await
-            .map_err(|error| {
-                PlatformError::other(format!(
-                    "answerCallbackQuery request failed: {}",
-                    self.sanitize_error(error)
-                ))
-            })?;
-
-        let parsed: TelegramResponse<bool> = response.json().await.map_err(|error| {
-            PlatformError::other(format!(
-                "answerCallbackQuery response parse failed: {}",
-                self.sanitize_error(error)
-            ))
-        })?;
-
-        if !parsed.ok {
-            return Err(PlatformError::other(parsed.description.unwrap_or_else(
-                || "answerCallbackQuery returned ok=false".to_string(),
-            )));
-        }
+        self.post::<bool>("answerCallbackQuery", &form).await?;
         Ok(())
     }
 
@@ -555,6 +422,7 @@ impl Platform for TelegramPlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     fn platform_with_stub(base_url: String) -> TelegramPlatform {
         TelegramPlatform::with_options(
@@ -1017,6 +885,31 @@ mod tests {
         // fresh send on this Err — verified in `render.rs`'s
         // `streaming_mode_edit_failure_degrades_to_a_fresh_send` test.
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn rejected_non_success_response_keeps_api_description_or_method() {
+        for (body, expected) in [
+            (
+                serde_json::json!({"ok": false, "description": "not allowed"}),
+                "not allowed",
+            ),
+            (
+                serde_json::json!({"ok": false}),
+                "answerCallbackQuery returned ok=false",
+            ),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(wiremock::ResponseTemplate::new(400).set_body_json(body))
+                .mount(&server)
+                .await;
+            let error = platform_with_stub(server.uri())
+                .answer_callback("cb", None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
     }
 
     #[tokio::test]

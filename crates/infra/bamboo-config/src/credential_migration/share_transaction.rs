@@ -11,6 +11,8 @@ use super::*;
 use crate::config_store::invalid_config;
 use crate::config_store::LockedShareFileStore;
 use crate::{EnvSection, ProvidersSection};
+use bamboo_domain::io_error::optional_io;
+use bamboo_domain::poison::recover_silently;
 
 const OPERATIONS_FILE: &str = "config-share-operations.json";
 const MAX_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
@@ -180,10 +182,8 @@ fn indeterminate() -> ConfigStoreError {
 }
 
 fn bounded_read(path: &Path) -> ConfigStoreResult<Option<Vec<u8>>> {
-    let file = match open_existing_regular_file(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let Some(file) = optional_io(open_existing_regular_file(path))? else {
+        return Ok(None);
     };
     bounded_file(file).map(Some)
 }
@@ -308,9 +308,7 @@ fn section_revision(name: &str, bytes: Option<&[u8]>) -> ConfigStoreResult<u64> 
 pub(crate) fn read_share_snapshot(data_dir: &Path) -> ConfigStoreResult<ShareTransactionSnapshot> {
     let key = data_dir.canonicalize()?;
     let process_lock = {
-        let mut locks = PROCESS_MIGRATION_LOCKS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut locks = recover_silently(PROCESS_MIGRATION_LOCKS.lock());
         if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
             lock
         } else {
@@ -319,9 +317,7 @@ pub(crate) fn read_share_snapshot(data_dir: &Path) -> ConfigStoreResult<ShareTra
             lock
         }
     };
-    let _process_guard = process_lock
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let _process_guard = recover_silently(process_lock.lock());
     let lock = open_existing_regular_file(&data_dir.join(LOCK_FILE))?;
     lock.lock_shared()?;
     let _lock = MigrationLock(lock);
@@ -644,33 +640,12 @@ fn referenced_credentials(
         .filter_map(|item| item.credential_ref.clone())
         .collect();
     refs.extend(env.0.iter().filter_map(|item| item.credential_ref.clone()));
-    for reference in [
+    refs.extend(
         providers
             .providers
-            .openai
-            .as_ref()
-            .and_then(|item| item.credential_ref.clone()),
-        providers
-            .providers
-            .anthropic
-            .as_ref()
-            .and_then(|item| item.credential_ref.clone()),
-        providers
-            .providers
-            .gemini
-            .as_ref()
-            .and_then(|item| item.credential_ref.clone()),
-        providers
-            .providers
-            .bodhi
-            .as_ref()
-            .and_then(|item| item.credential_ref.clone()),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        refs.insert(reference);
-    }
+            .builtins()
+            .filter_map(|(_, p)| p.credential_ref.cloned()),
+    );
     Ok(refs)
 }
 

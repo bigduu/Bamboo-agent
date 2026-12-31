@@ -10,9 +10,8 @@ use bamboo_agent_core::{
     tools::{ToolCall, ToolCallAccumulator, ToolExecutor, ToolSchema},
     AgentError, Message, Role, Session,
 };
-use bamboo_domain::{AgentRuntimeState, SessionKind};
+use bamboo_domain::AgentRuntimeState;
 use bamboo_llm::{LLMChunk, LLMStream};
-use bamboo_metrics::RoundStatus;
 use futures::StreamExt;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -20,10 +19,7 @@ use tokio::sync::{oneshot, Mutex};
 use tokio_util::sync::CancellationToken;
 
 fn settings(session: &Session) -> Option<(String, bool)> {
-    if session.kind != SessionKind::Root
-        || !session.authority_identity.is_ordinary()
-        || session.model_orchestration_only_enabled()
-    {
+    if !session.has_ordinary_root_authority() || session.model_orchestration_only_enabled() {
         return None;
     }
     let snapshot = session.prompt_snapshot.as_ref();
@@ -492,7 +488,7 @@ impl EarlyDispatch for Dispatch<'_> {
             .messages
             .last()
             .filter(|m| {
-                result.round_status == RoundStatus::Success
+                result.round_error.is_none()
                     && !result.awaiting_clarification
                     && m.role == Role::Tool
                     && m.tool_call_id.as_ref() == Some(&call.id)

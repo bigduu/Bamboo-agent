@@ -532,24 +532,28 @@ async fn burst_of_256_independent_sessions_drains_complete_rounds_and_tools() {
         collector.round_started(&round, &session, "model", now);
         collector
             .tx
-            .send(CollectorCommand::ordinary(MetricsMutation::ToolStarted {
-                tool_call_id: tool.clone(),
-                round_id: round.clone(),
-                session_id: session.clone(),
-                tool_name: "test_tool".to_string(),
-                started_at: now,
-            }))
+            .send(CollectorCommand::Mutation(MetricsWrite::Ordinary(
+                MetricsMutation::ToolStarted {
+                    tool_call_id: tool.clone(),
+                    round_id: round.clone(),
+                    session_id: session.clone(),
+                    tool_name: "test_tool".to_string(),
+                    started_at: now,
+                },
+            )))
             .unwrap();
         collector
             .tx
-            .send(CollectorCommand::ordinary(MetricsMutation::ToolCompleted {
-                tool_call_id: tool,
-                completion: ToolCallCompletion {
-                    completed_at: now,
-                    success: true,
-                    error: None,
+            .send(CollectorCommand::Mutation(MetricsWrite::Ordinary(
+                MetricsMutation::ToolCompleted {
+                    tool_call_id: tool,
+                    completion: ToolCallCompletion {
+                        completed_at: now,
+                        success: true,
+                        error: None,
+                    },
                 },
-            }))
+            )))
             .unwrap();
         collector.round_completed(
             &round,

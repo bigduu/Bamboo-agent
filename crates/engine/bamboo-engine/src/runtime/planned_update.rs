@@ -5,9 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bamboo_agent_core::{AgentError, Session};
-use bamboo_domain::{
-    AgentRuntimeState, AgentStatusState, ProviderModelRef, SessionKind, SuspensionState,
-};
+use bamboo_domain::{AgentRuntimeState, AgentStatusState, ProviderModelRef, SuspensionState};
 use tokio::{sync::watch, time::Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -82,8 +80,7 @@ impl<'a> StreamInterruption<'a> {
 }
 
 fn checkpoint_model(session: &Session, config: &AgentLoopConfig) -> Option<ProviderModelRef> {
-    if session.kind != SessionKind::Root
-        || !session.authority_identity.is_ordinary()
+    if !session.has_ordinary_root_authority()
         // A Manager must finish or stop on its current Host. Its replacement
         // cannot promise the desktop an unattended continuation.
         || session.is_project_manager_session()
@@ -197,9 +194,7 @@ pub(crate) fn mark_suspended(session: &mut Session, runtime: &mut AgentRuntimeSt
         resumable: true,
         hook_point: None,
     });
-    session
-        .metadata
-        .insert("runtime.suspend_reason".into(), SUSPEND_REASON.into());
+    session.set_raw_metadata("runtime.suspend_reason", SUSPEND_REASON);
     super::runner::state_bridge::write_runtime_state(session, runtime);
 }
 
@@ -209,8 +204,7 @@ impl ParkedUpdateRoot {
     // This authenticity check must still recognize Manager checkpoints from
     // older Hosts, even though checkpoint_model no longer creates them.
     pub fn matches_checkpoint(&self, session: &Session) -> bool {
-        session.kind == SessionKind::Root
-            && session.authority_identity.is_ordinary()
+        session.has_ordinary_root_authority()
             && !crate::ticket_runtime::is_managed_work_root(session)
             && session.id == self.session_id
             && session.created_at == self.created_at

@@ -11,7 +11,7 @@ use crate::session_app::child_completion_coordinator::{admitted_outcome, team_co
 use bamboo_domain::session::runtime_state::{ChildWaitPolicy, WaitingForChildrenState};
 use bamboo_domain::{Role, Session, SessionCallerReference, SessionMessageBody};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use serde_json::Value;
 
 mod continuation;
 pub(crate) use continuation::host_update;
@@ -74,7 +74,7 @@ pub(crate) struct Review {
 
 /// Read the failure only from an admitted Host outcome. Plain envelopes
 /// carry the terminal error. Typed results carry a sealed reason instead.
-fn report_rejected(outcome: &bamboo_domain::SessionChildOutcome, meta: &serde_json::Value) -> bool {
+fn report_rejected(outcome: &bamboo_domain::SessionChildOutcome, meta: &Value) -> bool {
     outcome.status == "error"
         && meta["child_status"] == "error"
         && meta["child_session_id"] == outcome.child_session_id
@@ -378,10 +378,7 @@ impl Review {
 
     /// A required update has exactly one legal chat target after both
     /// validated outcomes. Do not narrow control/retry or incomplete turns.
-    pub(super) fn pending_update<'a>(
-        &'a self,
-        session: &Session,
-    ) -> Option<(&'a str, serde_json::Value)> {
+    pub(super) fn pending_update<'a>(&'a self, session: &Session) -> Option<(&'a str, Value)> {
         if !self.compact_reports
             || !self.reviewed()
             || self.failed_followup
@@ -531,11 +528,7 @@ pub fn review_delivery(session: &Session) -> Option<ReviewDelivery> {
 
 // The coordinator carries the full seal on plain completions and its digest
 // on typed outcomes. Use a single identity so replays cannot fill two steps.
-pub(crate) fn completion_key(
-    meta: &serde_json::Value,
-    actor: &str,
-    parent: &str,
-) -> Option<String> {
+pub(crate) fn completion_key(meta: &Value, actor: &str, parent: &str) -> Option<String> {
     if meta["child_typed_result_included"] == true {
         let digest = meta["child_completion_source_sha256"].as_str()?;
         return (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -570,9 +563,7 @@ pub(crate) fn accepted_chat(
 }
 
 pub(super) fn source_digest(source: &ChildCompletionSource) -> Option<String> {
-    Some(hex::encode(Sha256::digest(
-        serde_json::to_vec(source).ok()?,
-    )))
+    Some(bamboo_domain::sha256_hex(&serde_json::to_vec(source).ok()?))
 }
 
 /// Never start a new assignment here. Only suspend after a successful
@@ -745,10 +736,7 @@ const COPY_MESSAGES: &str = "Each message is complete. Copy it exactly, without 
 
 /// Only expose exact, non-overlapping chat values for an explicit first
 /// dispatch. Never derive a label from a member's answer or an old task.
-pub(super) fn opening_messages(
-    session: &Session,
-    files: &[&str],
-) -> Option<[serde_json::Value; 2]> {
+pub(super) fn opening_messages(session: &Session, files: &[&str]) -> Option<[Value; 2]> {
     let review = Review::current(session).transpose().ok()?;
     let plan = match &review {
         Some(state) if state.compact_reports && state.steps.iter().all(|s| s.actor.is_none()) => {
@@ -760,11 +748,7 @@ pub(super) fn opening_messages(
     assignments(session, files, plan)
 }
 
-fn assignments(
-    session: &Session,
-    names: &[&str],
-    plan: Option<&Plan>,
-) -> Option<[serde_json::Value; 2]> {
+fn assignments(session: &Session, names: &[&str], plan: Option<&Plan>) -> Option<[Value; 2]> {
     let [first, second] = names else {
         return None;
     };

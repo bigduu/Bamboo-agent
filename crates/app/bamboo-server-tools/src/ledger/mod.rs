@@ -8,20 +8,23 @@
 //! [`LedgerScheduleBridge`] port, which the server implements over its
 //! schedule store — this crate never sees the scheduler directly.
 
+use bamboo_domain::{JsonFields, ResultContext, TaskItemStatus};
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use serde_json::json;
 
 use bamboo_agent_core::tools::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_domain::ledger::input::{
+    parse_datetime, parse_kind, parse_priority, parse_scope, parse_status,
+};
 use bamboo_domain::ledger::{LedgerRecord, LedgerScope, RecordActor, RecordKind, RecordStatus};
 use bamboo_domain::schedule::ScheduleTrigger;
-use bamboo_domain::{TaskItemStatus, TaskPriority};
 use bamboo_engine::project_context::{ProjectContextResolver, SessionProjectIdentity};
-use bamboo_memory::ledger_store::store::new_record_id;
+use bamboo_memory::ledger_store::store::{new_record_id, prepare_upsert};
 use bamboo_memory::ledger_store::{LedgerRecordDocument, LedgerStore, RecordFilter};
 
 mod personal;
@@ -91,7 +94,7 @@ struct LedgerArgs {
     #[serde(default)]
     remind_at: Option<Vec<String>>,
     #[serde(default)]
-    recurrence: Option<serde_json::Value>,
+    recurrence: Option<Value>,
     #[serde(default)]
     timezone: Option<String>,
     #[serde(default)]
@@ -126,66 +129,21 @@ struct LedgerArgs {
     task_ids: Option<Vec<String>>,
 }
 
-fn parse_datetime(raw: &str, field: &str) -> Result<DateTime<Utc>, ToolError> {
-    let trimmed = raw.trim();
-    if let Ok(parsed) = DateTime::parse_from_rfc3339(trimmed) {
-        return Ok(parsed.with_timezone(&Utc));
-    }
-    // Date-only convenience: midnight UTC.
-    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
-        if let Some(midnight) = date.and_hms_opt(0, 0, 0) {
-            return Ok(DateTime::from_naive_utc_and_offset(midnight, Utc));
-        }
-    }
-    Err(ToolError::InvalidArguments(format!(
-        "{field} must be RFC3339 (e.g. 2026-07-20T09:00:00Z) or YYYY-MM-DD, got: {raw}"
-    )))
-}
-
-fn parse_priority(raw: &str) -> Result<TaskPriority, ToolError> {
-    serde_json::from_value(json!(raw.trim().to_ascii_lowercase())).map_err(|_| {
-        ToolError::InvalidArguments(format!(
-            "priority must be one of low|medium|high|critical, got: {raw}"
-        ))
-    })
-}
-
-fn parse_kind(raw: &str) -> Result<RecordKind, ToolError> {
-    RecordKind::parse(raw).ok_or_else(|| ToolError::invalid_arguments("kind cannot be empty"))
-}
-
 impl LedgerArgs {
     fn explicit_scope(&self) -> Result<Option<LedgerScope>, ToolError> {
         self.scope
             .as_deref()
-            .map(|raw| {
-                LedgerScope::parse(raw).ok_or_else(|| {
-                    ToolError::InvalidArguments(format!(
-                        "scope must be global or project, got: {raw}"
-                    ))
-                })
-            })
+            .map(parse_scope)
             .transpose()
+            .map_err(ToolError::InvalidArguments)
     }
 }
 
-fn parse_status(raw: &str) -> Result<RecordStatus, ToolError> {
-    RecordStatus::parse(raw).ok_or_else(|| {
-        ToolError::InvalidArguments(format!(
-            "status must be one of open|in_progress|blocked|done|cancelled|expired, got: {raw}"
-        ))
-    })
-}
-
-fn record_json(doc: &LedgerRecordDocument) -> serde_json::Value {
+fn record_json(doc: &LedgerRecordDocument) -> Value {
     json!({
         "record": doc.record,
         "body": doc.body,
     })
-}
-
-fn json_result(value: serde_json::Value) -> ToolResult {
-    ToolResult::text(true, value.to_string()).with_display_preference("json")
 }
 
 impl LedgerTool {
@@ -222,11 +180,10 @@ impl LedgerTool {
     ) -> Result<Option<String>, ToolError> {
         let explicit = explicit.and_then(bamboo_domain::trim_nonempty);
         let Some(session) = self.session_repo.load(session_id).await else {
-            if explicit.is_some() {
-                return Err(ToolError::invalid_arguments(
-                    "A missing session cannot select an arbitrary project_key",
-                ));
-            }
+            ToolError::invalid_if(
+                explicit.is_some(),
+                "A missing session cannot select an arbitrary project_key",
+            )?;
             return Ok(None);
         };
         match ProjectContextResolver::session_project_identity(&session) {
@@ -240,9 +197,9 @@ impl LedgerTool {
                 let project_store = self.project_store.as_ref().ok_or_else(|| {
                     ToolError::execution("Assigned Project ledger resolution is unavailable")
                 })?;
-                project_store.get(&project_id).map_err(|error| {
-                    ToolError::Execution(format!("Assigned Project is unavailable: {error}"))
-                })?;
+                project_store
+                    .get(&project_id)
+                    .map_err_context("Assigned Project is unavailable", ToolError::Execution)?;
                 Ok(Some(project_id.to_string()))
             }
             SessionProjectIdentity::Invalid { raw, message } => Err(ToolError::Execution(format!(
@@ -257,36 +214,16 @@ impl LedgerTool {
         }
     }
 
-    /// Find a record by id: the explicitly requested scope first, otherwise
-    /// global then the session's project scope.
     async fn locate_record(
         &self,
         id: &str,
-        explicit_scope: Option<LedgerScope>,
+        scope: Option<LedgerScope>,
         project_key: Option<&str>,
     ) -> Result<Option<LedgerRecordDocument>, ToolError> {
-        let candidates: Vec<(LedgerScope, Option<&str>)> = match explicit_scope {
-            Some(LedgerScope::Global) => vec![(LedgerScope::Global, None)],
-            Some(LedgerScope::Project) => vec![(LedgerScope::Project, project_key)],
-            None => vec![
-                (LedgerScope::Global, None),
-                (LedgerScope::Project, project_key),
-            ],
-        };
-        for (scope, key) in candidates {
-            if scope == LedgerScope::Project && key.is_none() {
-                continue;
-            }
-            if let Some(doc) = self
-                .store
-                .get_record(scope, key, id)
-                .await
-                .map_err(|error| ToolError::Execution(format!("Failed to read record: {error}")))?
-            {
-                return Ok(Some(doc));
-            }
-        }
-        Ok(None)
+        self.store
+            .locate_record(id, scope, project_key)
+            .await
+            .map_err_context("Failed to read record", ToolError::Execution)
     }
 
     /// Reconcile managed schedules with the record's current state, persisting
@@ -307,22 +244,15 @@ impl LedgerTool {
     }
 
     fn apply_time_args(record: &mut LedgerRecord, args: &LedgerArgs) -> Result<(), ToolError> {
-        if let Some(raw) = &args.due_at {
-            record.time.due_at = Some(parse_datetime(raw, "due_at")?);
-        }
-        if let Some(raw) = &args.starts_at {
-            record.time.starts_at = Some(parse_datetime(raw, "starts_at")?);
-        }
-        if let Some(raw) = &args.ends_at {
-            record.time.ends_at = Some(parse_datetime(raw, "ends_at")?);
-        }
-        if let Some(raws) = &args.remind_at {
-            let mut parsed = Vec::with_capacity(raws.len());
-            for raw in raws {
-                parsed.push(parse_datetime(raw, "remind_at")?);
-            }
-            record.time.remind_at = parsed;
-        }
+        record
+            .time
+            .apply_input(
+                args.due_at.as_deref(),
+                args.starts_at.as_deref(),
+                args.ends_at.as_deref(),
+                args.remind_at.as_deref(),
+            )
+            .map_err(ToolError::InvalidArguments)?;
         if let Some(raw) = &args.recurrence {
             if raw.is_null() {
                 record.time.recurrence = None;
@@ -343,11 +273,7 @@ impl LedgerTool {
         Ok(())
     }
 
-    async fn handle_upsert(
-        &self,
-        args: &LedgerArgs,
-        session_id: &str,
-    ) -> Result<serde_json::Value, ToolError> {
+    async fn handle_upsert(&self, args: &LedgerArgs, session_id: &str) -> Result<Value, ToolError> {
         let explicit_scope = args.explicit_scope()?;
         let project_key = self
             .resolve_project_key(args.project_key.as_deref(), session_id)
@@ -359,63 +285,33 @@ impl LedgerTool {
             None => None,
         };
 
-        let mut record = match &existing {
-            Some(doc) => doc.record.clone(),
-            None => {
-                let title = args
-                    .title
-                    .as_deref()
-                    .and_then(bamboo_domain::trim_nonempty)
-                    .ok_or_else(|| {
-                        ToolError::invalid_arguments("creating a record requires a title")
-                    })?;
-                let id = args
-                    .id
-                    .as_deref()
-                    .and_then(bamboo_domain::trim_nonempty_owned)
-                    .unwrap_or_else(new_record_id);
-                let kind = match args.kind.as_deref() {
-                    Some(raw) => parse_kind(raw)?,
-                    None => RecordKind::Todo,
-                };
-                let mut record = LedgerRecord::new(id, kind, title);
-                record.source.session_id = Some(session_id.to_string());
-                record.source.created_by = RecordActor::Agent;
-                match explicit_scope {
-                    Some(LedgerScope::Project) => {
-                        record.scope = LedgerScope::Project;
-                        record.project_key =
-                            Some(project_key.map(ToString::to_string).ok_or_else(|| {
-                                ToolError::invalid_arguments(
-                                    "project scope requires an assigned Project",
-                                )
-                            })?);
-                    }
-                    _ => record.scope = LedgerScope::Global,
-                }
-                record
-            }
-        };
-        // Field updates apply to both paths; on update, absent args leave the
-        // existing value untouched.
-        if let Some(title) = args.title.as_deref().and_then(bamboo_domain::trim_nonempty) {
-            record.title = title.to_string();
-        }
-        if existing.is_some() {
-            if let Some(raw) = args.kind.as_deref() {
-                record.kind = parse_kind(raw)?;
+        let (mut record, revision) = prepare_upsert(
+            existing,
+            args.id.as_deref(),
+            args.title.as_deref(),
+            args.kind.as_deref(),
+        )
+        .map_err(ToolError::InvalidArguments)?;
+        if revision.is_none() {
+            record.source.session_id = Some(session_id.to_string());
+            record.source.created_by = RecordActor::Agent;
+            if explicit_scope == Some(LedgerScope::Project) {
+                let key = project_key.ok_or_else(|| {
+                    ToolError::invalid_arguments("project scope requires an assigned Project")
+                })?;
+                record.scope = LedgerScope::Project;
+                record.project_key = Some(key.to_owned());
             }
         }
         if let Some(raw) = args.priority.as_deref() {
-            record.priority = parse_priority(raw)?;
+            record.priority = parse_priority(raw).map_err(ToolError::InvalidArguments)?;
         }
         if let Some(raw) = args.status.as_deref() {
-            let status = parse_status(raw)?;
+            let status = parse_status(raw).map_err(ToolError::InvalidArguments)?;
             record.transition_to(status, args.reason.as_deref());
         }
         if let Some(parent_id) = &args.parent_id {
-            record.relations.parent_id =
-                Some(parent_id.trim().to_string()).filter(|value| !value.is_empty());
+            record.relations.parent_id = bamboo_domain::trim_nonempty_owned(parent_id);
         }
         if let Some(depends_on) = &args.depends_on {
             record.relations.depends_on = depends_on.clone();
@@ -439,16 +335,16 @@ impl LedgerTool {
         }
 
         let body = args.body.clone();
-        let action = if existing.is_some() {
+        let action = if revision.is_some() {
             "update"
         } else {
             "create"
         };
         let doc = self
             .store
-            .write_if_current(record, body, existing.map(|d| d.record.updated_at))
+            .write_if_current(record, body, revision)
             .await
-            .map_err(|error| ToolError::Execution(format!("Failed to write record: {error}")))?
+            .map_err_context("Failed to write record", ToolError::Execution)?
             .ok_or_else(|| ToolError::execution("Ledger record changed. Reload before editing."))?;
         let (doc, warnings) = self.sync_schedules(doc).await;
 
@@ -464,7 +360,7 @@ impl LedgerTool {
         &self,
         args: &LedgerArgs,
         session_id: &str,
-    ) -> Result<serde_json::Value, ToolError> {
+    ) -> Result<Value, ToolError> {
         let id = args
             .id
             .as_deref()
@@ -474,7 +370,8 @@ impl LedgerTool {
             args.status
                 .as_deref()
                 .ok_or_else(|| ToolError::invalid_arguments("transition requires a status"))?,
-        )?;
+        )
+        .map_err(ToolError::InvalidArguments)?;
         let project_key = self
             .resolve_project_key(args.project_key.as_deref(), session_id)
             .await?;
@@ -495,7 +392,7 @@ impl LedgerTool {
                 args.reason.as_deref(),
             )
             .await
-            .map_err(|error| ToolError::Execution(format!("Failed to transition: {error}")))?;
+            .map_err_context("Failed to transition", ToolError::Execution)?;
         let doc = match updated {
             Some(doc) => doc,
             // No-op transition: report current state rather than erroring.
@@ -510,11 +407,7 @@ impl LedgerTool {
         }))
     }
 
-    async fn handle_get(
-        &self,
-        args: &LedgerArgs,
-        session_id: &str,
-    ) -> Result<serde_json::Value, ToolError> {
+    async fn handle_get(&self, args: &LedgerArgs, session_id: &str) -> Result<Value, ToolError> {
         let id = args
             .id
             .as_deref()
@@ -543,7 +436,7 @@ impl LedgerTool {
                 },
             )
             .await
-            .map_err(|error| ToolError::Execution(format!("Failed to list children: {error}")))?;
+            .map_err_context("Failed to list children", ToolError::Execution)?;
 
         Ok(json!({
             "action": "get",
@@ -552,11 +445,7 @@ impl LedgerTool {
         }))
     }
 
-    async fn handle_query(
-        &self,
-        args: &LedgerArgs,
-        session_id: &str,
-    ) -> Result<serde_json::Value, ToolError> {
+    async fn handle_query(&self, args: &LedgerArgs, session_id: &str) -> Result<Value, ToolError> {
         let project_key = self
             .resolve_project_key(args.project_key.as_deref(), session_id)
             .await?;
@@ -585,7 +474,8 @@ impl LedgerTool {
                     .map(|raw| parse_status(raw))
                     .collect::<Result<HashSet<_>, _>>()
             })
-            .transpose()?;
+            .transpose()
+            .map_err(ToolError::InvalidArguments)?;
         let kinds = args
             .kinds
             .as_ref()
@@ -594,7 +484,8 @@ impl LedgerTool {
                     .map(|raw| parse_kind(raw))
                     .collect::<Result<HashSet<_>, _>>()
             })
-            .transpose()?;
+            .transpose()
+            .map_err(ToolError::InvalidArguments)?;
         let filter = RecordFilter {
             statuses,
             kinds,
@@ -604,12 +495,14 @@ impl LedgerTool {
                 .due_before
                 .as_deref()
                 .map(|raw| parse_datetime(raw, "due_before"))
-                .transpose()?,
+                .transpose()
+                .map_err(ToolError::InvalidArguments)?,
             anchor_after: args
                 .due_after
                 .as_deref()
                 .map(|raw| parse_datetime(raw, "due_after"))
-                .transpose()?,
+                .transpose()
+                .map_err(ToolError::InvalidArguments)?,
             include_terminal: args.include_terminal.unwrap_or(false),
             limit: None,
         };
@@ -620,16 +513,15 @@ impl LedgerTool {
 
         let mut records = Vec::new();
         for (scope, key) in &scopes {
-            if *scope == LedgerScope::Project && key.is_none() {
-                return Err(ToolError::invalid_arguments(
-                    "project scope requires an assigned Project",
-                ));
-            }
+            ToolError::invalid_if(
+                *scope == LedgerScope::Project && key.is_none(),
+                "project scope requires an assigned Project",
+            )?;
             let docs = self
                 .store
                 .list_records(*scope, key.as_deref(), &filter)
                 .await
-                .map_err(|error| ToolError::Execution(format!("Failed to query: {error}")))?;
+                .map_err_context("Failed to query", ToolError::Execution)?;
             records.extend(docs.into_iter().map(|doc| doc.record));
         }
         let total = records.len();
@@ -643,11 +535,7 @@ impl LedgerTool {
         }))
     }
 
-    async fn handle_agenda(
-        &self,
-        args: &LedgerArgs,
-        session_id: &str,
-    ) -> Result<serde_json::Value, ToolError> {
+    async fn handle_agenda(&self, args: &LedgerArgs, session_id: &str) -> Result<Value, ToolError> {
         let project_key = self
             .resolve_project_key(args.project_key.as_deref(), session_id)
             .await?;
@@ -663,7 +551,7 @@ impl LedgerTool {
             .store
             .agenda(&scopes, Utc::now(), horizon)
             .await
-            .map_err(|error| ToolError::Execution(format!("Failed to build agenda: {error}")))?;
+            .map_err_context("Failed to build agenda", ToolError::Execution)?;
         Ok(json!({
             "action": "agenda",
             "horizon_days": horizon,
@@ -675,7 +563,7 @@ impl LedgerTool {
         &self,
         args: &LedgerArgs,
         session_id: &str,
-    ) -> Result<serde_json::Value, ToolError> {
+    ) -> Result<Value, ToolError> {
         let parent_id = args
             .parent_id
             .as_deref()
@@ -708,7 +596,7 @@ impl LedgerTool {
         let mut created = Vec::with_capacity(children.len());
         for child in children {
             let kind = match child.kind.as_deref() {
-                Some(raw) => parse_kind(raw)?,
+                Some(raw) => parse_kind(raw).map_err(ToolError::InvalidArguments)?,
                 None => parent.record.kind.clone(),
             };
             let mut record = LedgerRecord::new(new_record_id(), kind, child.title.trim());
@@ -718,10 +606,13 @@ impl LedgerTool {
             record.source.session_id = Some(session_id.to_string());
             record.source.created_by = RecordActor::Agent;
             if let Some(raw) = child.due_at.as_deref() {
-                record.time.due_at = Some(parse_datetime(raw, "children[].due_at")?);
+                record.time.due_at = Some(
+                    parse_datetime(raw, "children[].due_at")
+                        .map_err(ToolError::InvalidArguments)?,
+                );
             }
             if let Some(raw) = child.priority.as_deref() {
-                record.priority = parse_priority(raw)?;
+                record.priority = parse_priority(raw).map_err(ToolError::InvalidArguments)?;
             }
             if let Some(tags) = &child.tags {
                 record.tags = bamboo_memory::memory_store::normalize_tags(tags.iter());
@@ -730,9 +621,7 @@ impl LedgerTool {
                 .store
                 .write_record(record, child.body.clone())
                 .await
-                .map_err(|error| {
-                    ToolError::Execution(format!("Failed to write child record: {error}"))
-                })?;
+                .map_err_context("Failed to write child record", ToolError::Execution)?;
             created.push(doc.record);
         }
 
@@ -747,7 +636,7 @@ impl LedgerTool {
         &self,
         args: &LedgerArgs,
         session_id: &str,
-    ) -> Result<serde_json::Value, ToolError> {
+    ) -> Result<Value, ToolError> {
         let session = self
             .session_repo
             .load(session_id)
@@ -787,9 +676,7 @@ impl LedgerTool {
                 .filter(|item| item.status != TaskItemStatus::Completed)
                 .collect(),
         };
-        if selected.is_empty() {
-            return Err(ToolError::execution("no matching task items to promote"));
-        }
+        ToolError::fail_if(selected.is_empty(), "no matching task items to promote")?;
 
         // Task-item ids are session-local; co-promoted parents/dependencies are
         // remapped onto the new record ids, references to unpromoted items drop.
@@ -827,9 +714,7 @@ impl LedgerTool {
                 .store
                 .write_record(record, body)
                 .await
-                .map_err(|error| {
-                    ToolError::Execution(format!("Failed to promote task item: {error}"))
-                })?;
+                .map_err_context("Failed to promote task item", ToolError::Execution)?;
             created.push(doc.record);
         }
 
@@ -842,11 +727,8 @@ impl LedgerTool {
 
 #[async_trait]
 impl Tool for LedgerTool {
-    fn name(&self) -> &str {
-        "ledger"
-    }
-
-    fn description(&self) -> &str {
+    bamboo_agent_core::static_tool_metadata!(
+        "ledger",
         "Personal ledger for todos, events, reminders, and habits. Use the read-only \
          agenda action when the task needs today's agenda, upcoming events, or due commitments. \
          Use this tool to record a user's commitment, deadline, appointment, or recurring \
@@ -855,10 +737,10 @@ impl Tool for LedgerTool {
          RFC3339 or YYYY-MM-DD; remind_at/recurrence become real fired reminders), \
          transition (done/cancel/block/reopen), get, query (by status/kind/time window), \
          agenda (overdue + next 24h + upcoming), decompose (split a record into child \
-         records), promote (lift the current session's Task list into durable records)."
-    }
+         records), promote (lift the current session's Task list into durable records).",
+    );
 
-    fn parameters_schema(&self) -> serde_json::Value {
+    fn parameters_schema(&self) -> Value {
         // Built in two json! expansions: one deeply-nested literal blows the
         // macro recursion limit.
         let children_schema = json!({
@@ -917,10 +799,9 @@ impl Tool for LedgerTool {
         })
     }
 
-    fn classify(&self, args: &serde_json::Value) -> ToolClass {
+    fn classify(&self, args: &Value) -> ToolClass {
         let action = args
-            .get("action")
-            .and_then(|value| value.as_str())
+            .str_field("action")
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
@@ -930,17 +811,10 @@ impl Tool for LedgerTool {
         }
     }
 
-    async fn invoke(
-        &self,
-        args: serde_json::Value,
-        ctx: ToolCtx,
-    ) -> Result<ToolOutcome, ToolError> {
-        let session_id = ctx
-            .session_id()
-            .ok_or_else(|| ToolError::execution("ledger requires a session_id in tool context"))?;
-        let parsed: LedgerArgs = serde_json::from_value(args).map_err(|error| {
-            ToolError::InvalidArguments(format!("Invalid ledger args: {error}"))
-        })?;
+    async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
+        let session_id = ctx.require_session_id("ledger")?;
+        let parsed: LedgerArgs = serde_json::from_value(args)
+            .map_err_context("Invalid ledger args", ToolError::InvalidArguments)?;
 
         let value = match parsed.action.trim().to_ascii_lowercase().as_str() {
             "upsert" => self.handle_upsert(&parsed, session_id).await?,
@@ -956,6 +830,6 @@ impl Tool for LedgerTool {
                 )))
             }
         };
-        Ok(ToolOutcome::Completed(json_result(value)))
+        Ok(ToolOutcome::Completed(ToolResult::json(value)))
     }
 }

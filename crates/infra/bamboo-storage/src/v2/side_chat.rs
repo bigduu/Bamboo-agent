@@ -19,7 +19,7 @@ impl SessionStoreV2 {
         validate_session_id(source_id)?;
         let directory = self.bamboo_home_dir.join("side-chat-locks");
         fs::create_dir_all(&directory).await?;
-        let path = directory.join(format!("{:x}", Sha256::digest(source_id.as_bytes())));
+        let path = directory.join(bamboo_domain::sha256_hex(source_id.as_bytes()));
         tokio::task::spawn_blocking(move || {
             let file = std::fs::OpenOptions::new()
                 .read(true)
@@ -56,17 +56,11 @@ impl SessionStoreV2 {
         {
             return Ok(None);
         }
-        let lifecycle = self.lock_session_lifecycle_shared().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
-        let session_write = self.acquire_session_maintenance_lock(source_id).await?;
-        let guards = DefaultWriterGuards::shared(lifecycle, task, session_write);
+        let guards = self.lock_shared_maintenance(source_id).await?;
         let Some(source) = self.load_session_unlocked(source_id).await? else {
             return Ok(None);
         };
-        if source.kind != SessionKind::Root
-            || source.parent_session_id.is_some()
-            || !source.authority_identity.is_ordinary()
-        {
+        if !source.has_ordinary_root_authority() || source.parent_session_id.is_some() {
             return Ok(None);
         }
         let rel = Self::default_writer_rel_path(&source)?;

@@ -1,4 +1,5 @@
 use actix_web::{web, HttpResponse, Result};
+use bamboo_domain::ResultContext;
 
 use crate::app_state::AppState;
 use crate::handlers::agent::sessions::session_not_found;
@@ -20,9 +21,10 @@ pub async fn get_system_prompt_snapshot(
             .storage
             .load_session(&session_id)
             .await
-            .map_err(|error| {
-                crate::error::json_internal_server_error(format!("Failed to load session: {error}"))
-            })? {
+            .map_err_context(
+                "Failed to load session",
+                crate::error::json_internal_server_error,
+            )? {
             Some(session) => session,
             None => {
                 return Ok(session_not_found(&session_id));

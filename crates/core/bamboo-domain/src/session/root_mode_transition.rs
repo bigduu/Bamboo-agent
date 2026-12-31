@@ -111,9 +111,8 @@ impl RootChatModePrecondition {
     /// A recorded no-op or recovery may advance the operation epoch without
     /// changing the tool mode already in force for an admitted turn.
     pub fn matches_tool_mode(&self, session: &Session) -> bool {
-        session.kind == super::SessionKind::Root
+        session.has_ordinary_root_authority()
             && session.parent_session_id.is_none()
-            && session.authority_identity.is_ordinary()
             && session.root_tool_authority_revision == self.tool_authority_revision
             && session.root_mode_birth_token() == self.birth_token
     }

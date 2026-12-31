@@ -1,3 +1,4 @@
+use bamboo_domain::JsonFields;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use tokio::sync::mpsc;
@@ -31,8 +32,7 @@ pub(super) fn is_legacy_permission_pause(result: &ToolResult) -> bool {
     result.success
         && result.display_preference.as_deref() == Some("request_permissions")
         && serde_json::from_str::<serde_json::Value>(&result.result).is_ok_and(|payload| {
-            payload.get("status").and_then(serde_json::Value::as_str)
-                == Some("awaiting_permission_approval")
+            payload.str_field("status") == Some("awaiting_permission_approval")
         })
 }
 
@@ -45,35 +45,19 @@ fn stable_plan_hash(plan: &str) -> String {
 fn resolve_section_id(
     sections: Option<&PlanSectionArtifact>,
     task_id: Option<&str>,
-    step_id: Option<&str>,
 ) -> Option<String> {
-    let sections = sections?;
-
-    if let Some(step_id) = step_id {
-        if let Some(section) = sections.sections.iter().find(|section| {
-            section.id == step_id
+    let id = task_id?;
+    sections?
+        .sections
+        .iter()
+        .find(|section| {
+            section.id == id
                 || section
                     .anchor_terms
                     .iter()
-                    .any(|term| term.eq_ignore_ascii_case(step_id))
-        }) {
-            return Some(section.id.clone());
-        }
-    }
-
-    if let Some(task_id) = task_id {
-        if let Some(section) = sections.sections.iter().find(|section| {
-            section.id == task_id
-                || section
-                    .anchor_terms
-                    .iter()
-                    .any(|term| term.eq_ignore_ascii_case(task_id))
-        }) {
-            return Some(section.id.clone());
-        }
-    }
-
-    None
+                    .any(|term| term.eq_ignore_ascii_case(id))
+        })
+        .map(|section| section.id.clone())
 }
 
 fn task_ordinal(session: &Session, task_id: &str) -> Option<u32> {
@@ -132,8 +116,7 @@ fn maybe_persist_exit_plan_file(
 ) -> Option<String> {
     let payload = serde_json::from_str::<serde_json::Value>(result_payload).ok()?;
     let plan = payload
-        .get("plan")
-        .and_then(|value| value.as_str())
+        .str_field("plan")
         .and_then(bamboo_domain::trim_nonempty)?;
     let app_data_dir = config.app_data_dir.as_ref()?;
     let store = PlanStore::new(app_data_dir).ok()?;
@@ -145,10 +128,10 @@ fn maybe_persist_exit_plan_file(
     let next_task_id = next_pending_task_id(session, active_task_id.as_deref());
     let last_completed_task_id = last_completed_task_id(session);
 
-    let active_section_id = resolve_section_id(sections.as_ref(), active_task_id.as_deref(), None);
-    let next_section_id = resolve_section_id(sections.as_ref(), next_task_id.as_deref(), None);
+    let active_section_id = resolve_section_id(sections.as_ref(), active_task_id.as_deref());
+    let next_section_id = resolve_section_id(sections.as_ref(), next_task_id.as_deref());
     let last_completed_section_id =
-        resolve_section_id(sections.as_ref(), last_completed_task_id.as_deref(), None);
+        resolve_section_id(sections.as_ref(), last_completed_task_id.as_deref());
 
     let round_hint = session
         .agent_runtime_state
@@ -311,10 +294,7 @@ pub(super) async fn suspend_for_pending_question(
         pq.allow_custom,
         pq.source,
     );
-    session.metadata.insert(
-        "runtime.suspend_reason".to_string(),
-        "awaiting_clarification".to_string(),
-    );
+    session.set_raw_metadata("runtime.suspend_reason", "awaiting_clarification");
 
     if !defer_question {
         publish_question(config, session, event_tx, session_id).await;
@@ -448,10 +428,7 @@ pub(super) async fn maybe_handle_user_question_tool(context: UserQuestionToolCon
             session_id,
             tool_call.function.name
         );
-        session.metadata.insert(
-            "runtime.suspend_reason".to_string(),
-            "awaiting_parent_approval".to_string(),
-        );
+        session.set_raw_metadata("runtime.suspend_reason", "awaiting_parent_approval");
         if !defer_question {
             publish_question(config, session, event_tx, session_id).await;
         }
@@ -466,10 +443,7 @@ pub(super) async fn maybe_handle_user_question_tool(context: UserQuestionToolCon
         question_payload.allow_custom,
         bamboo_agent_core::PendingQuestionSource::PauseTool,
     );
-    session.metadata.insert(
-        "runtime.suspend_reason".to_string(),
-        "awaiting_clarification".to_string(),
-    );
+    session.set_raw_metadata("runtime.suspend_reason", "awaiting_clarification");
 
     if !defer_question {
         publish_question(config, session, event_tx, session_id).await;
@@ -494,7 +468,7 @@ async fn try_delegate_child_approval(
     let parent_session_id = session.parent_session_id.clone()?;
 
     let payload: serde_json::Value = serde_json::from_str(raw_result).ok()?;
-    if payload.get("status").and_then(|v| v.as_str()) != Some("awaiting_permission_approval") {
+    if payload.str_field("status") != Some("awaiting_permission_approval") {
         // A non-permission user question (e.g. ExitPlanMode / conclusion) — not
         // an approval to delegate.
         return None;
@@ -504,18 +478,15 @@ async fn try_delegate_child_approval(
         .map(|value| {
             value
                 .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| value.to_string())
+                .map_or_else(|| value.to_string(), str::to_string)
         })
         .unwrap_or_default();
     let resource = payload
-        .get("resource")
-        .and_then(|value| value.as_str())
+        .str_field("resource")
         .unwrap_or_default()
         .to_string();
     let question = payload
-        .get("question")
-        .and_then(|value| value.as_str())
+        .str_field("question")
         .unwrap_or("Permission required")
         .to_string();
 

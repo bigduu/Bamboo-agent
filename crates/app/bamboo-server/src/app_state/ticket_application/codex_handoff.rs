@@ -169,11 +169,10 @@ impl TicketApplication {
                 bamboo_projects::resolve_git_common_dir(binding).map_err(|_| unavailable())?;
             let selected_git =
                 bamboo_projects::resolve_git_common_dir(selected).map_err(|_| unavailable())?;
-            if binding_git.is_none() || binding_git != selected_git {
-                return Err(Error::denied(
-                    "Work checkout no longer matches the selected Project",
-                ));
-            }
+            Error::deny_if(
+                binding_git.is_none() || binding_git != selected_git,
+                "Work checkout no longer matches the selected Project",
+            )?;
         }
         bamboo_projects::canonicalize_workspace_path(selected).map_err(|_| unavailable())
     }
@@ -314,7 +313,7 @@ impl TicketApplication {
             .handoff_cwd(&snapshot, work, attempt, &offer.selector.project_id)
             .await?
             != offer.cwd
-            || service.published()?.0 != commit
+            || service.published_commit()? != commit
         {
             return Err(Error::RevisionConflict);
         }

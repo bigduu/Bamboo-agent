@@ -1,3 +1,5 @@
+use bamboo_domain::JsonFields;
+use bamboo_domain::ResultContext;
 use std::sync::Arc;
 
 use crate::config::GoldConfig;
@@ -32,8 +34,7 @@ pub(crate) async fn evaluate_gold_state_for_pending_question(
     let iteration = session
         .agent_runtime_state
         .as_ref()
-        .map(|runtime| runtime.round.current_round)
-        .unwrap_or(0);
+        .map_or(0, |runtime| runtime.round.current_round);
 
     let (event_tx, mut event_rx) = mpsc::channel::<AgentEvent>(8);
     let session_sender = state.get_session_event_sender(session_id).await;
@@ -52,7 +53,7 @@ pub(crate) async fn evaluate_gold_state_for_pending_question(
         iteration,
     )
     .await
-    .map_err(|error| error.to_string());
+    .stringify_err();
 
     drop(event_tx);
     let _ = forwarder.await;
@@ -74,22 +75,14 @@ pub(crate) async fn evaluate_gold_state_with_target(
         configured_limit,
     } = target;
     let task_context = TaskLoopContext::from_session(session);
-    let budget_provider = provider.clone();
-    let budget_model = model.clone();
-    let acquire_dispatch_guard = async move {
-        crate::runtime::runner::auxiliary_budget::acquire(
-            &budget_provider,
-            &budget_model,
-            configured_limit,
-        )
-        .await
-    };
+    let acquire_dispatch_guard =
+        crate::runtime::runner::auxiliary_budget::acquire(&provider, &model, configured_limit);
 
     crate::runtime::gold_evaluation::evaluate_gold_with_dispatch(
         session,
         task_context.as_ref(),
         gold_config,
-        provider,
+        provider.as_ref(),
         &crate::runtime::gold_evaluation::GoldEvalFrame {
             event_tx,
             session_id,
@@ -172,8 +165,8 @@ pub(crate) async fn evaluate_gold_auto_answer_question_with_target(
     );
     let stream = stream
         .await
-        .map_err(|error| format!("provider bootstrap failed: {error}"))?
-        .map_err(|error| format!("provider call failed: {error}"))?;
+        .error_context("provider bootstrap failed")?
+        .error_context("provider call failed")?;
     let stream_output = crate::runtime::stream::handler::consume_llm_stream_silent_with_context(
         stream,
         &cancel_token,
@@ -181,7 +174,7 @@ pub(crate) async fn evaluate_gold_auto_answer_question_with_target(
         &timeout_context,
     )
     .await
-    .map_err(|error| format!("stream handling failed: {error}"))?;
+    .error_context("stream handling failed")?;
 
     Ok(
         parse_gold_auto_answer_decision(&stream_output.tool_calls).unwrap_or_else(|| {
@@ -215,8 +208,7 @@ async fn resolve_gold_provider_and_model(
             crate::runtime::config::normalize_auxiliary_evaluation_max_concurrency(
                 config
                     .extra
-                    .get("auxiliary_evaluation_max_concurrency")
-                    .and_then(serde_json::Value::as_u64),
+                    .u64_field("auxiliary_evaluation_max_concurrency"),
             );
         let explicit_model = gold_config
             .model_name
@@ -230,20 +222,19 @@ async fn resolve_gold_provider_and_model(
                 &provider_name,
                 state.provider_registry(),
             )
-            .map_err(|error| format!("Configured Gold fallback route is unavailable: {error}"))?
+            .error_context("Configured Gold fallback route is unavailable")?
             {
-                let selected_provider = config
-                    .defaults
-                    .as_ref()
-                    .map(|defaults| {
+                let selected_provider = config.defaults.as_ref().map_or_else(
+                    || provider_name.clone(),
+                    |defaults| {
                         defaults
                             .fast
                             .as_ref()
                             .unwrap_or(&defaults.chat)
                             .provider
                             .clone()
-                    })
-                    .unwrap_or_else(|| provider_name.clone());
+                    },
+                );
                 return Ok(gold_auxiliary_target(
                     fast.provider,
                     fast.model_name,
@@ -265,9 +256,7 @@ async fn resolve_gold_provider_and_model(
         if locked {
             if let Some(provider) = state
                 .get_provider_for_model_ref_with_config(&config, &target)
-                .map_err(|error| {
-                    format!("Configured Gold provider/model route is unavailable: {error}")
-                })?
+                .error_context("Configured Gold provider/model route is unavailable")?
             {
                 return Ok(gold_auxiliary_target(
                     provider,
@@ -321,9 +310,10 @@ async fn resolve_gold_provider_and_model(
 }
 
 fn gold_provider_name(config: &bamboo_config::Config, session: &Session) -> String {
-    session_effective_model_ref(session)
-        .map(|r| r.provider.clone())
-        .unwrap_or_else(|| config.effective_default_provider().to_string())
+    session_effective_model_ref(session).map_or_else(
+        || config.effective_default_provider().to_string(),
+        |r| r.provider.clone(),
+    )
 }
 
 fn gold_auxiliary_target(

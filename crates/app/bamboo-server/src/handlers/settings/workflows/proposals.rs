@@ -5,16 +5,17 @@ use bamboo_domain::{ProjectId, WorkflowRunDefinition, WorkflowRunStatus, Workflo
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::app_state::AppState;
 use crate::handlers::workflow_runs::workflow_error;
 use crate::workflow::{readonly_workflow_tool, skill_curator_definition};
+use crate::{app_state::AppState, error::ResponseResult};
 
 use super::{
     definition_publication,
     definitions::{
-        error, publication_error, read_authoring_snapshot, scope_for, skill_bytes,
-        stored_definition, validate_definition, verify_authored_skill,
+        error, publication_error, read_authoring_snapshot, skill_bytes, stored_definition,
+        validate_definition, verify_authored_skill,
     },
+    handlers::clone_target_scope,
     types::CloneWorkflowTarget,
 };
 
@@ -81,17 +82,13 @@ pub async fn start_workflow_proposal(
             "Workflow teaching text is missing or too large",
         );
     }
-    let args = match proposal_args(
+    let args = crate::error::or_respond!(direct: proposal_args(
         &state,
         &session_id,
         instruction,
         body.workflow_id.as_deref(),
     )
-    .await
-    {
-        Ok(args) => args,
-        Err(problem) => return *problem,
-    };
+    .await);
     match state
         .workflow_runs
         .start_skill_curator(&session_id, args)
@@ -114,11 +111,11 @@ async fn proposal_args(
     session_id: &str,
     instruction: &str,
     workflow_id: Option<&str>,
-) -> Result<Value, Box<HttpResponse>> {
+) -> ResponseResult<Value> {
     if workflow_id.is_some() {
         definition_publication::require_update_support().map_err(publication_error)?;
     }
-    let scope = scope_for(state, CloneWorkflowTarget::Project, Some(session_id)).await?;
+    let scope = clone_target_scope(state, CloneWorkflowTarget::Project, Some(session_id)).await?;
     let project_id = scope
         .project_id
         .as_ref()
@@ -184,10 +181,7 @@ pub async fn get_workflow_proposal(
             snapshot.output,
         )
         .await;
-        match proposal {
-            Ok(result) => body["result"] = result,
-            Err(problem) => return *problem,
-        }
+        body["result"] = crate::error::or_respond!(direct:proposal);
     }
     response(StatusCode::OK, body)
 }
@@ -197,8 +191,8 @@ async fn proposal_result(
     session_id: &str,
     args: Value,
     output: Option<Value>,
-) -> Result<Value, Box<HttpResponse>> {
-    let scope = scope_for(state, CloneWorkflowTarget::Project, Some(session_id)).await?;
+) -> ResponseResult<Value> {
+    let scope = clone_target_scope(state, CloneWorkflowTarget::Project, Some(session_id)).await?;
     let project_id = scope
         .project_id
         .as_ref()
@@ -225,7 +219,7 @@ fn project_output(
     project_id: &ProjectId,
     base: Option<ProposalBase>,
     output: Value,
-) -> Result<Value, Box<HttpResponse>> {
+) -> ResponseResult<Value> {
     // The Workflow Agent port returns its provenance-checked ChildReport.
     let summary = output["summary"]
         .as_str()

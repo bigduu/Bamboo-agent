@@ -7,15 +7,20 @@
 //! plumbing; the real agent execution (query vs steer) lives in the handler the
 //! caller supplies.
 
+use bamboo_domain::poison::recover_silently;
+use bamboo_domain::{json_size, JsonFields};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::future::Future;
+use std::hash::Hash;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::oneshot;
 
 use bamboo_subagent::executor::SubAgentReplyBudget;
 use bamboo_subagent::{
     ActorEventBatch, ActorEventQos, AdmittedSet, AgentRef, InboxKind, InboxMessage, MsgId,
-    ReplyBody,
+    ReplyBody, SteerMessage,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -128,41 +133,24 @@ where
     H: Fn(InboxMessage, CancellationToken) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Handled> + Send + 'static,
 {
-    serve_mailbox_full_with_lifecycle(endpoint, me, token, handler, shutdown, tls_config, None)
-        .await
-        .map(|_| ())
-}
-
-async fn serve_mailbox_full_with_lifecycle<H, Fut>(
-    endpoint: &str,
-    me: AgentRef,
-    token: &str,
-    handler: H,
-    shutdown: CancellationToken,
-    tls_config: Option<Arc<rustls::ClientConfig>>,
-    idle_timeout: Option<Duration>,
-) -> BrokerResult<ServeExitReason>
-where
-    H: Fn(InboxMessage, CancellationToken) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Handled> + Send + 'static,
-{
-    serve_mailbox_full_with_lifecycle_and_owner_loss(
+    serve_mailbox_full_with_lifecycle(
         endpoint,
         me,
         token,
         handler,
         shutdown,
         tls_config,
-        idle_timeout,
+        None,
         CancellationToken::new(),
         false,
         None,
     )
     .await
+    .map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn serve_mailbox_full_with_lifecycle_and_owner_loss<H, Fut>(
+async fn serve_mailbox_full_with_lifecycle<H, Fut>(
     endpoint: &str,
     me: AgentRef,
     token: &str,
@@ -206,7 +194,7 @@ where
         }
         let _ = signal.send(());
     }
-    serve_loop_with_timeouts_and_owner_loss(
+    serve_loop_with_timeouts(
         &mut client,
         &me,
         handler,
@@ -466,20 +454,7 @@ impl ActorBrokerUplink {
         };
         let message = InboxMessage::new(MsgId::new(), self.source.clone(), InboxKind::Event, body)
             .with_correlation_id(correlation_id.clone());
-        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-        if self
-            .events
-            .send(ActorEventCommand::Durable {
-                to: to.to_string(),
-                message,
-                result: result_tx,
-            })
-            .await
-            .is_err()
-        {
-            return false;
-        }
-        matches!(result_rx.await, Ok(Ok(_)))
+        self.deliver_ordered(to, message).await.is_ok()
     }
 }
 
@@ -608,38 +583,13 @@ where
         idle_timeout,
         DEFAULT_CONNECTION_DRAIN_TIMEOUT,
         DEFAULT_ABORT_JOIN_TIMEOUT,
-    )
-    .await
-}
-
-async fn serve_loop_with_timeouts<H, Fut>(
-    client: &mut BrokerClient,
-    me: &AgentRef,
-    handler: H,
-    shutdown: CancellationToken,
-    idle_timeout: Option<Duration>,
-    connection_drain_timeout: Duration,
-    abort_join_timeout: Duration,
-) -> BrokerResult<ServeExitReason>
-where
-    H: Fn(InboxMessage, CancellationToken) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Handled> + Send + 'static,
-{
-    serve_loop_with_timeouts_and_owner_loss(
-        client,
-        me,
-        handler,
-        shutdown,
-        idle_timeout,
-        connection_drain_timeout,
-        abort_join_timeout,
         CancellationToken::new(),
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn serve_loop_with_timeouts_and_owner_loss<H, Fut>(
+async fn serve_loop_with_timeouts<H, Fut>(
     client: &mut BrokerClient,
     me: &AgentRef,
     handler: H,
@@ -672,16 +622,41 @@ where
     // `reply_tx` keep-alive in `serve_mcp_proxy`. #144/#45.
     let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<Completion>();
 
-    let mut messages_open = true;
-    let mut exit_reason = ServeExitReason::ConnectionClosed;
+    let mut shutdown_requested = false;
     let idle_sleep =
         tokio::time::sleep(idle_timeout.unwrap_or_else(|| Duration::from_secs(365 * 24 * 60 * 60)));
     tokio::pin!(idle_sleep);
     let connection_drain_sleep = tokio::time::sleep(Duration::from_secs(365 * 24 * 60 * 60));
     tokio::pin!(connection_drain_sleep);
-    let mut connection_lost = false;
-    let mut connection_failure = None;
+    let restart_idle = |timer: std::pin::Pin<&mut tokio::time::Sleep>| {
+        if let Some(timeout) = idle_timeout {
+            timer.reset(tokio::time::Instant::now() + timeout);
+        }
+    };
+    // Connection loss overrides graceful shutdown. Stop admissions and wire I/O,
+    // revoke ownership, then bound how long we wait for admitted work to exit.
+    let disconnect = |active: &HashMap<MsgId, InflightHandler>,
+                      timer: std::pin::Pin<&mut tokio::time::Sleep>,
+                      failure: Option<BrokerError>| {
+        owner_loss.cancel();
+        for handler in active.values() {
+            handler.cancel.cancel();
+        }
+        timer.reset(tokio::time::Instant::now() + connection_drain_timeout);
+        Some(failure.map_or(Ok(ServeExitReason::ConnectionClosed), Err))
+    };
+    let mut disconnected = None;
     loop {
+        // Also check after a rejected FencedRun, which skips admission via continue.
+        if inflight.is_empty() {
+            if let Some(result) = disconnected {
+                return result;
+            }
+            if shutdown_requested {
+                return Ok(ServeExitReason::ShutdownRequested);
+            }
+        }
+        let messages_open = !shutdown_requested && disconnected.is_none();
         tokio::select! {
             // `biased`: drain finished handlers (arm A) ahead of a graceful-stop
             // signal (arm B) ahead of pulling new work/cancels (arm C), so
@@ -707,44 +682,34 @@ where
                     continue;
                 };
                 let delivery_count = completed.deliveries;
-                let retire = matches!(handled, Handled::LeaveAndDisconnect);
-                let remember_completion = matches!(handled, Handled::Reply(_) | Handled::Ack);
+                let (acknowledge, retire) = match handled {
+                    Handled::Reply(_) | Handled::Ack => (true, false),
+                    Handled::Leave => (false, false),
+                    Handled::LeaveAndDisconnect => (false, true),
+                };
                 // The reader marks death before closing its event lanes. This
                 // closes the completion-vs-close select race: even if this
                 // biased arm wins first, it must not write to the dead socket
                 // or return early while other handlers remain detached.
-                if !connection_lost && !client.reader_alive() {
-                    messages_open = false;
-                    exit_reason = ServeExitReason::ConnectionClosed;
-                    connection_lost = true;
-                    owner_loss.cancel();
-                    for handler in inflight.values() {
-                        handler.cancel.cancel();
-                    }
-                    connection_drain_sleep.as_mut().reset(
-                        tokio::time::Instant::now() + connection_drain_timeout,
-                    );
+                if disconnected.is_none() && !client.reader_alive() {
+                    disconnected = disconnect(&inflight, connection_drain_sleep.as_mut(), None);
                 }
                 // Once the connection is known dead, no reply or ack can reach
                 // the broker. Still consume completions so cooperative handlers
                 // are joined and the bounded drain can finish cleanly.
-                let wire_result = if !connection_lost {
+                let wire_result = if disconnected.is_none() {
                     async {
-                        match handled {
-                        Handled::Reply(answer) => {
-                            let reply = InboxMessage::new(MsgId::new(),me.clone(),InboxKind::Reply,serde_json::to_value(ReplyBody { answer })
-                                    .unwrap_or_else(|_| serde_json::json!({}))).with_correlation_id(id.clone());
+                        if let Handled::Reply(answer) = handled {
+                            let reply_id = MsgId::new();
+                            let body = serde_json::to_value(ReplyBody { answer }).unwrap_or_else(|_| serde_json::json!({}));
+                            let reply = InboxMessage::new(reply_id, me.clone(), InboxKind::Reply, body)
+                                .with_correlation_id(id.clone());
                             client.deliver(&reply_to, reply).await?;
+                        }
+                        if acknowledge {
                             for _ in 0..delivery_count {
                                 client.ack(id.clone()).await?;
                             }
-                        }
-                        Handled::Ack => {
-                            for _ in 0..delivery_count {
-                                client.ack(id.clone()).await?;
-                            }
-                        }
-                        Handled::Leave | Handled::LeaveAndDisconnect => {}
                         }
                         Ok::<(), BrokerError>(())
                     }
@@ -755,38 +720,16 @@ where
                 let _ = completed.task.join().await;
                 if let Err(error) = wire_result {
                     tracing::warn!(%error, "broker worker completion delivery failed; cancelling remaining handlers");
-                    messages_open = false;
-                    connection_lost = true;
-                    owner_loss.cancel();
-                    connection_failure = Some(error);
-                    for handler in inflight.values() {
-                        handler.cancel.cancel();
-                    }
-                    connection_drain_sleep.as_mut().reset(
-                        tokio::time::Instant::now() + connection_drain_timeout,
-                    );
-                } else if retire && !connection_lost {
+                    disconnected = disconnect(&inflight, connection_drain_sleep.as_mut(), Some(error));
+                } else if retire && disconnected.is_none() {
                     tracing::warn!(message_id = %id.as_str(), "worker lost Run ownership or critical uplink; retiring without ACK");
-                    messages_open = false;
-                    connection_lost = true;
-                    owner_loss.cancel();
-                    connection_failure = Some(BrokerError::Transport(
+                    disconnected = disconnect(&inflight, connection_drain_sleep.as_mut(), Some(BrokerError::Transport(
                         "worker lost Run ownership or critical uplink; Run remains retryable".into(),
-                    ));
-                    for handler in inflight.values() {
-                        handler.cancel.cancel();
-                    }
-                    connection_drain_sleep.as_mut().reset(
-                        tokio::time::Instant::now() + connection_drain_timeout,
-                    );
-                } else if !connection_lost && remember_completion {
+                    )));
+                } else if disconnected.is_none() && acknowledge {
                     completed_admissions.insert(id);
                 }
-                if let Some(timeout) = idle_timeout {
-                    idle_sleep
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + timeout);
-                }
+                restart_idle(idle_sleep.as_mut());
             }
             // B. Graceful stop requested (#49): stop pulling new work but keep
             //    admitted handlers uncancelled and the connection open so arm A
@@ -796,8 +739,7 @@ where
             //    after we've already stopped pulling) doesn't re-trigger.
             _ = shutdown.cancelled(), if messages_open => {
                 tracing::info!("broker worker: graceful shutdown requested — draining in-flight work");
-                messages_open = false;
-                exit_reason = ServeExitReason::ShutdownRequested;
+                shutdown_requested = true;
             }
             // C. The next inbound message OR out-of-band cancel (demuxed over one
             //    `&mut client` borrow). A cancel trips the matching in-flight run's
@@ -807,38 +749,15 @@ where
             // Keep observing the transport while a graceful shutdown drains.
             // Admission is closed below, but a subsequent real disconnect must
             // still upgrade the drain to cancel+deadline semantics.
-            event = client.next_message_or_cancel(), if !connection_lost => match event {
+            event = client.next_message_or_cancel(), if disconnected.is_none() => match event {
                 crate::client::ServeEvent::Cancel(Some(cid)) => {
-                    if let Some(timeout) = idle_timeout {
-                        idle_sleep
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + timeout);
-                    }
+                    restart_idle(idle_sleep.as_mut());
                     if let Some(handler) = inflight.get(&cid) {
                         handler.cancel.cancel();
                     }
                 }
-                // Cancel lane closed (reader gone). The message lane is fed by the
-                // same reader, so cancel every admitted handler and join cooperative
-                // completions without dead-socket I/O, bounded by the drain timer.
-                crate::client::ServeEvent::Cancel(None) => {
-                    messages_open = false;
-                    exit_reason = ServeExitReason::ConnectionClosed;
-                    connection_lost = true;
-                    owner_loss.cancel();
-                    for handler in inflight.values() {
-                        handler.cancel.cancel();
-                    }
-                    connection_drain_sleep.as_mut().reset(
-                        tokio::time::Instant::now() + connection_drain_timeout,
-                    );
-                }
                 crate::client::ServeEvent::Message(Some(msg)) if messages_open => {
-                    if let Some(timeout) = idle_timeout {
-                        idle_sleep
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + timeout);
-                    }
+                    restart_idle(idle_sleep.as_mut());
                     // A Run may have reached this connection's reader queue
                     // before another subscriber replaced it. The broker's
                     // enqueue/replay fence alone cannot retract such a frame.
@@ -861,16 +780,7 @@ where
                         };
                         if !current {
                             tracing::warn!(run_id = %msg.id.as_str(), "queued FencedRun no longer owns this WorkerHost connection; retaining it for broker recovery");
-                            messages_open = false;
-                            exit_reason = ServeExitReason::ConnectionClosed;
-                            connection_lost = true;
-                            owner_loss.cancel();
-                            for handler in inflight.values() {
-                                handler.cancel.cancel();
-                            }
-                            connection_drain_sleep.as_mut().reset(
-                                tokio::time::Instant::now() + connection_drain_timeout,
-                            );
+                            disconnected = disconnect(&inflight, connection_drain_sleep.as_mut(), None);
                             continue;
                         }
                     }
@@ -881,16 +791,7 @@ where
                         // never run the handler or emit a duplicate reply.
                         if let Err(error) = client.ack(id).await {
                             tracing::warn!(%error, "broker worker duplicate ack failed; cancelling remaining handlers");
-                            messages_open = false;
-                            connection_lost = true;
-                            owner_loss.cancel();
-                            connection_failure = Some(error);
-                            for handler in inflight.values() {
-                                handler.cancel.cancel();
-                            }
-                            connection_drain_sleep.as_mut().reset(
-                                tokio::time::Instant::now() + connection_drain_timeout,
-                            );
+                            disconnected = disconnect(&inflight, connection_drain_sleep.as_mut(), Some(error));
                         }
                     } else if let Some(active) = inflight.get_mut(&id) {
                         // Coalesce an at-least-once duplicate into the active
@@ -932,17 +833,8 @@ where
                 crate::client::ServeEvent::Message(Some(_)) => {}
                 // Connection closed: cancel every admitted handler and join
                 // cooperative completions, bounded by the drain timer.
-                crate::client::ServeEvent::Message(None) => {
-                    messages_open = false;
-                    exit_reason = ServeExitReason::ConnectionClosed;
-                    connection_lost = true;
-                    owner_loss.cancel();
-                    for handler in inflight.values() {
-                        handler.cancel.cancel();
-                    }
-                    connection_drain_sleep.as_mut().reset(
-                        tokio::time::Instant::now() + connection_drain_timeout,
-                    );
+                crate::client::ServeEvent::Message(None) | crate::client::ServeEvent::Cancel(None) => {
+                    disconnected = disconnect(&inflight, connection_drain_sleep.as_mut(), None);
                 }
             },
             _ = &mut idle_sleep,
@@ -953,11 +845,10 @@ where
                     shutdown_reason = "idle_timeout",
                     "broker worker reached its true-idle deadline"
                 );
-                messages_open = false;
-                exit_reason = ServeExitReason::IdleTimeout;
+                return Ok(ServeExitReason::IdleTimeout);
             }
             _ = &mut connection_drain_sleep,
-                if connection_lost && !inflight.is_empty() =>
+                if disconnected.is_some() && !inflight.is_empty() =>
             {
                 let mut stuck_ids = inflight
                     .keys()
@@ -997,17 +888,7 @@ where
                 });
             }
         }
-
-        // Graceful shutdown reaches here after normal delivered+acked completion;
-        // disconnect reaches here after cancellation and join without wire I/O.
-        if !messages_open && inflight.is_empty() {
-            if let Some(error) = connection_failure {
-                return Err(error);
-            }
-            break;
-        }
     }
-    Ok(exit_reason)
 }
 
 /// Convenience wrapper for `serve_mailbox` whose `Arc`-shared handler answers
@@ -1174,7 +1055,7 @@ where
     let paired_mode = admission.as_ref().map(|a| a.mode);
     let (uplink, _uplink_owners) =
         ActorBrokerUplink::connect(endpoint, &me, token, &tls_config).await?;
-    let context: Arc<tokio::sync::Mutex<Vec<serde_json::Value>>> =
+    let context: Arc<tokio::sync::Mutex<Vec<Value>>> =
         Arc::new(tokio::sync::Mutex::new(Vec::new()));
     // `serve_loop` intentionally overlaps mailbox handlers. Executor-backed
     // Run/Ask/Task work needs an additional isolation boundary: production
@@ -1186,9 +1067,9 @@ where
     // Per-run coordination so a SEPARATE Steer / ApprovalReply mailbox message can
     // reach the channels of the Run it belongs to (the Run + its control messages
     // arrive as independent messages handled by independent tasks).
-    let coords: RunCoords = Arc::new(std::sync::Mutex::new(HashMap::new()));
-    let waiters: ApprovalWaiters = Arc::new(std::sync::Mutex::new(HashMap::new()));
-    let tree_waiters: TreeWaiters = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let coords: RunCoords = Default::default();
+    let waiters: ApprovalWaiters = Default::default();
+    let tree_waiters: TreeWaiters = Default::default();
     let me_owned = me.clone();
     let approval_timeout = DEFAULT_APPROVAL_TIMEOUT;
     let readiness = shutdown.clone();
@@ -1196,7 +1077,7 @@ where
     let owner_loss = CancellationToken::new();
     let handler_owner_loss = owner_loss.clone();
     let environment_lease_v1 = executor.supports_environment_lease_v1();
-    serve_mailbox_full_with_lifecycle_and_owner_loss(
+    serve_mailbox_full_with_lifecycle(
         endpoint,
         me,
         token,
@@ -1268,10 +1149,9 @@ where
                         if let Some(run_id) = &msg.correlation_id {
                             let steer = decode_steer_body(&msg.body, Some(msg.id.as_str()));
                             if let Some(steer) = steer {
-                                let coords =
-                                    coords.lock().unwrap_or_else(|error| error.into_inner());
-                                if let Some(coord) = coords.get(run_id) {
-                                    let _ = coord.steer_tx.send(steer);
+                                let coords = recover_silently(coords.lock());
+                                if let Some(steer_tx) = coords.get(run_id) {
+                                    let _ = steer_tx.send(steer);
                                 }
                             }
                         }
@@ -1280,18 +1160,9 @@ where
                     // Approval decision for a gated tool a Run proxied up: wake the
                     // waiting tool call, keyed by the approval-request id in the body.
                     InboxKind::ApprovalReply => {
-                        let id = msg
-                            .body
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_string();
-                        let approved = msg
-                            .body
-                            .get("approved")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        if let Some(tx) = approval_waiters_lock(&waiters).remove(&id) {
+                        let id = msg.body.str_field("id").unwrap_or_default();
+                        let approved = msg.body.bool_field("approved").unwrap_or(false);
+                        if let Some(tx) = recover_silently(waiters.lock()).remove(id) {
                             let _ = tx.send(approved);
                         }
                         Handled::Ack
@@ -1300,12 +1171,8 @@ where
                     | InboxKind::PeerTargetsReply
                     | InboxKind::PeerMessageReply
                     | InboxKind::SubAgentReply) => {
-                        let id = msg
-                            .body
-                            .get("id")
-                            .and_then(|value| value.as_str())
-                            .unwrap_or_default();
-                        let mut pending = tree_waiters_lock(&tree_waiters);
+                        let id = msg.body.str_field("id").unwrap_or_default();
+                        let mut pending = recover_silently(tree_waiters.lock());
                         if pending.get(id).is_some_and(|waiter| {
                             waiter.parent == msg.from
                                 && msg.correlation_id.as_ref() == Some(&waiter.run_id)
@@ -1313,10 +1180,9 @@ where
                         }) {
                             if let Some(waiter) = pending.remove(id) {
                                 let bounded = |field: &str, limit: usize| {
-                                    msg.body.get(field).filter(|value| {
-                                        serde_json::to_vec(value)
-                                            .is_ok_and(|bytes| bytes.len() <= limit)
-                                    })
+                                    msg.body
+                                        .get(field)
+                                        .filter(|value| json_size::fits(value, limit))
                                 };
                                 let result = match kind {
                                     InboxKind::OwnedTreeReply => bounded("page", 8192),
@@ -1354,124 +1220,62 @@ where
 
 /// Live steer channel for a running [`InboxKind::Run`], keyed by run id so an
 /// out-of-band [`InboxKind::Steer`] message can be pushed into the run's inbox.
-struct RunCoord {
-    steer_tx: tokio::sync::mpsc::UnboundedSender<bamboo_subagent::SteerMessage>,
-}
-type RunCoords = Arc<std::sync::Mutex<HashMap<MsgId, RunCoord>>>;
+type RunCoords = Pending<MsgId, tokio::sync::mpsc::UnboundedSender<SteerMessage>>;
+type ApprovalWaiters = Pending<String, oneshot::Sender<bool>>;
+type TreeWaiters = Pending<String, TreeReplyWaiter>;
 
-struct RunCoordRegistration {
-    coords: RunCoords,
-    run_id: MsgId,
+type Pending<K, V> = Arc<std::sync::Mutex<HashMap<K, V>>>;
+
+/// Runs and host requests can be aborted at any await. Register before
+/// delivery and remove synchronously, even if there is no next poll.
+#[must_use = "dropping the registration removes its sender"]
+struct Registration<'a, K: Eq + Hash, V> {
+    pending: &'a Pending<K, V>,
+    id: K,
 }
 
-impl Drop for RunCoordRegistration {
+fn register<K: Eq + Hash + Clone, V>(
+    pending: &Pending<K, V>,
+    id: K,
+    value: V,
+) -> Registration<'_, K, V> {
+    recover_silently(pending.lock()).insert(id.clone(), value);
+    Registration { pending, id }
+}
+
+impl<K: Eq + Hash, V> Drop for Registration<'_, K, V> {
     fn drop(&mut self) {
-        self.coords
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&self.run_id);
+        recover_silently(self.pending.lock()).remove(&self.id);
     }
 }
-/// Pending gated-tool approvals a Run proxied up, keyed by approval-request id;
-/// an [`InboxKind::ApprovalReply`] fulfils the matching one.
-type ApprovalWaiters = Arc<std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>>;
 
 struct TreeReplyWaiter {
     subagent_budget: SubAgentReplyBudget,
     parent: AgentRef,
     run_id: MsgId,
     kind: InboxKind,
-    reply: tokio::sync::oneshot::Sender<Option<serde_json::Value>>,
+    reply: tokio::sync::oneshot::Sender<Option<Value>>,
 }
-type TreeWaiters = Arc<std::sync::Mutex<HashMap<String, TreeReplyWaiter>>>;
-
-fn tree_waiters_lock(
-    waiters: &TreeWaiters,
-) -> std::sync::MutexGuard<'_, HashMap<String, TreeReplyWaiter>> {
-    waiters
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-struct TreeWaiterRegistration {
-    waiters: TreeWaiters,
-    id: String,
-}
-
-impl Drop for TreeWaiterRegistration {
-    fn drop(&mut self) {
-        tree_waiters_lock(&self.waiters).remove(&self.id);
-    }
-}
-
-fn approval_waiters_lock(
-    waiters: &ApprovalWaiters,
-) -> std::sync::MutexGuard<'_, HashMap<String, tokio::sync::oneshot::Sender<bool>>> {
-    waiters
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Synchronous drop cleanup is important here: if the approval task itself is
-/// aborted while awaiting a decision, its future never gets another async poll
-/// in which to remove the registered sender.
-struct ApprovalWaiterRegistration {
-    waiters: ApprovalWaiters,
-    approval_id: String,
-}
-
-impl ApprovalWaiterRegistration {
-    fn new(waiters: &ApprovalWaiters, approval_id: &str) -> Self {
-        Self {
-            waiters: Arc::clone(waiters),
-            approval_id: approval_id.to_string(),
-        }
-    }
-}
-
-impl Drop for ApprovalWaiterRegistration {
-    fn drop(&mut self) {
-        approval_waiters_lock(&self.waiters).remove(&self.approval_id);
-    }
-}
-
-async fn deliver_approval_request(
+/// One registration covers both the broker receipt and the decision.
+/// Only a failed delivery poisons the uplink. Owner loss, a lost sender
+/// or an expired decision deny this request.
+async fn request_approval(
     delivery: impl Future<Output = BrokerResult<MsgId>>,
-    waiters: &ApprovalWaiters,
-    approval_id: &str,
-    owner_cancel: &CancellationToken,
-) -> BrokerResult<bool> {
-    let result = tokio::select! {
-        biased;
-        _ = owner_cancel.cancelled() => None,
-        result = delivery => Some(result),
-    };
-    match result {
-        Some(Ok(_)) => Ok(true),
-        Some(Err(error)) => {
-            tracing::warn!(approval_id, %error, "approval request delivery failed; denying fail-closed");
-            approval_waiters_lock(waiters).remove(approval_id);
-            Err(error)
-        }
-        None => {
-            approval_waiters_lock(waiters).remove(approval_id);
-            Ok(false)
-        }
-    }
-}
-
-/// Wait for one approval decision without retaining the sender forever. Every
-/// terminal path removes the map entry: normal reply may have removed it first,
-/// while timeout, owner cancellation, and sender loss clean it up here.
-async fn await_approval_decision(
-    waiters: &ApprovalWaiters,
-    approval_id: &str,
-    receiver: tokio::sync::oneshot::Receiver<bool>,
+    registration: Registration<'_, String, oneshot::Sender<bool>>,
+    receiver: &mut oneshot::Receiver<bool>,
     owner_cancel: &CancellationToken,
     timeout: Duration,
-) -> bool {
-    let _registration = ApprovalWaiterRegistration::new(waiters, approval_id);
-    let approved = tokio::select! {
+) -> BrokerResult<bool> {
+    let approval_id = registration.id.as_str();
+    tokio::select! {
+        biased;
+        _ = owner_cancel.cancelled() => return Ok(false),
+        result = delivery => if let Err(error) = result {
+            tracing::warn!(approval_id, %error, "approval request delivery failed; denying fail-closed");
+            return Err(error);
+        },
+    }
+    Ok(tokio::select! {
         biased;
         _ = owner_cancel.cancelled() => {
             tracing::warn!(approval_id, "approval denied because the owner connection was lost");
@@ -1486,8 +1290,7 @@ async fn await_approval_decision(
             );
             false
         }
-    };
-    approved
+    })
 }
 
 /// Drive a full child session ([`InboxKind::Run`]) over the bus: parse the
@@ -1604,14 +1407,7 @@ where
     let (sink, mut events, mut controls) = EventSink::channel_with_control();
     // Steer: register this run's steer inbox so out-of-band Steer messages route in.
     let (steer_tx, steer_inbox) = SteerInbox::channel();
-    coords
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .insert(run_id.clone(), RunCoord { steer_tx });
-    let registration = RunCoordRegistration {
-        coords: coords.clone(),
-        run_id: run_id.clone(),
-    };
+    let registration = register(coords, run_id.clone(), steer_tx);
     // Approval: a host bridge on the sink; its requests are pumped to the parent.
     let (host_bridge, mut host_rx) = HostBridge::channel();
     let sink = sink.with_host_bridge(host_bridge);
@@ -1644,6 +1440,19 @@ where
             InboxMessage::new(MsgId::new(), me_fwd.clone(), kind, body)
                 .with_correlation_id(run_id_fwd.clone())
         };
+        let send = |batch| uplink_fwd.send_event_batch(&parent_fwd, &run_id_fwd, batch);
+        let push = async |batcher: &mut ActorEventBatcher, event| {
+            for batch in batcher.push(event) {
+                if !send(batch).await {
+                    return false;
+                }
+            }
+            true
+        };
+        let flush_pending = async |batcher: &mut ActorEventBatcher| match batcher.flush() {
+            Some(batch) => send(batch).await,
+            None => true,
+        };
         let mut flush = tokio::time::interval(Duration::from_millis(20));
         flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         flush.tick().await;
@@ -1666,12 +1475,12 @@ where
                         // this control. Drain/flush it on the ordered event lane
                         // before asking the Host for provider permission.
                         while let Ok(event) = events.try_recv() {
-                            for batch in event_batcher.push(event) {
-                                if !forward_actor_event_batch(&uplink_fwd, &parent_fwd, &run_id_fwd, batch).await { return critical_failure(); }
+                            if !push(&mut event_batcher, event).await {
+                                return critical_failure();
                             }
                         }
-                        if let Some(batch) = event_batcher.flush() {
-                            if !forward_actor_event_batch(&uplink_fwd, &parent_fwd, &run_id_fwd, batch).await { return critical_failure(); }
+                        if !flush_pending(&mut event_batcher).await {
+                            return critical_failure();
                         }
                         let Ok(body) = serde_json::to_value(bamboo_subagent::proto::InitialInputControl::Request { request }) else { return critical_failure(); };
                         if uplink_fwd.deliver_ordered(&parent_fwd, emit(InboxKind::SessionMessageAdmitted, body)).await.is_err() { return critical_failure(); }
@@ -1693,57 +1502,27 @@ where
                     None => controls_open = false,
                 },
                 _ = flush.tick(), if !legacy_event_wire && event_batcher.has_pending() => {
-                    if let Some(batch) = event_batcher.flush() {
-                        if !forward_actor_event_batch(
-                            &uplink_fwd,
-                            &parent_fwd,
-                            &run_id_fwd,
-                            batch,
-                        )
-                        .await
-                        {
-                            return critical_failure();
-                        }
+                    if !flush_pending(&mut event_batcher).await {
+                        return critical_failure();
                     }
                 },
                 event = events.recv(), if events_open => match event {
                     Some(event) => {
-                        if legacy_event_wire {
-                            if uplink_fwd
-                                .deliver_ordered(
-                                    &parent_fwd,
-                                    emit(InboxKind::Event, event),
-                                )
-                                .await
-                                .is_err()
-                            {
-                                return critical_failure();
-                            }
-                            continue;
-                        }
-                        for batch in event_batcher.push(event) {
-                            if !forward_actor_event_batch(
-                                &uplink_fwd,
-                                &parent_fwd,
-                                &run_id_fwd,
-                                batch,
-                            )
-                            .await
-                            {
-                                return critical_failure();
-                            }
+                        let ok = if legacy_event_wire {
+                            uplink_fwd.deliver_ordered(&parent_fwd, emit(InboxKind::Event, event)).await.is_ok()
+                        } else {
+                            push(&mut event_batcher, event).await
+                        };
+                        if !ok {
+                            return critical_failure();
                         }
                     }
                     None => events_open = false,
                 },
             }
         }
-        if !legacy_event_wire {
-            if let Some(batch) = event_batcher.flush() {
-                if !forward_actor_event_batch(&uplink_fwd, &parent_fwd, &run_id_fwd, batch).await {
-                    return critical_failure();
-                }
-            }
+        if !legacy_event_wire && !flush_pending(&mut event_batcher).await {
+            return critical_failure();
         }
         let outcome = tokio::select! {
             biased;
@@ -1795,144 +1574,104 @@ where
                     None => break,
                 },
             };
-            if matches!(
-                req.kind,
-                HostRequestKind::OwnedTree
-                    | HostRequestKind::PeerTargets
-                    | HostRequestKind::PeerSend
-                    | HostRequestKind::SubAgent
-            ) {
-                let request_id = MsgId::new();
-                let request_id_str = format!("{request_id:?}");
-                let (kind, reply_kind, body, timeout) = match req.kind {
-                    HostRequestKind::OwnedTree => (
-                        InboxKind::OwnedTreeRequest,
-                        InboxKind::OwnedTreeReply,
-                        serde_json::json!({
-                            "id": request_id_str,
-                            "cursor": req.body.get("cursor").cloned().unwrap_or_default(),
-                        }),
-                        Duration::from_secs(8),
-                    ),
-                    HostRequestKind::PeerTargets => (
-                        InboxKind::PeerTargetsRequest,
-                        InboxKind::PeerTargetsReply,
-                        serde_json::json!({"id":request_id_str}),
-                        Duration::from_secs(8),
-                    ),
-                    HostRequestKind::PeerSend => (
-                        InboxKind::PeerMessageRequest,
-                        InboxKind::PeerMessageReply,
-                        serde_json::json!({"id":request_id_str,"request":req.body}),
-                        Duration::from_secs(10),
-                    ),
-                    HostRequestKind::SubAgent => {
-                        let mut body = serde_json::json!({
-                            "id": request_id_str,
-                            "tool_call_id": req.body.get("tool_call_id"),
-                            "args": req.body.get("args"),
-                        });
-                        if let Some(message_id) = req.body.get("assistant_message_id") {
-                            body["assistant_message_id"] = message_id.clone();
-                        }
-                        (
-                            InboxKind::SubAgentRequest,
-                            InboxKind::SubAgentReply,
-                            body,
-                            Duration::from_secs(30),
-                        )
-                    }
-                    HostRequestKind::Approval => unreachable!(),
-                };
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                tree_waiters_lock(&tree_waiters_drain).insert(
-                    request_id_str.clone(),
-                    TreeReplyWaiter {
-                        subagent_budget: SubAgentReplyBudget::for_request(&body["args"]),
-                        parent: parent_actor_appr.clone(),
-                        run_id: run_id_appr.clone(),
-                        kind: reply_kind,
-                        reply: tx,
-                    },
-                );
-                let _registration = TreeWaiterRegistration {
-                    waiters: tree_waiters_drain.clone(),
-                    id: request_id_str.clone(),
-                };
-                let message = InboxMessage::new(MsgId::new(), me.clone(), kind, body)
+            let id = format!("{:?}", MsgId::new());
+            let mut body = serde_json::json!({"id":id});
+            let (kind, reply_kind, seconds) = match req.kind {
+                HostRequestKind::Approval => {
+                    body["request"] = req.body;
+                    let (atx, mut arx) = oneshot::channel();
+                    let m = InboxMessage::new(
+                        MsgId::new(),
+                        me.clone(),
+                        InboxKind::ApprovalRequest,
+                        body,
+                    )
                     .with_correlation_id(run_id_appr.clone());
-                let delivered = tokio::select! {
-                    _ = approval_cancel.cancelled() => false,
-                    result = tokio::time::timeout(timeout,
-                        uplink_appr.deliver_control(&parent, message)) => result.is_ok_and(|result| result.is_ok()),
-                };
-                let result = if delivered {
-                    tokio::select! {
-                        _ = approval_cancel.cancelled() => None,
-                        result = tokio::time::timeout(timeout, rx) => result.ok().and_then(Result::ok).flatten(),
-                    }
-                } else {
-                    None
-                };
-                let reply = match req.kind {
-                    HostRequestKind::OwnedTree => serde_json::json!({ "page": result }),
-                    HostRequestKind::PeerTargets => serde_json::json!({ "listing": result }),
-                    HostRequestKind::PeerSend => serde_json::json!({ "receipt": result }),
-                    _ => result.unwrap_or_else(|| {
-                        serde_json::json!({
-                            "error": "canonical SubAgent operation unavailable"
-                        })
-                    }),
-                };
-                let _ = req.reply.send(reply);
-                continue;
-            }
-            let approval_id = MsgId::new();
-            let approval_id_str = format!("{approval_id:?}");
-            let (atx, arx) = tokio::sync::oneshot::channel::<bool>();
-            approval_waiters_lock(&waiters_drain).insert(approval_id_str.clone(), atx);
-            // Own the registration before the first fallible/awaiting delivery
-            // operation. If this whole approval task is aborted while delivery
-            // is waiting for its broker receipt, Drop still removes the sender.
-            let _registration = ApprovalWaiterRegistration::new(&waiters_drain, &approval_id_str);
-            let m = InboxMessage::new(
-                MsgId::new(),
-                me.clone(),
-                InboxKind::ApprovalRequest,
-                serde_json::json!({ "id": approval_id_str, "request": req.body }),
-            )
-            .with_correlation_id(run_id_appr.clone());
-            let delivered = deliver_approval_request(
-                uplink_appr.deliver_control(&parent, m),
-                &waiters_drain,
-                &approval_id_str,
-                &approval_cancel,
-            )
-            .await;
-            match delivered {
-                Ok(true) => {}
-                Ok(false) => {
-                    let _ = req.reply.send(serde_json::json!({ "approved": false }));
+                    let approval = register(&waiters_drain, id, atx);
+                    let Ok(approved) = request_approval(
+                        uplink_appr.deliver_control(&parent, m),
+                        approval,
+                        &mut arx,
+                        &approval_cancel,
+                        approval_timeout,
+                    )
+                    .await
+                    else {
+                        failure_appr.cancel();
+                        fatal_appr.cancel();
+                        readiness_appr.cancel();
+                        approval_cancel.cancel();
+                        let _ = req.reply.send(serde_json::json!({ "approved": false }));
+                        break;
+                    };
+                    let _ = req.reply.send(serde_json::json!({ "approved": approved }));
                     continue;
                 }
-                Err(_) => {
-                    failure_appr.cancel();
-                    fatal_appr.cancel();
-                    readiness_appr.cancel();
-                    approval_cancel.cancel();
-                    let _ = req.reply.send(serde_json::json!({ "approved": false }));
-                    break;
+                HostRequestKind::OwnedTree => {
+                    body["cursor"] = req.body.get("cursor").cloned().unwrap_or_default();
+                    (InboxKind::OwnedTreeRequest, InboxKind::OwnedTreeReply, 8)
                 }
-            }
-            let approved = await_approval_decision(
-                &waiters_drain,
-                &approval_id_str,
-                arx,
-                &approval_cancel,
-                approval_timeout,
-            )
-            .await;
-            let _ = req.reply.send(serde_json::json!({ "approved": approved }));
+                HostRequestKind::PeerTargets => (
+                    InboxKind::PeerTargetsRequest,
+                    InboxKind::PeerTargetsReply,
+                    8,
+                ),
+                HostRequestKind::PeerSend => {
+                    body["request"] = req.body;
+                    (
+                        InboxKind::PeerMessageRequest,
+                        InboxKind::PeerMessageReply,
+                        10,
+                    )
+                }
+                HostRequestKind::SubAgent => {
+                    body["tool_call_id"] = req.body["tool_call_id"].clone();
+                    body["args"] = req.body["args"].clone();
+                    if let Some(message_id) = req.body.get("assistant_message_id") {
+                        body["assistant_message_id"] = message_id.clone();
+                    }
+                    (InboxKind::SubAgentRequest, InboxKind::SubAgentReply, 30)
+                }
+            };
+            let timeout = Duration::from_secs(seconds);
+            let (tx, rx) = oneshot::channel();
+            let _registration = register(
+                &tree_waiters_drain,
+                id,
+                TreeReplyWaiter {
+                    subagent_budget: SubAgentReplyBudget::for_request(&body["args"]),
+                    parent: parent_actor_appr.clone(),
+                    run_id: run_id_appr.clone(),
+                    kind: reply_kind,
+                    reply: tx,
+                },
+            );
+            let message = InboxMessage::new(MsgId::new(), me.clone(), kind, body)
+                .with_correlation_id(run_id_appr.clone());
+            let delivered = tokio::select! {
+                _ = approval_cancel.cancelled() => false,
+                result = tokio::time::timeout(timeout,
+                    uplink_appr.deliver_control(&parent, message)) => result.is_ok_and(|result| result.is_ok()),
+            };
+            let result = if delivered {
+                tokio::select! {
+                    _ = approval_cancel.cancelled() => None,
+                    result = tokio::time::timeout(timeout, rx) => result.ok().and_then(Result::ok).flatten(),
+                }
+            } else {
+                None
+            };
+            let reply = match req.kind {
+                HostRequestKind::OwnedTree => serde_json::json!({ "page": result }),
+                HostRequestKind::PeerTargets => serde_json::json!({ "listing": result }),
+                HostRequestKind::PeerSend => serde_json::json!({ "receipt": result }),
+                _ => result.unwrap_or_else(|| {
+                    serde_json::json!({
+                        "error": "canonical SubAgent operation unavailable"
+                    })
+                }),
+            };
+            let _ = req.reply.send(reply);
         }
     }));
 
@@ -1982,18 +1721,13 @@ async fn reject_leased_run(
     uplink: &ActorBrokerUplink,
     reason: &'static str,
 ) -> Handled {
-    use sha2::{Digest, Sha256};
-    use std::fmt::Write as _;
-
     let outcome = bamboo_subagent::ChildOutcome::error(reason);
     let body = serde_json::to_value(outcome).expect("ChildOutcome is serializable");
     // Maildir names include both created_at and MsgId. Keep both stable across
     // a Run replay so a lost Run ACK cannot create a fresh terminal identity.
-    let mut stable_id = String::from("lease-reject-");
-    for byte in Sha256::digest(format!("{}:{}", me.session_id, msg.id.as_str()).as_bytes()) {
-        write!(&mut stable_id, "{byte:02x}").expect("write to String");
-    }
-    let outcome_id = MsgId(stable_id);
+    let digest =
+        bamboo_domain::sha256_hex(format!("{}:{}", me.session_id, msg.id.as_str()).as_bytes());
+    let outcome_id = MsgId(format!("lease-reject-{digest}"));
     let terminal = InboxMessage {
         id: outcome_id,
         from: me.clone(),
@@ -2013,20 +1747,9 @@ async fn reject_leased_run(
     }
 }
 
-async fn forward_actor_event_batch(
-    uplink: &ActorBrokerUplink,
-    parent: &str,
-    run_id: &MsgId,
-    batch: ActorEventBatch,
-) -> bool {
-    uplink.send_event_batch(parent, run_id, batch).await
-}
-
-/// Answer one inbound message by running `executor`, applying query/steer
-/// context semantics. Pulled out so the policy is unit-testable.
 async fn handle_with_executor<E>(
     executor: &E,
-    context: &tokio::sync::Mutex<Vec<serde_json::Value>>,
+    context: &tokio::sync::Mutex<Vec<Value>>,
     msg: InboxMessage,
     cancel: CancellationToken,
 ) -> Handled
@@ -2043,8 +1766,7 @@ where
         },
         InboxKind::Task => (
             msg.body
-                .get("assignment")
-                .and_then(|v| v.as_str())
+                .str_field("assignment")
                 .unwrap_or_default()
                 .to_string(),
             true,
@@ -2061,20 +1783,8 @@ where
     let outcome = executor
         .run(
             RunSpec {
-                assignment: question.clone(),
-                logical_session: None,
-                project_id: None,
-                reasoning_effort: None,
-                permission_policy: None,
                 messages: prior,
-                activation_run_id: None,
-                execution_epoch: 0,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
-                initial_session_messages: Vec::new(),
-                secrets: Default::default(),
+                ..RunSpec::new(question.clone())
             },
             sink,
             SteerInbox::disconnected(),
@@ -2101,17 +1811,14 @@ where
     Handled::Reply(answer)
 }
 
-fn decode_steer_body(
-    body: &serde_json::Value,
-    durable_message_id: Option<&str>,
-) -> Option<bamboo_subagent::SteerMessage> {
+fn decode_steer_body(body: &Value, durable_message_id: Option<&str>) -> Option<SteerMessage> {
     if ["initial_input_control", "request", "release"]
         .iter()
         .any(|key| body.get(key).is_some())
     {
         return match bamboo_subagent::proto::InitialInputControl::decode(body.clone()) {
             Ok(bamboo_subagent::proto::InitialInputControl::Release { release }) => {
-                Some(bamboo_subagent::SteerMessage::InitialInputRelease(release))
+                Some(SteerMessage::InitialInputRelease(release))
             }
             _ => None, // Unknown tags/wrong direction never fall back to Text.
         };
@@ -2129,9 +1836,7 @@ fn decode_steer_body(
     .any(|key| body.get(key).is_some());
     if typed {
         return match serde_json::from_value(body.clone()) {
-            Ok(delivery) => Some(bamboo_subagent::SteerMessage::SessionMessage(Box::new(
-                delivery,
-            ))),
+            Ok(delivery) => Some(SteerMessage::SessionMessage(Box::new(delivery))),
             Err(error) => {
                 tracing::warn!(
                     %error,
@@ -2142,18 +1847,18 @@ fn decode_steer_body(
         };
     }
 
-    match body.get("text").and_then(|value| value.as_str()) {
+    match body.str_field("text") {
         Some(text) => {
             tracing::info!(
                 telemetry_event = "session_inbox.legacy_broker_steer_ingress",
                 "observed legacy broker steer ingress"
             );
             Some(match durable_message_id {
-                Some(message_id) => bamboo_subagent::SteerMessage::DurableText {
+                Some(message_id) => SteerMessage::DurableText {
                     message_id: message_id.to_string(),
                     text: text.to_string(),
                 },
-                None => bamboo_subagent::SteerMessage::Text(text.to_string()),
+                None => SteerMessage::Text(text.to_string()),
             })
         }
         None => {
@@ -2274,7 +1979,7 @@ mod tests {
         client.subscribe().await.unwrap();
         let started = Arc::new(tokio::sync::Notify::new());
         let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let coords: RunCoords = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let coords: RunCoords = Default::default();
         let task = tokio::spawn({
             let started = started.clone();
             let dropped = dropped.clone();
@@ -2290,14 +1995,7 @@ mod tests {
                         async move {
                             let _dropped = DropFlag(dropped);
                             let (steer_tx, _inbox) = bamboo_subagent::SteerInbox::channel();
-                            coords
-                                .lock()
-                                .unwrap()
-                                .insert(message.id.clone(), RunCoord { steer_tx });
-                            let _registration = RunCoordRegistration {
-                                coords,
-                                run_id: message.id,
-                            };
+                            let _registration = register(&coords, message.id, steer_tx);
                             started.notify_one();
                             std::future::pending::<Handled>().await
                         }
@@ -2779,16 +2477,16 @@ mod tests {
     {
         let mut client = BrokerClient::connect(endpoint, worker.clone(), TOKEN).await?;
         client.subscribe().await?;
-        let coords: RunCoords = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let waiters: ApprovalWaiters = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let tree_waiters: TreeWaiters = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let coords: RunCoords = Default::default();
+        let waiters: ApprovalWaiters = Default::default();
+        let tree_waiters: TreeWaiters = Default::default();
         let readiness = CancellationToken::new();
         let loop_readiness = readiness.clone();
         let fatal = CancellationToken::new();
         let owner_loss = CancellationToken::new();
         let loop_owner_loss = owner_loss.clone();
         let handler_worker = worker.clone();
-        serve_loop_with_timeouts_and_owner_loss(
+        serve_loop_with_timeouts(
             &mut client,
             &worker,
             move |message, cancel| {
@@ -3850,6 +3548,7 @@ mod tests {
                     None,
                     Duration::from_millis(500),
                     Duration::from_millis(500),
+                    CancellationToken::new(),
                 )
                 .await
             }
@@ -3914,6 +3613,7 @@ mod tests {
                     None,
                     Duration::from_millis(50),
                     Duration::from_millis(500),
+                    CancellationToken::new(),
                 )
                 .await
             }
@@ -3981,6 +3681,7 @@ mod tests {
                     None,
                     Duration::from_millis(20),
                     Duration::from_millis(20),
+                    CancellationToken::new(),
                 )
                 .await
             }
@@ -4071,6 +3772,7 @@ mod tests {
                     None,
                     Duration::from_millis(500),
                     Duration::from_millis(500),
+                    CancellationToken::new(),
                 )
                 .await
             }
@@ -4151,6 +3853,7 @@ mod tests {
                     None,
                     Duration::from_millis(500),
                     Duration::from_millis(500),
+                    CancellationToken::new(),
                 )
                 .await
             }
@@ -4241,6 +3944,7 @@ mod tests {
                     None,
                     Duration::from_millis(500),
                     Duration::from_millis(500),
+                    CancellationToken::new(),
                 )
                 .await
             }
@@ -4320,6 +4024,7 @@ mod tests {
                     None,
                     Duration::from_millis(500),
                     Duration::from_millis(500),
+                    CancellationToken::new(),
                 )
                 .await
             }
@@ -4345,6 +4050,76 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(1), connection).await;
     }
 
+    async fn welcome_client(
+        listener: TcpListener,
+    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+        let (stream, _) = listener.accept().await.expect("worker connection");
+        let mut ws = tokio_tungstenite::accept_async(stream)
+            .await
+            .expect("websocket upgrade");
+        let hello = ws.next().await.expect("hello frame").expect("hello read");
+        assert!(matches!(
+            ClientFrame::from_text(hello.to_text().unwrap()).unwrap(),
+            ClientFrame::Hello { .. }
+        ));
+        ws.send(WsMessage::text(BrokerFrame::Welcome.to_text()))
+            .await
+            .unwrap();
+
+        ws
+    }
+
+    #[tokio::test]
+    async fn rejected_fenced_run_with_no_inflight_work_exits_without_ack() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let me = AgentRef::session("unowned-worker");
+        let (client, mut ws) = tokio::join!(
+            BrokerClient::connect(&endpoint, me.clone(), TOKEN),
+            welcome_client(listener),
+        );
+        let mut client = client.unwrap();
+        let message = InboxMessage::new(
+            MsgId::new(),
+            AgentRef::session("parent"),
+            InboxKind::FencedRun,
+            serde_json::json!({}),
+        );
+        ws.send(WsMessage::text(BrokerFrame::Message { message }.to_text()))
+            .await
+            .unwrap();
+
+        let lost = CancellationToken::new();
+        let worker = serve_loop_with_timeouts(
+            &mut client,
+            &me,
+            |_, _| async { Handled::Ack },
+            CancellationToken::new(),
+            None,
+            DEFAULT_CONNECTION_DRAIN_TIMEOUT,
+            DEFAULT_ABORT_JOIN_TIMEOUT,
+            lost.clone(),
+        );
+        let reason = tokio::time::timeout(Duration::from_secs(2), worker)
+            .await
+            .expect("nothing to drain")
+            .unwrap();
+        assert_eq!(reason, ServeExitReason::ConnectionClosed);
+        assert!(lost.is_cancelled());
+        // A sentry frame makes a stray ACK observable without a timing assumption.
+        let id = MsgId::new();
+        client.ack(id.clone()).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ClientFrame::from_text(first.to_text().unwrap()).unwrap(),
+            ClientFrame::Ack { id }
+        );
+    }
+
     #[tokio::test]
     async fn completion_wire_failure_cancels_and_joins_other_inflight_handlers() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4352,18 +4127,7 @@ mod tests {
         let complete = ask("gone-parent", "complete first");
         let waiting = ask("gone-parent", "wait for cancellation");
         let fake_broker = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("worker connection");
-            let mut ws = tokio_tungstenite::accept_async(stream)
-                .await
-                .expect("websocket upgrade");
-            let hello = ws.next().await.expect("hello frame").expect("hello read");
-            assert!(matches!(
-                ClientFrame::from_text(hello.to_text().unwrap()).unwrap(),
-                ClientFrame::Hello { .. }
-            ));
-            ws.send(WsMessage::text(BrokerFrame::Welcome.to_text()))
-                .await
-                .unwrap();
+            let mut ws = welcome_client(listener).await;
             let subscribe = ws
                 .next()
                 .await
@@ -4437,6 +4201,7 @@ mod tests {
                     None,
                     Duration::from_millis(500),
                     Duration::from_millis(500),
+                    CancellationToken::new(),
                 )
                 .await
             }
@@ -4461,104 +4226,110 @@ mod tests {
 
     #[tokio::test]
     async fn approval_timeout_and_owner_loss_fail_closed_without_waiter_leaks() {
-        let waiters: ApprovalWaiters = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let waiters: ApprovalWaiters = Default::default();
 
-        let (timeout_tx, timeout_rx) = tokio::sync::oneshot::channel();
-        approval_waiters_lock(&waiters).insert("timeout".to_string(), timeout_tx);
-        assert!(
-            !await_approval_decision(
-                &waiters,
-                "timeout",
-                timeout_rx,
-                &CancellationToken::new(),
-                Duration::from_millis(20),
-            )
-            .await
-        );
-        assert!(approval_waiters_lock(&waiters).is_empty());
+        let (timeout_tx, mut timeout_rx) = oneshot::channel();
+        let registration = register(&waiters, "timeout".into(), timeout_tx);
+        assert!(!request_approval(
+            std::future::ready(Ok(MsgId::new())),
+            registration,
+            &mut timeout_rx,
+            &CancellationToken::new(),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap());
+        assert!(waiters.lock().unwrap().is_empty());
 
         let owner_cancel = CancellationToken::new();
-        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        approval_waiters_lock(&waiters).insert("owner-lost".to_string(), cancel_tx);
-        owner_cancel.cancel();
-        assert!(
-            !await_approval_decision(
-                &waiters,
-                "owner-lost",
-                cancel_rx,
-                &owner_cancel,
-                Duration::from_secs(30),
-            )
-            .await
-        );
-        assert!(approval_waiters_lock(&waiters).is_empty());
+        let (cancel_tx, mut cancel_rx) = oneshot::channel();
+        let registration = register(&waiters, "owner-lost".into(), cancel_tx);
+        assert!(!request_approval(
+            async {
+                owner_cancel.cancel();
+                Ok(MsgId::new())
+            },
+            registration,
+            &mut cancel_rx,
+            &owner_cancel,
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap());
+        assert!(waiters.lock().unwrap().is_empty());
 
-        let (abort_tx, abort_rx) = tokio::sync::oneshot::channel();
-        approval_waiters_lock(&waiters).insert("task-aborted".to_string(), abort_tx);
+        let (started, waiting) = oneshot::channel();
         let aborted_wait = tokio::spawn({
             let waiters = Arc::clone(&waiters);
             async move {
-                await_approval_decision(
-                    &waiters,
-                    "task-aborted",
-                    abort_rx,
+                let (tx, mut rx) = oneshot::channel();
+                request_approval(
+                    async {
+                        started.send(()).unwrap();
+                        Ok(MsgId::new())
+                    },
+                    register(&waiters, "task-aborted".into(), tx),
+                    &mut rx,
                     &CancellationToken::new(),
                     Duration::from_secs(30),
                 )
                 .await
             }
         });
-        tokio::task::yield_now().await;
+        waiting.await.unwrap();
+        assert!(waiters.lock().unwrap().contains_key("task-aborted"));
         aborted_wait.abort();
         let _ = aborted_wait.await;
         assert!(
-            approval_waiters_lock(&waiters).is_empty(),
+            waiters.lock().unwrap().is_empty(),
             "aborting the approval future must synchronously drop its registration"
         );
     }
 
     #[tokio::test]
     async fn approval_reply_and_sender_loss_both_cleanup_waiters() {
-        let waiters: ApprovalWaiters = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let waiters: ApprovalWaiters = Default::default();
         let owner_cancel = CancellationToken::new();
 
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        approval_waiters_lock(&waiters).insert("reply".to_string(), reply_tx);
-        approval_waiters_lock(&waiters)
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let registration = register(&waiters, "reply".into(), reply_tx);
+        waiters
+            .lock()
+            .unwrap()
             .remove("reply")
             .expect("registered reply waiter")
             .send(true)
             .unwrap();
-        assert!(
-            await_approval_decision(
-                &waiters,
-                "reply",
-                reply_rx,
-                &owner_cancel,
-                Duration::from_secs(1),
-            )
-            .await
-        );
-        assert!(approval_waiters_lock(&waiters).is_empty());
+        assert!(request_approval(
+            std::future::ready(Ok(MsgId::new())),
+            registration,
+            &mut reply_rx,
+            &owner_cancel,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap());
+        assert!(waiters.lock().unwrap().is_empty());
 
-        let (lost_tx, lost_rx) = tokio::sync::oneshot::channel();
-        approval_waiters_lock(&waiters).insert("sender-lost".to_string(), lost_tx);
+        let (lost_tx, mut lost_rx) = oneshot::channel();
+        let registration = register(&waiters, "sender-lost".into(), lost_tx);
         drop(
-            approval_waiters_lock(&waiters)
+            waiters
+                .lock()
+                .unwrap()
                 .remove("sender-lost")
                 .expect("registered sender-loss waiter"),
         );
-        assert!(
-            !await_approval_decision(
-                &waiters,
-                "sender-lost",
-                lost_rx,
-                &owner_cancel,
-                Duration::from_secs(1),
-            )
-            .await
-        );
-        assert!(approval_waiters_lock(&waiters).is_empty());
+        assert!(!request_approval(
+            std::future::ready(Ok(MsgId::new())),
+            registration,
+            &mut lost_rx,
+            &owner_cancel,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap());
+        assert!(waiters.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -4576,24 +4347,25 @@ mod tests {
         let mut deliver = BrokerClient::connect(&endpoint, me.clone(), TOKEN)
             .await
             .unwrap();
-        let waiters: ApprovalWaiters = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let (waiter_tx, waiter_rx) = tokio::sync::oneshot::channel();
-        approval_waiters_lock(&waiters).insert("rejected".to_string(), waiter_tx);
+        let waiters: ApprovalWaiters = Default::default();
+        let (waiter_tx, mut waiter_rx) = oneshot::channel();
+        let registration = register(&waiters, "rejected".into(), waiter_tx);
         let message = InboxMessage::new(
             MsgId::new(),
             me,
             InboxKind::ApprovalRequest,
             serde_json::json!({ "id": "rejected", "request": {} }),
         );
-        assert!(deliver_approval_request(
+        assert!(request_approval(
             deliver.deliver("full-parent", message),
-            &waiters,
-            "rejected",
+            registration,
+            &mut waiter_rx,
             &CancellationToken::new(),
+            Duration::from_secs(1),
         )
         .await
         .is_err());
-        assert!(approval_waiters_lock(&waiters).is_empty());
+        assert!(waiters.lock().unwrap().is_empty());
         assert!(waiter_rx.await.is_err(), "removed sender must be dropped");
     }
 
@@ -4603,18 +4375,7 @@ mod tests {
         let endpoint = format!("ws://{}", listener.local_addr().unwrap());
         let (deliver_seen_tx, deliver_seen_rx) = tokio::sync::oneshot::channel();
         let fake_broker = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("approval connection");
-            let mut ws = tokio_tungstenite::accept_async(stream)
-                .await
-                .expect("websocket upgrade");
-            let hello = ws.next().await.expect("hello frame").expect("hello read");
-            assert!(matches!(
-                ClientFrame::from_text(hello.to_text().unwrap()).unwrap(),
-                ClientFrame::Hello { .. }
-            ));
-            ws.send(WsMessage::text(BrokerFrame::Welcome.to_text()))
-                .await
-                .unwrap();
+            let mut ws = welcome_client(listener).await;
             loop {
                 let frame = ws
                     .next()
@@ -4636,25 +4397,24 @@ mod tests {
         let deliver = BrokerClient::connect(&endpoint, me.clone(), TOKEN)
             .await
             .unwrap();
-        let waiters: ApprovalWaiters = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let (waiter_tx, _waiter_rx) = tokio::sync::oneshot::channel();
-        approval_waiters_lock(&waiters).insert("delivery-wait".to_string(), waiter_tx);
+        let waiters: ApprovalWaiters = Default::default();
         let delivery = tokio::spawn({
             let waiters = Arc::clone(&waiters);
             async move {
                 let mut deliver = deliver;
-                let _registration = ApprovalWaiterRegistration::new(&waiters, "delivery-wait");
+                let (tx, mut rx) = oneshot::channel();
                 let message = InboxMessage::new(
                     MsgId::new(),
                     me,
                     InboxKind::ApprovalRequest,
                     serde_json::json!({ "id": "delivery-wait", "request": {} }),
                 );
-                deliver_approval_request(
+                request_approval(
                     deliver.deliver("silent-parent", message),
-                    &waiters,
-                    "delivery-wait",
+                    register(&waiters, "delivery-wait".into(), tx),
+                    &mut rx,
                     &CancellationToken::new(),
+                    Duration::from_secs(30),
                 )
                 .await
             }
@@ -4663,11 +4423,11 @@ mod tests {
             .await
             .expect("deliver reaches broker")
             .expect("delivery signal");
-        assert!(approval_waiters_lock(&waiters).contains_key("delivery-wait"));
+        assert!(waiters.lock().unwrap().contains_key("delivery-wait"));
         delivery.abort();
         let _ = delivery.await;
         assert!(
-            approval_waiters_lock(&waiters).is_empty(),
+            waiters.lock().unwrap().is_empty(),
             "aborting during delivery receipt wait must drop registration"
         );
         fake_broker.abort();

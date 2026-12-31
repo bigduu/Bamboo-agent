@@ -10,6 +10,7 @@ pub use activity::Activity;
 mod encoded;
 mod policy;
 mod restore;
+use bamboo_domain::JsonFields;
 use policy::Scan;
 pub use policy::{is_hold, MEDIA_HOLD, VISION_HOLD};
 pub use policy::{preview, Hold, Preview, Report};
@@ -121,7 +122,7 @@ impl Context {
         match self {
             Self::ContentBlock | Self::ToolResult | Self::ResponsePart | Self::ResponseItem => {
                 matches!(
-                    map.get("type").and_then(Value::as_str),
+                    map.str_field("type"),
                     Some(
                         "image"
                             | "image_url"
@@ -149,21 +150,13 @@ impl Context {
     }
     fn object(self, parent: &serde_json::Map<String, Value>) -> Self {
         use Context::*;
-        let kind = parent.get("type").and_then(Value::as_str);
+        let kind = parent.str_field("type");
         match (self, kind) {
-            (Message, _)
-                if matches!(
-                    parent.get("role").and_then(Value::as_str),
-                    Some("tool" | "function")
-                ) =>
-            {
+            (Message, _) if matches!(parent.str_field("role"), Some("tool" | "function")) => {
                 ToolMessage
             }
             (ContentBlock, Some("thinking"))
-                if parent
-                    .get("signature")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty()) =>
+                if parent.str_field("signature").is_some_and(|s| !s.is_empty()) =>
             {
                 SignedThinking
             }

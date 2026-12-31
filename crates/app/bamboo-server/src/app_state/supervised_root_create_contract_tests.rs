@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bamboo_agent_core::tools::{ExecutingSupervisorObservation, Tool, ToolCtx, ToolOutcome};
 use bamboo_domain::{
-    SessionActivationError, SessionActivationPort, SessionInboxLimits, SessionInboxPort,
+    SessionActivationDisposition, SessionActivationError, SessionActivationPort,
+    SessionInboxLimits, SessionInboxPort,
 };
 use bamboo_engine::session_app::supervisor::SupervisorSessionService;
 use bamboo_storage::{FileSessionInbox, LockedSessionStore, SessionStoreV2};

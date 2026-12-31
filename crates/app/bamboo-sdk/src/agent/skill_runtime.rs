@@ -16,7 +16,7 @@ use bamboo_agent_core::tools::{
     ToolOutcome, ToolResult, ToolSchema,
 };
 use bamboo_agent_core::{AgentError, Message, Role, Session};
-use bamboo_domain::{SessionMessageKind, SessionMessageSource, SessionSkillRequest};
+use bamboo_domain::{ResultContext, SessionMessageKind, SessionMessageSource, SessionSkillRequest};
 use bamboo_engine::config::{SdkSkillExecutionHost, UntrustedExecutionInputs};
 use bamboo_engine::runtime::managers::lifecycle::{
     with_scoped_input_request_data, BoundedInputRequestBatch, ProjectedInputRequest,
@@ -31,7 +31,6 @@ use bamboo_server_tools::skill_runtime::{
     SkillsReadTool,
 };
 use bamboo_server_tools::OverlayToolExecutor;
-use bamboo_skills::progressive::{render_skill_usage_instructions, SkillMetadataBudget};
 use bamboo_skills::{SkillManager, WorkflowSelection};
 use bamboo_storage::session_merge::SessionLockGuard;
 use tokio::sync::RwLock;
@@ -39,7 +38,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Agent, SdkError, SdkSkillInput};
 
-const METADATA_TOKENS: usize = 2_000;
 // Complete provider envelopes must also fit the existing Session Tool body
 // ceiling (256KiB), which otherwise truncates structured JSON before dispatch.
 const RESPONSE_BYTES: usize = 256 * 1024;
@@ -92,9 +90,7 @@ impl DefaultSdkSkills {
             ));
         }
         if let Some(request) = request {
-            request
-                .validate()
-                .map_err(|error| SdkError::Unsupported(error.to_string()))?;
+            request.validate().map_err_text(SdkError::Unsupported)?;
             if request.mode != self.mode {
                 return Err(SdkError::Unsupported(
                     "SDK Skill request mode differs from host mode".into(),
@@ -199,7 +195,7 @@ impl DefaultSdkSkills {
                     .iter()
                     .map(|selection| {
                         let source = serde_json::to_value(selection.source)
-                            .map_err(|error| SdkError::Unsupported(error.to_string()))?;
+                            .map_err_text(SdkError::Unsupported)?;
                         Ok(bamboo_domain::SessionSkillSelection {
                             id: selection.id.clone(),
                             source: source
@@ -217,9 +213,7 @@ impl DefaultSdkSkills {
                     selections,
                     mode: self.mode.clone(),
                 };
-                request
-                    .validate()
-                    .map_err(|error| SdkError::Unsupported(error.to_string()))?;
+                request.validate().map_err_text(SdkError::Unsupported)?;
                 Some(request)
             };
             let owner = self.sessions.persistence().acquire_lock(&session.id).await;
@@ -321,7 +315,7 @@ impl DefaultSdkSkills {
 }
 
 fn session_json(session: &Session) -> Result<serde_json::Value, SdkError> {
-    serde_json::to_value(session).map_err(|error| SdkError::Unsupported(error.to_string()))
+    serde_json::to_value(session).map_err_text(SdkError::Unsupported)
 }
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_ID_BYTES && !id.chars().any(char::is_control)
@@ -567,14 +561,8 @@ impl SdkSkillRun {
         } else {
             RESPONSE_BYTES
         };
-        let usage =
-            render_skill_usage_instructions(SkillMetadataBudget::Tokens(METADATA_TOKENS))
-                .ok_or_else(|| denied("SDK Skill usage guidance does not fit its host budget"))?;
-        let catalog_tokens = METADATA_TOKENS.saturating_sub(
-            SkillMetadataBudget::Tokens(METADATA_TOKENS)
-                .cost(usage)
-                .saturating_add(1),
-        );
+        let tokens = SkillsListTool::catalog_tokens("")
+            .ok_or_else(|| denied("SDK Skill usage guidance does not fit its host budget"))?;
         let caller = SkillCatalogCaller {
             caller_id: format!("sdk-default:{execution_id}"),
             session_id: self.session_id.clone(),
@@ -583,7 +571,7 @@ impl SdkSkillRun {
             invocation,
             mode: self.defaults.mode.clone(),
             context_window: None,
-            metadata_tokens: NonZeroUsize::new(catalog_tokens),
+            metadata_tokens: NonZeroUsize::new(tokens),
             response_bytes,
         };
         if self.check_live()? != epoch {
@@ -718,14 +706,9 @@ impl SdkSkillExecutionHost for SdkSkillHost {
                         .render_catalog(&ctx)
                         .await
                         .map_err(engine_error)?;
-                    if render.included_count == 0 {
-                        return Ok(String::new());
-                    }
-                    let usage = render_skill_usage_instructions(SkillMetadataBudget::Tokens(
-                        METADATA_TOKENS,
-                    ))
-                    .ok_or_else(|| engine_error(denied("SDK Skill usage guidance does not fit")))?;
-                    Ok(format!("{}\n\n{usage}", render.text))
+                    SkillsListTool::catalog_prompt(render, "").ok_or_else(|| {
+                        engine_error(denied("SDK Skill usage guidance does not fit"))
+                    })
                 },
             )
             .await
@@ -772,21 +755,8 @@ impl ScopedSdkSkillExecutor {
             .await
     }
 }
-#[async_trait]
-impl ToolExecutor for ScopedSdkSkillExecutor {
-    async fn execute(&self, call: &ToolCall) -> Result<ToolResult, ToolError> {
-        self.execute_with_context(call, ToolExecutionContext::none(&call.id))
-            .await
-    }
-    async fn execute_with_context(
-        &self,
-        call: &ToolCall,
-        ctx: ToolExecutionContext<'_>,
-    ) -> Result<ToolResult, ToolError> {
-        self.execute_with_context_outcome(call, ctx)
-            .await
-            .map(ToolOutcome::into_tool_result)
-    }
+bamboo_server_tools::impl_skill_executor! {
+    ScopedSdkSkillExecutor, forward_permissions;
     async fn execute_with_context_outcome(
         &self,
         call: &ToolCall,
@@ -800,42 +770,6 @@ impl ToolExecutor for ScopedSdkSkillExecutor {
             None => self.tools.execute_with_context_outcome(call, ctx).await,
         }
     }
-    async fn execute_exact_with_context_outcome(
-        &self,
-        call: &ToolCall,
-        name: &str,
-        ctx: ToolExecutionContext<'_>,
-    ) -> Result<ToolOutcome, ToolError> {
-        self.dispatch(call, name, ctx).await
-    }
-    async fn check_permissions_for(
-        &self,
-        call: &ToolCall,
-        ctx: &ToolExecutionContext<'_>,
-    ) -> Result<Option<ToolOutcome>, ToolError> {
-        self.tools.check_permissions_for(call, ctx).await
-    }
-    async fn check_permissions_for_exact(
-        &self,
-        call: &ToolCall,
-        name: &str,
-        ctx: &ToolExecutionContext<'_>,
-    ) -> Result<Option<ToolOutcome>, ToolError> {
-        self.tools
-            .check_permissions_for_exact(call, name, ctx)
-            .await
-    }
-    async fn check_permissions_for_resolved(
-        &self,
-        call: &ToolCall,
-        name: &str,
-        args: &serde_json::Value,
-        ctx: &ToolExecutionContext<'_>,
-    ) -> Result<Option<ToolOutcome>, ToolError> {
-        self.tools
-            .check_permissions_for_resolved(call, name, args, ctx)
-            .await
-    }
     fn list_tools(&self) -> Vec<ToolSchema> {
         self.tools.list_tools()
     }
@@ -845,7 +779,6 @@ impl ToolExecutor for ScopedSdkSkillExecutor {
     fn exact_tool_owner(&self, name: &str) -> Option<&dyn ToolExecutor> {
         self.tools.exact_tool_owner(name)
     }
-    bamboo_server_tools::forward_skill_tool_metadata!(tools);
 }
 
 #[cfg(test)]

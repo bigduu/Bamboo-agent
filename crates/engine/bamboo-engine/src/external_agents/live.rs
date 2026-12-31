@@ -25,11 +25,9 @@ const BROWSER_APPROVAL_PERMISSION: &str = "Browser interaction approval";
 const PRIVATE_APPROVAL_FIELD: &str = "[redacted]";
 
 fn is_browser_approval(tool_name: &str, resource: &str) -> bool {
-    tool_name
+    bamboo_domain::tool_name_suffix(tool_name)
         .trim()
-        .rsplit("::")
-        .next()
-        .is_some_and(|name| name.trim().eq_ignore_ascii_case("browser"))
+        .eq_ignore_ascii_case("browser")
         || resource
             .trim_start()
             .get(..8)
@@ -354,9 +352,7 @@ fn emit_resolution(
         resource: record.resource,
         created_at: record.created_at,
         resolved_at: Some(
-            durable
-                .map(|record| record.updated_at.clone())
-                .unwrap_or_else(|| now.to_rfc3339()),
+            durable.map_or_else(|| now.to_rfc3339(), |record| record.updated_at.clone()),
         ),
     });
     match record.event_tx.try_send(event) {

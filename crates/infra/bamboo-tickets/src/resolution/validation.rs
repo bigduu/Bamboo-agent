@@ -95,20 +95,14 @@ fn request<'a>(snapshot: &'a Snapshot, target: &RequestReference) -> Result<&'a 
         .requests
         .get(&target.request_id)
         .ok_or(Error::RevisionConflict)?;
-    if q.work_id != target.work_id
-        || q.assignment_id != target.assignment_id
-        || q.generation != target.generation
-        || q.contract_revision != target.contract_revision
-        || q.prompt_revision != target.prompt_revision
-        || q.status != RequestStatus::Open
-    {
+    if !target.matches_revision(q) || q.status != RequestStatus::Open {
         return Err(Error::RevisionConflict);
     }
     let work = snapshot
         .tickets
         .get(&q.work_id)
         .ok_or(Error::RevisionConflict)?;
-    if work.generation != q.generation || work.contract_revision != q.contract_revision {
+    if !q.matches_work_revision(work) {
         return Err(Error::RevisionConflict);
     }
     Ok(q)
@@ -260,6 +254,22 @@ fn names_work(snapshot: &Snapshot, quote: &str, work: &Ticket) -> bool {
         })
 }
 
+fn unique_open_request(snapshot: &Snapshot, q: &PendingRequest) -> bool {
+    snapshot
+        .requests
+        .values()
+        .filter(|other| {
+            other.work_id == q.work_id
+                && other.generation == q.generation
+                && other.contract_revision == q.contract_revision
+                && other.status == RequestStatus::Open
+                && std::mem::discriminant(&other.kind) == std::mem::discriminant(&q.kind)
+        })
+        .take(2)
+        .count()
+        == 1
+}
+
 fn approval_text(
     snapshot: &Snapshot,
     record: &HumanIngressRecord,
@@ -268,18 +278,7 @@ fn approval_text(
     approve: bool,
 ) -> Result<()> {
     let work = &snapshot.tickets[&q.work_id];
-    let unique_approval = snapshot
-        .requests
-        .values()
-        .filter(|other| {
-            other.work_id == q.work_id
-                && other.generation == q.generation
-                && other.contract_revision == q.contract_revision
-                && other.status == RequestStatus::Open
-                && matches!(other.kind, RequestKind::Approval { .. })
-        })
-        .count()
-        == 1;
+    let unique_approval = unique_open_request(snapshot, q);
     if !(exact_name(quote, &q.id) || (unique_approval && names_work(snapshot, quote, work))) {
         return Err(clarify(
             "approval must identify one exact current Work/request",
@@ -377,18 +376,7 @@ fn answer_text(
     answer: &str,
 ) -> Result<()> {
     let work = &snapshot.tickets[&q.work_id];
-    let unique_question = snapshot
-        .requests
-        .values()
-        .filter(|other| {
-            other.work_id == q.work_id
-                && other.generation == q.generation
-                && other.contract_revision == q.contract_revision
-                && other.status == RequestStatus::Open
-                && other.kind == RequestKind::Question
-        })
-        .count()
-        == 1;
+    let unique_question = unique_open_request(snapshot, q);
     // User authority requires a verbatim answer in a complete, explicitly
     // addressed Human sentence. Pending Worker prompts are not answer evidence.
     // Work names are usable only for one current question; otherwise the Human
@@ -528,19 +516,16 @@ pub(super) fn validate_group(
                 contract,
                 ..
             } => {
-                if !contract.user_acceptance_required {
-                    return Err(Error::denied(
-                        "model contracts must require explicit User acceptance",
-                    ));
-                }
-                if *kind == TicketKind::Step
-                    || temp_id.is_empty()
-                    || !temporary.insert(temp_id.clone())
-                {
-                    return Err(Error::invalid(
-                        "duplicate temporary ID or private Step creation",
-                    ));
-                }
+                Error::deny_if(
+                    !contract.user_acceptance_required,
+                    "model contracts must require explicit User acceptance",
+                )?;
+                Error::invalid_if(
+                    *kind == TicketKind::Step
+                        || temp_id.is_empty()
+                        || !temporary.insert(temp_id.clone()),
+                    "duplicate temporary ID or private Step creation",
+                )?;
             }
             SemanticOperation::Steer { contract, .. } if !contract.user_acceptance_required => {
                 return Err(Error::denied(
@@ -600,9 +585,7 @@ pub(crate) fn validate_history(snapshot: &Snapshot) -> Result<()> {
             return Err(Error::invalid("Human resolution hash/basis mismatch"));
         }
         if let Some(proposal) = &resolution.proposal {
-            if resolution.basis.is_none() {
-                return Err(Error::invalid("proposal lacks fixed basis"));
-            }
+            Error::invalid_if(resolution.basis.is_none(), "proposal lacks fixed basis")?;
             validate_shape(proposal)?;
             if resolution.proposal_hash.as_deref()
                 != Some(content_hash(&canonical_bytes(proposal)?).as_str())
@@ -611,21 +594,21 @@ pub(crate) fn validate_history(snapshot: &Snapshot) -> Result<()> {
                 return Err(Error::invalid("saved proposal hash/group mismatch"));
             }
             for (proposed, group) in proposal.groups.iter().zip(&resolution.groups) {
-                if group.operation_id != group_operation_id(id, &proposed.group_id)
-                    || group.item_ids != proposed.item_ids
-                {
-                    return Err(Error::invalid("saved semantic group identity changed"));
-                }
+                Error::invalid_if(
+                    group.operation_id != group_operation_id(id, &proposed.group_id)
+                        || group.item_ids != proposed.item_ids,
+                    "saved semantic group identity changed",
+                )?;
                 if group.status == ResolutionStatus::Committed {
                     let receipt = group
                         .receipt
                         .as_ref()
-                        .ok_or_else(|| Error::invalid("committed group lacks receipt"))?;
-                    if snapshot.receipts.get(&group.operation_id) != Some(receipt)
-                        || receipt.principal != format!("user:{}", human.user_id)
-                    {
-                        return Err(Error::invalid("semantic receipt subject mismatch"));
-                    }
+                        .or_invalid("committed group lacks receipt")?;
+                    Error::invalid_if(
+                        snapshot.receipts.get(&group.operation_id) != Some(receipt)
+                            || receipt.principal != format!("user:{}", human.user_id),
+                        "semantic receipt subject mismatch",
+                    )?;
                 } else if group.receipt.is_some() {
                     return Err(Error::invalid("uncommitted group has success receipt"));
                 }

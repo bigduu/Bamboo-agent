@@ -646,9 +646,14 @@ async fn child_policy_rechecks_after_gold_wait_and_emits_cancelled() {
             checkpoint: GoldCheckpoint::Terminal,
             iteration: 1,
         };
-        evaluate_gold_with_dispatch(&session, None, &config, provider, &frame, async move {
-            acquire.acquire_owned().await.unwrap()
-        })
+        evaluate_gold_with_dispatch(
+            &session,
+            None,
+            &config,
+            provider.as_ref(),
+            &frame,
+            async move { acquire.acquire_owned().await.unwrap() },
+        )
         .await
     });
     assert!(matches!(

@@ -7,6 +7,7 @@ use actix_web::{http::header, web, HttpRequest, HttpResponse, Responder};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use bamboo_agent_core::{CompressionEvent, Message, Role, Session};
@@ -30,14 +31,11 @@ use crate::handlers::agent::sessions::session_not_found;
 const MAX_HISTORY_MESSAGES: usize = 2000;
 
 fn authority_unavailable_response(session_id: &str) -> HttpResponse {
-    HttpResponse::Conflict().json(serde_json::json!({
-        "error": {
-            "type": "api_error",
-            "code": "session_authority_unavailable",
-            "message": "Session authority could not be verified; recover the session before retrying",
-        },
+    HttpResponse::Conflict().json(crate::error::api_error_body!(
+        "session_authority_unavailable",
+        "Session authority could not be verified; recover the session before retrying",
         "session_id": session_id,
-    }))
+    ))
 }
 
 /// Cold-fetch cap for the history response: when returning a full (non-delta)
@@ -118,7 +116,7 @@ struct HistoryBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     gold_config: Option<bamboo_engine::config::GoldConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    goal_state: Option<serde_json::Value>,
+    goal_state: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -150,10 +148,7 @@ impl HistoryPageError {
                 "The history cursor is no longer present in the conversation",
             ),
         };
-        response.json(serde_json::json!({
-            "error": { "type": "api_error", "code": code, "message": message },
-            "session_id": session_id
-        }))
+        response.json(crate::error::api_error_body!(code, message, "session_id": session_id))
     }
 }
 
@@ -419,19 +414,19 @@ pub async fn handler(
                 return authority_unavailable_response(&session_id);
             }
             Err(e) => {
-                return HttpResponse::InternalServerError().json(serde_json::json!({
-                    "error": crate::error::error_value(format!("Failed to load session: {e}")),
-                    "session_id": session_id
-                }));
+                return HttpResponse::InternalServerError().json(crate::error::session_error_body(
+                    format!("Failed to load session: {e}"),
+                    &session_id,
+                ));
             }
         }
     }
 
     let Some(session) = session else {
-        return HttpResponse::InternalServerError().json(serde_json::json!({
-            "error": crate::error::error_value("Session load unexpectedly returned no data"),
-            "session_id": session_id
-        }));
+        return HttpResponse::InternalServerError().json(crate::error::session_error_body(
+            "Session load unexpectedly returned no data",
+            &session_id,
+        ));
     };
 
     match render_history(&session_id, session, &query) {
@@ -558,10 +553,10 @@ fn committed_history_response<T: Serialize>(
             if bamboo_domain::SessionAuthorityConflict::is_cause_of(&error) {
                 return authority_unavailable_response(session_id);
             }
-            HttpResponse::InternalServerError().json(serde_json::json!({
-                "error": crate::error::error_value("Failed to load session history"),
-                "session_id": session_id
-            }))
+            HttpResponse::InternalServerError().json(crate::error::session_error_body(
+                "Failed to load session history",
+                session_id,
+            ))
         }
     }
 }
@@ -589,7 +584,7 @@ fn select_after_cursor<T>(
     Some((messages, false))
 }
 
-fn missing_cursor(session_id: &str, query: &HistoryQuery) -> serde_json::Value {
+fn missing_cursor(session_id: &str, query: &HistoryQuery) -> Value {
     let mut body = serde_json::json!({
         "session_id": session_id, "messages": [], "is_delta": false,
         "truncated": false, "total_message_count": 0, "cursor_found": false,
@@ -605,7 +600,7 @@ pub(super) fn render_history(
     session_id: &str,
     session: Session,
     query: &HistoryQuery,
-) -> Result<serde_json::Value, HistoryPageError> {
+) -> Result<Value, HistoryPageError> {
     let page = query.page()?;
     if query.projection == Some(HistoryProjection::Messages) {
         let visible = session
@@ -888,11 +883,7 @@ fn render_history_page(
             }
             message.reasoning = None;
             message.reasoning_signature = None;
-            if let Some(fields) = message
-                .metadata
-                .as_mut()
-                .and_then(serde_json::Value::as_object_mut)
-            {
+            if let Some(fields) = message.metadata.as_mut().and_then(Value::as_object_mut) {
                 fields.remove("reasoning");
                 fields.remove("reasoning_signature");
             }
@@ -926,14 +917,10 @@ fn render_full_history(
     let goal_state = window
         .metadata
         .get("goal.state")
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
 
     for message in &mut window.messages {
-        if let Some(metadata) = message
-            .metadata
-            .as_mut()
-            .and_then(serde_json::Value::as_object_mut)
-        {
+        if let Some(metadata) = message.metadata.as_mut().and_then(Value::as_object_mut) {
             metadata.remove(bamboo_tools::tools::exec_command::BACKGROUND_COMMAND_INVOCATION_KEY);
         }
     }

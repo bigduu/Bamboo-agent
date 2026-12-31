@@ -1,6 +1,8 @@
 //! Lazy, process-local delivery of redacted canonical Actor change markers.
 //! Windows are lazy: live observers, plus bounded opt-in reconnect retention.
 
+use bamboo_domain::json_size;
+use bamboo_domain::poison::recover_silently;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -168,7 +170,7 @@ pub(crate) struct ActorReplayProof {
 
 impl ActorSubscription {
     pub fn replay_after(&self, since: u64) -> ActorReplay {
-        let state = self.hub.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = recover_silently(self.hub.state.lock());
         state
             .channels
             .get(&self.actor_id)
@@ -182,7 +184,7 @@ impl ActorSubscription {
 
 impl Drop for ActorSubscription {
     fn drop(&mut self) {
-        let mut state = self.hub.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = recover_silently(self.hub.state.lock());
         if let Some(entry) = state.channels.get_mut(&self.actor_id) {
             entry.refs -= 1;
             if entry.refs == 0 {
@@ -221,7 +223,7 @@ impl ActorEventHub {
         resumable: bool,
         epoch: Option<Uuid>,
     ) -> Option<ActorSubscription> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = recover_silently(self.state.lock());
         state.prune_expired();
         if !state.channels.contains_key(actor_id) {
             // Retention cannot block a new active observer. Evict only an idle
@@ -330,7 +332,7 @@ impl ActorEventObserver for ActorEventHub {
         if event.class == PublicActorEventClass::Ephemeral {
             return;
         }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = recover_silently(self.state.lock());
         state.prune_expired();
         let Some(entry) = state.channels.get(&event.actor_id) else {
             return;
@@ -373,7 +375,7 @@ impl ActorEventObserver for ActorEventHub {
             order: event.source_order,
         });
         let change = ActorChange::new(event);
-        let bytes = serde_json::to_vec(&change).map_or(REPLAY_BYTES + 1, |value| value.len());
+        let bytes = json_size::measure(&change).unwrap_or(REPLAY_BYTES + 1);
         let item = SequencedActorChange {
             cursor: entry.cursor(),
             change,

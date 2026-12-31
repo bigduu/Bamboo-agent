@@ -2,6 +2,7 @@
 //! Paths and arbitrary quoted payloads are not emitted to the default log.
 
 use bamboo_agent_core::{Session, ToolCtx, ToolError, ToolOutcome};
+use bamboo_domain::JsonFields;
 use serde_json::{json, Value};
 use std::error::Error;
 use std::sync::Mutex;
@@ -25,8 +26,7 @@ impl WorkspaceDiagnostic {
             id: format!("WSH-{}", uuid::Uuid::new_v4().simple()),
             session_id: context
                 .session_id()
-                .map(safe_identifier)
-                .unwrap_or_else(|| "none".into()),
+                .map_or_else(|| "none".into(), safe_identifier),
             request_id: safe_identifier(&context.tool_call_id),
             run_id: bamboo_agent_core::tools::context::root_actor_tool_writer()
                 .flatten()
@@ -92,10 +92,7 @@ impl WorkspaceDiagnostic {
             Ok(ToolOutcome::Completed(mut result)) if !result.success => {
                 if let Ok(Value::Object(mut value)) = serde_json::from_str::<Value>(&result.result)
                 {
-                    let code = value
-                        .get("code")
-                        .and_then(Value::as_str)
-                        .unwrap_or("workspace_rejected");
+                    let code = value.str_field("code").unwrap_or("workspace_rejected");
                     tracing::warn!(target: "bamboo.workspace_handoff", diagnostic_id = %self.id,
                         error_code = %safe_identifier(code), "Workspace change refused before completion");
                     value.insert("diagnostic_id".into(), json!(self.id));

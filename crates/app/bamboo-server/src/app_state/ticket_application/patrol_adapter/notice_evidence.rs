@@ -50,7 +50,11 @@ pub(super) fn read(
         .map_err(|_| PortError::Unavailable)?;
     let value = project(source, escalation, &current, &snapshot)?;
     host::read_observation(service, authority, scope)?;
-    if service.published().map_err(|_| PortError::Unavailable)?.0 != head {
+    if service
+        .published_commit()
+        .map_err(|_| PortError::Unavailable)?
+        != head
+    {
         return Err(PortError::Conflict);
     }
     Ok(value)

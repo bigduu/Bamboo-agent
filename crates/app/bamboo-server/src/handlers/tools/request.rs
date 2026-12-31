@@ -56,11 +56,10 @@ pub(super) fn validate_session_context_requirement(
 }
 
 pub(super) fn validate_direct_dispatch_support(tool_name: &str) -> Result<(), AppError> {
-    if tool_name == "archive_context" {
-        return Err(AppError::bad_request(
-            "Tool 'archive_context' is lifecycle-only and must be invoked by an active agent run",
-        ));
-    }
+    AppError::bad_request_if(
+        tool_name == "archive_context",
+        "Tool 'archive_context' is lifecycle-only and must be invoked by an active agent run",
+    )?;
     Ok(())
 }
 
@@ -80,7 +79,7 @@ pub(super) fn build_tool_call(
     Ok(ToolCall::function(
         "tool_call",
         canonical_tool_name,
-        serde_json::to_string(&args).map_err(AppError::SerializationError)?,
+        serde_json::to_string(&args)?,
     ))
 }
 

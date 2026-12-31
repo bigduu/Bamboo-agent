@@ -5,7 +5,7 @@ use crate::handlers::agent::worktrees::{dispatch_worktrees, Worktree};
 use actix_web::{web, HttpRequest, HttpResponse};
 use bamboo_domain::{
     ProjectId, ProjectManagerBinding, ProjectManifest, ProjectStatus, Session,
-    SessionCallerReference, SessionKind, SessionMessageId, WorkspaceBinding,
+    SessionCallerReference, SessionMessageId, WorkspaceBinding,
 };
 use bamboo_engine::session_app::session_create::{
     build_new_session, CreateSessionConfig, CreateSessionInput,
@@ -111,8 +111,8 @@ pub(in crate::app_state) async fn ensure_manager(
                 builtin_fallback_prompt: MANAGER_PROMPT,
             },
         );
-        session.metadata.insert(
-            bamboo_domain::session::tool_authority::PROJECT_MANAGER_SESSION_HINT.into(),
+        session.set_raw_metadata(
+            bamboo_domain::session::tool_authority::PROJECT_MANAGER_SESSION_HINT,
             id,
         );
         session.created_at = binding.created_at;
@@ -144,8 +144,7 @@ pub(super) fn active_project(
 
 pub(crate) fn manager_matches(project: &ProjectManifest, session: &Session) -> bool {
     project.project_manager.as_ref().is_some_and(|binding| {
-        session.kind == SessionKind::Root
-            && session.authority_identity.is_ordinary()
+        session.has_ordinary_root_authority()
             && session.id == binding.session_id.to_string()
             && session.created_at == binding.created_at
             && session.project_id_meta().as_deref() == Some(project.id.as_str())
@@ -296,9 +295,7 @@ pub(super) fn operation_key(
     project_id: &ProjectId,
     id: uuid::Uuid,
 ) -> Result<String> {
-    if id.is_nil() {
-        return Err(Error::invalid("operation_id must be a non-nil UUID"));
-    }
+    Error::invalid_if(id.is_nil(), "operation_id must be a non-nil UUID")?;
     Ok(SessionMessageId::stable(
         kind,
         &json!([caller.session_id, caller.created_at, project_id, id]),
@@ -445,11 +442,10 @@ impl TicketApplication {
                 let (service, authority) = work_scope().await?;
                 let project = active_project(&host.creator.projects, &project_id)?;
                 if let Some(id) = work_id {
-                    if cursor.is_some() || fixed_commit.is_some() {
-                        return Err(Error::invalid(
-                            "Ticket inspection cannot use a board cursor or fixed_commit",
-                        ));
-                    }
+                    Error::invalid_if(
+                        cursor.is_some() || fixed_commit.is_some(),
+                        "Ticket inspection cannot use a board cursor or fixed_commit",
+                    )?;
                     return self
                         .inspect_project_ticket(
                             caller,
@@ -461,11 +457,10 @@ impl TicketApplication {
                         )
                         .await;
                 }
-                if before_generation.is_some() || request_id.is_some() {
-                    return Err(Error::invalid(
-                        "before_generation or request_id requires work_id",
-                    ));
-                }
+                Error::invalid_if(
+                    before_generation.is_some() || request_id.is_some(),
+                    "before_generation or request_id requires work_id",
+                )?;
                 let board = service.project_board(
                     &authority,
                     &project_board_request(project_id, cursor, fixed_commit),
@@ -543,11 +538,10 @@ impl TicketApplication {
         caller: &SessionCallerReference,
     ) -> Result<ProjectManifest> {
         let (project, current) = self.resolve_project_caller(caller).await?;
-        if !manager_matches(&project, &current) {
-            return Err(Error::denied(
-                "This Project's verified Project Manager is required",
-            ));
-        }
+        Error::deny_if(
+            !manager_matches(&project, &current),
+            "This Project's verified Project Manager is required",
+        )?;
         Ok(project)
     }
 
@@ -873,22 +867,16 @@ impl TicketApplication {
             .filter(|session| caller.matches_session(session))
             .ok_or_else(|| Error::denied("Project Manager Session changed"))?;
         let scan = super::project_scan::latest_permit(&manager)?;
-        let iteration = manager
-            .messages
-            .iter()
-            .rev()
-            .find(|message| message.role == bamboo_domain::Role::User)
-            .filter(|message| {
-                message
-                    .metadata
-                    .as_ref()
-                    .is_some_and(|metadata| metadata["runtime_kind"] == "paced_loop_iteration")
-            });
-        if iteration.is_some() && scan.is_none() {
-            return Err(Error::denied(
-                "Automatic Project dispatch requires a scan permit",
-            ));
-        }
+        let iteration = manager.last_user_message().filter(|message| {
+            message
+                .metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata["runtime_kind"] == "paced_loop_iteration")
+        });
+        Error::deny_if(
+            iteration.is_some() && scan.is_none(),
+            "Automatic Project dispatch requires a scan permit",
+        )?;
         let key = operation_key(
             "project-manager-start-v1",
             caller,
@@ -991,12 +979,12 @@ impl TicketApplication {
                 json!({"status": "already_dispatched", "work_id": work_id, "assignment_id": assignment}),
             );
         }
-        if ticket.archived
+        Error::invalid_if(
+            ticket.archived
             || ticket.paused
-            || !matches!(ticket.state, WorkState::Draft | WorkState::Ready)
-        {
-            return Err(Error::invalid("Work must be an unpaused Draft or Ready card to start. Inspect capabilities.actions for review, rework or recovery."));
-        }
+            || !matches!(ticket.state, WorkState::Draft | WorkState::Ready),
+            "Work must be an unpaused Draft or Ready card to start. Inspect capabilities.actions for review, rework or recovery.",
+        )?;
         let sections = project
             .sidebar
             .as_ref()

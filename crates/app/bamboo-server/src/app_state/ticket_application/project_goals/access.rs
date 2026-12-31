@@ -101,11 +101,7 @@ impl TicketApplication {
             return Err(Error::Forbidden);
         }
         if mode == Mode::Manage {
-            if manager
-                .agent_runtime_state
-                .as_ref()
-                .is_some_and(|state| state.read_only)
-            {
+            if manager.runtime_read_only() {
                 return Err(Error::Forbidden);
             }
             self.require_managed_work_enabled()

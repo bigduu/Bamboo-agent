@@ -160,8 +160,9 @@ def generate_claude_capabilities(model_catalog, revision):
         "",
         "use super::claude_reasoning::ClaudeThinking;",
         "",
-        "pub(super) const CLAUDE_THINKING: &[(&str, ClaudeThinking)] = &[",
     ]
+    profiles = {}
+    entries = []
     for name, model in sorted(model_catalog.items()):
         if (
             not name.startswith("claude-")
@@ -175,15 +176,25 @@ def generate_claude_capabilities(model_catalog, revision):
             explicit_disable = (
                 model.get("thinking_on_by_default") is True and not always_on
             )
-            profile = (
-                "ClaudeThinking::Adaptive { "
+            profile = "ADAPTIVE"
+            if supports_xhigh:
+                profile += "_XHIGH"
+            if always_on:
+                profile += "_ALWAYS_ON"
+            elif explicit_disable:
+                profile += "_EXPLICIT_DISABLE"
+            profiles[profile] = (
+                f"const {profile}: ClaudeThinking = ClaudeThinking::Adaptive {{ "
                 f"supports_xhigh: {str(supports_xhigh).lower()}, "
                 f"disable_with_thinking_field: {str(explicit_disable).lower()}, "
-                f"always_on: {str(always_on).lower()} }}"
+                f"always_on: {str(always_on).lower()} }};"
             )
         else:
             profile = "ClaudeThinking::Legacy"
-        lines.append(f"    ({json.dumps(name)}, {profile}),")
+        entries.append(f"    ({json.dumps(name)}, {profile}),")
+    lines.extend(profiles.values())
+    lines.append("pub(super) const CLAUDE_THINKING: &[(&str, ClaudeThinking)] = &[")
+    lines.extend(entries)
     lines.append("];")
     return "\n".join(lines) + "\n"
 

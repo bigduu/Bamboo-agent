@@ -150,18 +150,15 @@ impl ChildCompletionCoordinator {
             return false;
         };
         let now = Utc::now();
-        let shell = self
-            .spawn_scheduler
-            .read()
-            .await
-            .upgrade()
-            .and_then(|scheduler| {
-                scheduler.shell_wait_activity_at(&child.id, &runner.run_id, child.created_at, now)
-            });
-        let activity = runner
-            .last_activity_at()
-            .max(shell)
-            .unwrap_or(runner.started_at);
+        let scheduler = self.spawn_scheduler.read().await.upgrade();
+        let activity = activity_at(
+            &runner,
+            scheduler.as_deref(),
+            &child.id,
+            child.created_at,
+            now,
+        );
+        drop(scheduler);
         // The sweep sees only the control plane. Re-evaluate against the
         // transcript that carries the original dispatch and persisted join.
         ProgressCheck::observe(&snapshot, wait, child, &runner, activity, now).as_ref()
@@ -340,4 +337,21 @@ mod dispatch_tests {
                 .await
         );
     }
+}
+
+/// Initial watchdog observation and pre-delivery recheck must include the
+/// same shell activity, fenced to the same run and child birth.
+pub(super) fn activity_at(
+    runner: &AgentRunner,
+    scheduler: Option<&SpawnScheduler>,
+    child_id: &str,
+    birth: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> DateTime<Utc> {
+    let shell =
+        scheduler.and_then(|s| s.shell_wait_activity_at(child_id, &runner.run_id, birth, now));
+    runner
+        .last_activity_at()
+        .max(shell)
+        .unwrap_or(runner.started_at)
 }

@@ -154,16 +154,10 @@ async fn measure(source: &Session) -> u32 {
     let llm = mock_llm(vec![LLMChunk::Token("fixture".to_owned()), LLMChunk::Done]);
     let provider: Arc<dyn LLMProvider> = llm.clone();
     let (events, _rx) = mpsc::channel(64);
-    let projected = super::super::project_request_usage(
-        &session,
-        &prepared,
-        &config,
-        &tools,
-        "test-model",
-        &provider,
-    )
-    .await
-    .unwrap();
+    let projected = RequestProjection::new(&config, "test-model", &tools, &provider)
+        .measure(&session, &prepared, None)
+        .await
+        .unwrap();
     execute_llm_stream(
         &mut session,
         &config,

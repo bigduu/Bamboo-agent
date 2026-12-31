@@ -1,5 +1,5 @@
 use super::*;
-use actix_web::test;
+use actix_web::{http::StatusCode, test};
 use bamboo_domain::{Message, Session, SessionMessageEnvelope};
 use bamboo_memory::memory_store::MemoryStore;
 use serde_json::Value;

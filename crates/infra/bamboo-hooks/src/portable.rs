@@ -1,7 +1,7 @@
 //! Plugin commands are separate from native hooks: no permission grants, no
 //! short-circuit aggregation, and no trusted native context output.
 use bamboo_agent_core::Session;
-use bamboo_domain::{AgentHookPoint, HookPayload, HookResult};
+use bamboo_domain::{AgentHookPoint, HookPayload, HookResult, ResultContext};
 use bamboo_plugin::hooks::{
     bundle_path, registrations, HookRegistration, HookState, PortableConfig, PortableEvent,
 };
@@ -48,16 +48,16 @@ async fn resolve_bundle_path(
     relative: &str,
 ) -> Result<PathBuf, String> {
     if event != PortableEvent::BambooModelCallUsage {
-        return bundle_path(root, relative).map_err(|error| error.to_string());
+        return bundle_path(root, relative).stringify_err();
     }
     let permit = usage_review_slot()?;
     let root = root.to_owned();
     let relative = relative.to_owned();
     spawn_review(Some(permit), move || {
-        bundle_path(&root, &relative).map_err(|error| error.to_string())
+        bundle_path(&root, &relative).stringify_err()
     })
     .await
-    .map_err(|error| error.to_string())?
+    .stringify_err()?
 }
 
 async fn resolve_working_directory(
@@ -71,12 +71,12 @@ async fn resolve_working_directory(
         let permit = usage_review_slot()?;
         return spawn_review(Some(permit), std::env::current_dir)
             .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string());
+            .stringify_err()?
+            .stringify_err();
     }
     Ok(workspace
         .map(PathBuf::from)
-        .unwrap_or(std::env::current_dir().map_err(|error| error.to_string())?))
+        .unwrap_or(std::env::current_dir().stringify_err()?))
 }
 
 async fn load_plugins(
@@ -85,24 +85,21 @@ async fn load_plugins(
     only_id: Option<&str>,
 ) -> Result<InstalledPlugins, String> {
     if event != PortableEvent::BambooModelCallUsage {
-        return InstalledPlugins::load(path)
-            .await
-            .map_err(|error| error.to_string());
+        return InstalledPlugins::load(path).await.stringify_err();
     }
     let permit = usage_review_slot()?;
     let path = path.to_owned();
     let only_id = only_id.map(str::to_owned);
     spawn_review(Some(permit), move || {
-        if !path.try_exists().map_err(|error| error.to_string())? {
+        if !path.try_exists().stringify_err()? {
             return Ok(InstalledPlugins::default());
         }
         let bytes = read_usage_file(&path, USAGE_PLUGIN_METADATA_BYTES)?;
-        let raw = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
+        let raw = std::str::from_utf8(&bytes).stringify_err()?;
         if raw.trim().is_empty() {
             return Ok(InstalledPlugins::default());
         }
-        let mut store: InstalledPlugins =
-            serde_json::from_str(raw).map_err(|error| error.to_string())?;
+        let mut store: InstalledPlugins = serde_json::from_str(raw).stringify_err()?;
         // The observer must not repeatedly scan the full registry on an async
         // runtime worker. Count before filtering so any duplicate (including
         // an incomplete install) rejects every row with that ID.
@@ -121,15 +118,15 @@ async fn load_plugins(
         Ok(store)
     })
     .await
-    .map_err(|error| error.to_string())?
+    .stringify_err()?
 }
 
 fn read_usage_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let file = std::fs::File::open(path).stringify_err()?;
     let mut bytes = Vec::new();
     file.take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
+        .stringify_err()?;
     if bytes.len() > max_bytes {
         return Err("model usage plugin metadata exceeds read limit".to_string());
     }
@@ -142,22 +139,19 @@ async fn read_plugin_file(
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     if event != PortableEvent::BambooModelCallUsage {
-        return tokio::fs::read(path)
-            .await
-            .map_err(|error| error.to_string());
+        return tokio::fs::read(path).await.stringify_err();
     }
     let permit = usage_review_slot()?;
     let path = path.to_owned();
     spawn_review(Some(permit), move || read_usage_file(&path, max_bytes))
         .await
-        .map_err(|error| error.to_string())?
+        .stringify_err()?
 }
 
 fn read_usage_manifest(root: &Path) -> Result<PluginManifest, String> {
     let bytes = read_usage_file(&root.join("plugin.json"), USAGE_PLUGIN_METADATA_BYTES)?;
-    let manifest: PluginManifest =
-        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    manifest.validate().map_err(|error| error.to_string())?;
+    let manifest: PluginManifest = serde_json::from_slice(&bytes).stringify_err()?;
+    manifest.validate().stringify_err()?;
     Ok(manifest)
 }
 
@@ -169,13 +163,13 @@ async fn load_plugin_manifest(event: PortableEvent, root: &Path) -> Result<Plugi
             USAGE_PLUGIN_METADATA_BYTES,
         )
         .await?;
-        return serde_json::from_slice(&bytes).map_err(|error| error.to_string());
+        return serde_json::from_slice(&bytes).stringify_err();
     }
     let permit = usage_review_slot()?;
     let root = root.to_owned();
     spawn_review(Some(permit), move || read_usage_manifest(&root))
         .await
-        .map_err(|error| error.to_string())?
+        .stringify_err()?
 }
 
 async fn review_plugin_manifest(
@@ -186,20 +180,20 @@ async fn review_plugin_manifest(
         let manifest = load_plugin_manifest(event, root).await?;
         let root = root.to_owned();
         return spawn_review(None, move || {
-            manifest.validate().map_err(|error| error.to_string())?;
-            registrations(&manifest, &root).map_err(|error| error.to_string())
+            manifest.validate().stringify_err()?;
+            registrations(&manifest, &root).stringify_err()
         })
         .await
-        .map_err(|error| error.to_string())?;
+        .stringify_err()?;
     }
     let permit = usage_review_slot()?;
     let root = root.to_owned();
     spawn_review(Some(permit), move || {
         let manifest = read_usage_manifest(&root)?;
-        registrations(&manifest, &root).map_err(|error| error.to_string())
+        registrations(&manifest, &root).stringify_err()
     })
     .await
-    .map_err(|error| error.to_string())?
+    .stringify_err()?
 }
 
 async fn parse_portable_config(
@@ -207,30 +201,28 @@ async fn parse_portable_config(
     bytes: &[u8],
 ) -> Result<PortableConfig, String> {
     if event != PortableEvent::BambooModelCallUsage {
-        return PortableConfig::parse(bytes).map_err(|error| error.to_string());
+        return PortableConfig::parse(bytes).stringify_err();
     }
     let permit = usage_review_slot()?;
     let bytes = bytes.to_vec();
     spawn_review(Some(permit), move || {
-        PortableConfig::parse(&bytes).map_err(|error| error.to_string())
+        PortableConfig::parse(&bytes).stringify_err()
     })
     .await
-    .map_err(|error| error.to_string())?
+    .stringify_err()?
 }
 
 async fn create_plugin_data_dir(event: PortableEvent, path: &Path) -> Result<(), String> {
     if event != PortableEvent::BambooModelCallUsage {
-        return tokio::fs::create_dir_all(path)
-            .await
-            .map_err(|error| error.to_string());
+        return tokio::fs::create_dir_all(path).await.stringify_err();
     }
     let permit = usage_review_slot()?;
     let path = path.to_owned();
     spawn_review(Some(permit), move || {
-        std::fs::create_dir_all(path).map_err(|error| error.to_string())
+        std::fs::create_dir_all(path).stringify_err()
     })
     .await
-    .map_err(|error| error.to_string())?
+    .stringify_err()?
 }
 
 #[derive(Clone, Copy, Default)]
@@ -422,7 +414,7 @@ fn envelope_with_tool_input(
                     .find(|call| call.id == *tool_call_id)
                     .ok_or("PostToolUse original input unavailable")?;
                 serde_json::from_str(&call.function.arguments)
-                    .map_err(|e| format!("invalid original tool arguments: {e}"))?
+                    .error_context("invalid original tool arguments")?
             };
             value["tool_response"] = json!(outcome.result.as_ref().or(outcome.error.as_ref()));
         }
@@ -471,8 +463,8 @@ fn interpret(
         }
         return Ok((HookResult::Continue, None));
     }
-    let parsed: Output = serde_json::from_str(&output.stdout)
-        .map_err(|e| format!("unsupported hook output: {e}"))?;
+    let parsed: Output =
+        serde_json::from_str(&output.stdout).error_context("unsupported hook output")?;
     let mut result = HookResult::Continue;
     if let Some(decision) = parsed.decision {
         if decision != "block" || event == PortableEvent::PreToolUse {
@@ -748,7 +740,7 @@ async fn run_config_snapshot(
                 .filter(|s| !s.is_empty() && *s != "*")
                 .map(regex::Regex::new)
                 .transpose()
-                .map_err(|e| e.to_string())?;
+                .stringify_err()?;
             let matches = |input: &Value| {
                 matcher.as_ref().is_none_or(|matcher| {
                     matcher.is_match(input["tool_name"].as_str().unwrap_or(""))
@@ -767,7 +759,7 @@ async fn run_config_snapshot(
                     .collect()
             };
             for selected_input in selected_inputs {
-                let bytes = serde_json::to_vec(selected_input).map_err(|e| e.to_string())?;
+                let bytes = serde_json::to_vec(selected_input).stringify_err()?;
                 for command in &group.hooks {
                     let _operation = bamboo_plugin::registry::PLUGIN_OPERATION_LOCK.lock().await;
                     // A preceding command may have changed its bundle. Recheck at
@@ -781,7 +773,7 @@ async fn run_config_snapshot(
                         .await?;
                         let installed = store
                             .get_unique(&reviewed.receipt.plugin_id)
-                            .map_err(|e| e.to_string())?
+                            .stringify_err()?
                             .ok_or("plugin uninstalled before execution")?;
                         if installed.status != PluginInstallStatus::Installed
                             || installed.version != reviewed.receipt.version

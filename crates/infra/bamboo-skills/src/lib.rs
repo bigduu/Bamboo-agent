@@ -35,7 +35,7 @@ pub const SKILL_CURATOR_WORKFLOW: &str = include_str!("../assets/skill-curator/w
 pub const SKILL_CURATOR_ID: &str = "skill-curator";
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bamboo_domain::CapabilityInvocationTarget;
@@ -288,6 +288,95 @@ pub struct SkillActivationSelection {
     pub descriptor: SkillActivationDescriptor,
 }
 
+impl WorkflowCatalogDiagnostic {
+    fn explicit(count: usize, chars: usize) -> Self {
+        Self {
+            total_candidates: count,
+            advertised_candidates: count,
+            initial_chars: chars,
+            final_chars: chars,
+            char_budget: DEFAULT_WORKFLOW_CATALOG_MAX_CHARS,
+            token_budget: DEFAULT_WORKFLOW_CATALOG_MAX_CHARS / ESTIMATED_CHARS_PER_TOKEN,
+            compressed_descriptions: false,
+            shortlisted: false,
+            omitted_ids: Vec::new(),
+            automatic_outcome: None,
+        }
+    }
+
+    fn pinned(skills: &[SkillDefinition], count: usize) -> Self {
+        let chars = skills
+            .iter()
+            .map(|skill| skill.id.len() + skill.name.len() + skill.description.len() + 160)
+            .sum();
+        Self::explicit(count, chars)
+    }
+}
+
+fn sorted_tool_refs(tools: impl Iterator<Item = String>) -> Vec<String> {
+    tools.collect::<BTreeSet<_>>().into_iter().collect()
+}
+
+/// Project and workspace locations already resolved by the caller. A Project
+/// binding takes precedence even when there is no workspace. Store lookups
+/// remain per operation so a saved scope does not bypass revalidation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSkillScope {
+    pub workspace: Option<PathBuf>,
+    pub project: Option<(bamboo_domain::ProjectId, PathBuf)>,
+}
+
+impl SessionSkillScope {
+    pub async fn store(&self, manager: &SkillManager) -> SkillResult<Arc<SkillStore>> {
+        let workspace = self.workspace.as_deref();
+        match &self.project {
+            Some((id, home)) => {
+                manager
+                    .store_for_project_workspace(id, home, workspace)
+                    .await
+            }
+            None => manager.store_for_workspace(workspace).await,
+        }
+    }
+
+    pub async fn pinned_activation(
+        &self,
+        manager: &SkillManager,
+        activation_id: &str,
+    ) -> SkillResult<Option<SkillActivationSelection>> {
+        Ok(self
+            .store(manager)
+            .await?
+            .pinned_selection(activation_id)
+            .await)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_and_pin_activation(
+        &self,
+        manager: &SkillManager,
+        activation_id: &str,
+        disabled_skill_ids: &BTreeSet<String>,
+        selected_skill_ids: Option<&[String]>,
+        selected_skill_mode: Option<&str>,
+        request_hint: Option<&str>,
+        max_context_tokens: usize,
+    ) -> SkillResult<SkillActivationSelection> {
+        let store = self.store(manager).await?;
+        manager
+            .resolve_and_pin_activation_from_store(
+                &store,
+                activation_id,
+                disabled_skill_ids,
+                selected_skill_ids,
+                selected_skill_mode,
+                request_hint,
+                max_context_tokens,
+            )
+            .await
+    }
+}
+
 impl SkillManager {
     /// Create a new skill manager with default configuration.
     pub fn new() -> Self {
@@ -470,8 +559,7 @@ impl SkillManager {
 
         let selected_set: HashSet<&str> = selected_skill_ids
             .iter()
-            .map(|id| id.trim())
-            .filter(|id| !id.is_empty())
+            .filter_map(|id| bamboo_domain::trim_nonempty(id))
             .collect();
         if selected_set.is_empty() {
             // An explicitly supplied empty selection is a deactivation, not a
@@ -515,24 +603,40 @@ impl SkillManager {
         filtered
     }
 
-    async fn list_skills_for_selection_from_store(
+    async fn selection_snapshot(
         store: &SkillStore,
-        disabled_skill_ids: &BTreeSet<String>,
-        selected_skill_ids: Option<&[String]>,
         selected_skill_mode: Option<&str>,
-    ) -> Vec<SkillDefinition> {
-        let (skills, catalog) = match store.skills_and_catalog_for_mode(selected_skill_mode).await {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
+    ) -> Option<(Vec<SkillDefinition>, WorkflowCatalogSnapshot)> {
+        store
+            .skills_and_catalog_for_mode(selected_skill_mode)
+            .await
+            .inspect_err(|error| {
                 tracing::warn!(
                     "Failed to resolve skills and workflow policy for mode {:?}: {}",
                     selected_skill_mode,
                     error
                 );
-                return Vec::new();
-            }
+            })
+            .ok()
+    }
+
+    async fn allowed_tools_from_store(
+        store: &SkillStore,
+        disabled_skill_ids: &BTreeSet<String>,
+        selected_skill_ids: Option<&[String]>,
+        selected_skill_mode: Option<&str>,
+    ) -> Vec<String> {
+        let Some((skills, catalog)) = Self::selection_snapshot(store, selected_skill_mode).await
+        else {
+            return Vec::new();
         };
-        Self::filter_skills_for_selection(skills, &catalog, disabled_skill_ids, selected_skill_ids)
+        let selected = Self::filter_skills_for_selection(
+            skills,
+            &catalog,
+            disabled_skill_ids,
+            selected_skill_ids,
+        );
+        sorted_tool_refs(selected.into_iter().flat_map(|skill| skill.tool_refs))
     }
 
     async fn resolve_skills_for_request_from_store(
@@ -542,16 +646,9 @@ impl SkillManager {
         selected_skill_mode: Option<&str>,
         request_hint: Option<&str>,
     ) -> Vec<SkillDefinition> {
-        let (skills, catalog) = match store.skills_and_catalog_for_mode(selected_skill_mode).await {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                tracing::warn!(
-                    "Failed to resolve skills and workflow policy for mode {:?}: {}",
-                    selected_skill_mode,
-                    error
-                );
-                return Vec::new();
-            }
+        let Some((skills, catalog)) = Self::selection_snapshot(store, selected_skill_mode).await
+        else {
+            return Vec::new();
         };
         if selected_skill_ids.is_some() {
             return Self::filter_skills_for_selection(
@@ -585,7 +682,8 @@ impl SkillManager {
     }
 
     async fn resolve_and_pin_activation_from_store(
-        store: &SkillStore,
+        &self,
+        store: &Arc<SkillStore>,
         activation_id: &str,
         disabled_skill_ids: &BTreeSet<String>,
         selected_skill_ids: Option<&[String]>,
@@ -593,12 +691,13 @@ impl SkillManager {
         request_hint: Option<&str>,
         max_context_tokens: usize,
     ) -> SkillResult<SkillActivationSelection> {
-        // All four values are cloned under the store's publication read lock.
-        // A watcher may publish after this await, but this activation only consumes
-        // these correlated generation-N clones and can never mix them with N+1.
-        let (skills, roots, resources, catalog) = store
+        // Hold one publication through selection and copying of the chosen
+        // resources. The store releases it before awaiting activation admission.
+        let _scope_guard = self.lock_activation_scope(activation_id, store).await;
+        let source = store
             .activation_source_for_mode(selected_skill_mode)
             .await?;
+        let (skills, catalog) = source.candidates();
         let (selected, catalog_entries, catalog_diagnostic) = if selected_skill_ids.is_none() {
             select_and_fit_automatic_skills(
                 skills,
@@ -624,35 +723,15 @@ impl SkillManager {
                 .filter(|entry| entry.winner && selected_ids.contains(entry.id.as_str()))
                 .cloned()
                 .collect::<Vec<_>>();
-            let chars = selected
-                .iter()
-                .map(|skill| skill.description.len() + skill.name.len() + skill.id.len() + 160)
-                .sum();
-            let count = selected.len();
-            (
-                selected,
-                entries,
-                WorkflowCatalogDiagnostic {
-                    total_candidates: count,
-                    advertised_candidates: count,
-                    initial_chars: chars,
-                    final_chars: chars,
-                    char_budget: DEFAULT_WORKFLOW_CATALOG_MAX_CHARS,
-                    token_budget: DEFAULT_WORKFLOW_CATALOG_MAX_CHARS / ESTIMATED_CHARS_PER_TOKEN,
-                    compressed_descriptions: false,
-                    shortlisted: false,
-                    omitted_ids: Vec::new(),
-                    automatic_outcome: None,
-                },
-            )
+            let diagnostic = WorkflowCatalogDiagnostic::pinned(&selected, selected.len());
+            (selected, entries, diagnostic)
         };
         let descriptor = store
             .pin_activation_from_source(
                 activation_id,
                 selected_skill_mode,
                 &selected,
-                &roots,
-                &resources,
+                source,
                 &catalog,
             )
             .await?;
@@ -662,21 +741,6 @@ impl SkillManager {
             catalog_diagnostic,
             descriptor,
         })
-    }
-
-    pub(crate) async fn list_skills_for_selection(
-        &self,
-        disabled_skill_ids: &BTreeSet<String>,
-        selected_skill_ids: Option<&[String]>,
-        selected_skill_mode: Option<&str>,
-    ) -> Vec<SkillDefinition> {
-        Self::list_skills_for_selection_from_store(
-            self.store.as_ref(),
-            disabled_skill_ids,
-            selected_skill_ids,
-            selected_skill_mode,
-        )
-        .await
     }
 
     /// Build system prompt context from a selected subset of skills.
@@ -757,11 +821,8 @@ impl SkillManager {
         request_hint: Option<&str>,
         max_context_tokens: usize,
     ) -> SkillResult<SkillActivationSelection> {
-        let _scope_guard = self.activation_scope_coordinator.lock().await;
-        self.prepare_activation_scope(activation_id, &self.store)
-            .await;
-        Self::resolve_and_pin_activation_from_store(
-            self.store.as_ref(),
+        self.resolve_and_pin_activation_from_store(
+            &self.store,
             activation_id,
             disabled_skill_ids,
             selected_skill_ids,
@@ -827,10 +888,8 @@ impl SkillManager {
         max_context_tokens: usize,
     ) -> SkillResult<SkillActivationSelection> {
         let store = self.store.skill_store_for_workspace(workspace).await?;
-        let _scope_guard = self.activation_scope_coordinator.lock().await;
-        self.prepare_activation_scope(activation_id, &store).await;
-        Self::resolve_and_pin_activation_from_store(
-            store.as_ref(),
+        self.resolve_and_pin_activation_from_store(
+            &store,
             activation_id,
             disabled_skill_ids,
             selected_skill_ids,
@@ -862,10 +921,8 @@ impl SkillManager {
         let store = self
             .store_for_project_workspace(project_id, project_home, workspace)
             .await?;
-        let _scope_guard = self.activation_scope_coordinator.lock().await;
-        self.prepare_activation_scope(activation_id, &store).await;
-        Self::resolve_and_pin_activation_from_store(
-            store.as_ref(),
+        self.resolve_and_pin_activation_from_store(
+            &store,
             activation_id,
             disabled_skill_ids,
             selected_skill_ids,
@@ -876,7 +933,12 @@ impl SkillManager {
         .await
     }
 
-    async fn prepare_activation_scope(&self, activation_id: &str, target: &Arc<SkillStore>) {
+    async fn lock_activation_scope<'a>(
+        &'a self,
+        activation_id: &str,
+        target: &Arc<SkillStore>,
+    ) -> tokio::sync::MutexGuard<'a, ()> {
+        let guard = self.activation_scope_coordinator.lock().await;
         let mut has_non_target_owner = self
             .store
             .activation_descriptor(activation_id)
@@ -896,6 +958,7 @@ impl SkillManager {
                 .release_activation_across_cached_scopes(activation_id)
                 .await;
         }
+        guard
     }
 
     pub async fn pin_current_activation_for_workspace(
@@ -906,8 +969,7 @@ impl SkillManager {
         selected_skill_mode: Option<&str>,
     ) -> SkillResult<SkillActivationDescriptor> {
         let store = self.store_for_workspace(workspace).await?;
-        let _scope_guard = self.activation_scope_coordinator.lock().await;
-        self.prepare_activation_scope(activation_id, &store).await;
+        let _scope_guard = self.lock_activation_scope(activation_id, &store).await;
         store
             .pin_current_activation(activation_id, selected_skill_ids, selected_skill_mode)
             .await
@@ -925,8 +987,7 @@ impl SkillManager {
         let store = self
             .store_for_project_workspace(project_id, project_home, workspace)
             .await?;
-        let _scope_guard = self.activation_scope_coordinator.lock().await;
-        self.prepare_activation_scope(activation_id, &store).await;
+        let _scope_guard = self.lock_activation_scope(activation_id, &store).await;
         store
             .pin_current_activation(activation_id, selected_skill_ids, selected_skill_mode)
             .await
@@ -966,7 +1027,7 @@ impl SkillManager {
         workspace: Option<&Path>,
     ) -> SkillResult<Option<SkillActivationSelection>> {
         let store = self.store_for_workspace(workspace).await?;
-        Ok(Self::pinned_activation_from_store(store.as_ref(), activation_id).await)
+        Ok(store.pinned_selection(activation_id).await)
     }
 
     pub async fn pinned_activation_for_project_workspace(
@@ -979,41 +1040,7 @@ impl SkillManager {
         let store = self
             .store_for_project_workspace(project_id, project_home, workspace)
             .await?;
-        Ok(Self::pinned_activation_from_store(store.as_ref(), activation_id).await)
-    }
-
-    async fn pinned_activation_from_store(
-        store: &SkillStore,
-        activation_id: &str,
-    ) -> Option<SkillActivationSelection> {
-        let pinned = store.pinned_activation_skills(activation_id).await;
-        let catalog_entries = store.pinned_activation_catalog_entries(activation_id).await;
-        pinned
-            .zip(catalog_entries)
-            .map(|((skills, descriptor), catalog_entries)| {
-                let chars = skills
-                    .iter()
-                    .map(|skill| skill.id.len() + skill.name.len() + skill.description.len() + 160)
-                    .sum();
-                SkillActivationSelection {
-                    skills,
-                    catalog_entries,
-                    catalog_diagnostic: WorkflowCatalogDiagnostic {
-                        total_candidates: descriptor.skill_revisions.len(),
-                        advertised_candidates: descriptor.skill_revisions.len(),
-                        initial_chars: chars,
-                        final_chars: chars,
-                        char_budget: DEFAULT_WORKFLOW_CATALOG_MAX_CHARS,
-                        token_budget: DEFAULT_WORKFLOW_CATALOG_MAX_CHARS
-                            / ESTIMATED_CHARS_PER_TOKEN,
-                        compressed_descriptions: false,
-                        shortlisted: false,
-                        omitted_ids: Vec::new(),
-                        automatic_outcome: None,
-                    },
-                    descriptor,
-                }
-            })
+        Ok(store.pinned_selection(activation_id).await)
     }
 
     pub async fn release_activation_for_workspace(
@@ -1095,19 +1122,13 @@ impl SkillManager {
         selected_skill_ids: Option<&[String]>,
         selected_skill_mode: Option<&str>,
     ) -> Vec<String> {
-        let skills = self
-            .list_skills_for_selection(disabled_skill_ids, selected_skill_ids, selected_skill_mode)
-            .await;
-
-        let mut tools: Vec<String> = skills
-            .into_iter()
-            .flat_map(|skill| skill.tool_refs)
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-
-        tools.sort();
-        tools
+        Self::allowed_tools_from_store(
+            &self.store,
+            disabled_skill_ids,
+            selected_skill_ids,
+            selected_skill_mode,
+        )
+        .await
     }
 
     /// Get allowed tools from the winner set of a server-resolved session workspace.
@@ -1119,21 +1140,13 @@ impl SkillManager {
         selected_skill_mode: Option<&str>,
     ) -> SkillResult<Vec<String>> {
         let store = self.store.skill_store_for_workspace(workspace).await?;
-        let skills = Self::list_skills_for_selection_from_store(
-            store.as_ref(),
+        Ok(Self::allowed_tools_from_store(
+            &store,
             disabled_skill_ids,
             selected_skill_ids,
             selected_skill_mode,
         )
-        .await;
-        let mut tools: Vec<String> = skills
-            .into_iter()
-            .flat_map(|skill| skill.tool_refs)
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        tools.sort();
-        Ok(tools)
+        .await)
     }
 
     /// Get allowed tool refs from all skills.
@@ -1985,5 +1998,35 @@ mod tests {
             workspace_activation.catalog_entries[0].source,
             WorkflowSource::Workspace
         );
+        for (workspace, activation, other, source) in [
+            (
+                None,
+                "project-activation",
+                "workspace-activation",
+                WorkflowSource::Project,
+            ),
+            (
+                Some(workspace),
+                "workspace-activation",
+                "project-activation",
+                WorkflowSource::Workspace,
+            ),
+        ] {
+            let scope = super::SessionSkillScope {
+                workspace,
+                project: Some((project_id.clone(), project_home.clone())),
+            };
+            let pinned = scope
+                .pinned_activation(&manager, activation)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(pinned.catalog_entries[0].source, source);
+            assert!(scope
+                .pinned_activation(&manager, other)
+                .await
+                .unwrap()
+                .is_none());
+        }
     }
 }

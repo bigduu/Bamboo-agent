@@ -6,7 +6,11 @@
 //! Server/API/CLI authority routing is deliberately layered on top of this
 //! crate rather than embedded here.
 
-use crate::config_store::invalid_config;
+use crate::config_store::{invalid_config, invalid_if, CommitAuthority, RequiredConfig};
+use crate::provider_instance::PROVIDER_ALIASES;
+use bamboo_domain::poison::recover_silently;
+use bamboo_domain::JsonFields;
+use bamboo_domain::ResultContext;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -18,7 +22,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::config_crypto::{access_device_credential_ref, access_password_credential_ref};
-use crate::credential_store::{CredentialDocumentLkg, CredentialMutation};
+use crate::credential_store::{
+    CredentialCommitAuthority, CredentialDocumentLkg, CredentialMutation,
+};
 use crate::{
     AccessControlConfig, AnthropicModelMapping, AtomicFileStore, AtomicJsonStore,
     BrokerClientConfig, ClusterFabricConfig, Config, ConfigSectionEvent, ConfigStoreResult,
@@ -203,6 +209,27 @@ macro_rules! sections {
             $(pub $field: $ty,)+
         }
 
+        impl SectionProjection {
+            fn plan_files(
+                &self,
+                data_dir: &Path,
+                mut legacy: BTreeMap<SectionId, Value>,
+                overrides: Option<&StrictSourceOverrides>,
+            ) -> ConfigStoreResult<Vec<PlannedSectionFile>> {
+                Ok(vec![$(plan_section_file(
+                    data_dir, $file, &self.$field,
+                    legacy.remove(&SectionId::$id), $validator, overrides,
+                )?,)+])
+            }
+
+            fn validate(&self) -> ConfigStoreResult<()> {
+                for result in [$($validator(&self.$field),)+] {
+                    result.map_err(crate::ConfigStoreError::Validation)?;
+                }
+                Ok(())
+            }
+        }
+
         /// Process-local registry of typed immutable section snapshots.
         pub struct SectionRegistry {
             $(pub $field: Arc<LiveSection<$ty>>,)+
@@ -282,11 +309,9 @@ impl SectionId {
         )
     }
 
-    pub fn descriptor(self) -> &'static SectionDescriptor {
-        SECTION_DESCRIPTORS
-            .iter()
-            .find(|descriptor| descriptor.id == self)
-            .expect("every SectionId has one descriptor")
+    pub const fn descriptor(self) -> &'static SectionDescriptor {
+        // sections! emits the enum and the table in lockstep, including Credentials.
+        &SECTION_DESCRIPTORS[self as usize]
     }
 
     pub fn from_file_name(file_name: &str) -> Option<Self> {
@@ -541,6 +566,89 @@ pub(crate) struct SectionLayoutCompletionMember {
     pub(crate) sha256: String,
 }
 
+// Like map_root_sections, declare direct field moves once for both directions.
+// Both patterns are exhaustive. A new field must have an owner. Renames,
+// runtime-only fields and provider routing retain explicit conversion rules.
+macro_rules! map_section_values {
+    ($($section:ident: $ty:ident { $($field:ident),+ $(,)? }),+ $(,)?) => {
+        impl SectionProjection {
+            fn from_sanitized(
+                disk: Config,
+                model_limits: ModelLimitsSection,
+                instance_native: bool,
+            ) -> Self {
+                let (values, memory, subagents, providers) = disk.into_parts();
+                let ConfigValues {
+                    $($($field,)+)+
+                    proxy_auth: _, proxy_auth_encrypted: _,
+                    provider, defaults, provider_instances, default_provider_instance, features,
+                    mcp, connect, cluster_fabric, env_vars, access_control, hooks, lifecycle_hooks,
+                } = values;
+                Self {
+                    $($section: $ty { $($field),+ },)+
+                    providers: ProvidersSection {
+                        provider: (!instance_native).then_some(provider),
+                        defaults, provider_instances, default_provider_instance, features, providers,
+                    },
+                    mcp: McpSection(mcp),
+                    memory: MemorySection(memory),
+                    // The planner adopts broker.json explicitly. A compatibility
+                    // write must never persist the embedded loopback endpoint.
+                    subagents: SubagentsSection { subagents, external_broker: None },
+                    connect: ConnectSection(connect),
+                    cluster_fabric: ClusterFabricSection(cluster_fabric),
+                    env: EnvSection(env_vars),
+                    access_control: AccessControlSection(access_control),
+                    hooks: HooksSection { request_hooks: hooks, lifecycle_hooks },
+                    model_limits,
+                }
+            }
+
+            pub fn into_config(self) -> Config {
+                let Self {
+                    $($section: $ty { $($field),+ },)+
+                    providers: ProvidersSection {
+                        provider, defaults, provider_instances, default_provider_instance,
+                        features, providers,
+                    },
+                    mcp: McpSection(mcp),
+                    memory: MemorySection(memory),
+                    subagents: SubagentsSection { mut subagents, external_broker },
+                    connect: ConnectSection(connect),
+                    cluster_fabric: ClusterFabricSection(cluster_fabric),
+                    env: EnvSection(env_vars),
+                    access_control: AccessControlSection(access_control),
+                    hooks: HooksSection { request_hooks: hooks, lifecycle_hooks },
+                    model_limits: _,
+                } = self;
+                subagents.broker = external_broker;
+                Config::from_parts(
+                    ConfigValues {
+                        $($($field,)+)+
+                        proxy_auth: None, proxy_auth_encrypted: None,
+                        provider: provider.unwrap_or_else(default_provider_name),
+                        defaults, provider_instances, default_provider_instance, features,
+                        mcp, connect, cluster_fabric, env_vars, access_control, hooks, lifecycle_hooks,
+                    },
+                    memory, subagents, providers,
+                )
+            }
+        }
+    };
+}
+
+map_section_values! {
+    core: CoreSection {
+        http_proxy, https_proxy, proxy_auth_credential_ref, headless_auth, server,
+        default_work_area, worktrees, run_budget, stream_timeout, llm_retry, context_management, extra,
+    },
+    tools_skills: ToolsSkillsSection { tools, skills, plugin_trust },
+    notifications: NotificationsSection { notifications },
+    model_policy: ModelPolicySection {
+        keyword_masking, anthropic_model_mapping, gemini_model_mapping, patrol_model,
+    },
+}
+
 impl SectionProjection {
     pub fn from_config(
         config: &Config,
@@ -554,7 +662,7 @@ impl SectionProjection {
             .is_some_and(|id| disk.provider_instances.contains_key(id));
         disk.clear_legacy_provider_aliases_for_instance_mode();
         disk.ensure_provider_instance_credentials_isolated()
-            .map_err(|error| crate::ConfigStoreError::Validation(error.to_string()))?;
+            .map_err_text(crate::ConfigStoreError::Validation)?;
         disk.sanitize_mcp_credential_refs_for_disk();
         disk.sanitize_env_vars_for_disk();
         disk.sanitize_notifications_for_disk();
@@ -562,7 +670,7 @@ impl SectionProjection {
         disk.sanitize_connect_credentials_for_disk();
         disk.sanitize_access_control_for_disk();
 
-        let mut providers = disk.providers().clone();
+        let providers = disk.providers_mut();
         for reserved in [
             "provider",
             "defaults",
@@ -572,220 +680,8 @@ impl SectionProjection {
         ] {
             providers.extra.remove(reserved);
         }
-        macro_rules! clear_provider_ciphertext {
-            ($field:ident) => {
-                if let Some(provider) = providers.$field.as_mut() {
-                    provider.api_key.clear();
-                    provider.api_key_encrypted = None;
-                }
-            };
-        }
-        clear_provider_ciphertext!(openai);
-        clear_provider_ciphertext!(anthropic);
-        clear_provider_ciphertext!(gemini);
-        if let Some(provider) = providers.bodhi.as_mut() {
-            provider.api_key.clear();
-            provider.api_key_encrypted = None;
-        }
-
-        // `SubagentsConfig::broker` is runtime-only. The migration planner
-        // adopts a user-managed `broker.json` explicitly below; projecting the
-        // live value here would accidentally persist the embedded broker's
-        // ephemeral loopback endpoint on an unrelated compatibility write.
-        let external_broker = None;
-
-        // Exhaustive destructuring is intentional: adding a ConfigValues field
-        // without assigning it to a section is a compile error.
-        let ConfigValues {
-            http_proxy,
-            https_proxy,
-            proxy_auth: _,
-            proxy_auth_encrypted: _,
-            proxy_auth_credential_ref,
-            headless_auth,
-            provider,
-            defaults,
-            provider_instances,
-            default_provider_instance,
-            server,
-            keyword_masking,
-            anthropic_model_mapping,
-            gemini_model_mapping,
-            patrol_model,
-            hooks,
-            lifecycle_hooks,
-            tools,
-            skills,
-            env_vars,
-            default_work_area,
-            worktrees,
-            access_control,
-            features,
-            run_budget,
-            stream_timeout,
-            llm_retry,
-            context_management,
-            cluster_fabric,
-            mcp,
-            notifications,
-            connect,
-            plugin_trust,
-            extra,
-        } = disk.section_values();
-
-        let provider = (!instance_native).then_some(provider);
-
-        Ok(Self {
-            core: CoreSection {
-                http_proxy,
-                https_proxy,
-                proxy_auth_credential_ref,
-                headless_auth,
-                server,
-                default_work_area,
-                worktrees,
-                run_budget,
-                stream_timeout,
-                llm_retry,
-                context_management,
-                extra,
-            },
-            providers: ProvidersSection {
-                provider,
-                defaults,
-                provider_instances,
-                default_provider_instance,
-                features,
-                providers,
-            },
-            mcp: McpSection(mcp),
-            tools_skills: ToolsSkillsSection {
-                tools,
-                skills,
-                plugin_trust,
-            },
-            memory: MemorySection(disk.memory().clone()),
-            subagents: SubagentsSection {
-                subagents: disk.subagents().clone(),
-                external_broker,
-            },
-            notifications: NotificationsSection { notifications },
-            connect: ConnectSection(connect),
-            cluster_fabric: ClusterFabricSection(cluster_fabric),
-            env: EnvSection(env_vars),
-            access_control: AccessControlSection(access_control),
-            hooks: HooksSection {
-                request_hooks: hooks,
-                lifecycle_hooks,
-            },
-            model_policy: ModelPolicySection {
-                keyword_masking,
-                anthropic_model_mapping,
-                gemini_model_mapping,
-                patrol_model,
-            },
-            model_limits,
-        })
-    }
-
-    pub fn into_config(self) -> Config {
-        let Self {
-            core,
-            providers,
-            mcp,
-            tools_skills,
-            memory,
-            subagents,
-            notifications,
-            connect,
-            cluster_fabric,
-            env,
-            access_control,
-            hooks,
-            model_policy,
-            model_limits: _,
-        } = self;
-        let CoreSection {
-            http_proxy,
-            https_proxy,
-            proxy_auth_credential_ref,
-            headless_auth,
-            server,
-            default_work_area,
-            worktrees,
-            run_budget,
-            stream_timeout,
-            llm_retry,
-            context_management,
-            extra,
-        } = core;
-        let ProvidersSection {
-            provider,
-            defaults,
-            provider_instances,
-            default_provider_instance,
-            features,
-            providers,
-        } = providers;
-        let ToolsSkillsSection {
-            tools,
-            skills,
-            plugin_trust,
-        } = tools_skills;
-        let NotificationsSection { notifications } = notifications;
-        let ModelPolicySection {
-            keyword_masking,
-            anthropic_model_mapping,
-            gemini_model_mapping,
-            patrol_model,
-        } = model_policy;
-        let SubagentsSection {
-            subagents: mut subagent_values,
-            external_broker,
-        } = subagents;
-        subagent_values.broker = external_broker;
-
-        Config::from_section_parts(
-            ConfigValues {
-                http_proxy,
-                https_proxy,
-                proxy_auth: None,
-                proxy_auth_encrypted: None,
-                proxy_auth_credential_ref,
-                headless_auth,
-                provider: provider.unwrap_or_else(default_provider_name),
-                defaults,
-                provider_instances,
-                default_provider_instance,
-                server,
-                keyword_masking,
-                anthropic_model_mapping,
-                gemini_model_mapping,
-                patrol_model,
-                hooks: hooks.request_hooks,
-                lifecycle_hooks: hooks.lifecycle_hooks,
-                tools,
-                skills,
-                env_vars: env.0,
-                default_work_area,
-                worktrees,
-                access_control: access_control.0,
-                features,
-                run_budget,
-                stream_timeout,
-                llm_retry,
-                context_management,
-                cluster_fabric: cluster_fabric.0,
-                mcp: mcp.0,
-                notifications,
-                connect: connect.0,
-                plugin_trust,
-                extra,
-            },
-            memory.0,
-            subagent_values,
-            providers,
-        )
+        providers.clear_inline_api_keys();
+        Ok(Self::from_sanitized(disk, model_limits, instance_native))
     }
 
     #[cfg(test)]
@@ -801,52 +697,16 @@ impl SectionProjection {
         mut self,
         data_dir: &Path,
         source_hashes: Vec<(String, String)>,
-        mut legacy_raw: BTreeMap<SectionId, Value>,
+        legacy_raw: BTreeMap<SectionId, Value>,
         overrides: Option<&StrictSourceOverrides>,
     ) -> ConfigStoreResult<SectionSplitPlan> {
         // model_limits may still be present as a legacy flattened root key.
         // Its typed target owns it after the layout commit.
         self.core.extra.remove("model_limits");
-        let mut files = Vec::with_capacity(14);
-        macro_rules! add {
-            ($id:ident, $value:expr, $validate:expr) => {{
-                let descriptor = SectionId::$id.descriptor();
-                files.push(plan_section_file(
-                    data_dir,
-                    descriptor.file_name,
-                    &$value,
-                    legacy_raw.remove(&SectionId::$id),
-                    $validate,
-                    overrides,
-                )?);
-            }};
-        }
-        add!(Core, self.core, validate_core);
-        add!(Providers, self.providers, validate_providers);
-        add!(Mcp, self.mcp, validate_mcp);
-        add!(ToolsSkills, self.tools_skills, validate_tools_skills);
-        add!(Memory, self.memory, validate_memory);
-        add!(Subagents, self.subagents, validate_subagents);
-        add!(Notifications, self.notifications, validate_notifications);
-        add!(Connect, self.connect, validate_connect);
-        add!(ClusterFabric, self.cluster_fabric, validate_cluster_fabric);
-        add!(Env, self.env, validate_env);
-        add!(AccessControl, self.access_control, validate_access_control);
-        add!(Hooks, self.hooks, validate_hooks);
-        add!(ModelPolicy, self.model_policy, validate_model_policy);
-        add!(ModelLimits, self.model_limits, validate_model_limits);
-
+        let files = self.plan_files(data_dir, legacy_raw, overrides)?;
         let marker = SectionLayoutMarker {
             layout_version: SECTION_LAYOUT_VERSION,
-            sections: SECTION_DESCRIPTORS
-                .iter()
-                .map(|descriptor| {
-                    (
-                        descriptor.name.to_string(),
-                        descriptor.file_name.to_string(),
-                    )
-                })
-                .collect(),
+            sections: expected_section_layout(),
             completion: None,
         };
         Ok(SectionSplitPlan {
@@ -858,7 +718,9 @@ impl SectionProjection {
     }
 }
 
-pub(crate) fn apply_runtime_section(id: SectionId, source: &Config, target: &mut Config) {
+/// Project exactly one persisted section into a runtime configuration.
+/// The server separately owns the live retry policy and process-only broker.
+pub fn apply_runtime_section(id: SectionId, source: &Config, target: &mut Config) {
     match id {
         SectionId::Core => {
             target.http_proxy = source.http_proxy.clone();
@@ -927,43 +789,21 @@ where
     let original_present = original_state.is_some();
     let original = original_state.unwrap_or_default();
     let planning_bytes = overrides
-        .and_then(|overrides| overrides.get(name))
-        .cloned()
-        .unwrap_or_else(|| Some(original.clone()))
-        .unwrap_or_default();
-    let (existing_revision, existing_data) = compatible_section_data(&planning_bytes)?;
-    let existing_envelope = serde_json::from_slice::<Value>(&planning_bytes)
-        .ok()
-        .and_then(|value| value.as_object().cloned())
-        .is_some_and(|object| {
-            object.contains_key("schema_version")
-                && object.contains_key("revision")
-                && object.contains_key("data")
+        .and_then(|sources| sources.get(name))
+        .map_or(original.as_slice(), |bytes| {
+            bytes.as_deref().unwrap_or_default()
         });
+    let (existing_revision, existing_data) = compatible_section_data(planning_bytes)?;
     let has_legacy_raw = legacy_raw.is_some();
     let typed_baseline = serde_json::to_value(value)?;
     let instance_native_providers =
         name == "providers.json" && has_explicit_default_provider_instance(&typed_baseline);
-    let mut merged_data = match legacy_raw {
-        Some(mut raw) => {
-            if instance_native_providers {
-                remove_instance_native_legacy_provider_fields(&mut raw);
-            }
-            deep_merge_typed_over_raw(&mut raw, typed_baseline);
-            raw
-        }
-        None => typed_baseline,
-    };
-    if let Some(existing_data) = existing_data.as_ref() {
-        let mut existing_data = existing_data.clone();
-        if instance_native_providers {
-            remove_instance_native_legacy_provider_fields(&mut existing_data);
-        }
-        deep_merge_json(&mut merged_data, existing_data);
-    }
-    if instance_native_providers {
-        remove_instance_native_legacy_provider_fields(&mut merged_data);
-    }
+    let mut merged_data = merge_section_data(
+        typed_baseline,
+        legacy_raw,
+        existing_data.clone(),
+        instance_native_providers,
+    );
     if name == "providers.json" {
         retire_copilot_from_provider_document(&mut merged_data);
     }
@@ -971,14 +811,13 @@ where
     // already-versioned sidecar when migration leaves its data byte-equivalent;
     // importing legacy data or normalizing a sparse envelope is a real revision
     // advance.
-    let revision = if !original_present && !has_legacy_raw {
-        0
-    } else if existing_envelope && existing_data.as_ref() == Some(&merged_data) {
-        existing_revision
-    } else {
-        existing_revision
+    let revision = match existing_revision {
+        _ if !original_present && !has_legacy_raw => 0,
+        Some(revision) if existing_data.as_ref() == Some(&merged_data) => revision,
+        revision => revision
+            .unwrap_or(0)
             .checked_add(1)
-            .ok_or_else(|| invalid_config("configuration revision counter exhausted"))?
+            .required("configuration revision counter exhausted")?,
     };
     validate_ordinary_section_json_for_file(name, &merged_data)?;
     let typed: T = serde_json::from_value(merged_data.clone())?;
@@ -997,54 +836,55 @@ where
     })
 }
 
-fn compatible_section_data(bytes: &[u8]) -> ConfigStoreResult<(u64, Option<Value>)> {
+// An unwrapped value has no revision. A complete envelope at revision zero
+// must remain distinguishable so an unchanged document stays at zero.
+fn compatible_section_data(bytes: &[u8]) -> ConfigStoreResult<(Option<u64>, Option<Value>)> {
     if bytes.is_empty() {
-        return Ok((0, None));
+        return Ok((None, None));
     }
-    let value: Value = serde_json::from_slice(bytes)?;
-    let Some(object) = value.as_object() else {
-        return Ok((0, Some(value)));
+    let mut value: Value = serde_json::from_slice(bytes)?;
+    let Some(object) = value.as_object_mut().filter(|object| {
+        ["schema_version", "revision", "data"]
+            .iter()
+            .all(|key| object.contains_key(*key))
+    }) else {
+        return Ok((None, Some(value)));
     };
-    let is_complete_envelope = object.contains_key("schema_version")
-        && object.contains_key("revision")
-        && object.contains_key("data");
-    if !is_complete_envelope {
-        return Ok((0, Some(value)));
-    }
-    let schema = object
-        .get("schema_version")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| invalid_config("section revision envelope is invalid"))?;
-    if schema > u64::from(SECTION_SCHEMA_VERSION) {
-        return Err(invalid_config(
-            "section document schema is newer than this runtime",
-        ));
-    }
-    let revision = object
-        .get("revision")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| invalid_config("section revision envelope is invalid"))?;
-    let data = object
-        .get("data")
-        .cloned()
-        .ok_or_else(|| invalid_config("section revision envelope is invalid"))?;
-    Ok((revision, Some(data)))
+    const INVALID: &str = "section revision envelope is invalid";
+    let schema = object.u64_field("schema_version").required(INVALID)?;
+    invalid_if(
+        schema > u64::from(SECTION_SCHEMA_VERSION),
+        "section document schema is newer than this runtime",
+    )?;
+    let revision = object.u64_field("revision").required(INVALID)?;
+    Ok((Some(revision), object.remove("data")))
 }
 
-fn deep_merge_json(base: &mut Value, overlay: Value) {
-    match (base, overlay) {
-        (Value::Object(base), Value::Object(overlay)) => {
-            for (key, value) in overlay {
-                match base.get_mut(&key) {
-                    Some(base_value) => deep_merge_json(base_value, value),
-                    None => {
-                        base.insert(key, value);
-                    }
-                }
-            }
+fn merge_section_data(
+    typed: Value,
+    mut legacy: Option<Value>,
+    mut existing: Option<Value>,
+    instance_native_providers: bool,
+) -> Value {
+    if instance_native_providers {
+        for document in legacy.iter_mut().chain(existing.iter_mut()) {
+            remove_instance_native_legacy_provider_fields(document);
         }
-        (base, overlay) => *base = overlay,
     }
+    let mut data = match legacy {
+        Some(mut raw) => {
+            merge_section_value(&mut raw, typed, true);
+            raw
+        }
+        None => typed,
+    };
+    if let Some(overlay) = existing {
+        merge_section_value(&mut data, overlay, false);
+    }
+    if instance_native_providers {
+        remove_instance_native_legacy_provider_fields(&mut data);
+    }
+    data
 }
 
 /// Remove only legacy routing and known built-in aliases from an
@@ -1073,18 +913,14 @@ fn retire_copilot_from_provider_document(value: &mut Value) {
         return;
     };
     object.remove("copilot");
-    let explicit_default = object
-        .get("default_provider_instance")
-        .and_then(Value::as_str);
-    let selected = explicit_default.or_else(|| object.get("provider").and_then(Value::as_str));
+    let explicit_default = object.str_field("default_provider_instance");
+    let selected = explicit_default.or_else(|| object.str_field("provider"));
     let retired_default = selected.is_some_and(|id| {
         match object
             .get("provider_instances")
             .and_then(|instances| instances.get(id))
         {
-            Some(instance) => {
-                instance.get("provider_type").and_then(Value::as_str) == Some("copilot")
-            }
+            Some(instance) => instance.str_field("provider_type") == Some("copilot"),
             None => id == "copilot",
         }
     });
@@ -1092,12 +928,9 @@ fn retire_copilot_from_provider_document(value: &mut Value) {
         .get("retired_provider_aliases")
         .and_then(|aliases| serde_json::from_value(aliases.clone()).ok())
         .unwrap_or_default();
-    if let Some(instances) = object
-        .get_mut("provider_instances")
-        .and_then(Value::as_object_mut)
-    {
+    if let Some(instances) = object.object_field_mut("provider_instances") {
         instances.retain(|id, instance| {
-            let retired = instance.get("provider_type").and_then(Value::as_str) == Some("copilot");
+            let retired = instance.str_field("provider_type") == Some("copilot");
             if retired && crate::provider_instance::is_provider_alias(id) {
                 retired_aliases.insert(id.clone());
             }
@@ -1118,15 +951,11 @@ fn retire_copilot_from_provider_document(value: &mut Value) {
 }
 
 fn has_explicit_default_provider_instance(value: &Value) -> bool {
-    let Some(default_id) = value
-        .get("default_provider_instance")
-        .and_then(Value::as_str)
-    else {
+    let Some(default_id) = value.str_field("default_provider_instance") else {
         return false;
     };
     value
-        .get("provider_instances")
-        .and_then(Value::as_object)
+        .object_field("provider_instances")
         .is_some_and(|instances| instances.contains_key(default_id))
 }
 
@@ -1134,23 +963,26 @@ fn has_explicit_default_provider_instance(value: &Value) -> bool {
 /// retaining forward fields which the current DTO does not yet understand.
 /// Array elements are paired by index so nested future fields in legacy
 /// connect/platform and policy entries are not erased by typed serialization.
-fn deep_merge_typed_over_raw(base: &mut Value, overlay: Value) {
+// Preserve unknown fields in corresponding legacy array elements while
+// applying typed defaults. Existing sidecar arrays replace the entire array.
+// Both layers preserve explicit nulls, unlike JSON Merge Patch.
+fn merge_section_value(base: &mut Value, overlay: Value, merge_items: bool) {
     match (base, overlay) {
         (Value::Object(base), Value::Object(overlay)) => {
             for (key, value) in overlay {
                 match base.get_mut(&key) {
-                    Some(base_value) => deep_merge_typed_over_raw(base_value, value),
+                    Some(base_value) => merge_section_value(base_value, value, merge_items),
                     None => {
                         base.insert(key, value);
                     }
                 }
             }
         }
-        (Value::Array(base), Value::Array(overlay)) => {
+        (Value::Array(base), Value::Array(overlay)) if merge_items => {
             let overlay_len = overlay.len();
             for (index, value) in overlay.into_iter().enumerate() {
                 match base.get_mut(index) {
-                    Some(base_value) => deep_merge_typed_over_raw(base_value, value),
+                    Some(base_value) => merge_section_value(base_value, value, merge_items),
                     None => base.push(value),
                 }
             }
@@ -1161,14 +993,14 @@ fn deep_merge_typed_over_raw(base: &mut Value, overlay: Value) {
 }
 
 fn validate_ordinary_section_json(value: &Value) -> ConfigStoreResult<()> {
-    fn walk(
-        value: &Value,
-        classify_object_keys: bool,
-        credential_context: CredentialScanContext,
-    ) -> Result<(), String> {
-        if credential_context != CredentialScanContext::None
-            && request_override_value_is_nonliteral_runtime_template(value)
-        {
+    fn check_reference(reference: &str) -> Result<(), String> {
+        CredentialRef::parse(reference.to_owned())
+            .map(|_| ())
+            .map_err(|_| "credential reference has an invalid format".to_owned())
+    }
+
+    fn walk(value: &Value, credential_context: CredentialScanContext) -> Result<(), String> {
+        if credential_context.allows_template(value) {
             return Ok(());
         }
         match value {
@@ -1176,22 +1008,19 @@ fn validate_ordinary_section_json(value: &Value) -> ConfigStoreResult<()> {
                 for (key, value) in object {
                     let field = CredentialKey::new(key);
                     let normalized_key = &field.normalized;
-                    let reference_metadata = field.is_reference();
-                    if classify_object_keys && field.contains_material(credential_context, value) {
+                    if field.contains_material(credential_context, value) {
                         return Err(format!(
                             "ordinary section contains forbidden credential material in {key}"
                         ));
                     }
-                    if classify_object_keys && normalized_key.ends_with("credentialref") {
+                    if normalized_key.ends_with("credentialref") {
                         if let Some(reference) = value.as_str() {
-                            CredentialRef::parse(reference.to_string()).map_err(|_| {
-                                "credential reference has an invalid format".to_string()
-                            })?;
+                            check_reference(reference)?;
                         } else if !value.is_null() {
                             return Err("credential reference must be a string".to_string());
                         }
                     }
-                    if classify_object_keys && normalized_key == "providerinstances" {
+                    if normalized_key == "providerinstances" {
                         let instances = value.as_object().ok_or_else(|| {
                             "provider instance collection must be an object".to_string()
                         })?;
@@ -1199,7 +1028,7 @@ fn validate_ordinary_section_json(value: &Value) -> ConfigStoreResult<()> {
                             return Err("provider instance must be an object".to_string());
                         }
                     }
-                    if classify_object_keys && normalized_key.ends_with("credentialrefs") {
+                    if normalized_key.ends_with("credentialrefs") {
                         if !matches!(
                             normalized_key.as_str(),
                             "credentialrefs" | "envcredentialrefs" | "headercredentialrefs"
@@ -1212,9 +1041,7 @@ fn validate_ordinary_section_json(value: &Value) -> ConfigStoreResult<()> {
                         })?;
                         for reference in references.values() {
                             if let Some(reference) = reference.as_str() {
-                                CredentialRef::parse(reference.to_string()).map_err(|_| {
-                                    "credential reference has an invalid format".to_string()
-                                })?;
+                                check_reference(reference)?;
                             } else if !reference.is_object() {
                                 return Err(
                                     "credential reference entry must be a string or object"
@@ -1223,74 +1050,37 @@ fn validate_ordinary_section_json(value: &Value) -> ConfigStoreResult<()> {
                             }
                         }
                     }
-                    let child_keys_are_identifiers =
-                        classify_object_keys && field.has_identifier_keys();
-                    let child_credential_context = if classify_object_keys {
-                        field.child_context(credential_context, value)
-                    } else {
-                        CredentialScanContext::None
-                    };
-                    if child_keys_are_identifiers {
-                        if normalized_key == "headers" {
-                            if let Some(headers) = value.as_object() {
-                                for (name, expression) in headers {
-                                    if request_override_header_is_credential(name)
-                                        && !value_is_empty(expression)
-                                        && !request_override_value_is_nonliteral_runtime_template(
-                                            expression,
-                                        )
-                                    {
-                                        return Err(format!(
-                                            "credential header {name} must not contain a literal"
-                                        ));
-                                    }
-                                }
-                            }
-                        }
+                    let child = field.child_context(credential_context, value);
+                    if field.has_identifier_keys() {
+                        let check = |entry: &Value| walk(entry, field.entry_context(entry, child));
                         match value {
                             Value::Object(entries) => {
-                                for entry in entries.values() {
-                                    let entry_context = if reference_metadata {
-                                        if entry.is_object() || entry.is_array() {
-                                            CredentialScanContext::Adjacent
-                                        } else {
-                                            CredentialScanContext::None
+                                if normalized_key == "headers" {
+                                    for (name, expression) in entries {
+                                        if request_override_header_is_credential(name)
+                                            && header_has_literal(expression)
+                                        {
+                                            return Err(format!("credential header {name} must not contain a literal"));
                                         }
-                                    } else {
-                                        child_credential_context
-                                    };
-                                    walk(entry, true, entry_context)?;
+                                    }
                                 }
+                                entries.values().try_for_each(check)?;
+                                continue;
                             }
                             Value::Array(entries) => {
-                                for entry in entries {
-                                    let entry_context = if reference_metadata
-                                        && (entry.is_object() || entry.is_array())
-                                    {
-                                        CredentialScanContext::Adjacent
-                                    } else if reference_metadata {
-                                        CredentialScanContext::None
-                                    } else {
-                                        child_credential_context
-                                    };
-                                    walk(entry, true, entry_context)?;
-                                }
+                                entries.iter().try_for_each(check)?;
+                                continue;
                             }
-                            _ => walk(value, true, child_credential_context)?,
+                            _ => {}
                         }
-                    } else {
-                        walk(value, true, child_credential_context)?;
                     }
+                    walk(value, child)?;
                 }
-                if classify_object_keys {
-                    validate_configured_reference_coherence(object)
-                } else {
-                    Ok(())
-                }
+                validate_configured_reference_coherence(object)
             }
             Value::Array(values) => values
                 .iter()
-                .try_for_each(|value| walk(value, true, credential_context)),
+                .try_for_each(|value| walk(value, credential_context)),
             Value::String(value)
                 if credential_context == CredentialScanContext::Strong
                     && !value.trim().is_empty() =>
@@ -1304,12 +1094,12 @@ fn validate_ordinary_section_json(value: &Value) -> ConfigStoreResult<()> {
         }
     }
 
-    walk(value, true, CredentialScanContext::None).map_err(crate::ConfigStoreError::Validation)?;
+    walk(value, CredentialScanContext::None).map_err(crate::ConfigStoreError::Validation)?;
     validate_provider_override_credentials(value).map_err(crate::ConfigStoreError::Validation)
 }
 
 pub(crate) fn validate_ordinary_section_raw(value: &Value) -> Result<(), String> {
-    validate_ordinary_section_json(value).map_err(|error| error.to_string())
+    validate_ordinary_section_json(value).stringify_err()
 }
 
 fn validate_ordinary_mcp_section_json(value: &Value) -> ConfigStoreResult<()> {
@@ -1323,7 +1113,7 @@ fn validate_ordinary_mcp_section_json(value: &Value) -> ConfigStoreResult<()> {
 }
 
 fn validate_ordinary_mcp_section_raw(value: &Value) -> Result<(), String> {
-    validate_ordinary_mcp_section_json(value).map_err(|error| error.to_string())
+    validate_ordinary_mcp_section_json(value).stringify_err()
 }
 
 fn validate_ordinary_section_json_for_file(name: &str, value: &Value) -> ConfigStoreResult<()> {
@@ -1448,6 +1238,23 @@ enum CredentialScanContext {
     /// A direct credential container whose non-empty primitive values are
     /// themselves treated as credential material.
     Strong,
+}
+
+impl CredentialScanContext {
+    fn allows_template(self, value: &Value) -> bool {
+        self != Self::None && request_override_value_is_nonliteral_runtime_template(value)
+    }
+
+    fn sensitive_text(self, value: &str) -> bool {
+        (self == Self::Strong && !value.trim().is_empty())
+            || url::Url::parse(value)
+                .ok()
+                .is_some_and(|url| !url.username().is_empty() || url.password().is_some())
+    }
+}
+
+fn header_has_literal(value: &Value) -> bool {
+    !value_is_empty(value) && !request_override_value_is_nonliteral_runtime_template(value)
 }
 
 fn credential_token_is_sensitive(token: &str) -> bool {
@@ -1658,6 +1465,22 @@ impl CredentialKey {
             || self.normalized.ends_with("credentialrefs")
     }
 
+    // Identifier names are user data. Nested reference metadata still needs
+    // the adjacent-credential checks even though a scalar reference does not.
+    fn entry_context(
+        &self,
+        value: &Value,
+        inherited: CredentialScanContext,
+    ) -> CredentialScanContext {
+        if !self.is_reference() {
+            inherited
+        } else if value.is_object() || value.is_array() {
+            CredentialScanContext::Adjacent
+        } else {
+            CredentialScanContext::None
+        }
+    }
+
     fn is_public_token_metadata(&self) -> bool {
         normalized_public_token_metadata_name(&self.normalized)
     }
@@ -1780,102 +1603,57 @@ impl CredentialKey {
 /// Credential references are server-owned authority and are removed even
 /// though they are safe to persist in the modular config.
 pub fn scrub_provider_metadata_credentials(value: &mut Value) {
-    fn walk(value: &mut Value, credential_context: CredentialScanContext) -> bool {
-        if credential_context != CredentialScanContext::None
-            && request_override_value_is_nonliteral_runtime_template(value)
-        {
-            return false;
-        }
-
-        match value {
-            Value::Object(object) => {
-                let keys = object.keys().cloned().collect::<Vec<_>>();
-                for key in keys {
-                    let Some(child) = object.get_mut(&key) else {
-                        continue;
-                    };
-                    let field = CredentialKey::new(&key);
-                    let normalized = &field.normalized;
-                    if field.is_reference() || field.contains_material(credential_context, child) {
-                        object.remove(&key);
-                        continue;
-                    }
-                    let child_keys_are_identifiers = field.has_identifier_keys();
-                    let child_context = field.child_context(credential_context, child);
-
-                    if child_keys_are_identifiers {
-                        match child {
-                            Value::Object(entries) if normalized == "headers" => {
-                                let names = entries.keys().cloned().collect::<Vec<_>>();
-                                for name in names {
-                                    let remove = entries.get_mut(&name).is_some_and(|expression| {
-                                        (request_override_header_is_credential(&name)
-                                            && !value_is_empty(expression)
-                                            && !request_override_value_is_nonliteral_runtime_template(
-                                                expression,
-                                            ))
-                                            || walk(expression, credential_context)
-                                    });
-                                    if remove {
-                                        entries.remove(&name);
-                                    }
-                                }
-                            }
-                            Value::Object(entries) => {
-                                let names = entries.keys().cloned().collect::<Vec<_>>();
-                                for name in names {
-                                    let remove = entries
-                                        .get_mut(&name)
-                                        .is_some_and(|entry| walk(entry, child_context));
-                                    if remove {
-                                        entries.remove(&name);
-                                    }
-                                }
-                            }
-                            Value::Array(entries) => {
-                                let mut index = 0;
-                                while index < entries.len() {
-                                    if walk(&mut entries[index], child_context) {
-                                        entries.remove(index);
-                                    } else {
-                                        index += 1;
-                                    }
-                                }
-                            }
-                            _ => {
-                                if walk(child, child_context) {
-                                    object.remove(&key);
-                                }
-                            }
-                        }
-                    } else if walk(child, child_context) {
-                        object.remove(&key);
-                    }
-                }
-                false
+    fn scrub_fields(
+        object: &mut serde_json::Map<String, Value>,
+        mut remove: impl FnMut(&str, &mut Value) -> bool,
+    ) {
+        // Keep the established removal order for preserve_order builds.
+        for key in object.keys().cloned().collect::<Vec<_>>() {
+            if object.get_mut(&key).is_some_and(|v| remove(&key, v)) {
+                object.remove(&key);
             }
-            Value::Array(values) => {
-                let mut index = 0;
-                while index < values.len() {
-                    if walk(&mut values[index], credential_context) {
-                        values.remove(index);
-                    } else {
-                        index += 1;
-                    }
-                }
-                false
-            }
-            Value::String(value) => {
-                (credential_context == CredentialScanContext::Strong && !value.trim().is_empty())
-                    || url::Url::parse(value)
-                        .ok()
-                        .is_some_and(|url| !url.username().is_empty() || url.password().is_some())
-            }
-            Value::Number(_) => credential_context == CredentialScanContext::Strong,
-            Value::Bool(_) | Value::Null => false,
         }
     }
 
+    fn walk(value: &mut Value, context: CredentialScanContext) -> bool {
+        if context.allows_template(value) {
+            return false;
+        }
+        match value {
+            Value::Object(object) => {
+                scrub_fields(object, |key, child| {
+                    let field = CredentialKey::new(key);
+                    if field.is_reference() || field.contains_material(context, child) {
+                        return true;
+                    }
+                    let next = field.child_context(context, child);
+                    if field.has_identifier_keys() {
+                        if let Value::Object(entries) = child {
+                            if field.normalized == "headers" {
+                                scrub_fields(entries, |name, expr| {
+                                    (request_override_header_is_credential(name)
+                                        && header_has_literal(expr))
+                                        || walk(expr, context)
+                                });
+                            } else {
+                                scrub_fields(entries, |_, entry| walk(entry, next));
+                            }
+                            return false;
+                        }
+                    }
+                    walk(child, next)
+                });
+                false
+            }
+            Value::Array(values) => {
+                values.retain_mut(|entry| !walk(entry, context));
+                false
+            }
+            Value::String(value) => context.sensitive_text(value),
+            Value::Number(_) => context == CredentialScanContext::Strong,
+            Value::Bool(_) | Value::Null => false,
+        }
+    }
     let _ = walk(value, CredentialScanContext::None);
 }
 
@@ -1962,29 +1740,7 @@ fn validate_providers(value: &ProvidersSection) -> Result<(), String> {
     }) {
         return Err("default provider instance or legacy provider type does not exist".to_string());
     }
-    macro_rules! validate_builtin_credential {
-        ($field:ident) => {
-            if let Some(provider) = &value.providers.$field {
-                validate_provider_credential(
-                    &provider.api_key,
-                    provider.api_key_encrypted.as_deref(),
-                    provider.credential_ref.as_ref(),
-                    provider.api_key_from_env,
-                )?;
-            }
-        };
-    }
-    validate_builtin_credential!(openai);
-    validate_builtin_credential!(anthropic);
-    validate_builtin_credential!(gemini);
-    if let Some(provider) = &value.providers.bodhi {
-        validate_provider_credential(
-            &provider.api_key,
-            provider.api_key_encrypted.as_deref(),
-            provider.credential_ref.as_ref(),
-            false,
-        )?;
-    }
+    validate_builtin_provider_credentials(&value.providers)?;
     for instance in value.provider_instances.values() {
         let from_environment = match instance
             .extra
@@ -2013,6 +1769,19 @@ fn validate_providers(value: &ProvidersSection) -> Result<(), String> {
     let serialized = serde_json::to_value(value)
         .map_err(|_| "provider section cannot be serialized".to_string())?;
     validate_provider_urls_and_overrides(&serialized)
+}
+
+/// Both the live sidecar and the revisioned section enforce this boundary.
+pub fn validate_builtin_provider_credentials(providers: &ProviderConfigs) -> Result<(), String> {
+    for (_, provider) in providers.builtins() {
+        validate_provider_credential(
+            provider.api_key,
+            provider.api_key_encrypted,
+            provider.credential_ref,
+            provider.api_key_from_env,
+        )?;
+    }
+    Ok(())
 }
 
 fn validate_provider_credential(
@@ -2247,8 +2016,7 @@ fn validate_template_expression_shape(value: &Value) -> Result<(), String> {
         .as_object()
         .ok_or_else(|| "provider request template must be a string or object".to_string())?;
     let type_name = object
-        .get("type")
-        .and_then(Value::as_str)
+        .str_field("type")
         .ok_or_else(|| "provider request template type is missing".to_string())?;
     let valid = match type_name {
         "literal" => {
@@ -2298,8 +2066,7 @@ fn validate_provider_body_patch(value: &Value) -> Result<(), String> {
         return Err("provider request body patch contains an unknown field".to_string());
     }
     let path = patch
-        .get("path")
-        .and_then(Value::as_str)
+        .str_field("path")
         .ok_or_else(|| "provider request body patch path is missing".to_string())?;
     if let Some(op) = patch.get("op") {
         if !op.as_str().is_some_and(|op| matches!(op, "set" | "remove")) {
@@ -2353,14 +2120,13 @@ pub fn request_override_value_is_nonliteral_runtime_template(value: &Value) -> b
     let Some(object) = value.as_object() else {
         return false;
     };
-    match object.get("type").and_then(Value::as_str) {
+    match object.str_field("type") {
         Some("env_ref") => {
             object
                 .keys()
                 .all(|key| matches!(key.as_str(), "type" | "name" | "fallback"))
                 && object
-                    .get("name")
-                    .and_then(Value::as_str)
+                    .str_field("name")
                     .is_some_and(valid_env_reference_name)
                 && object.get("fallback").is_none_or(value_is_empty)
         }
@@ -2369,8 +2135,7 @@ pub fn request_override_value_is_nonliteral_runtime_template(value: &Value) -> b
                 .keys()
                 .all(|key| matches!(key.as_str(), "type" | "generator"))
                 && object
-                    .get("generator")
-                    .and_then(Value::as_str)
+                    .str_field("generator")
                     .is_some_and(|generator| matches!(generator, "uuid" | "unix_ms"))
         }
         Some("format") => {
@@ -2378,8 +2143,7 @@ pub fn request_override_value_is_nonliteral_runtime_template(value: &Value) -> b
                 .keys()
                 .all(|key| matches!(key.as_str(), "type" | "template"))
                 && object
-                    .get("template")
-                    .and_then(Value::as_str)
+                    .str_field("template")
                     .is_some_and(runtime_format_has_no_secret_literal)
         }
         _ => false,
@@ -2709,7 +2473,7 @@ pub(crate) fn validate_connect_isolated(value: &ConnectConfig) -> Result<(), Str
 }
 
 pub(crate) fn validate_cluster_fabric(value: &ClusterFabricSection) -> Result<(), String> {
-    use crate::cluster_fabric::{NodePlacement, SshAuth};
+    use crate::cluster_fabric::NodePlacement;
 
     let mut node_ids = BTreeSet::new();
     for node in &value.0.nodes {
@@ -2717,25 +2481,11 @@ pub(crate) fn validate_cluster_fabric(value: &ClusterFabricSection) -> Result<()
             return Err("cluster node ids must be non-empty and unique".to_string());
         }
         if let NodePlacement::Ssh(target) = &node.placement {
-            match &target.auth {
-                SshAuth::SystemSshConfig => {}
-                SshAuth::Password {
-                    password,
-                    password_encrypted,
-                } if password.trim().is_empty() && password_encrypted.is_none() => {}
-                SshAuth::PrivateKey {
-                    private_key,
-                    private_key_encrypted,
-                    passphrase,
-                    passphrase_encrypted,
-                    ..
-                } if private_key.trim().is_empty()
-                    && private_key_encrypted.is_none()
-                    && passphrase.trim().is_empty()
-                    && passphrase_encrypted.is_none() => {}
-                _ => {
-                    return Err("cluster SSH credentials must use credential references".to_string())
-                }
+            if target
+                .auth
+                .contains_credentials(|value| !value.trim().is_empty())
+            {
+                return Err("cluster SSH credentials must use credential references".to_string());
             }
         }
     }
@@ -2905,14 +2655,14 @@ pub(crate) fn validate_section_envelope(
     minimum_revision: u64,
 ) -> ConfigStoreResult<u64> {
     let envelope: SectionDocument<Value> = serde_json::from_slice(bytes)?;
-    if envelope.schema_version != SECTION_SCHEMA_VERSION {
-        return Err(invalid_config("section document schema is unsupported"));
-    }
-    if envelope.revision < minimum_revision {
-        return Err(invalid_config(
-            "section document revision moved backwards during migration",
-        ));
-    }
+    invalid_if(
+        envelope.schema_version != SECTION_SCHEMA_VERSION,
+        "section document schema is unsupported",
+    )?;
+    invalid_if(
+        envelope.revision < minimum_revision,
+        "section document revision moved backwards during migration",
+    )?;
     validate_section_data(name, &envelope.data)?;
     Ok(envelope.revision)
 }
@@ -2943,63 +2693,31 @@ pub(crate) fn source_state_hash(bytes: Option<&[u8]>) -> String {
     hex::encode(digest.finalize())
 }
 
-fn file_hash(path: &Path) -> ConfigStoreResult<String> {
-    let bytes = crate::credential_migration::read_section_attestation_target(path)?;
-    Ok(source_state_hash(bytes.as_deref()))
+fn source_hashes(
+    data_dir: &Path,
+    names: BTreeSet<String>,
+) -> ConfigStoreResult<Vec<(String, String)>> {
+    names
+        .into_iter()
+        .map(|name| {
+            let bytes = crate::credential_migration::read_optional_target(&data_dir.join(&name))?;
+            Ok((name, source_state_hash(bytes.as_deref())))
+        })
+        .collect()
 }
 
 pub(crate) fn migration_source_hashes(data_dir: &Path) -> ConfigStoreResult<Vec<(String, String)>> {
-    migration_source_names()
-        .into_iter()
-        .map(|name| Ok((name.clone(), file_hash(&data_dir.join(name))?)))
-        .collect()
-}
-
-fn migration_source_names() -> BTreeSet<String> {
-    let mut names = BTreeSet::from([
-        "config.json".to_string(),
-        "broker.json".to_string(),
-        "connect.json".to_string(),
-    ]);
-    names.extend(
-        SECTION_DESCRIPTORS
-            .iter()
-            .map(|descriptor| descriptor.file_name.to_string()),
-    );
-    names.insert(SECTION_LAYOUT_FILE.to_string());
-    names
+    source_hashes(
+        data_dir,
+        crate::credential_migration::migration_source_names(),
+    )
 }
 
 pub(crate) fn preflight_source_hashes(data_dir: &Path) -> ConfigStoreResult<Vec<(String, String)>> {
-    preflight_source_names()
-        .into_iter()
-        .map(|name| Ok((name.clone(), file_hash(&data_dir.join(name))?)))
-        .collect()
-}
-
-pub(crate) fn preflight_source_names() -> BTreeSet<String> {
-    let mut names = migration_source_names();
-    for base in [
-        "config.json",
-        "providers.json",
-        "mcp.json",
-        "broker.json",
-        "connect.json",
-        "access-control.json",
-        "credentials.json",
-    ] {
-        for suffix in [".bak", ".bak.1", ".bak.2"] {
-            names.insert(format!("{base}{suffix}"));
-        }
-    }
-    for name in [
-        "config-credential-migration.json",
-        "config-credential-migration.journal.json",
-        crate::credential_migration::SECTION_LAYOUT_COMPLETION_FILE,
-    ] {
-        names.insert(name.to_string());
-    }
-    names
+    source_hashes(
+        data_dir,
+        crate::credential_migration::preflight_source_names(),
+    )
 }
 
 struct StrictPlanningInput {
@@ -3017,11 +2735,7 @@ struct StrictPlanningInput {
 type StrictSourceOverrides = BTreeMap<String, Option<Vec<u8>>>;
 
 fn read_existing_bytes(path: &Path) -> ConfigStoreResult<Option<Vec<u8>>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+    bamboo_domain::io_error::optional_io(std::fs::read(path)).map_err(Into::into)
 }
 
 fn read_planning_source(
@@ -3042,9 +2756,7 @@ fn load_strict_root(
     let raw = match read_planning_source(data_dir, "config.json", overrides)? {
         Some(bytes) => {
             let value: Value = serde_json::from_slice(&bytes)?;
-            if !value.is_object() {
-                return Err(invalid_config("legacy configuration must be an object"));
-            }
+            invalid_if(!value.is_object(), "legacy configuration must be an object")?;
             value
         }
         None => Value::Object(Map::new()),
@@ -3064,7 +2776,7 @@ fn load_strict_root(
     {
         let provider_sidecar = provider_sidecar
             .as_object()
-            .ok_or_else(|| invalid_config("providers.json must contain an object"))?;
+            .required("providers.json must contain an object")?;
         for field in [
             "provider",
             "defaults",
@@ -3076,11 +2788,8 @@ fn load_strict_root(
                 effective_root.remove(field);
             }
         }
-        if let Some(root_providers) = effective_root
-            .get_mut("providers")
-            .and_then(Value::as_object_mut)
-        {
-            for provider in ["openai", "anthropic", "gemini", "bodhi"] {
+        if let Some(root_providers) = effective_root.object_field_mut("providers") {
+            for provider in PROVIDER_ALIASES {
                 if provider_sidecar.contains_key(provider) {
                     root_providers.remove(provider);
                 }
@@ -3100,11 +2809,10 @@ fn load_strict_root(
         // disables every typed section before AccessControl can be isolated.
         scrub_preflight_access_control_secrets(access)?;
     }
-    let config = serde_json::from_value::<Config>(effective).map_err(|error| {
-        invalid_config(format!(
-            "legacy configuration failed strict decoding: {error}"
-        ))
-    })?;
+    let config = serde_json::from_value::<Config>(effective).map_err_context(
+        "legacy configuration failed strict decoding",
+        invalid_config,
+    )?;
     Ok((config, raw))
 }
 
@@ -3116,13 +2824,9 @@ fn load_strict_sidecar_value_from(
     let Some(bytes) = read_planning_source(data_dir, name, overrides)? else {
         return Ok(None);
     };
-    if bytes.is_empty() {
-        return Err(invalid_config(format!("{name} is empty")));
-    }
-    compatible_section_data(&bytes).and_then(|(_, data)| {
-        data.map(Some)
-            .ok_or_else(|| invalid_config(format!("{name} is empty")))
-    })
+    let (_, data) = compatible_section_data(&bytes)?;
+    data.map(Some)
+        .ok_or_else(|| invalid_config(format!("{name} is empty")))
 }
 
 fn decode_strict_sidecar<T>(
@@ -3147,22 +2851,15 @@ fn scrub_preflight_provider_secrets(raw: &mut Value) {
     let Some(object) = raw.as_object_mut() else {
         return;
     };
-    for provider in ["openai", "anthropic", "gemini", "bodhi"] {
-        if let Some(config) = object.get_mut(provider).and_then(Value::as_object_mut) {
-            if !config
-                .get("api_key_from_env")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
+    for provider in PROVIDER_ALIASES {
+        if let Some(config) = object.object_field_mut(provider) {
+            if !config.bool_field("api_key_from_env").unwrap_or(false) {
                 config.remove("api_key");
             }
             config.remove("api_key_encrypted");
         }
     }
-    if let Some(instances) = object
-        .get_mut("provider_instances")
-        .and_then(Value::as_object_mut)
-    {
+    if let Some(instances) = object.object_field_mut("provider_instances") {
         for instance in instances.values_mut().filter_map(Value::as_object_mut) {
             instance.remove("api_key");
             instance.remove("api_key_encrypted");
@@ -3173,12 +2870,10 @@ fn scrub_preflight_provider_secrets(raw: &mut Value) {
 fn validate_preflight_provider_secret_consistency(raw: &Value) -> ConfigStoreResult<()> {
     fn check(config: &serde_json::Map<String, Value>, label: &str) -> ConfigStoreResult<()> {
         let plaintext = config
-            .get("api_key")
-            .and_then(Value::as_str)
+            .str_field("api_key")
             .filter(|value| !value.trim().is_empty());
         let ciphertext = config
-            .get("api_key_encrypted")
-            .and_then(Value::as_str)
+            .str_field("api_key_encrypted")
             .filter(|value| !value.trim().is_empty());
         if let (Some(plaintext), Some(ciphertext)) = (plaintext, ciphertext) {
             let decrypted = crate::encryption::decrypt(ciphertext)
@@ -3195,12 +2890,12 @@ fn validate_preflight_provider_secret_consistency(raw: &Value) -> ConfigStoreRes
     let Some(object) = raw.as_object() else {
         return Ok(());
     };
-    for provider in ["openai", "anthropic", "gemini", "bodhi"] {
-        if let Some(config) = object.get(provider).and_then(Value::as_object) {
+    for provider in PROVIDER_ALIASES {
+        if let Some(config) = object.object_field(provider) {
             check(config, &format!("provider '{provider}' API key"))?;
         }
     }
-    if let Some(instances) = object.get("provider_instances").and_then(Value::as_object) {
+    if let Some(instances) = object.object_field("provider_instances") {
         for (id, instance) in instances {
             if let Some(instance) = instance.as_object() {
                 check(instance, &format!("provider instance '{id}' API key"))?;
@@ -3223,7 +2918,7 @@ fn scrub_preflight_mcp_secrets(raw: &mut Value) {
         }
     }
 
-    if let Some(servers) = raw.get_mut("servers").and_then(Value::as_array_mut) {
+    if let Some(servers) = raw.array_field_mut("servers") {
         for server in servers {
             scrub_transport(server);
         }
@@ -3236,7 +2931,7 @@ fn scrub_preflight_mcp_secrets(raw: &mut Value) {
 
 fn scrub_preflight_notification_secrets(raw: &mut Value) {
     let notifications = if raw.get("notifications").is_some() {
-        raw.get_mut("notifications").and_then(Value::as_object_mut)
+        raw.object_field_mut("notifications")
     } else {
         raw.as_object_mut()
     };
@@ -3247,10 +2942,7 @@ fn scrub_preflight_notification_secrets(raw: &mut Value) {
         ("ntfy", ["token", "token_encrypted"]),
         ("bark", ["device_key", "device_key_encrypted"]),
     ] {
-        let Some(channel) = notifications
-            .get_mut(channel)
-            .and_then(Value::as_object_mut)
-        else {
+        let Some(channel) = notifications.object_field_mut(channel) else {
             continue;
         };
         if secret_keys.iter().any(|key| channel.contains_key(*key)) {
@@ -3271,18 +2963,7 @@ fn scrub_preflight_config_secrets(config: &Config) -> ConfigStoreResult<Config> 
         instance.api_key.clear();
         instance.api_key_encrypted = None;
     }
-    macro_rules! clear_provider {
-        ($field:ident) => {
-            if let Some(provider) = sanitized.providers_mut().$field.as_mut() {
-                provider.api_key.clear();
-                provider.api_key_encrypted = None;
-            }
-        };
-    }
-    clear_provider!(openai);
-    clear_provider!(anthropic);
-    clear_provider!(gemini);
-    clear_provider!(bodhi);
+    sanitized.providers_mut().clear_inline_api_keys();
     sanitized.sanitize_mcp_credential_refs_for_disk();
     sanitized.sanitize_env_vars_for_disk();
     sanitized.sanitize_notifications_for_disk();
@@ -3290,7 +2971,7 @@ fn scrub_preflight_config_secrets(config: &Config) -> ConfigStoreResult<Config> 
     let mut raw = serde_json::to_value(&sanitized)?;
     let object = raw
         .as_object_mut()
-        .ok_or_else(|| invalid_config("configuration must serialize as an object"))?;
+        .required("configuration must serialize as an object")?;
     for key in [
         "proxy_auth",
         "proxy_auth_encrypted",
@@ -3302,10 +2983,7 @@ fn scrub_preflight_config_secrets(config: &Config) -> ConfigStoreResult<Config> 
     if let Some(providers) = object.get_mut("providers") {
         scrub_preflight_provider_secrets(providers);
     }
-    if let Some(instances) = object
-        .get_mut("provider_instances")
-        .and_then(Value::as_object_mut)
-    {
+    if let Some(instances) = object.object_field_mut("provider_instances") {
         for instance in instances.values_mut().filter_map(Value::as_object_mut) {
             instance.remove("api_key");
             instance.remove("api_key_encrypted");
@@ -3333,7 +3011,7 @@ fn scrub_preflight_env_secrets(raw: &mut Value) {
         return;
     };
     for entry in entries.iter_mut().filter_map(Value::as_object_mut) {
-        if entry.get("secret").and_then(Value::as_bool) == Some(true) {
+        if entry.bool_field("secret") == Some(true) {
             entry.insert("value".to_string(), Value::String(String::new()));
             entry.remove("value_encrypted");
             entry.remove("credential_ref");
@@ -3343,7 +3021,7 @@ fn scrub_preflight_env_secrets(raw: &mut Value) {
 }
 
 fn scrub_preflight_cluster_secrets(raw: &mut Value) {
-    let Some(nodes) = raw.get_mut("nodes").and_then(Value::as_array_mut) else {
+    let Some(nodes) = raw.array_field_mut("nodes") else {
         return;
     };
     for auth in nodes
@@ -3364,7 +3042,7 @@ fn scrub_preflight_cluster_secrets(raw: &mut Value) {
 }
 
 fn scrub_preflight_connect_secrets(raw: &mut Value) {
-    let Some(platforms) = raw.get_mut("platforms").and_then(Value::as_array_mut) else {
+    let Some(platforms) = raw.array_field_mut("platforms") else {
         return;
     };
     for platform in platforms.iter_mut().filter_map(Value::as_object_mut) {
@@ -3419,27 +3097,12 @@ fn preflight_legacy_root_sections(
             };
         }
         let typed_baseline = dispatch_section!(id, baseline, continue);
-        let mut data = match sections.remove(&id) {
-            Some(mut legacy) => {
-                if id == SectionId::Providers && instance_native_providers {
-                    remove_instance_native_legacy_provider_fields(&mut legacy);
-                }
-                deep_merge_typed_over_raw(&mut legacy, typed_baseline);
-                legacy
-            }
-            None => typed_baseline,
-        };
-        if let Some(mut existing) =
-            load_strict_sidecar_value_from(data_dir, id.descriptor().file_name, overrides)?
-        {
-            if id == SectionId::Providers && instance_native_providers {
-                remove_instance_native_legacy_provider_fields(&mut existing);
-            }
-            deep_merge_json(&mut data, existing);
-        }
-        if id == SectionId::Providers && instance_native_providers {
-            remove_instance_native_legacy_provider_fields(&mut data);
-        }
+        let mut data = merge_section_data(
+            typed_baseline,
+            sections.remove(&id),
+            load_strict_sidecar_value_from(data_dir, descriptor.file_name, overrides)?,
+            id == SectionId::Providers && instance_native_providers,
+        );
         match id {
             SectionId::Core => {
                 if let Some(object) = data.as_object_mut() {
@@ -3578,7 +3241,7 @@ fn load_strict_planning_input_with_overrides(
     {
         let raw = raw
             .as_object()
-            .ok_or_else(|| invalid_config("providers.json must contain an object"))?;
+            .required("providers.json must contain an object")?;
         let owns_provider = raw.contains_key("provider");
         let owns_defaults = raw.contains_key("defaults");
         let owns_instances = raw.contains_key("provider_instances");
@@ -3630,11 +3293,7 @@ fn load_strict_planning_input_with_overrides(
             .cloned()
             .map(serde_json::from_value)
             .transpose()
-            .map_err(|error| {
-                invalid_config(format!(
-                    "inline model_limits failed strict decoding: {error}"
-                ))
-            })?
+            .map_err_context("inline model_limits failed strict decoding", invalid_config)?
             .unwrap_or_default(),
     };
 
@@ -3654,125 +3313,77 @@ fn project_legacy_raw_sections(
 ) -> ConfigStoreResult<BTreeMap<SectionId, Value>> {
     let root = root_raw
         .as_object()
-        .ok_or_else(|| invalid_config("legacy configuration must be an object"))?;
-    let mut sections = BTreeMap::<SectionId, Value>::new();
-    let mut core = Map::new();
-    let mut providers = Map::new();
-    let mut tools_skills = Map::new();
-    let mut subagents = Map::new();
-    let mut notifications = Map::new();
-    let mut hooks = Map::new();
-    let mut model_policy = Map::new();
-
+        .required("legacy configuration must be an object")?;
+    let mut sections = BTreeMap::new();
+    let mut grouped = BTreeMap::<SectionId, Map<String, Value>>::new();
     for (key, value) in root {
-        match key.as_str() {
-            "http_proxy"
-            | "https_proxy"
-            | "proxy_auth"
-            | "proxy_auth_encrypted"
-            | "proxy_auth_credential_ref"
-            | "headless_auth"
-            | "server"
-            | "default_work_area"
-            | "worktrees"
-            | "run_budget"
-            | "stream_timeout"
-            | "context_management" => {
-                core.insert(key.clone(), value.clone());
-            }
-            "provider"
-            | "defaults"
-            | "provider_instances"
-            | "default_provider_instance"
-            | "features" => {
-                providers.insert(key.clone(), value.clone());
-            }
-            "providers" => {
-                let object = value.as_object().ok_or_else(|| {
-                    invalid_config("legacy providers configuration must be an object")
-                })?;
-                providers.extend(object.clone());
-            }
-            "mcpServers" | "mcp" => {
-                sections.insert(SectionId::Mcp, value.clone());
-            }
-            "tools" | "skills" | "plugin_trust" => {
-                tools_skills.insert(key.clone(), value.clone());
-            }
-            "memory" => {
-                sections.insert(SectionId::Memory, value.clone());
-            }
-            "subagents" => {
-                let object = value.as_object().ok_or_else(|| {
-                    invalid_config("legacy subagents configuration must be an object")
-                })?;
-                subagents.extend(object.clone());
-            }
-            "notifications" => {
-                notifications.insert("notifications".to_string(), value.clone());
-            }
-            "connect" => {
-                sections.insert(SectionId::Connect, value.clone());
-            }
-            "cluster_fabric" => {
-                sections.insert(SectionId::ClusterFabric, value.clone());
-            }
-            "env_vars" => {
-                sections.insert(SectionId::Env, value.clone());
-            }
-            "access_control" => {
-                sections.insert(SectionId::AccessControl, value.clone());
-            }
-            "hooks" => {
-                let object = value.as_object().ok_or_else(|| {
-                    invalid_config("legacy hooks configuration must be an object")
-                })?;
-                hooks.extend(object.clone());
-            }
-            "lifecycle_hooks" => {
-                hooks.insert(key.clone(), value.clone());
-            }
-            "keyword_masking"
-            | "anthropic_model_mapping"
-            | "gemini_model_mapping"
-            | "patrol_model" => {
-                model_policy.insert(key.clone(), value.clone());
-            }
-            "model_limits" => {
-                sections.insert(SectionId::ModelLimits, value.clone());
+        // Legacy modules were flattened into their section. Preserve source
+        // order when both the module and a sibling root field supply a key.
+        let flattened = match key.as_str() {
+            "providers" => Some((
+                SectionId::Providers,
+                "legacy providers configuration must be an object",
+            )),
+            "subagents" => Some((
+                SectionId::Subagents,
+                "legacy subagents configuration must be an object",
+            )),
+            "hooks" => Some((
+                SectionId::Hooks,
+                "legacy hooks configuration must be an object",
+            )),
+            _ => None,
+        };
+        if let Some((id, message)) = flattened {
+            grouped
+                .entry(id)
+                .or_default()
+                .extend(value.as_object().required(message)?.clone());
+            continue;
+        }
+        let id = match key.as_str() {
+            "mcpServers" => SectionId::Mcp,
+            "memory" => SectionId::Memory,
+            "model_limits" => SectionId::ModelLimits,
+            _ => CONFIG_VALUE_FIELD_OWNERS
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map_or(SectionId::Core, |(_, id)| *id),
+        };
+        match id {
+            SectionId::Mcp
+            | SectionId::Memory
+            | SectionId::Connect
+            | SectionId::ClusterFabric
+            | SectionId::Env
+            | SectionId::AccessControl
+            | SectionId::ModelLimits => {
+                sections.insert(id, value.clone());
             }
             _ => {
-                core.insert(key.clone(), value.clone());
+                grouped
+                    .entry(id)
+                    .or_default()
+                    .insert(key.clone(), value.clone());
             }
         }
     }
 
-    let external_broker_raw = broker_raw.clone();
-    if let Some(raw) = broker_raw {
-        subagents.insert("external_broker".to_string(), raw);
-    }
-    for (id, object) in [
-        (SectionId::Core, core),
-        (SectionId::Providers, providers),
-        (SectionId::ToolsSkills, tools_skills),
-        (SectionId::Subagents, subagents),
-        (SectionId::Notifications, notifications),
-        (SectionId::Hooks, hooks),
-        (SectionId::ModelPolicy, model_policy),
-    ] {
-        if !object.is_empty() {
-            sections.insert(id, Value::Object(object));
-        }
-    }
+    // Authoritative sidecars supersede the root, but broker.json always
+    // supplies its own independent projection, even for a subagents sidecar.
     for id in authoritative_sidecars {
         sections.remove(id);
+        grouped.remove(id);
     }
-    if authoritative_sidecars.contains(&SectionId::Subagents) {
-        if let Some(raw) = external_broker_raw {
-            sections.insert(
-                SectionId::Subagents,
-                Value::Object(Map::from_iter([("external_broker".to_string(), raw)])),
-            );
+    if let Some(raw) = broker_raw {
+        grouped
+            .entry(SectionId::Subagents)
+            .or_default()
+            .insert("external_broker".to_string(), raw);
+    }
+    for (id, object) in grouped {
+        if !object.is_empty() {
+            sections.insert(id, Value::Object(object));
         }
     }
     Ok(sections)
@@ -3788,16 +3399,15 @@ fn unwrapped_document_data(value: Value) -> ConfigStoreResult<Value> {
     if !has_marker {
         return Ok(value);
     }
-    if object.get("schema_version").and_then(Value::as_u64)
-        != Some(u64::from(SECTION_SCHEMA_VERSION))
-        || object.get("revision").and_then(Value::as_u64).is_none()
-    {
-        return Err(invalid_config("configuration revision envelope is invalid"));
-    }
+    invalid_if(
+        object.u64_field("schema_version") != Some(u64::from(SECTION_SCHEMA_VERSION))
+            || object.u64_field("revision").is_none(),
+        "configuration revision envelope is invalid",
+    )?;
     object
         .get("data")
         .cloned()
-        .ok_or_else(|| invalid_config("configuration revision envelope is invalid"))
+        .required("configuration revision envelope is invalid")
 }
 
 fn preflight_broker_document(data_dir: &Path) -> ConfigStoreResult<bool> {
@@ -3925,17 +3535,16 @@ pub fn migrate_config_facade_layout(
         recovered |= recovered_now;
         let authority_boundary = modular_authority_boundary_present(data_dir)?;
         let completed_marker = has_completed_section_layout_marker(data_dir)?;
-        if authority_boundary && !completed_marker {
-            return Err(invalid_config("modular configuration authority evidence is incomplete; legacy fallback is forbidden"));
-        }
+        invalid_if(
+            authority_boundary && !completed_marker,
+            "modular configuration authority evidence is incomplete; legacy fallback is forbidden",
+        )?;
         if completed_marker {
-            if !section_layout_is_active(data_dir)?
-                && !completed_layout_allows_legacy_root_reconciliation(data_dir)?
-            {
-                return Err(invalid_config(
-                    "completed modular configuration evidence is inconsistent; repair is forbidden",
-                ));
-            }
+            invalid_if(
+                !section_layout_is_active(data_dir)?
+                    && !completed_layout_allows_legacy_root_reconciliation(data_dir)?,
+                "completed modular configuration evidence is inconsistent; repair is forbidden",
+            )?;
             // Validate the embedded outbox/health payload before any repair
             // can mutate a typed authority. The completion transcript alone
             // does not make a malformed mutable record writable.
@@ -4035,15 +3644,17 @@ fn sync_active_external_broker(data_dir: &Path) -> ConfigStoreResult<()> {
         let mut candidate = current.clone();
         let object = candidate
             .as_object_mut()
-            .ok_or_else(|| invalid_config("subagents section must contain an object"))?;
+            .required("subagents section must contain an object")?;
         if object.get("external_broker") == Some(&broker_raw) {
             return Ok(());
         }
         object.insert("external_broker".to_string(), broker_raw.clone());
         validate_section_data("subagents.json", &candidate)?;
-        match store.commit_from_live_snapshot(revision, &current, candidate, |value| {
-            validate_section_data("subagents.json", value).map_err(|error| error.to_string())
-        }) {
+        match store.commit_validated(
+            CommitAuthority::LiveSnapshot(revision, &current),
+            candidate,
+            |value| validate_section_data("subagents.json", value).stringify_err(),
+        ) {
             Ok(_) => return Ok(()),
             Err(crate::ConfigStoreError::Conflict { .. }) => continue,
             Err(error) => return Err(error),
@@ -4184,31 +3795,28 @@ fn validate_section_layout_completion_shape(marker: &SectionLayoutMarker) -> Con
     let completion = marker
         .completion
         .as_ref()
-        .ok_or_else(|| invalid_config("section layout marker has no completion attestation"))?;
+        .required("section layout marker has no completion attestation")?;
     let expected_members = SECTION_DESCRIPTORS
         .iter()
         .map(|descriptor| descriptor.file_name.to_string())
         .collect::<BTreeSet<_>>();
     let actual_members = completion.members.keys().cloned().collect::<BTreeSet<_>>();
-    if marker.layout_version != SECTION_LAYOUT_VERSION
-        || marker.sections != expected_section_layout()
-        || completion.version != SECTION_LAYOUT_COMPLETION_VERSION
-        || Uuid::parse_str(&completion.transaction_id).is_err()
-        || actual_members != expected_members
-        || completion.members.len() != SECTION_DESCRIPTORS.len()
-        || completion.members.values().any(|member| {
-            member.sha256.len() != 64
-                || !member
-                    .sha256
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-        })
-    {
-        return Err(invalid_config(
-            "section layout completion attestation is invalid",
-        ));
-    }
-    Ok(())
+    invalid_if(
+        marker.layout_version != SECTION_LAYOUT_VERSION
+            || marker.sections != expected_section_layout()
+            || completion.version != SECTION_LAYOUT_COMPLETION_VERSION
+            || Uuid::parse_str(&completion.transaction_id).is_err()
+            || actual_members != expected_members
+            || completion.members.len() != SECTION_DESCRIPTORS.len()
+            || completion.members.values().any(|member| {
+                member.sha256.len() != 64
+                    || !member
+                        .sha256
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+            }),
+        "section layout completion attestation is invalid",
+    )
 }
 
 pub(crate) fn build_completed_section_layout_marker(
@@ -4235,7 +3843,7 @@ pub(crate) fn validate_completed_section_layout_marker(
     validate_section_layout_completion_shape(&marker)?;
     marker
         .completion
-        .ok_or_else(|| invalid_config("section layout marker has no completion attestation"))
+        .required("section layout marker has no completion attestation")
 }
 
 pub(crate) enum SectionLayoutMembers {
@@ -4255,7 +3863,7 @@ pub(crate) fn check_section_layout_members(
             // A missing access policy must never reopen a protected installation
             // with defaults. Damaged policy bytes still go through repair.
             if descriptor.id == SectionId::AccessControl
-                && crate::credential_migration::read_section_attestation_target(
+                && crate::credential_migration::read_optional_target(
                     &data_dir.join(descriptor.file_name),
                 )?
                 .is_none()
@@ -4264,7 +3872,7 @@ pub(crate) fn check_section_layout_members(
             }
             continue;
         }
-        let Some(bytes) = crate::credential_migration::read_section_attestation_target(
+        let Some(bytes) = crate::credential_migration::read_optional_target(
             &data_dir.join(descriptor.file_name),
         )?
         else {
@@ -4273,7 +3881,7 @@ pub(crate) fn check_section_layout_members(
         let attested = completion
             .members
             .get(descriptor.file_name)
-            .ok_or_else(|| invalid_config("section layout completion attestation is incomplete"))?;
+            .required("section layout completion attestation is incomplete")?;
         let current_revision = if descriptor.id == SectionId::Credentials {
             match CredentialStore::validate_section_document_revision(&bytes) {
                 Ok(revision) => revision,
@@ -4294,12 +3902,11 @@ pub(crate) fn check_section_layout_members(
                     let Some(object) = envelope.as_object_mut() else {
                         continue;
                     };
-                    if object.get("schema_version").and_then(Value::as_u64)
-                        != Some(u64::from(SECTION_SCHEMA_VERSION))
+                    if object.u64_field("schema_version") != Some(u64::from(SECTION_SCHEMA_VERSION))
                     {
                         continue;
                     }
-                    let Some(revision) = object.get("revision").and_then(Value::as_u64) else {
+                    let Some(revision) = object.u64_field("revision") else {
                         continue;
                     };
                     let Some(data) = object.get_mut("data") else {
@@ -4320,7 +3927,7 @@ pub(crate) fn check_section_layout_members(
             return Ok(SectionLayoutMembers::Invalid);
         }
         if current_revision == attested.revision
-            && hex::encode(Sha256::digest(&bytes)) != attested.sha256
+            && bamboo_domain::sha256_hex(&bytes) != attested.sha256
         {
             return Ok(SectionLayoutMembers::Invalid);
         }
@@ -4381,9 +3988,8 @@ fn migrate_editable_sections(data_dir: &Path, fresh: bool) -> ConfigStoreResult<
 fn completed_marker(
     data_dir: &Path,
 ) -> ConfigStoreResult<Option<(Vec<u8>, SectionLayoutCompletion)>> {
-    let Some(bytes) = crate::credential_migration::read_section_attestation_target(
-        &data_dir.join(SECTION_LAYOUT_FILE),
-    )?
+    let Some(bytes) =
+        crate::credential_migration::read_optional_target(&data_dir.join(SECTION_LAYOUT_FILE))?
     else {
         return Ok(None);
     };
@@ -4509,10 +4115,7 @@ impl CredentialSection {
     }
 
     pub fn snapshot(&self) -> Arc<CredentialSectionSnapshot> {
-        self.snapshot
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        recover_silently(self.snapshot.read()).clone()
     }
 
     pub fn statuses(&self) -> Vec<CredentialStatus> {
@@ -4556,23 +4159,21 @@ impl CredentialSection {
         statuses: Vec<CredentialStatus>,
         health: CredentialStoreHealth,
     ) -> ConfigStoreResult<Option<ConfigSectionEvent>> {
-        let _operation = self
-            .operation_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _operation = recover_silently(self.operation_lock.lock());
         let current = self.snapshot();
         if current.revision > health.revision {
             return Ok(None);
         }
-        if current.revision == health.revision && current.data.as_ref() != &statuses {
-            return Err(invalid_config(
-                "credential document reused the live revision with different data",
-            ));
-        }
-        if current.revision == health.revision
+        invalid_if(
+            current.revision == health.revision && current.data.as_ref() != &statuses,
+            "credential document reused the live revision with different data",
+        )?;
+        // Reusing the revision with different status data was rejected above.
+        let unchanged = current.revision == health.revision
             && current.status == health.status
             && current.source_kind == health.source
-            && current.last_error == health.last_error
+            && current.last_error == health.last_error;
+        if unchanged
             && (health.status != SectionStatus::Healthy || health.source != SectionSourceKind::File)
         {
             // A cluster-only metadata commit still captures credential health
@@ -4584,67 +4185,27 @@ impl CredentialSection {
         // Healthy/file snapshots continue through publication even when their
         // public status projection is unchanged, so the facade's opaque LKG is
         // the exact credential document captured by this compound commit.
-        if health.status != SectionStatus::Healthy
-            || health.source != SectionSourceKind::File
-            || document_lkg.revision() != health.revision
-        {
-            return Err(invalid_config(
-                "captured credential transaction snapshot is not healthy",
-            ));
-        }
+        invalid_if(
+            health.status != SectionStatus::Healthy
+                || health.source != SectionSourceKind::File
+                || document_lkg.revision() != health.revision,
+            "captured credential transaction snapshot is not healthy",
+        )?;
 
-        let observable_change = current.revision != health.revision
-            || current.status != health.status
-            || current.source_kind != health.source
-            || current.last_error != health.last_error
-            || current.data.as_ref() != &statuses;
-        let recovered =
-            current.status != SectionStatus::Healthy && health.status == SectionStatus::Healthy;
-        *self
-            .document_lkg
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(document_lkg));
-        *self
-            .repair_authority
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = CredentialRepairAuthority::None;
-        *self
-            .trusted_lkg
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        *self
-            .snapshot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Arc::new(CredentialSectionSnapshot {
-                data: Arc::new(statuses),
-                revision: health.revision,
-                loaded_at: Utc::now(),
-                source_path: self.store.path().to_path_buf(),
-                source_kind: health.source,
-                status: health.status,
-                last_error: health.last_error,
-            });
-        Ok(observable_change.then(|| {
-            if recovered {
-                ConfigSectionEvent::Recovered {
-                    section: SectionId::Credentials.descriptor().name.to_string(),
-                    revision: health.revision,
-                }
-            } else {
-                ConfigSectionEvent::Changed {
-                    section: SectionId::Credentials.descriptor().name.to_string(),
-                    revision: health.revision,
-                }
-            }
+        let revision = health.revision;
+        let snapshot = credential_snapshot(&self.store, statuses, health);
+        self.publish_credential_snapshot(document_lkg, snapshot);
+        Ok((!unchanged).then(|| {
+            ConfigSectionEvent::published(
+                SectionId::Credentials.descriptor().name,
+                revision,
+                current.status != SectionStatus::Healthy,
+            )
         }))
     }
 
     pub fn reload(&self) -> ConfigStoreResult<Arc<CredentialSectionSnapshot>> {
-        let _operation = self
-            .operation_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _operation = recover_silently(self.operation_lock.lock());
         self.reload_locked()
     }
 
@@ -4665,95 +4226,64 @@ impl CredentialSection {
                 load_credential_snapshot(&self.store, true)
             });
         if readiness_failed {
-            return match loaded {
-                Err(error) => Err(error),
-                Ok((snapshot, _)) => Ok(snapshot),
-            };
+            return loaded.map(|(snapshot, _)| snapshot);
         }
         match loaded {
             Ok((mut snapshot, candidate_lkg)) => {
                 let current = self.snapshot();
                 let has_trusted_lkg = self.has_trusted_credential_lkg();
-                let mut retain_lkg = false;
-                let repair_authority = if snapshot.status == SectionStatus::Degraded
+                // Keep live data and its revision together. The source and
+                // observation time still describe the document just read.
+                let retain_error = |status, reason: &str| {
+                    let error =
+                        format!("credential document {reason}; retaining last-known-good snapshot");
+                    Some((status, Some(error)))
+                };
+                let retain = if snapshot.status == SectionStatus::Degraded
                     && has_trusted_lkg
                     && current.revision >= snapshot.revision
                 {
-                    retain_lkg = true;
-                    snapshot = retain_credential_lkg(
-                        &current,
-                        &snapshot,
-                        SectionStatus::Degraded,
-                        snapshot.last_error.clone(),
-                    );
-                    CredentialRepairAuthority::DegradedBackup
+                    Some((SectionStatus::Degraded, snapshot.last_error.clone()))
                 } else if snapshot.status == SectionStatus::Missing && has_trusted_lkg {
-                    retain_lkg = true;
-                    snapshot = retain_credential_lkg(
-                        &current,
-                        &snapshot,
-                        SectionStatus::Missing,
-                        Some(
-                            "credential document is missing; retaining last-known-good snapshot"
-                                .to_string(),
-                        ),
-                    );
-                    CredentialRepairAuthority::MissingAfterGood
+                    retain_error(SectionStatus::Missing, "is missing")
                 } else if snapshot.revision < current.revision {
-                    retain_lkg = true;
-                    snapshot = retain_credential_lkg(
-                        &current,
-                        &snapshot,
-                        SectionStatus::Invalid,
-                        Some(
-                            "credential document revision moved backwards; retaining last-known-good snapshot"
-                                .to_string(),
-                            ),
-                    );
-                    CredentialRepairAuthority::None
+                    retain_error(SectionStatus::Invalid, "revision moved backwards")
                 } else if snapshot.revision == current.revision
                     && snapshot.data.as_ref() != current.data.as_ref()
                 {
-                    retain_lkg = true;
-                    snapshot = retain_credential_lkg(
-                        &current,
-                        &snapshot,
+                    retain_error(
                         SectionStatus::Invalid,
-                        Some(
-                            "credential document reused the live revision with different data; retaining last-known-good snapshot"
-                                .to_string(),
-                            ),
-                    );
-                    CredentialRepairAuthority::None
-                } else if snapshot.status == SectionStatus::Degraded {
-                    CredentialRepairAuthority::DegradedBackup
+                        "reused the live revision with different data",
+                    )
                 } else {
-                    CredentialRepairAuthority::None
+                    None
                 };
-                *self
-                    .snapshot
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot.clone();
+                let retain_lkg = retain.is_some();
+                if let Some((status, last_error)) = retain {
+                    let observed = Arc::make_mut(&mut snapshot);
+                    observed.revision = current.revision;
+                    observed.data = current.data.clone();
+                    observed.status = status;
+                    observed.last_error = last_error;
+                }
+                let repair_authority = match snapshot.status {
+                    SectionStatus::Degraded => CredentialRepairAuthority::DegradedBackup,
+                    SectionStatus::Missing if has_trusted_lkg => {
+                        CredentialRepairAuthority::MissingAfterGood
+                    }
+                    _ => CredentialRepairAuthority::None,
+                };
+                *recover_silently(self.snapshot.write()) = snapshot.clone();
                 if !retain_lkg {
-                    *self
-                        .document_lkg
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        Some(Arc::new(candidate_lkg));
+                    *recover_silently(self.document_lkg.write()) = Some(Arc::new(candidate_lkg));
                 }
                 if matches!(
                     snapshot.status,
                     SectionStatus::Healthy | SectionStatus::Degraded
                 ) {
-                    *self
-                        .trusted_lkg
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+                    *recover_silently(self.trusted_lkg.write()) = true;
                 }
-                *self
-                    .repair_authority
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = repair_authority;
+                *recover_silently(self.repair_authority.write()) = repair_authority;
                 Ok(snapshot)
             }
             Err(error) => {
@@ -4765,26 +4295,32 @@ impl CredentialSection {
                     } else {
                         CredentialRepairAuthority::None
                     };
-                let invalid = Arc::new(CredentialSectionSnapshot {
-                    data: current.data.clone(),
-                    revision: current.revision,
-                    loaded_at: Utc::now(),
-                    source_path: current.source_path.clone(),
-                    source_kind: current.source_kind,
-                    status: SectionStatus::Invalid,
-                    last_error: Some(error_category(&error)),
-                });
-                *self
-                    .snapshot
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = invalid;
-                *self
-                    .repair_authority
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = repair_authority;
+                self.record_snapshot_error(
+                    &current,
+                    SectionStatus::Invalid,
+                    error_category(&error),
+                );
+                *recover_silently(self.repair_authority.write()) = repair_authority;
                 Err(error)
             }
         }
+    }
+
+    fn record_snapshot_error(
+        &self,
+        current: &CredentialSectionSnapshot,
+        status: SectionStatus,
+        message: String,
+    ) {
+        *recover_silently(self.snapshot.write()) = Arc::new(CredentialSectionSnapshot {
+            data: current.data.clone(),
+            revision: current.revision,
+            loaded_at: Utc::now(),
+            source_path: current.source_path.clone(),
+            source_kind: current.source_kind,
+            status,
+            last_error: Some(message),
+        });
     }
 
     /// Attach a process-local reconciliation failure to the credential
@@ -4792,24 +4328,9 @@ impl CredentialSection {
     /// repair permissions. A later watched reload of the same durable
     /// revision clears this health overlay and emits `Recovered`.
     pub fn mark_runtime_degraded(&self, message: impl Into<String>) -> ConfigSectionEvent {
-        let _operation = self
-            .operation_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _operation = recover_silently(self.operation_lock.lock());
         let current = self.snapshot();
-        *self
-            .snapshot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Arc::new(CredentialSectionSnapshot {
-                data: current.data.clone(),
-                revision: current.revision,
-                loaded_at: Utc::now(),
-                source_path: current.source_path.clone(),
-                source_kind: current.source_kind,
-                status: SectionStatus::Degraded,
-                last_error: Some(message.into()),
-            });
+        self.record_snapshot_error(&current, SectionStatus::Degraded, message.into());
         ConfigSectionEvent::Invalid {
             section: SectionId::Credentials.descriptor().name.to_string(),
             revision: current.revision,
@@ -4826,48 +4347,22 @@ impl CredentialSection {
         self.replace_inner(credential_ref, secret, source, expected_revision, || {})
     }
 
-    fn replace_inner<F>(
+    fn replace_inner(
         &self,
         credential_ref: CredentialRef,
         secret: &str,
         source: CredentialSource,
         expected_revision: u64,
-        before_publish: F,
-    ) -> ConfigStoreResult<(u64, CredentialStatus)>
-    where
-        F: FnOnce(),
-    {
-        let _operation = self
-            .operation_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = self.snapshot();
-        ensure_live_credential_revision(&current, expected_revision)?;
-        let live_lkg = self.live_credential_document(expected_revision)?;
-        let repair_from_lkg = self.credential_repair_authority().can_repair();
-        self.store.with_transaction_lock(|| {
-            let mutation = if repair_from_lkg {
-                self.store.replace_from_live_lkg_unchecked(
-                    &live_lkg,
-                    credential_ref,
-                    secret,
-                    source,
-                    expected_revision,
-                )?
-            } else {
-                self.store.replace_from_live_snapshot_unchecked(
-                    &live_lkg,
-                    credential_ref,
-                    secret,
-                    source,
-                    expected_revision,
-                )?
-            };
-            before_publish();
-            let result = (mutation.revision, mutation.status.clone());
-            self.publish_credential_mutation(mutation);
-            Ok(result)
-        })
+        before_publish: impl FnOnce(),
+    ) -> ConfigStoreResult<(u64, CredentialStatus)> {
+        self.mutate_credential(
+            expected_revision,
+            |authority| {
+                self.store
+                    .replace_with_commit(credential_ref, secret, source, authority)
+            },
+            before_publish,
+        )
     }
 
     pub fn clear(
@@ -4875,91 +4370,69 @@ impl CredentialSection {
         credential_ref: &CredentialRef,
         expected_revision: u64,
     ) -> ConfigStoreResult<(u64, CredentialStatus)> {
-        self.clear_inner(credential_ref, expected_revision, || {})
+        self.mutate_credential(
+            expected_revision,
+            |authority| self.store.clear_with_commit(credential_ref, authority),
+            || {},
+        )
     }
 
-    fn clear_inner<F>(
+    fn mutate_credential(
         &self,
-        credential_ref: &CredentialRef,
         expected_revision: u64,
-        before_publish: F,
-    ) -> ConfigStoreResult<(u64, CredentialStatus)>
-    where
-        F: FnOnce(),
-    {
-        let _operation = self
-            .operation_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = self.snapshot();
-        ensure_live_credential_revision(&current, expected_revision)?;
+        apply: impl FnOnce(CredentialCommitAuthority<'_>) -> ConfigStoreResult<CredentialMutation>,
+        before_publish: impl FnOnce(),
+    ) -> ConfigStoreResult<(u64, CredentialStatus)> {
+        let _operation = recover_silently(self.operation_lock.lock());
+        ensure_live_credential_revision(&self.snapshot(), expected_revision)?;
         let live_lkg = self.live_credential_document(expected_revision)?;
-        let repair_from_lkg = self.credential_repair_authority().can_repair();
+        let authority = if self.credential_repair_authority().can_repair() {
+            CredentialCommitAuthority::RepairLkg(&live_lkg)
+        } else {
+            CredentialCommitAuthority::LiveSnapshot(&live_lkg)
+        };
         self.store.with_transaction_lock(|| {
-            let mutation = if repair_from_lkg {
-                self.store.clear_from_live_lkg_unchecked(
-                    &live_lkg,
-                    credential_ref,
-                    expected_revision,
-                )?
-            } else {
-                self.store.clear_from_live_snapshot_unchecked(
-                    &live_lkg,
-                    credential_ref,
-                    expected_revision,
-                )?
-            };
+            let mutation = apply(authority)?;
             before_publish();
-            let result = (mutation.revision, mutation.status.clone());
-            self.publish_credential_mutation(mutation);
-            Ok(result)
+            Ok(self.publish_credential_mutation(mutation))
         })
     }
 
-    fn publish_credential_mutation(&self, mutation: CredentialMutation) {
+    fn publish_credential_mutation(&self, mutation: CredentialMutation) -> (u64, CredentialStatus) {
         let CredentialMutation {
             revision,
-            status: _,
+            status,
             statuses,
             lkg,
         } = mutation;
-        let snapshot = Arc::new(CredentialSectionSnapshot {
-            data: Arc::new(statuses),
-            revision,
-            loaded_at: Utc::now(),
-            source_path: self.store.path().to_path_buf(),
-            source_kind: SectionSourceKind::File,
-            status: SectionStatus::Healthy,
-            last_error: None,
-        });
-        *self
-            .document_lkg
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(lkg));
-        *self
-            .repair_authority
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = CredentialRepairAuthority::None;
-        *self
-            .trusted_lkg
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        *self
-            .snapshot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+        let snapshot = credential_snapshot(
+            &self.store,
+            statuses,
+            CredentialStoreHealth::committed(revision),
+        );
+        self.publish_credential_snapshot(lkg, snapshot);
+        (revision, status)
+    }
+
+    // Both adoption and local mutations install a verified primary document.
+    fn publish_credential_snapshot(
+        &self,
+        lkg: CredentialDocumentLkg,
+        snapshot: Arc<CredentialSectionSnapshot>,
+    ) {
+        *recover_silently(self.document_lkg.write()) = Some(Arc::new(lkg));
+        *recover_silently(self.repair_authority.write()) = CredentialRepairAuthority::None;
+        *recover_silently(self.trusted_lkg.write()) = true;
+        *recover_silently(self.snapshot.write()) = snapshot;
     }
 
     fn live_credential_document(
         &self,
         expected_revision: u64,
     ) -> ConfigStoreResult<Arc<CredentialDocumentLkg>> {
-        let lkg = self
-            .document_lkg
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        let lkg = recover_silently(self.document_lkg.read())
             .clone()
-            .ok_or_else(|| invalid_config("credential last-known-good document is unavailable"))?;
+            .required("credential last-known-good document is unavailable")?;
         if lkg.revision() != expected_revision {
             return Err(crate::ConfigStoreError::Conflict {
                 expected: expected_revision,
@@ -4970,35 +4443,12 @@ impl CredentialSection {
     }
 
     fn credential_repair_authority(&self) -> CredentialRepairAuthority {
-        *self
-            .repair_authority
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        *recover_silently(self.repair_authority.read())
     }
 
     fn has_trusted_credential_lkg(&self) -> bool {
-        *self
-            .trusted_lkg
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        *recover_silently(self.trusted_lkg.read())
     }
-}
-
-fn retain_credential_lkg(
-    current: &CredentialSectionSnapshot,
-    observed: &CredentialSectionSnapshot,
-    status: SectionStatus,
-    last_error: Option<String>,
-) -> Arc<CredentialSectionSnapshot> {
-    Arc::new(CredentialSectionSnapshot {
-        data: current.data.clone(),
-        revision: current.revision,
-        loaded_at: observed.loaded_at,
-        source_path: observed.source_path.clone(),
-        source_kind: observed.source_kind,
-        status,
-        last_error,
-    })
 }
 
 fn ensure_live_credential_revision(
@@ -5024,18 +4474,23 @@ fn load_credential_snapshot(
     } else {
         store.snapshot_with_health()?
     };
-    Ok((
-        Arc::new(CredentialSectionSnapshot {
-            data: Arc::new(statuses),
-            revision: health.revision,
-            loaded_at: Utc::now(),
-            source_path: store.path().to_path_buf(),
-            source_kind: health.source,
-            status: health.status,
-            last_error: health.last_error,
-        }),
-        document_lkg,
-    ))
+    Ok((credential_snapshot(store, statuses, health), document_lkg))
+}
+
+fn credential_snapshot(
+    store: &CredentialStore,
+    statuses: Vec<CredentialStatus>,
+    health: CredentialStoreHealth,
+) -> Arc<CredentialSectionSnapshot> {
+    Arc::new(CredentialSectionSnapshot {
+        data: Arc::new(statuses),
+        revision: health.revision,
+        loaded_at: Utc::now(),
+        source_path: store.path().to_path_buf(),
+        source_kind: health.source,
+        status: health.status,
+        last_error: health.last_error,
+    })
 }
 
 fn error_category(error: &crate::ConfigStoreError) -> String {
@@ -5051,6 +4506,20 @@ fn error_category(error: &crate::ConfigStoreError) -> String {
         crate::ConfigStoreError::Watch(_) => "credential store watch failed",
     }
     .to_string()
+}
+
+fn json_envelope<T: Serialize>(
+    envelope: SectionEnvelope<T>,
+) -> ConfigStoreResult<SectionEnvelope<Value>> {
+    Ok(SectionEnvelope {
+        data: serde_json::to_value(envelope.data)?,
+        revision: envelope.revision,
+        loaded_at: envelope.loaded_at,
+        source_path: envelope.source_path,
+        source_kind: envelope.source_kind,
+        status: envelope.status,
+        last_error: envelope.last_error,
+    })
 }
 
 impl SectionRegistry {
@@ -5113,28 +4582,16 @@ impl SectionRegistry {
                 );
             }
         }
-        if matches!(id, SectionId::Providers | SectionId::Mcp) {
-            return Err(invalid_config(
-                "provider and MCP sections require runtime-staged endpoints",
-            ));
-        }
+        invalid_if(
+            matches!(id, SectionId::Providers | SectionId::Mcp),
+            "provider and MCP sections require runtime-staged endpoints",
+        )?;
         macro_rules! commit {
             ($field:ident, $ty:ty) => {{
                 let typed: $ty = serde_json::from_value(candidate)?;
                 let (event, envelope) =
                     self.$field.commit_with_envelope(expected_revision, typed)?;
-                Ok((
-                    event,
-                    SectionEnvelope {
-                        data: serde_json::to_value(envelope.data)?,
-                        revision: envelope.revision,
-                        loaded_at: envelope.loaded_at,
-                        source_path: envelope.source_path,
-                        source_kind: envelope.source_kind,
-                        status: envelope.status,
-                        last_error: envelope.last_error,
-                    },
-                ))
+                Ok((event, json_envelope(envelope)?))
             }};
         }
         dispatch_section!(
@@ -5164,16 +4621,12 @@ impl SectionRegistry {
                     section: id.descriptor().name.to_string(),
                     revision: after.revision,
                 }
-            } else if before.status != SectionStatus::Healthy {
-                ConfigSectionEvent::Recovered {
-                    section: id.descriptor().name.to_string(),
-                    revision: after.revision,
-                }
             } else {
-                ConfigSectionEvent::Changed {
-                    section: id.descriptor().name.to_string(),
-                    revision: after.revision,
-                }
+                ConfigSectionEvent::published(
+                    id.descriptor().name,
+                    after.revision,
+                    before.status != SectionStatus::Healthy,
+                )
             }
         })
     }
@@ -5234,11 +4687,10 @@ impl SectionRegistry {
 pub(crate) fn load_durable_effective_config_under_migration_lock(
     data_dir: &Path,
 ) -> ConfigStoreResult<Config> {
-    if !section_layout_is_active(data_dir)? {
-        return Err(invalid_config(
-            "durable credential ownership requires the modular configuration layout",
-        ));
-    }
+    invalid_if(
+        !section_layout_is_active(data_dir)?,
+        "durable credential ownership requires the modular configuration layout",
+    )?;
     let registry = SectionRegistry::open_configured(data_dir, true)?;
     let health = registry.health()?;
     for id in [
@@ -5366,11 +4818,10 @@ impl ConfigFacade {
                 let registry = SectionRegistry::open_configured(data_dir, true)?;
                 after_registry_open(&registry);
                 let after = capture_layout_member_states(data_dir)?;
-                if before != after {
-                    return Err(invalid_config(
-                        "configuration changed while opening the modular facade",
-                    ));
-                }
+                invalid_if(
+                    before != after,
+                    "configuration changed while opening the modular facade",
+                )?;
                 crate::ensure_provider_mcp_migration_ready(data_dir)?;
                 if !section_layout_is_active(data_dir)? {
                     return Err(layout_not_committed());
@@ -5394,11 +4845,11 @@ impl ConfigFacade {
                 break;
             }
         }
-        if modular_authority_boundary_present(data_dir)?
-            && !has_completed_section_layout_marker(data_dir)?
-        {
-            return Err(invalid_config("modular configuration authority evidence is incomplete; legacy fallback is forbidden"));
-        }
+        invalid_if(
+            modular_authority_boundary_present(data_dir)?
+                && !has_completed_section_layout_marker(data_dir)?,
+            "modular configuration authority evidence is incomplete; legacy fallback is forbidden",
+        )?;
         // A valid completion marker makes this call recovery/repair-only;
         // `migrate_config_facade_layout` branches before reading any legacy
         // root input. Without the marker it performs the one-time split.
@@ -5415,25 +4866,20 @@ impl ConfigFacade {
         )?;
         let mut startup = None::<LegacyRootReconciliationOutcome>;
         let startup_registry = if !active {
-            if !matches!(members, SectionLayoutMembers::Valid)
+            invalid_if(!matches!(members, SectionLayoutMembers::Valid)
                 || !crate::credential_migration::section_layout_allows_legacy_root_reconciliation(
                     data_dir,
                     &marker,
                     &completion,
-                )?
-            {
-                return Err(invalid_config("completed modular configuration evidence is inconsistent; legacy fallback is forbidden"));
-            }
+                )?, "completed modular configuration evidence is inconsistent; legacy fallback is forbidden")?;
             let (registry, outcome) =
                 crate::credential_migration::with_provider_mcp_migration_lock(data_dir, || {
                     let registry = SectionRegistry::open_configured(data_dir, true)?;
                     let outcome =
                         reconcile_reappeared_legacy_root_locked(data_dir, Some(&registry))?
-                            .ok_or_else(|| {
-                                invalid_config(
-                                    "completed modular configuration reconciliation is unavailable",
-                                )
-                            })?;
+                            .required(
+                                "completed modular configuration reconciliation is unavailable",
+                            )?;
                     Ok((registry, outcome))
                 })?;
             startup = Some(outcome);
@@ -5490,10 +4936,7 @@ impl ConfigFacade {
             }
         }
         if let Some(outcome) = startup {
-            *facade
-                .startup_legacy_root
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
+            *recover_silently(facade.startup_legacy_root.lock()) = Some(outcome);
         }
         facade.materialize_legacy_provider_authority()?;
         Ok(facade)
@@ -5638,28 +5081,22 @@ impl ConfigFacade {
         runtime: &mut Config,
     ) -> ConfigStoreResult<u64> {
         let credentials = &self.registry.credentials;
-        let _operation = credentials
-            .operation_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _operation = recover_silently(credentials.operation_lock.lock());
         let revision = credentials.snapshot().revision;
         let document = credentials.live_credential_document(revision)?;
-        match section {
-            SectionId::Core => runtime.hydrate_proxy_auth_from_snapshot(&document)?,
-            SectionId::Providers => {
-                runtime.hydrate_provider_credentials_from_snapshot(&document)?
-            }
-            SectionId::Mcp => runtime.hydrate_mcp_credentials_from_snapshot(&document)?,
-            SectionId::Connect => runtime.hydrate_connect_credentials_from_snapshot(&document)?,
-            SectionId::Notifications => {
-                runtime.hydrate_notification_credentials_from_snapshot(&document)?
-            }
-            _ => {
-                return Err(invalid_config(
-                    "observed credential hydration is unsupported for this runtime domain",
-                ))
-            }
+        if !matches!(
+            section,
+            SectionId::Core
+                | SectionId::Providers
+                | SectionId::Mcp
+                | SectionId::Connect
+                | SectionId::Notifications
+        ) {
+            return Err(invalid_config(
+                "observed credential hydration is unsupported for this runtime domain",
+            ));
         }
+        runtime.hydrate_section_from_snapshot(section, &document)?;
         Ok(revision)
     }
 
@@ -5673,10 +5110,7 @@ impl ConfigFacade {
     pub fn take_startup_legacy_root_reconciliation(
         &self,
     ) -> Option<LegacyRootReconciliationOutcome> {
-        self.startup_legacy_root
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+        recover_silently(self.startup_legacy_root.lock()).take()
     }
 
     /// Reconcile a compatibility-root generation through this process's live
@@ -5720,8 +5154,10 @@ impl ConfigFacade {
         committed_revision: u64,
         candidate: &Config,
     ) -> ConfigStoreResult<ConfigSectionEvent> {
-        let projection =
-            SectionProjection::from_config(candidate, self.registry.projection().model_limits)?;
+        let projection = SectionProjection::from_config(
+            candidate,
+            self.registry.model_limits.snapshot().data.as_ref().clone(),
+        )?;
         macro_rules! adopt {
             ($field:ident, $ty:ty) => {
                 self.registry.$field.adopt_committed_from_durable_base(
@@ -5804,17 +5240,17 @@ pub fn commit_core_metadata_from_durable_base(
             });
         }
         let durable: CoreSection = serde_json::from_value(durable_envelope.data)?;
-        if durable.proxy_auth_credential_ref != candidate.proxy_auth_credential_ref {
-            return Err(invalid_config(
-                "Core credential bindings are server-managed; use the proxy-auth API",
-            ));
-        }
+        invalid_if(
+            durable.proxy_auth_credential_ref != candidate.proxy_auth_credential_ref,
+            "Core credential bindings are server-managed; use the proxy-auth API",
+        )?;
 
         let store = CredentialStore::open(data_dir);
         let (credential_lkg, _, credential_health) = store.snapshot_with_health_unchecked()?;
-        if credential_health.status == SectionStatus::Degraded {
-            return Err(invalid_config("Core metadata mutation base is unavailable"));
-        }
+        invalid_if(
+            credential_health.status == SectionStatus::Degraded,
+            "Core metadata mutation base is unavailable",
+        )?;
         durable_config.proxy_auth_credential_ref = candidate.proxy_auth_credential_ref.clone();
         crate::credential_migration::validate_active_section_credential_values(
             &durable_config,
@@ -5826,18 +5262,7 @@ pub fn commit_core_metadata_from_durable_base(
             .registry
             .core
             .commit_from_durable_base_with_envelope(expected_revision, &durable, candidate)?;
-        Ok((
-            event,
-            SectionEnvelope {
-                data: serde_json::to_value(envelope.data)?,
-                revision: envelope.revision,
-                loaded_at: envelope.loaded_at,
-                source_path: envelope.source_path,
-                source_kind: envelope.source_kind,
-                status: envelope.status,
-                last_error: envelope.last_error,
-            },
-        ))
+        Ok((event, json_envelope(envelope)?))
     })
 }
 
@@ -5867,45 +5292,19 @@ fn materialize_facade_commit_runtime_under_lock(
     section: SectionId,
     mut runtime: Config,
 ) -> ConfigStoreResult<FacadeSectionRuntimeSnapshot> {
-    let credentials = matches!(
-        section,
-        SectionId::Core
-            | SectionId::Providers
-            | SectionId::Mcp
-            | SectionId::Notifications
-            | SectionId::Connect
-            | SectionId::ClusterFabric
-            | SectionId::Env
-            | SectionId::AccessControl
-    )
-    .then(|| CredentialStore::open(data_dir).snapshot_with_health_unchecked())
-    .transpose()?
-    .map(|(snapshot, _, _)| snapshot);
     match section {
-        SectionId::Core => runtime.hydrate_proxy_auth_from_snapshot(
-            credentials.as_ref().expect("credential-backed section"),
-        )?,
-        SectionId::Providers => runtime.hydrate_provider_credentials_from_snapshot(
-            credentials.as_ref().expect("credential-backed section"),
-        )?,
-        SectionId::Mcp => runtime.hydrate_mcp_credentials_from_snapshot(
-            credentials.as_ref().expect("credential-backed section"),
-        )?,
-        SectionId::Notifications => runtime.hydrate_notification_credentials_from_snapshot(
-            credentials.as_ref().expect("credential-backed section"),
-        )?,
-        SectionId::Connect => runtime.hydrate_connect_credentials_from_snapshot(
-            credentials.as_ref().expect("credential-backed section"),
-        )?,
-        SectionId::ClusterFabric => runtime.hydrate_cluster_credentials_from_snapshot(
-            credentials.as_ref().expect("credential-backed section"),
-        )?,
-        SectionId::Env => runtime.hydrate_env_var_credentials_from_snapshot(
-            credentials.as_ref().expect("credential-backed section"),
-        )?,
-        SectionId::AccessControl => runtime.hydrate_access_control_credentials_from_snapshot(
-            credentials.as_ref().expect("credential-backed section"),
-        )?,
+        SectionId::Core
+        | SectionId::Providers
+        | SectionId::Mcp
+        | SectionId::Notifications
+        | SectionId::Connect
+        | SectionId::ClusterFabric
+        | SectionId::Env
+        | SectionId::AccessControl => {
+            let (snapshot, _, _) =
+                CredentialStore::open(data_dir).snapshot_with_health_unchecked()?;
+            runtime.hydrate_section_from_snapshot(section, &snapshot)?;
+        }
         SectionId::ToolsSkills
         | SectionId::Memory
         | SectionId::Subagents
@@ -6012,14 +5411,12 @@ fn persist_facade_effective_config_inner(
 ) -> ConfigStoreResult<(Vec<ConfigSectionEvent>, Option<FacadeConfigCommit>)> {
     let data_dir = data_dir.as_ref();
     let facade = ConfigFacade::open(data_dir)?;
-    let durable = facade.registry.projection();
     // The caller's facade is the immutable source generation from which it
     // built this compatibility candidate. Comparing against that
     // source, rather than the freshly opened durable facade, distinguishes the
     // caller's one intended section change from unrelated external winners.
-    let source = source_facade
-        .map(|facade| facade.registry.projection())
-        .unwrap_or_else(|| durable.clone());
+    let source_registry = &source_facade.unwrap_or(&facade).registry;
+    let source = source_registry.projection();
     let mut candidate = SectionProjection::from_config(config, source.model_limits.clone())?;
     // The external broker is owned by broker.json / the migration planner and
     // is not part of the compatibility Config wire shape. Preserve its current
@@ -6029,33 +5426,13 @@ fn persist_facade_effective_config_inner(
     // the caller's intended changes; the dedicated cluster transaction remains
     // its sole write authority.
     candidate.cluster_fabric = source.cluster_fabric.clone();
-    validate_projection(&candidate)?;
+    candidate.validate()?;
 
     crate::credential_migration::with_provider_mcp_migration_lock(data_dir, || {
         if !section_layout_is_active(data_dir)? {
             return Err(layout_not_committed());
         }
-        let mut changed = Vec::<SectionId>::new();
-        macro_rules! record_change {
-            ($id:ident, $field:ident) => {
-                if serde_json::to_value(&source.$field)? != serde_json::to_value(&candidate.$field)?
-                {
-                    changed.push(SectionId::$id);
-                }
-            };
-        }
-        record_change!(Core, core);
-        record_change!(Providers, providers);
-        record_change!(Mcp, mcp);
-        record_change!(ToolsSkills, tools_skills);
-        record_change!(Memory, memory);
-        record_change!(Subagents, subagents);
-        record_change!(Notifications, notifications);
-        record_change!(Connect, connect);
-        record_change!(Env, env);
-        record_change!(AccessControl, access_control);
-        record_change!(Hooks, hooks);
-        record_change!(ModelPolicy, model_policy);
+        let changed = changed_config_sections(&source, &candidate, false)?;
         if changed.len() > 1 {
             return Err(invalid_config(format!(
                 "a compatibility write changed multiple sections ({}); split the request",
@@ -6097,9 +5474,6 @@ fn persist_facade_effective_config_inner(
             )));
         }
 
-        let source_registry = source_facade
-            .map(|facade| facade.registry.as_ref())
-            .unwrap_or(facade.registry.as_ref());
         let (expected_revision, source_status, source_kind, _, source_value) =
             source_registry.observation(section);
         let (actual_revision, durable_status, durable_kind, _, durable_value) =
@@ -6143,86 +5517,32 @@ fn persist_facade_effective_config_inner(
             )?;
         }
 
-        let event = match section {
-            SectionId::Core => facade
-                .registry
-                .core
-                .commit(expected_revision, candidate.core)?,
-            SectionId::Providers => facade
-                .registry
-                .providers
-                .commit(expected_revision, candidate.providers)?,
-            SectionId::Mcp => facade
-                .registry
-                .mcp
-                .commit(expected_revision, candidate.mcp)?,
-            SectionId::ToolsSkills => facade
-                .registry
-                .tools_skills
-                .commit(expected_revision, candidate.tools_skills)?,
-            SectionId::Memory => facade
-                .registry
-                .memory
-                .commit(expected_revision, candidate.memory)?,
-            SectionId::Subagents => facade
-                .registry
-                .subagents
-                .commit(expected_revision, candidate.subagents)?,
-            SectionId::Notifications => facade
-                .registry
-                .notifications
-                .commit(expected_revision, candidate.notifications)?,
-            SectionId::Connect => facade
-                .registry
-                .connect
-                .commit(expected_revision, candidate.connect)?,
-            SectionId::ClusterFabric => {
-                return Err(invalid_config(
+        macro_rules! commit {
+            (cluster_fabric, $ty:ty) => {
+                Err(invalid_config(
                     "cluster-fabric requires the dedicated revisioned API",
                 ))
-            }
-            SectionId::Env => facade
-                .registry
-                .env
-                .commit(expected_revision, candidate.env)?,
-            SectionId::AccessControl => facade
-                .registry
-                .access_control
-                .commit(expected_revision, candidate.access_control)?,
-            SectionId::Hooks => facade
-                .registry
-                .hooks
-                .commit(expected_revision, candidate.hooks)?,
-            SectionId::ModelPolicy => facade
-                .registry
-                .model_policy
-                .commit(expected_revision, candidate.model_policy)?,
-            SectionId::ModelLimits => {
-                return Err(invalid_config(
+            };
+            (model_limits, $ty:ty) => {
+                Err(invalid_config(
                     "model limits require their dedicated persistence path",
                 ))
-            }
-            SectionId::Credentials => {
-                return Err(invalid_config(
-                    "compatibility config cannot own the credential section",
-                ))
-            }
-        };
-        let committed_revision = match &event {
-            ConfigSectionEvent::Changed { revision, .. }
-            | ConfigSectionEvent::Recovered { revision, .. }
-            | ConfigSectionEvent::Invalid { revision, .. } => *revision,
-        };
-        let events = vec![event];
-        let committed = Some((section, expected_revision, committed_revision));
-
-        let process_commit = process_facade.map(|process_facade| {
-            let Some((section, expected_revision, committed_revision)) = committed else {
-                return FacadeConfigCommit {
-                    section_adoption: None,
-                    runtime: Ok(None),
-                };
             };
+            ($field:ident, $ty:ty) => {
+                facade
+                    .registry
+                    .$field
+                    .commit(expected_revision, candidate.$field)
+            };
+        }
+        let event = dispatch_section!(
+            section,
+            commit,
+            Err(invalid_config(
+                "compatibility config cannot own the credential section"
+            ))
+        )?;
+        let process_commit = process_facade.map(|process_facade| {
             let exact = facade.effective_config();
             let runtime =
                 materialize_facade_commit_runtime_under_lock(data_dir, section, exact).map(Some);
@@ -6233,7 +5553,7 @@ fn persist_facade_effective_config_inner(
                 process_facade.adopt_committed_section(
                     section,
                     expected_revision,
-                    committed_revision,
+                    event.revision(),
                     &facade.effective_config(),
                 )
             });
@@ -6242,7 +5562,7 @@ fn persist_facade_effective_config_inner(
                 runtime,
             }
         });
-        Ok((events, process_commit))
+        Ok((vec![event], process_commit))
     })
 }
 
@@ -6292,7 +5612,7 @@ pub fn persist_facade_effective_config_with_adoption(
         Some(process_facade),
         Some(process_facade),
     )?;
-    commit.ok_or_else(|| invalid_config("compatibility commit omitted process adoption result"))
+    commit.required("compatibility commit omitted process adoption result")
 }
 
 /// Compare two effective configs using the same section projection as the
@@ -6304,6 +5624,16 @@ pub fn changed_facade_sections(
 ) -> ConfigStoreResult<Vec<SectionId>> {
     let current = SectionProjection::from_config(current, ModelLimitsSection::default())?;
     let candidate = SectionProjection::from_config(candidate, ModelLimitsSection::default())?;
+    changed_config_sections(&current, &candidate, true)
+}
+
+// Keep the compatibility field list explicit. A newly registered section must
+// opt in to root writes. Cluster changes are reported only for inspection.
+fn changed_config_sections(
+    current: &SectionProjection,
+    candidate: &SectionProjection,
+    include_cluster: bool,
+) -> ConfigStoreResult<Vec<SectionId>> {
     let mut changed = Vec::new();
     macro_rules! compare {
         ($id:ident, $field:ident) => {
@@ -6320,7 +5650,9 @@ pub fn changed_facade_sections(
     compare!(Subagents, subagents);
     compare!(Notifications, notifications);
     compare!(Connect, connect);
-    compare!(ClusterFabric, cluster_fabric);
+    if include_cluster {
+        compare!(ClusterFabric, cluster_fabric);
+    }
     compare!(Env, env);
     compare!(AccessControl, access_control);
     compare!(Hooks, hooks);
@@ -6334,35 +5666,13 @@ pub(crate) fn provider_section_value(config: &Config) -> ConfigStoreResult<Value
     )?)
 }
 
-fn validate_projection(projection: &SectionProjection) -> ConfigStoreResult<()> {
-    for result in [
-        validate_core(&projection.core),
-        validate_providers(&projection.providers),
-        validate_mcp(&projection.mcp),
-        validate_tools_skills(&projection.tools_skills),
-        validate_memory(&projection.memory),
-        validate_subagents(&projection.subagents),
-        validate_notifications(&projection.notifications),
-        validate_connect(&projection.connect),
-        validate_cluster_fabric(&projection.cluster_fabric),
-        validate_env(&projection.env),
-        validate_access_control(&projection.access_control),
-        validate_hooks(&projection.hooks),
-        validate_model_policy(&projection.model_policy),
-        validate_model_limits(&projection.model_limits),
-    ] {
-        result.map_err(crate::ConfigStoreError::Validation)?;
-    }
-    Ok(())
-}
-
 fn capture_layout_member_states(
     data_dir: &Path,
 ) -> ConfigStoreResult<BTreeMap<String, Option<Vec<u8>>>> {
     SECTION_DESCRIPTORS
         .iter()
         .map(|descriptor| {
-            let bytes = crate::credential_migration::read_section_attestation_target(
+            let bytes = crate::credential_migration::read_optional_target(
                 &data_dir.join(descriptor.file_name),
             )?;
             Ok((descriptor.file_name.to_string(), bytes))
@@ -7641,6 +6951,9 @@ mod tests {
             .iter()
             .map(|descriptor| descriptor.file_name)
             .collect::<BTreeSet<_>>();
+        for descriptor in &SECTION_DESCRIPTORS {
+            assert_eq!(descriptor.id.descriptor(), descriptor);
+        }
         assert_eq!(ids.len(), 15);
         assert_eq!(files.len(), 15);
         assert_eq!(SectionId::Core.descriptor().file_name, "core.json");
@@ -10791,15 +10104,17 @@ mod tests {
         ] {
             let (revision, data) =
                 compatible_section_data(&serde_json::to_vec(&value).unwrap()).unwrap();
-            assert_eq!(revision, 0);
+            assert_eq!(revision, None);
             assert_eq!(data, Some(value));
         }
 
-        let envelope = section_document(7, json!({"future": "unwrapped"}));
-        let (revision, data) =
-            compatible_section_data(&serde_json::to_vec(&envelope).unwrap()).unwrap();
-        assert_eq!(revision, 7);
-        assert_eq!(data, Some(json!({"future": "unwrapped"})));
+        for expected in [0, 7] {
+            let envelope = section_document(expected, json!({"future": "unwrapped"}));
+            let (revision, data) =
+                compatible_section_data(&serde_json::to_vec(&envelope).unwrap()).unwrap();
+            assert_eq!(revision, Some(expected));
+            assert_eq!(data, Some(json!({"future": "unwrapped"})));
+        }
     }
 
     #[test]
@@ -14443,20 +13758,16 @@ pub fn has_completed_section_layout_marker(data_dir: impl AsRef<Path>) -> Config
 /// legacy root, and a corrupt marker itself is still authority evidence.
 pub fn modular_authority_boundary_present(data_dir: impl AsRef<Path>) -> ConfigStoreResult<bool> {
     let data_dir = data_dir.as_ref();
-    if crate::credential_migration::read_section_attestation_target(
-        &data_dir.join(SECTION_LAYOUT_FILE),
-    )?
-    .is_some()
+    if crate::credential_migration::read_optional_target(&data_dir.join(SECTION_LAYOUT_FILE))?
+        .is_some()
     {
         return Ok(true);
     }
-    Ok(
-        crate::credential_migration::read_section_attestation_target(
-            &data_dir.join(crate::credential_migration::SECTION_LAYOUT_COMPLETION_FILE),
-        )?
-        .is_some()
-            || modular_section_authority_quorum_present(data_dir)?,
-    )
+    Ok(crate::credential_migration::read_optional_target(
+        &data_dir.join(crate::credential_migration::SECTION_LAYOUT_COMPLETION_FILE),
+    )?
+    .is_some()
+        || modular_section_authority_quorum_present(data_dir)?)
 }
 
 fn modular_section_authority_quorum_present(data_dir: &Path) -> ConfigStoreResult<bool> {
@@ -14472,9 +13783,7 @@ fn modular_section_authority_quorum_present(data_dir: &Path) -> ConfigStoreResul
         "hooks.json",
         "model-policy.json",
     ] {
-        if crate::credential_migration::read_section_attestation_target(&data_dir.join(name))?
-            .is_some()
-        {
+        if crate::credential_migration::read_optional_target(&data_dir.join(name))?.is_some() {
             present += 1;
         }
     }
@@ -14490,12 +13799,11 @@ fn current_legacy_root_reconciliation_outcome(
         };
         let durable_registry = SectionRegistry::open_configured(data_dir, true)?;
         reject_stale_legacy_root_publications_locked(data_dir, &mut record, &durable_registry)?;
-        let root = crate::credential_migration::read_section_attestation_target(
-            &data_dir.join("config.json"),
-        )?;
+        let root =
+            crate::credential_migration::read_optional_target(&data_dir.join("config.json"))?;
         let fingerprint = match root {
             Some(root) => {
-                let current = hex::encode(Sha256::digest(&root));
+                let current = bamboo_domain::sha256_hex(&root);
                 if record.root_sha256 != current {
                     return Ok(None);
                 }
@@ -14530,17 +13838,11 @@ fn reconciliation_record_events(
             })
         })
         .map(|(section, publication)| {
-            if publication.runtime_degraded {
-                ConfigSectionEvent::Recovered {
-                    section: section.clone(),
-                    revision: publication.revision,
-                }
-            } else {
-                ConfigSectionEvent::Changed {
-                    section: section.clone(),
-                    revision: publication.revision,
-                }
-            }
+            ConfigSectionEvent::published(
+                section,
+                publication.revision,
+                publication.runtime_degraded,
+            )
         })
         .collect()
 }
@@ -14556,35 +13858,33 @@ fn read_legacy_reconciliation_record(
     else {
         return Ok(None);
     };
-    if record.version != LEGACY_ROOT_RECONCILIATION_VERSION
-        || record.root_sha256.len() != 64
-        || !record
-            .root_sha256
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-        || record.committed.iter().any(|(section, publication)| {
-            SectionId::from_name(section).is_none()
-                || publication.revision == 0
-                || publication.candidate_sha256.len() != 64
-                || !publication
-                    .candidate_sha256
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-        })
-        || record.planned.iter().any(|(section, planned)| {
-            SectionId::from_name(section).is_none()
-                || planned.expected_revision == u64::MAX
-                || planned.candidate_sha256.len() != 64
-                || !planned
-                    .candidate_sha256
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-        })
-    {
-        return Err(invalid_config(
-            "legacy root reconciliation status is invalid",
-        ));
-    }
+    invalid_if(
+        record.version != LEGACY_ROOT_RECONCILIATION_VERSION
+            || record.root_sha256.len() != 64
+            || !record
+                .root_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+            || record.committed.iter().any(|(section, publication)| {
+                SectionId::from_name(section).is_none()
+                    || publication.revision == 0
+                    || publication.candidate_sha256.len() != 64
+                    || !publication
+                        .candidate_sha256
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+            })
+            || record.planned.iter().any(|(section, planned)| {
+                SectionId::from_name(section).is_none()
+                    || planned.expected_revision == u64::MAX
+                    || planned.candidate_sha256.len() != 64
+                    || !planned
+                        .candidate_sha256
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+            }),
+        "legacy root reconciliation status is invalid",
+    )?;
     Ok(Some(record))
 }
 
@@ -14594,7 +13894,7 @@ pub(crate) fn validate_legacy_root_reconciliation_state(data_dir: &Path) -> Conf
 }
 
 fn canonical_value_sha256(value: &Value) -> ConfigStoreResult<String> {
-    Ok(hex::encode(Sha256::digest(serde_json::to_vec(value)?)))
+    Ok(bamboo_domain::sha256_hex(&serde_json::to_vec(value)?))
 }
 
 fn write_legacy_reconciliation_record(
@@ -14615,25 +13915,68 @@ fn write_legacy_reconciliation_record(
     Ok(())
 }
 
-fn legacy_root_publication_matches_durable_locked(
+impl LegacyRootCommittedPublication {
+    fn matches(&self, envelope: &SectionEnvelope<Value>) -> ConfigStoreResult<bool> {
+        Ok(envelope.revision == self.revision
+            && envelope.status == SectionStatus::Healthy
+            && canonical_value_sha256(&envelope.data)? == self.candidate_sha256)
+    }
+
+    fn matches_durable(&self, data_dir: &Path, section: &str) -> ConfigStoreResult<bool> {
+        let id =
+            SectionId::from_name(section).required("legacy root publication section is invalid")?;
+        self.matches(&SectionRegistry::open_configured(data_dir, true)?.envelope_value(id)?)
+    }
+}
+
+impl LegacyRootReconciliationRecord {
+    fn accepts(&self, section: &str) -> bool {
+        SectionId::from_name(section)
+            .is_some_and(|id| !self.rejected.iter().any(|item| item.section == id))
+    }
+}
+
+/// Match the pending generation under the migration lock. Absence produces
+/// false or None. Keep the lock through durable reads and any record update.
+fn with_legacy_publication<T: Default>(
     data_dir: &Path,
-    record: &LegacyRootReconciliationRecord,
     section: &str,
     revision: u64,
+    apply: impl FnOnce(LegacyRootReconciliationRecord) -> ConfigStoreResult<T>,
+) -> ConfigStoreResult<T> {
+    crate::credential_migration::with_provider_mcp_migration_lock(data_dir, || {
+        let Some(record) = read_legacy_reconciliation_record(data_dir)? else {
+            return Ok(T::default());
+        };
+        if record
+            .committed
+            .get(section)
+            .is_none_or(|item| item.revision != revision)
+        {
+            return Ok(T::default());
+        }
+        apply(record)
+    })
+}
+
+fn matches_legacy_change(
+    data_dir: &Path,
+    event: &ConfigSectionEvent,
+    process_data: Option<&Value>,
 ) -> ConfigStoreResult<bool> {
-    let Some(publication) = record.committed.get(section) else {
+    let ConfigSectionEvent::Changed { section, revision } = event else {
         return Ok(false);
     };
-    if publication.revision != revision {
-        return Ok(false);
-    }
-    let id = SectionId::from_name(section)
-        .ok_or_else(|| invalid_config("legacy root publication section is invalid"))?;
-    let registry = SectionRegistry::open_configured(data_dir, true)?;
-    let envelope = registry.envelope_value(id)?;
-    Ok(envelope.revision == publication.revision
-        && envelope.status == SectionStatus::Healthy
-        && canonical_value_sha256(&envelope.data)? == publication.candidate_sha256)
+    with_legacy_publication(data_dir, section, *revision, |record| {
+        let publication = &record.committed[section];
+        if let Some(data) = process_data {
+            if !canonical_value_sha256(data).is_ok_and(|hash| hash == publication.candidate_sha256)
+            {
+                return Ok(false);
+            }
+        }
+        publication.matches_durable(data_dir, section)
+    })
 }
 
 /// Revalidate a root publication against its canonical outbox snapshot and a
@@ -14642,19 +13985,7 @@ pub fn legacy_root_publication_matches_durable(
     data_dir: impl AsRef<Path>,
     event: &ConfigSectionEvent,
 ) -> ConfigStoreResult<bool> {
-    let (section, revision) = match event {
-        ConfigSectionEvent::Changed { section, revision } => (section.as_str(), *revision),
-        ConfigSectionEvent::Invalid { .. } | ConfigSectionEvent::Recovered { .. } => {
-            return Ok(false);
-        }
-    };
-    let data_dir = data_dir.as_ref();
-    crate::credential_migration::with_provider_mcp_migration_lock(data_dir, || {
-        let Some(record) = read_legacy_reconciliation_record(data_dir)? else {
-            return Ok(false);
-        };
-        legacy_root_publication_matches_durable_locked(data_dir, &record, section, revision)
-    })
+    matches_legacy_change(data_dir.as_ref(), event, None)
 }
 
 /// Revalidate both the durable authority and the process snapshot that is
@@ -14664,27 +13995,7 @@ pub fn legacy_root_publication_matches_snapshot(
     event: &ConfigSectionEvent,
     process_data: &Value,
 ) -> ConfigStoreResult<bool> {
-    let (section, revision) = match event {
-        ConfigSectionEvent::Changed { section, revision } => (section.as_str(), *revision),
-        ConfigSectionEvent::Invalid { .. } | ConfigSectionEvent::Recovered { .. } => {
-            return Ok(false);
-        }
-    };
-    let data_dir = data_dir.as_ref();
-    crate::credential_migration::with_provider_mcp_migration_lock(data_dir, || {
-        let Some(record) = read_legacy_reconciliation_record(data_dir)? else {
-            return Ok(false);
-        };
-        let process_matches = record.committed.get(section).is_some_and(|publication| {
-            publication.revision == revision
-                && canonical_value_sha256(process_data)
-                    .is_ok_and(|hash| hash == publication.candidate_sha256)
-        });
-        Ok(process_matches
-            && legacy_root_publication_matches_durable_locked(
-                data_dir, &record, section, revision,
-            )?)
-    })
+    matches_legacy_change(data_dir.as_ref(), event, Some(process_data))
 }
 
 /// Resolve the exact success transition for a pending root publication and
@@ -14702,42 +14013,19 @@ pub fn legacy_root_publication_success_event(
         ConfigSectionEvent::Invalid { .. } => return Ok(None),
     };
     let data_dir = data_dir.as_ref();
-    crate::credential_migration::with_provider_mcp_migration_lock(data_dir, || {
-        let Some(record) = read_legacy_reconciliation_record(data_dir)? else {
-            return Ok(None);
-        };
-        let Some(publication) = record.committed.get(section) else {
-            return Ok(None);
-        };
-        let Some(id) = SectionId::from_name(section) else {
-            return Ok(None);
-        };
-        if record
-            .rejected
-            .iter()
-            .any(|rejection| rejection.section == id)
-        {
-            return Ok(None);
-        }
-        if publication.revision != revision
+    with_legacy_publication(data_dir, section, revision, |record| {
+        let publication = &record.committed[section];
+        if !record.accepts(section)
             || canonical_value_sha256(process_data)? != publication.candidate_sha256
-            || !legacy_root_publication_matches_durable_locked(
-                data_dir, &record, section, revision,
-            )?
+            || !publication.matches_durable(data_dir, section)?
         {
             return Ok(None);
         }
-        Ok(Some(if publication.runtime_degraded {
-            ConfigSectionEvent::Recovered {
-                section: section.to_string(),
-                revision,
-            }
-        } else {
-            ConfigSectionEvent::Changed {
-                section: section.to_string(),
-                revision,
-            }
-        }))
+        Ok(Some(ConfigSectionEvent::published(
+            section,
+            revision,
+            publication.runtime_degraded,
+        )))
     })
 }
 
@@ -14817,26 +14105,12 @@ pub fn acknowledge_legacy_root_publication(
         ConfigSectionEvent::Recovered { section, revision } => (section, revision, true),
         ConfigSectionEvent::Invalid { .. } => return Ok(false),
     };
-    crate::credential_migration::with_provider_mcp_migration_lock(data_dir, || {
-        let Some(mut record) = read_legacy_reconciliation_record(data_dir)? else {
-            return Ok(false);
-        };
-        if record.committed.get(section).is_none_or(|publication| {
-            publication.revision != *revision || publication.runtime_degraded != runtime_degraded
-        }) {
-            return Ok(false);
-        }
-        let Some(id) = SectionId::from_name(section) else {
-            return Ok(false);
-        };
-        if record
-            .rejected
-            .iter()
-            .any(|rejection| rejection.section == id)
+    with_legacy_publication(data_dir, section, *revision, |mut record| {
+        let publication = &record.committed[section];
+        if publication.runtime_degraded != runtime_degraded
+            || !record.accepts(section)
+            || !publication.matches_durable(data_dir, section)?
         {
-            return Ok(false);
-        }
-        if !legacy_root_publication_matches_durable_locked(data_dir, &record, section, *revision)? {
             return Ok(false);
         }
         record.committed.remove(section);
@@ -14858,33 +14132,12 @@ pub fn mark_legacy_root_publication_runtime_degraded(
     event: &ConfigSectionEvent,
 ) -> ConfigStoreResult<bool> {
     let data_dir = data_dir.as_ref();
-    let (section, revision) = match event {
-        ConfigSectionEvent::Invalid { section, revision } => (section, *revision),
-        ConfigSectionEvent::Changed { .. } | ConfigSectionEvent::Recovered { .. } => {
-            return Ok(false);
-        }
+    let ConfigSectionEvent::Invalid { section, revision } = event else {
+        return Ok(false);
     };
-    crate::credential_migration::with_provider_mcp_migration_lock(data_dir, || {
-        let Some(mut record) = read_legacy_reconciliation_record(data_dir)? else {
-            return Ok(false);
-        };
-        if record
-            .committed
-            .get(section)
-            .is_none_or(|publication| publication.revision != revision)
-            || !legacy_root_publication_matches_durable_locked(
-                data_dir, &record, section, revision,
-            )?
-        {
-            return Ok(false);
-        }
-        let Some(id) = SectionId::from_name(section) else {
-            return Ok(false);
-        };
-        if record
-            .rejected
-            .iter()
-            .any(|rejection| rejection.section == id)
+    with_legacy_publication(data_dir, section, *revision, |mut record| {
+        if !record.committed[section].matches_durable(data_dir, section)?
+            || !record.accepts(section)
         {
             return Ok(false);
         }
@@ -14904,25 +14157,12 @@ fn reject_stale_legacy_root_publication(
     data_dir: &Path,
     event: &ConfigSectionEvent,
 ) -> ConfigStoreResult<bool> {
-    let (section, revision) = match event {
-        ConfigSectionEvent::Changed { section, revision } => (section, revision),
-        ConfigSectionEvent::Invalid { .. } | ConfigSectionEvent::Recovered { .. } => {
-            return Ok(false);
-        }
+    let ConfigSectionEvent::Changed { section, revision } = event else {
+        return Ok(false);
     };
-    crate::credential_migration::with_provider_mcp_migration_lock(data_dir, || {
-        let Some(mut record) = read_legacy_reconciliation_record(data_dir)? else {
-            return Ok(false);
-        };
-        if record
-            .committed
-            .get(section)
-            .is_none_or(|publication| publication.revision != *revision)
-        {
-            return Ok(false);
-        }
-        let id = SectionId::from_name(section)
-            .ok_or_else(|| invalid_config("legacy root publication section is invalid"))?;
+    with_legacy_publication(data_dir, section, *revision, |mut record| {
+        let id =
+            SectionId::from_name(section).required("legacy root publication section is invalid")?;
         record.committed.remove(section);
         record.rejected.push(LegacyRootSectionRejection {
             section: id,
@@ -15115,128 +14355,66 @@ fn raw_reconciliation_secret_material_is_forbidden_with_context(
     value: &Value,
     initial_context: CredentialScanContext,
 ) -> bool {
-    fn is_exact_model_policy_mask_pattern(section: SectionId, path: &[String]) -> bool {
-        section == SectionId::ModelPolicy
-            && path
-                .iter()
-                .map(String::as_str)
-                .eq(["keyword_masking", "entries", "pattern"])
-    }
-
-    fn walk(
+    fn walk<'a>(
         section: SectionId,
-        value: &Value,
+        value: &'a Value,
         credential_context: CredentialScanContext,
-        path: &mut Vec<String>,
+        path: &mut Vec<&'a str>,
     ) -> bool {
-        if credential_context != CredentialScanContext::None
-            && request_override_value_is_nonliteral_runtime_template(value)
-        {
+        if credential_context.allows_template(value) {
             return false;
         }
         match value {
             Value::Object(object) => {
-                if section == SectionId::Mcp && path.is_empty() {
-                    for (id, server) in object {
-                        path.push(id.clone());
-                        let forbidden = walk(section, server, credential_context, path);
-                        path.pop();
-                        if forbidden {
-                            return true;
-                        }
-                    }
-                    return false;
-                }
-                for (key, value) in object {
-                    path.push(key.clone());
-                    let field = CredentialKey::new(key);
-                    let normalized = &field.normalized;
-                    let reference_metadata = field.is_reference();
-                    let child_keys_are_identifiers = field.has_identifier_keys();
-                    if child_keys_are_identifiers {
-                        let identifier_context = if reference_metadata {
-                            CredentialScanContext::None
-                        } else {
-                            credential_context
-                        };
-                        let forbidden = match value {
-                            Value::Object(entries) if normalized == "headers" => {
-                                let mut forbidden = false;
-                                for (name, expression) in entries {
-                                    path.push(name.clone());
-                                    forbidden = if request_override_header_is_credential(name) {
-                                        !value_is_empty(expression)
-                                            && !request_override_value_is_nonliteral_runtime_template(
-                                                expression,
-                                            )
-                                    } else {
-                                        walk(section, expression, identifier_context, path)
-                                    };
-                                    path.pop();
-                                    if forbidden {
-                                        break;
-                                    }
-                                }
-                                forbidden
-                            }
-                            Value::Object(entries) => {
-                                let mut forbidden = false;
-                                for (name, entry) in entries {
-                                    path.push(name.clone());
-                                    let entry_context = if reference_metadata
-                                        && (entry.is_object() || entry.is_array())
+                let mcp_ids = section == SectionId::Mcp && path.is_empty();
+                object.iter().any(|(key, value)| {
+                    path.push(key);
+                    let forbidden = if mcp_ids {
+                        walk(section, value, credential_context, path)
+                    } else {
+                        let field = CredentialKey::new(key);
+                        if field.has_identifier_keys() {
+                            let context = |entry| field.entry_context(entry, credential_context);
+                            match value {
+                                Value::Object(entries) => entries.iter().any(|(name, entry)| {
+                                    if field.normalized == "headers"
+                                        && request_override_header_is_credential(name)
                                     {
-                                        CredentialScanContext::Adjacent
-                                    } else {
-                                        identifier_context
-                                    };
-                                    forbidden = walk(section, entry, entry_context, path);
-                                    path.pop();
-                                    if forbidden {
-                                        break;
+                                        return header_has_literal(entry);
                                     }
-                                }
-                                forbidden
+                                    path.push(name);
+                                    let forbidden = walk(section, entry, context(entry), path);
+                                    path.pop();
+                                    forbidden
+                                }),
+                                Value::Array(entries) => entries
+                                    .iter()
+                                    .any(|entry| walk(section, entry, context(entry), path)),
+                                _ => walk(section, value, context(value), path),
                             }
-                            Value::Array(entries) => entries.iter().any(|entry| {
-                                let entry_context = if reference_metadata
-                                    && (entry.is_object() || entry.is_array())
-                                {
-                                    CredentialScanContext::Adjacent
-                                } else {
-                                    identifier_context
-                                };
-                                walk(section, entry, entry_context, path)
-                            }),
-                            _ => walk(section, value, identifier_context, path),
-                        };
-                        path.pop();
-                        if forbidden {
-                            return true;
+                        } else {
+                            field.contains_material(credential_context, value)
+                                || (!field.is_reference()
+                                    && walk(
+                                        section,
+                                        value,
+                                        field.child_context(credential_context, value),
+                                        path,
+                                    ))
                         }
-                        continue;
-                    }
-
-                    let child_context = field.child_context(credential_context, value);
-                    let forbidden = field.contains_material(credential_context, value)
-                        || (!reference_metadata && walk(section, value, child_context, path));
+                    };
                     path.pop();
-                    if forbidden {
-                        return true;
-                    }
-                }
-                false
+                    forbidden
+                })
             }
             Value::Array(values) => values
                 .iter()
                 .any(|value| walk(section, value, credential_context, path)),
             Value::String(value) => {
-                (credential_context == CredentialScanContext::Strong && !value.trim().is_empty())
-                    || (!is_exact_model_policy_mask_pattern(section, path)
-                        && crate::patch::is_masked_api_key(value))
-                    || url::Url::parse(value)
-                        .ok()
-                        .is_some_and(|url| !url.username().is_empty() || url.password().is_some())
+                let mask_pattern = section == SectionId::ModelPolicy
+                    && path.as_slice() == ["keyword_masking", "entries", "pattern"];
+                credential_context.sensitive_text(value)
+                    || (!mask_pattern && crate::patch::is_masked_api_key(value))
             }
             Value::Number(_) => credential_context == CredentialScanContext::Strong,
             Value::Bool(_) | Value::Null => false,
@@ -15247,16 +14425,9 @@ fn raw_reconciliation_secret_material_is_forbidden_with_context(
 
 fn credential_bearing_subtree_changed(authority: &Value, candidate: &Value) -> bool {
     fn is_metadata_key(key: &str) -> bool {
-        let normalized = key
-            .chars()
-            .filter(|character| character.is_ascii_alphanumeric())
-            .flat_map(char::to_lowercase)
-            .collect::<String>();
-        normalized == "credentialref"
-            || normalized.ends_with("credentialref")
-            || normalized == "credentialrefs"
+        let normalized = normalized_credential_key(key);
+        normalized.ends_with("credentialref")
             || normalized.ends_with("credentialrefs")
-            || normalized == "configured"
             || normalized.ends_with("configured")
             || normalized == "secret"
     }
@@ -15273,22 +14444,25 @@ fn credential_bearing_subtree_changed(authority: &Value, candidate: &Value) -> b
     }
 
     match (authority, candidate) {
-        (Value::Object(authority), Value::Object(candidate)) => {
-            let credential_context = authority.keys().any(|key| is_metadata_key(key));
+        (Value::Object(authority), Value::Object(fields)) => {
+            let mut credential_context = false;
             for (key, value) in authority {
-                if is_metadata_key(key) && candidate.get(key) != Some(value) {
-                    return true;
+                if is_metadata_key(key) {
+                    credential_context = true;
+                    if fields.get(key) != Some(value) {
+                        return true;
+                    }
                 }
             }
             if credential_context {
                 if raw_reconciliation_secret_material_is_forbidden_with_context(
                     SectionId::Core,
-                    &Value::Object(candidate.clone()),
+                    candidate,
                     CredentialScanContext::Adjacent,
                 ) {
                     return true;
                 }
-                for (key, candidate_value) in candidate {
+                for (key, candidate_value) in fields {
                     let field = CredentialKey::new(key);
                     let credential_payload =
                         matches!(field.normalized.as_str(), "value" | "literal" | "fallback")
@@ -15302,7 +14476,7 @@ fn credential_bearing_subtree_changed(authority: &Value, candidate: &Value) -> b
                 }
             }
             authority.iter().any(|(key, value)| {
-                candidate
+                fields
                     .get(key)
                     .is_some_and(|candidate| credential_bearing_subtree_changed(value, candidate))
             })
@@ -15417,14 +14591,12 @@ fn adopt_recovered_legacy_root_section(
         if current.status != SectionStatus::Healthy {
             let _ = registry.reload(id);
             let reloaded = registry.envelope_value(id)?;
-            if reloaded.revision != committed_revision
-                || reloaded.data != current.data
-                || reloaded.status != SectionStatus::Healthy
-            {
-                return Err(invalid_config(
-                    "legacy root committed section could not be adopted as healthy",
-                ));
-            }
+            invalid_if(
+                reloaded.revision != committed_revision
+                    || reloaded.data != current.data
+                    || reloaded.status != SectionStatus::Healthy,
+                "legacy root committed section could not be adopted as healthy",
+            )?;
         }
         return Ok(ConfigSectionEvent::Changed {
             section: id.descriptor().name.to_string(),
@@ -15460,7 +14632,7 @@ fn recover_legacy_root_planned_commits(
         let committed_revision = planned
             .expected_revision
             .checked_add(1)
-            .ok_or_else(|| invalid_config("legacy root planned revision counter exhausted"))?;
+            .required("legacy root planned revision counter exhausted")?;
         if envelope.revision == committed_revision && candidate_hash == planned.candidate_sha256 {
             adopt_recovered_legacy_root_section(
                 process_registry,
@@ -15506,8 +14678,8 @@ fn reject_stale_legacy_root_publications_locked(
 ) -> ConfigStoreResult<()> {
     let mut stale = Vec::new();
     for (section, publication) in &record.committed {
-        let id = SectionId::from_name(section)
-            .ok_or_else(|| invalid_config("legacy root publication section is invalid"))?;
+        let id =
+            SectionId::from_name(section).required("legacy root publication section is invalid")?;
         let envelope = durable_registry.envelope_value(id)?;
         let candidate_sha256 = canonical_value_sha256(&envelope.data)?;
         if envelope.revision != publication.revision
@@ -15543,21 +14715,17 @@ fn adopt_pending_legacy_root_publications_locked(
     process_registry: &SectionRegistry,
 ) -> ConfigStoreResult<()> {
     for (section, publication) in &record.committed {
-        let id = SectionId::from_name(section)
-            .ok_or_else(|| invalid_config("legacy root publication section is invalid"))?;
+        let id =
+            SectionId::from_name(section).required("legacy root publication section is invalid")?;
         let envelope = durable_registry.envelope_value(id)?;
-        if envelope.revision != publication.revision
-            || envelope.status != SectionStatus::Healthy
-            || canonical_value_sha256(&envelope.data)? != publication.candidate_sha256
-        {
-            return Err(invalid_config(
-                "legacy root publication no longer names a healthy durable section",
-            ));
-        }
+        invalid_if(
+            !publication.matches(&envelope)?,
+            "legacy root publication no longer names a healthy durable section",
+        )?;
         let expected_revision = publication
             .revision
             .checked_sub(1)
-            .ok_or_else(|| invalid_config("legacy root publication revision is invalid"))?;
+            .required("legacy root publication revision is invalid")?;
         adopt_recovered_legacy_root_section(
             process_registry,
             id,
@@ -15606,9 +14774,8 @@ fn reconcile_reappeared_legacy_root_locked(
         reject_stale_legacy_root_publications_locked(data_dir, record, &durable_registry)?;
         adopt_pending_legacy_root_publications_locked(record, &durable_registry, commit_registry)?;
     }
-    let Some(root_bytes) = crate::credential_migration::read_section_attestation_target(
-        &data_dir.join("config.json"),
-    )?
+    let Some(root_bytes) =
+        crate::credential_migration::read_optional_target(&data_dir.join("config.json"))?
     else {
         let mut recovered = Vec::new();
         if let Some(record) = previous_record.as_mut() {
@@ -15656,7 +14823,7 @@ fn reconcile_reappeared_legacy_root_locked(
             ..LegacyRootReconciliationOutcome::default()
         }));
     };
-    let fingerprint = hex::encode(Sha256::digest(&root_bytes));
+    let fingerprint = bamboo_domain::sha256_hex(&root_bytes);
     if let Some(record) = previous_record.as_mut() {
         if record.root_sha256 != fingerprint && !record.planned.is_empty() {
             // No planned CAS committed (recovery above would have moved it
@@ -15794,8 +14961,7 @@ fn reconcile_reappeared_legacy_root_locked(
 
     // Bind the pure plan to the exact root bytes before crossing the first
     // section CAS boundary. A newer editor generation is planned afresh.
-    if crate::credential_migration::read_section_attestation_target(&data_dir.join("config.json"))?
-        .as_deref()
+    if crate::credential_migration::read_optional_target(&data_dir.join("config.json"))?.as_deref()
         != Some(root_bytes.as_slice())
     {
         return Ok(Some(LegacyRootReconciliationOutcome {
@@ -15850,9 +15016,8 @@ fn reconcile_reappeared_legacy_root_locked(
 
     rejected.sort_by_key(|rejection| rejection.section);
     rejected.dedup_by_key(|rejection| rejection.section);
-    let mut committed_by_section = previous_record
-        .as_ref()
-        .map(|record| record.committed.clone())
+    let (committed, previous_rejections) = previous_record
+        .map(|record| (record.committed, record.rejected))
         .unwrap_or_default();
     let mut planned_by_section = BTreeMap::new();
     for plan in &plans {
@@ -15868,7 +15033,7 @@ fn reconcile_reappeared_legacy_root_locked(
         version: LEGACY_ROOT_RECONCILIATION_VERSION,
         root_sha256: fingerprint.clone(),
         complete: false,
-        committed: committed_by_section.clone(),
+        committed,
         planned: planned_by_section,
         rejected: rejected.clone(),
         unknown_fields,
@@ -15877,7 +15042,6 @@ fn reconcile_reappeared_legacy_root_locked(
     // unrecoverable commit-before-outbox crash window.
     write_legacy_reconciliation_record(data_dir, &record)?;
 
-    let mut committed = Vec::new();
     let mut partial = false;
     for plan in plans {
         let id = plan.id;
@@ -15886,11 +15050,9 @@ fn reconcile_reappeared_legacy_root_locked(
             .planned
             .get(&section)
             .map(|planned| planned.candidate_sha256.clone())
-            .ok_or_else(|| invalid_config("legacy root publication intent is unavailable"))?;
-        if crate::credential_migration::read_section_attestation_target(
-            &data_dir.join("config.json"),
-        )?
-        .as_deref()
+            .required("legacy root publication intent is unavailable")?;
+        if crate::credential_migration::read_optional_target(&data_dir.join("config.json"))?
+            .as_deref()
             != Some(root_bytes.as_slice())
         {
             partial = true;
@@ -15906,43 +15068,36 @@ fn reconcile_reappeared_legacy_root_locked(
                     data_dir,
                     id,
                 );
-                let revision = match &event {
-                    ConfigSectionEvent::Changed { revision, .. }
-                    | ConfigSectionEvent::Invalid { revision, .. }
-                    | ConfigSectionEvent::Recovered { revision, .. } => *revision,
-                };
                 let publication = LegacyRootCommittedPublication {
-                    revision,
+                    revision: event.revision(),
                     candidate_sha256,
                     runtime_degraded: false,
                 };
-                committed_by_section.insert(section.clone(), publication.clone());
                 record.committed.insert(section.clone(), publication);
                 record.planned.remove(&section);
                 write_legacy_reconciliation_record(data_dir, &record)?;
-                committed.push(event);
             }
-            Err(crate::ConfigStoreError::Conflict { .. }) => {
+            Err(error) => {
+                let reason = match error {
+                    crate::ConfigStoreError::Conflict { .. } => {
+                        LegacyRootRejectionReason::RevisionConflict
+                    }
+                    crate::ConfigStoreError::Json(_) | crate::ConfigStoreError::Validation(_) => {
+                        LegacyRootRejectionReason::InvalidDocument
+                    }
+                    error => return Err(error),
+                };
                 rejected.push(LegacyRootSectionRejection {
                     section: id,
-                    reason: LegacyRootRejectionReason::RevisionConflict,
+                    reason,
                 });
                 record.planned.remove(&section);
             }
-            Err(crate::ConfigStoreError::Json(_) | crate::ConfigStoreError::Validation(_)) => {
-                rejected.push(LegacyRootSectionRejection {
-                    section: id,
-                    reason: LegacyRootRejectionReason::InvalidDocument,
-                });
-                record.planned.remove(&section);
-            }
-            Err(error) => return Err(error),
         }
         record.rejected = rejected.clone();
         write_legacy_reconciliation_record(data_dir, &record)?;
     }
-    if crate::credential_migration::read_section_attestation_target(&data_dir.join("config.json"))?
-        .as_deref()
+    if crate::credential_migration::read_optional_target(&data_dir.join("config.json"))?.as_deref()
         != Some(root_bytes.as_slice())
     {
         partial = true;
@@ -15953,10 +15108,8 @@ fn reconcile_reappeared_legacy_root_locked(
         .iter()
         .map(|rejection| rejection.section)
         .collect::<BTreeSet<_>>();
-    let recovered = previous_record
-        .as_ref()
+    let recovered = previous_rejections
         .into_iter()
-        .flat_map(|record| record.rejected.iter())
         .map(|rejection| rejection.section)
         .filter(|section| !rejected_ids.contains(section))
         .filter(|section| !record.committed.contains_key(section.descriptor().name))

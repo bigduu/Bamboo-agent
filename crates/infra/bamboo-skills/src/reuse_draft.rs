@@ -4,14 +4,16 @@
 //! root. Observations retain only canonical tool identities and JSON value
 //! shapes; argument and result literals are deliberately not persisted.
 
+use bamboo_domain::io_error::optional_io;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
-use bamboo_domain::{canonical_tool_name, Message, MessagePhase, Role, Session, SessionKind};
+use bamboo_domain::{
+    canonical_tool_name, Message, MessagePhase, ResultContext, Role, Session, SessionKind,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tokio::fs;
 use tokio::sync::Mutex;
 
@@ -149,7 +151,7 @@ impl NormalizedToolTrace {
             .collect::<Vec<_>>();
         let payload = serde_json::to_vec(&signature_steps)
             .expect("normalized trace serialization cannot fail");
-        hex::encode(Sha256::digest(payload))
+        bamboo_domain::sha256_hex(&payload)
     }
 }
 
@@ -554,10 +556,7 @@ fn extract_completed_trace(
     let turn = session.messages.get(message_start..)?;
     let final_message = turn.last()?;
     if !matches!(final_message.role, Role::Assistant)
-        || final_message
-            .tool_calls
-            .as_ref()
-            .is_some_and(|calls| !calls.is_empty())
+        || final_message.has_tool_calls()
         || final_message.phase == Some(MessagePhase::Commentary)
         || final_message.content.trim().is_empty()
     {
@@ -652,7 +651,7 @@ fn canonicalize_json(value: &Value) -> Value {
 }
 
 fn session_key(session: &Session) -> String {
-    hex::encode(Sha256::digest(session.id.as_bytes()))
+    bamboo_domain::sha256_hex(session.id.as_bytes())
 }
 
 fn build_artifact(
@@ -883,11 +882,7 @@ fn draft_skill_definition(
 }
 
 async fn path_exists(path: &Path) -> SkillResult<bool> {
-    match fs::metadata(path).await {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
+    Ok(optional_io(fs::metadata(path).await)?.is_some())
 }
 
 async fn count_json_files(directory: &Path) -> SkillResult<usize> {
@@ -904,9 +899,8 @@ async fn count_json_files(directory: &Path) -> SkillResult<usize> {
 }
 
 async fn write_json(path: &Path, value: &impl Serialize) -> SkillResult<()> {
-    let bytes = serde_json::to_vec_pretty(value).map_err(|error| {
-        SkillError::Storage(format!("failed to serialize reuse draft: {error}"))
-    })?;
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err_context("failed to serialize reuse draft", SkillError::Storage)?;
     fs::write(path, bytes).await?;
     Ok(())
 }

@@ -1,43 +1,26 @@
-use bamboo_llm::types::ProviderUsageSnapshot;
+use bamboo_llm::types::{LLMChunk, ProviderUsageSnapshot};
 use bamboo_metrics::types::{ForwardTokenDetails, TokenUsage as MetricsTokenUsage};
 
 use super::super::types::{
     ResponsesInputTokensDetails, ResponsesOutputTokensDetails, ResponsesUsage,
 };
-use crate::handlers::llm_compat::usage::build_estimated_usage;
+use crate::handlers::llm_compat::usage::forward_usage;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct ResponsesUsageAccumulator(Option<ProviderUsageSnapshot>);
 
 impl ResponsesUsageAccumulator {
-    pub(super) fn replace(&mut self, usage: bamboo_llm::types::ProviderUsageReplacement) {
-        let snapshot = ProviderUsageSnapshot {
-            cache_creation_input_tokens: None,
-            ..usage.into()
+    pub(super) fn record(&mut self, chunk: &LLMChunk) {
+        let Some(mut snapshot) = chunk.provider_usage_snapshot() else {
+            return;
         };
-        self.0 = (snapshot != ProviderUsageSnapshot::default()).then_some(snapshot);
-    }
-
-    pub(super) fn record(
-        &mut self,
-        input_tokens: Option<u64>,
-        output_tokens: Option<u64>,
-        total_tokens: Option<u64>,
-        reasoning_tokens: Option<u64>,
-        cached_tokens: Option<u64>,
-        cache_write_tokens: Option<u64>,
-    ) {
-        self.0
-            .get_or_insert_default()
-            .merge_reported(ProviderUsageSnapshot {
-                input_tokens,
-                output_tokens,
-                total_tokens,
-                reasoning_tokens,
-                cache_creation_input_tokens: None,
-                cache_read_input_tokens: cached_tokens,
-                cache_write_input_tokens: cache_write_tokens,
-            });
+        // Cache creation is an Anthropic field. OpenAI reports writes separately.
+        snapshot.cache_creation_input_tokens = None;
+        if matches!(chunk, LLMChunk::ProviderUsageReplace(_)) {
+            self.0 = (snapshot != ProviderUsageSnapshot::default()).then_some(snapshot);
+        } else {
+            self.0.get_or_insert_default().merge_reported(snapshot);
+        }
     }
 
     pub(super) fn response_usage(self) -> Option<ResponsesUsage> {
@@ -71,43 +54,49 @@ impl ResponsesUsageAccumulator {
         estimated_prompt_tokens: u64,
         estimated_completion_tokens: u64,
     ) -> (MetricsTokenUsage, Option<ForwardTokenDetails>) {
-        let Some(usage) = self.0 else {
-            return (
-                build_estimated_usage(estimated_prompt_tokens, estimated_completion_tokens),
-                None,
-            );
-        };
-
-        let prompt_tokens = usage.input_tokens.unwrap_or(estimated_prompt_tokens);
-        let completion_tokens = usage.output_tokens.unwrap_or(estimated_completion_tokens);
-        let token_details = ForwardTokenDetails {
-            cache_creation_input_tokens: None,
-            cache_read_input_tokens: usage.cache_read_input_tokens,
-            cache_write_input_tokens: usage.cache_write_input_tokens,
-            reasoning_output_tokens: usage.reasoning_tokens,
-        };
-        (
-            MetricsTokenUsage {
-                prompt_tokens,
-                completion_tokens,
-                total_tokens: usage
-                    .total_tokens
-                    .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens)),
-            },
-            (!token_details.is_empty()).then_some(token_details),
-        )
+        forward_usage(self.0.unwrap_or_default(), estimated_prompt_tokens, || {
+            estimated_completion_tokens
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handlers::llm_compat::usage::build_estimated_usage;
+    use bamboo_llm::types::ProviderUsageReplacement;
+
+    impl ResponsesUsageAccumulator {
+        fn replace(&mut self, usage: ProviderUsageReplacement) {
+            self.record(&LLMChunk::ProviderUsageReplace(usage));
+        }
+
+        fn report(
+            &mut self,
+            input_tokens: Option<u64>,
+            output_tokens: Option<u64>,
+            total_tokens: Option<u64>,
+            reasoning_tokens: Option<u64>,
+            cache_read_input_tokens: Option<u64>,
+            cache_write_input_tokens: Option<u64>,
+        ) {
+            self.record(&LLMChunk::ProviderUsage {
+                input_tokens,
+                output_tokens,
+                total_tokens,
+                reasoning_tokens,
+                cache_read_input_tokens,
+                cache_write_input_tokens,
+                cache_creation_input_tokens: None,
+            });
+        }
+    }
 
     #[test]
     fn replacement_clears_invalid_fields_without_inventing_zero() {
         let mut usage = ResponsesUsageAccumulator::default();
-        usage.record(Some(100), Some(23), Some(123), Some(3), Some(25), None);
-        usage.replace(bamboo_llm::types::ProviderUsageReplacement {
+        usage.report(Some(100), Some(23), Some(123), Some(3), Some(25), None);
+        usage.replace(ProviderUsageReplacement {
             input_tokens: Some(100),
             output_tokens: None,
             total_tokens: None,
@@ -135,10 +124,10 @@ mod tests {
         let mut usage = ResponsesUsageAccumulator::default();
         usage.replace(Default::default());
         assert!(usage.response_usage().is_none());
-        usage.record(Some(9), None, None, None, None, None);
+        usage.report(Some(9), None, None, None, None, None);
         usage.replace(Default::default());
         assert!(usage.response_usage().is_none());
-        usage.replace(bamboo_llm::types::ProviderUsageReplacement {
+        usage.replace(ProviderUsageReplacement {
             cache_read_input_tokens: Some(0),
             ..Default::default()
         });
@@ -152,8 +141,8 @@ mod tests {
     #[test]
     fn partial_usage_updates_preserve_omissions_and_replace_explicit_zeroes() {
         let mut usage = ResponsesUsageAccumulator::default();
-        usage.record(Some(8), Some(3), None, Some(2), Some(4), Some(1));
-        usage.record(None, Some(0), None, None, Some(0), None);
+        usage.report(Some(8), Some(3), None, Some(2), Some(4), Some(1));
+        usage.report(None, Some(0), None, None, Some(0), None);
         assert_eq!(
             serde_json::to_value(usage.response_usage()).unwrap(),
             serde_json::json!({
@@ -164,7 +153,7 @@ mod tests {
             })
         );
 
-        usage.replace(bamboo_llm::types::ProviderUsageReplacement {
+        usage.replace(ProviderUsageReplacement {
             cache_creation_input_tokens: Some(7),
             ..Default::default()
         });
@@ -178,7 +167,7 @@ mod tests {
     #[test]
     fn preserves_openai_details_and_explicit_zeroes() {
         let mut usage = ResponsesUsageAccumulator::default();
-        usage.record(Some(80), Some(20), Some(100), Some(5), Some(0), Some(64));
+        usage.report(Some(80), Some(20), Some(100), Some(5), Some(0), Some(64));
 
         let response = usage.response_usage().expect("provider usage");
         assert_eq!(response.input_tokens, Some(80));
@@ -199,7 +188,7 @@ mod tests {
     #[test]
     fn metrics_prefer_provider_values_field_by_field() {
         let mut usage = ResponsesUsageAccumulator::default();
-        usage.record(Some(8), None, Some(13), None, None, None);
+        usage.report(Some(8), None, Some(13), None, None, None);
 
         let (metrics, details) = usage.metrics_usage(99, 5);
         assert_eq!(metrics.prompt_tokens, 8);
@@ -211,7 +200,16 @@ mod tests {
     #[test]
     fn metrics_keep_cache_write_distinct_from_cache_creation() {
         let mut usage = ResponsesUsageAccumulator::default();
-        usage.record(Some(80), Some(20), Some(100), Some(5), Some(32), Some(48));
+        usage.report(Some(80), Some(20), Some(100), Some(5), Some(32), Some(48));
+        usage.record(&LLMChunk::ProviderUsage {
+            input_tokens: None,
+            output_tokens: None,
+            total_tokens: None,
+            reasoning_tokens: None,
+            cache_creation_input_tokens: Some(17),
+            cache_read_input_tokens: None,
+            cache_write_input_tokens: None,
+        });
 
         let (_, details) = usage.metrics_usage(999, 999);
         let details = details.expect("provider token details");
@@ -224,7 +222,7 @@ mod tests {
     #[test]
     fn outward_usage_does_not_invent_an_omitted_total() {
         let mut usage = ResponsesUsageAccumulator::default();
-        usage.record(Some(8), Some(5), None, None, None, None);
+        usage.report(Some(8), Some(5), None, None, None, None);
 
         let response = usage.response_usage().expect("provider usage");
         assert_eq!(response.input_tokens, Some(8));

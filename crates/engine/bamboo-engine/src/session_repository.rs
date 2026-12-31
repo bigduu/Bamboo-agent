@@ -12,6 +12,7 @@
 //! caller that holds the three tiers share the exact same behaviour; the
 //! server's `AppState` now delegates to it.
 
+use bamboo_domain::io_error::{invalid_input, unsupported};
 use std::sync::Arc;
 
 use bamboo_agent_core::storage::Storage;
@@ -116,7 +117,7 @@ impl SessionRepository {
                 if cached.created_at != saved.created_at {
                     return;
                 }
-                adopt_task_control_plane(cached, saved);
+                cached.adopt_task_control_plane(saved);
                 let blocker = saved
                     .runtime_metadata
                     .as_ref()
@@ -155,22 +156,6 @@ impl SessionRepository {
     /// A cache belonging to another birth/run/launch/input is left untouched;
     /// this observation grants neither execution nor parent delivery authority.
     pub fn publish_reconciled_child(cache: &SessionCache, expected: &Session, saved: &Session) {
-        fn runtime_id(session: &Session) -> Option<Option<String>> {
-            let mirror = session
-                .metadata
-                .get("agent.runtime.state")
-                .map(|raw| serde_json::from_str::<bamboo_domain::AgentRuntimeState>(raw))
-                .transpose()
-                .ok()?;
-            let typed = session.agent_runtime_state.as_ref();
-            if typed
-                .zip(mirror.as_ref())
-                .is_some_and(|(a, b)| a.run_id != b.run_id)
-            {
-                return None;
-            }
-            Some(typed.or(mirror.as_ref()).map(|s| s.run_id.clone()))
-        }
         fn inputs(session: &Session) -> Option<serde_json::Value> {
             serde_json::to_value(
                 session
@@ -202,8 +187,10 @@ impl SessionRepository {
                     || current.child_launch_generation() != saved.child_launch_generation()
                     || current.session_inbox_admission() != saved.session_inbox_admission()
                     || current.check_conversation_generation(saved).is_err()
-                    || runtime_id(current).is_none()
-                    || runtime_id(current) != runtime_id(expected)
+                    || !matches!(
+                        (current.checked_runtime_id(), expected.checked_runtime_id()),
+                        (Ok(current), Ok(expected)) if current == expected
+                    )
                     || inputs(current).is_none()
                     || inputs(current) != inputs(expected)
                     || current.has_runtime_wait()
@@ -236,16 +223,14 @@ impl SessionRepository {
                         .get_or_insert_with(|| final_state.clone());
                     state.status = final_state.status;
                     state.tools.active_tool_calls = final_state.tools.active_tool_calls;
-                    if let Ok(raw) = serde_json::to_string(state) {
-                        current.metadata.insert("agent.runtime.state".into(), raw);
-                    }
+                    current.sync_runtime_state_mirror();
                 }
                 for key in [
                     "runtime.reconciled_activation_fence",
                     "runtime.reconciled_terminal_generation",
                 ] {
                     if let Some(marker) = saved.metadata.get(key) {
-                        current.metadata.insert(key.into(), marker.clone());
+                        current.set_raw_metadata(key, marker.clone());
                     }
                 }
             });
@@ -299,17 +284,14 @@ impl SessionRepository {
         for_compaction: bool,
         predecessor: Option<&bamboo_domain::ActorActivationFence>,
     ) -> std::io::Result<Option<bamboo_domain::RootActorExecutionBinding>> {
-        if session.kind != bamboo_domain::SessionKind::Root
-            || !session.authority_identity.is_ordinary()
-        {
+        if !session.has_ordinary_root_authority() {
             return Ok(None);
         }
         let Some(directory) = self.root_actor_directory.clone() else {
             return Ok(None);
         };
         if !self.storage.supports_root_actor_runtime_write() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
+            return Err(unsupported(
                 "Root Actor execution requires a fenced storage writer",
             ));
         }
@@ -636,11 +618,7 @@ impl SessionRepository {
                 if let Some(cached) = self.cache.get(session_id) {
                     cached.update(|cached| {
                         for key in metadata_keys {
-                            if let Some(value) = saved.metadata.get(*key) {
-                                cached.metadata.insert((*key).to_string(), value.clone());
-                            } else {
-                                cached.metadata.remove(*key);
-                            }
+                            cached.copy_raw_metadata_from(saved, key);
                         }
                     });
                 }
@@ -771,7 +749,7 @@ impl SessionRepository {
         match self.storage.load_task_control_plane(session_id).await {
             Ok(Some(durable)) => {
                 if let Some(cached) = self.cache.get(session_id) {
-                    cached.update(|cached| adopt_task_control_plane(cached, &durable));
+                    cached.update(|cached| cached.adopt_task_control_plane(&durable));
                 }
             }
             Ok(None) => {}
@@ -781,38 +759,6 @@ impl SessionRepository {
                 error
             ),
         }
-    }
-}
-
-fn adopt_task_control_plane(target: &mut Session, durable: &Session) {
-    replace_task_control_plane(
-        target,
-        durable.task_list.clone(),
-        durable.task_list_version_meta(),
-    );
-}
-
-pub(crate) fn replace_task_control_plane(
-    target: &mut Session,
-    plan: Option<bamboo_domain::TaskList>,
-    version: Option<String>,
-) {
-    target.task_list = plan;
-    target
-        .metadata
-        .remove(bamboo_domain::session::runtime_metadata::keys::TASK_LIST_VERSION);
-    if let Some(runtime_metadata) = target.runtime_metadata.as_mut() {
-        runtime_metadata.task_list_version = None;
-    }
-    if target
-        .runtime_metadata
-        .as_ref()
-        .is_some_and(bamboo_domain::session::SessionRuntimeMetadata::is_empty)
-    {
-        target.runtime_metadata = None;
-    }
-    if let Some(version) = version {
-        target.set_task_list_version_meta(version);
     }
 }
 
@@ -955,10 +901,7 @@ impl SessionRepository {
             .map(|(_, owner)| owner.as_ref())
             .filter(|owner| owner.fence.actor_id == session_id && owner.created_at == birth)
             .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "Root model call usage requires the bound session lifetime",
-                )
+                invalid_input("Root model call usage requires the bound session lifetime")
             })
     }
 }
@@ -1036,9 +979,7 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
     }
 
     fn root_actor_execution_required(&self, session: &Session) -> bool {
-        self.root_actor_directory.is_some()
-            && session.kind == bamboo_domain::SessionKind::Root
-            && session.authority_identity.is_ordinary()
+        self.root_actor_directory.is_some() && session.has_ordinary_root_authority()
     }
 
     async fn bind_root_actor_execution(
@@ -1606,8 +1547,7 @@ fn merge_runtime_control_plane_cache(cached: &mut Session, saved: &Session) {
     // A sidecar cannot replace a complete Session of another birth or reset
     // generation. It may even be a delayed callback from the previous one.
     // Check inside the RCU retry, without invalidating the live slot.
-    if cached.id != saved.id
-        || cached.created_at != saved.created_at
+    if !cached.same_birth(saved)
         || cached.kind != saved.kind
         || cached.authority_identity != saved.authority_identity
         || cached.check_conversation_generation(saved).is_err()
@@ -1652,8 +1592,7 @@ fn validate_bound_root_snapshot(
 ) -> std::io::Result<()> {
     if snapshot.id != owner.fence.actor_id
         || snapshot.created_at != owner.created_at
-        || snapshot.kind != bamboo_domain::SessionKind::Root
-        || !snapshot.authority_identity.is_ordinary()
+        || !snapshot.has_ordinary_root_authority()
     {
         return Err(root_actor_binding_error("bound Root identity changed"));
     }

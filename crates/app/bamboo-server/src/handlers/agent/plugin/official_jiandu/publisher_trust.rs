@@ -79,11 +79,10 @@ pub async fn change_publisher_policy(
     state: web::Data<AppState>,
     body: web::Json<PublisherPolicyRequest>,
 ) -> Result<HttpResponse, AppError> {
-    if body.expected_publishers != catalog_identity() {
-        return Err(AppError::bad_request(
-            "reviewed publisher catalog changed; refresh policy",
-        ));
-    }
+    AppError::bad_request_if(
+        body.expected_publishers != catalog_identity(),
+        "reviewed publisher catalog changed; refresh policy",
+    )?;
     let candidate = {
         let _io = state.config_io_lock.lock().await;
         let Some(facade) = &state.config_facade else {
@@ -131,9 +130,7 @@ pub async fn change_publisher_policy(
                 policy.trust_official_publisher(publisher_id)
             }
         };
-        if !valid {
-            return Err(AppError::bad_request("unknown official publisher"));
-        }
+        AppError::bad_request_if(!valid, "unknown official publisher")?;
         serde_json::to_value(candidate)?
     };
     state
@@ -233,14 +230,12 @@ pub async fn trust_official_jiandu(
     state: web::Data<AppState>,
     body: web::Json<PublisherTrustRequest>,
 ) -> Result<HttpResponse, AppError> {
-    if !body
-        .expected_public_key
-        .eq_ignore_ascii_case(JIANDU_PLUGIN_PUBLIC_KEY)
-    {
-        return Err(AppError::bad_request(
-            "reviewed Jiandu publisher identity changed; refresh setup",
-        ));
-    }
+    AppError::bad_request_if(
+        !body
+            .expected_public_key
+            .eq_ignore_ascii_case(JIANDU_PLUGIN_PUBLIC_KEY),
+        "reviewed Jiandu publisher identity changed; refresh setup",
+    )?;
     let report = match setup(&state, Host::detect(), &accepted_catalog()).await {
         Ok(report) => report,
         Err(error) => return Ok(plugin_error_response(&error)),

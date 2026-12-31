@@ -3149,7 +3149,7 @@ async fn server_final_commit_upgrade_fixture(
     )]);
     let guard = installer.begin_mutation().await.unwrap();
     installer
-        .install_with_operation_and_event_sink_grants(
+        .install_with_operation(
             &old_manifest,
             &live_dir,
             PluginSource::LocalDir {
@@ -3157,8 +3157,9 @@ async fn server_final_commit_upgrade_fixture(
             },
             InstallDisposition::FailIfInstalled,
             Utc::now(),
-            &old_grants,
+            Some(&old_grants),
             &guard,
+            super::InstallFault::None,
         )
         .await
         .expect("install old event-sink service plugin");
@@ -3207,7 +3208,7 @@ async fn discard_preserves_an_unknown_staging_replacement() {
     std::fs::create_dir(&prepared_dir).unwrap();
     std::fs::write(prepared_dir.join("UNKNOWN_MARKER"), b"unknown-owned").unwrap();
 
-    prepared.discard().await;
+    prepared.discard();
 
     assert_eq!(
         tokio::fs::read_to_string(prepared_dir.join("UNKNOWN_MARKER"))

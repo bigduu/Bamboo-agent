@@ -33,11 +33,7 @@ fn state(board: &Snapshot, t: &Ticket) -> String {
     let request_seq = board
         .requests
         .values()
-        .filter(|r| {
-            r.work_id == t.id
-                && r.generation == t.generation
-                && r.contract_revision == t.contract_revision
-        })
+        .filter(|r| r.work_id == t.id && r.matches_work_revision(t))
         .map(|r| r.updated_seq)
         .max();
     digest(json!([
@@ -158,9 +154,7 @@ pub fn decision(board: &Snapshot, ticket: &Ticket, id: &str) -> Option<Value> {
         .requests
         .get(id)
         .filter(|r| r.work_id == ticket.id && r.id == id)?;
-    if request.generation != ticket.generation
-        || request.contract_revision != ticket.contract_revision
-    {
+    if !request.matches_work_revision(ticket) {
         return Some(json!({"request_id": id, "status": "stale"}));
     }
     let kind = match request.kind {

@@ -359,8 +359,7 @@ impl AgentStepPort for WorkflowAgentAdapter {
             responsibility: "Workflow named-agent step".into(),
             assignment_prompt: prompt
                 .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| prompt.to_string()),
+                .map_or_else(|| prompt.to_string(), str::to_owned),
             subagent_type: spec.name.clone(),
             workspace: workspace.to_string_lossy().into_owned(),
             workspace_source: bamboo_engine::project_context::WorkspaceSource::Session,

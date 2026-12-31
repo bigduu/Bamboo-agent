@@ -4,10 +4,12 @@ use crate::{
     error::AppError,
 };
 use actix_web::{web, HttpResponse};
+use bamboo_domain::JsonFields;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
 use super::super::super::redaction::redact_config_for_api;
+use super::super::connect::existing_platform;
 use super::common::{
     read_model_limits_file, redacted_config_json, take_model_limits_patch, write_model_limits,
 };
@@ -41,11 +43,10 @@ pub async fn set_bamboo_config(
         }
         patch_obj.remove("connect");
     }
-    if patch_obj.remove("expected_revision").is_some() {
-        return Err(AppError::bad_request(
-            "expected_revision is only valid for a dedicated revisioned config domain",
-        ));
-    }
+    AppError::bad_request_if(
+        patch_obj.remove("expected_revision").is_some(),
+        "expected_revision is only valid for a dedicated revisioned config domain",
+    )?;
     let current = app_state.config.read().await.clone();
     config_manager::remove_unchanged_core_proxy_echo(&current, &mut patch_obj)?;
     let mut model_limits_patch = take_model_limits_patch(&mut patch_obj);
@@ -67,21 +68,20 @@ pub async fn set_bamboo_config(
         && is_provider_only_patch(&patch_obj);
     // Apply the patch under the config write lock to avoid clobbering concurrent updates.
     let update = move |config: &mut bamboo_config::Config| {
-        let current = config.clone();
         let mut patch_obj = patch_obj;
-        remove_unchanged_access_control_echo(&current, &mut patch_obj)?;
-        crate::handlers::settings::redaction::preserve_remote_broker_echo(&current, &mut patch_obj)
+        remove_unchanged_access_control_echo(config, &mut patch_obj)?;
+        crate::handlers::settings::redaction::preserve_remote_broker_echo(config, &mut patch_obj)
             .map_err(|message| AppError::BadRequest(message.into()))?;
-        config_manager::preserve_masked_notification_secrets(&mut patch_obj, &current);
-        config_manager::preserve_masked_connect_secrets(&mut patch_obj, &current);
-        let mut new_config = config_manager::build_merged_config(&current, patch_obj)?;
+        config_manager::preserve_masked_notification_secrets(&mut patch_obj, config);
+        config_manager::preserve_masked_connect_secrets(&mut patch_obj, config);
+        let mut new_config = config_manager::build_merged_config(config, patch_obj)?;
         super::super::magpie::release_displaced_follow(&mut new_config)
             .map_err(super::super::map_mutation_error)?;
         // Compatibility serialization intentionally omits access verifier
         // material. This path rejects all access-control mutations, so carry
         // the hydrated runtime verifier records from the lock-time authority
         // instead of losing them in the JSON merge round-trip.
-        new_config.access_control = current.access_control.clone();
+        new_config.access_control = config.access_control.clone();
         new_config.cluster_fabric.prune_orphaned_credential_refs();
         new_config.extra.remove("model_limits");
         config_manager::sync_provider_api_keys_encrypted_for_patch(
@@ -244,6 +244,43 @@ fn cluster_fabric_patch_error() -> AppError {
     )
 }
 
+fn take_domain_revision(patch: &mut Map<String, Value>, domain: &str) -> Result<u64, AppError> {
+    let revision = patch
+        .remove("expected_revision")
+        .ok_or_else(|| AppError::bad_request(format!("{domain} expected_revision is required")))?
+        .as_u64()
+        .ok_or_else(|| {
+            AppError::bad_request(format!(
+                "{domain} expected_revision must be an unsigned integer"
+            ))
+        })?;
+    if patch.len() != 1 {
+        return Err(AppError::bad_request(format!(
+            "{domain} updates cannot be combined with other config domains; split the request"
+        )));
+    }
+    Ok(revision)
+}
+
+fn masked_credential_error(domain: &str) -> AppError {
+    AppError::bad_request(format!(
+        "{domain} credential value must not be a mask; omit it to keep the existing value"
+    ))
+}
+
+fn credential_changed(value: Option<&Value>, domain: &str) -> Result<bool, AppError> {
+    match value {
+        None => Ok(false),
+        Some(Value::String(secret)) if bamboo_config::patch::is_masked_api_key(secret) => {
+            Err(masked_credential_error(domain))
+        }
+        Some(Value::Null | Value::String(_)) => Ok(true),
+        Some(_) => Err(AppError::bad_request(format!(
+            "{domain} credential value must be a string or null"
+        ))),
+    }
+}
+
 async fn notification_payload_is_unchanged(
     app_state: &AppState,
     patch_obj: &serde_json::Map<String, Value>,
@@ -253,26 +290,17 @@ async fn notification_payload_is_unchanged(
     }
     for (channel, field) in [("ntfy", "token"), ("bark", "device_key")] {
         if patch_obj
-            .get("notifications")
-            .and_then(Value::as_object)
-            .and_then(|notifications| notifications.get(channel))
-            .and_then(Value::as_object)
-            .and_then(|channel| channel.get(field))
-            .and_then(Value::as_str)
+            .object_field("notifications")
+            .and_then(|notifications| notifications.object_field(channel))
+            .and_then(|channel| channel.str_field(field))
             .is_some_and(bamboo_config::patch::is_masked_api_key)
         {
-            return Err(AppError::bad_request("notification credential value must not be a mask; omit it to keep the existing value"));
+            return Err(masked_credential_error("notification"));
         }
     }
     let current = app_state.config.read().await.clone();
-    let mut notification_patch = serde_json::Map::new();
-    notification_patch.insert(
-        "notifications".to_string(),
-        patch_obj
-            .get("notifications")
-            .cloned()
-            .expect("caller checked notifications"),
-    );
+    let mut notification_patch =
+        Map::from_iter([("notifications".into(), patch_obj["notifications"].clone())]);
     config_manager::preserve_masked_notification_secrets(&mut notification_patch, &current);
     let merged = config_manager::build_merged_config(&current, notification_patch)?;
     Ok(merged.notifications == current.notifications)
@@ -282,21 +310,7 @@ async fn set_notification_config(
     app_state: web::Data<AppState>,
     mut patch_obj: serde_json::Map<String, Value>,
 ) -> Result<HttpResponse, AppError> {
-    let expected_revision = match patch_obj.remove("expected_revision") {
-        Some(value) => value.as_u64().ok_or_else(|| {
-            AppError::bad_request("notification expected_revision must be an unsigned integer")
-        })?,
-        None => {
-            return Err(AppError::bad_request(
-                "notification expected_revision is required",
-            ))
-        }
-    };
-    if patch_obj.len() != 1 {
-        return Err(AppError::bad_request(
-            "notification updates cannot be combined with other config domains; split the request",
-        ));
-    }
+    let expected_revision = take_domain_revision(&mut patch_obj, "notification")?;
     let reset_domain = patch_obj.get("notifications").is_some_and(Value::is_null);
     let mut secret_intents = if reset_domain {
         BTreeSet::from(["ntfy".to_string(), "bark".to_string()])
@@ -305,38 +319,23 @@ async fn set_notification_config(
     };
     if !reset_domain {
         let notifications = patch_obj
-            .get("notifications")
-            .and_then(Value::as_object)
+            .object_field("notifications")
             .ok_or_else(|| AppError::bad_request("notifications must be an object or null"))?;
         for (channel, secret_field, encrypted_field) in [
             ("ntfy", "token", "token_encrypted"),
             ("bark", "device_key", "device_key_encrypted"),
         ] {
-            let Some(channel_patch) = notifications.get(channel).and_then(Value::as_object) else {
+            let Some(channel_patch) = notifications.object_field(channel) else {
                 continue;
             };
             for forbidden in [encrypted_field, "credential_ref", "configured"] {
-                if channel_patch.contains_key(forbidden) {
-                    return Err(AppError::bad_request(
-                        "notification credential metadata is server-managed",
-                    ));
-                }
+                AppError::bad_request_if(
+                    channel_patch.contains_key(forbidden),
+                    "notification credential metadata is server-managed",
+                )?;
             }
-            if let Some(value) = channel_patch.get(secret_field) {
-                secret_intents.insert(channel.to_string());
-                match value {
-                    Value::Null => {}
-                    Value::String(value) => {
-                        if bamboo_config::patch::is_masked_api_key(value) {
-                            return Err(AppError::bad_request("notification credential value must not be a mask; omit it to keep the existing value"));
-                        }
-                    }
-                    _ => {
-                        return Err(AppError::bad_request(
-                            "notification credential value must be a string or null",
-                        ));
-                    }
-                }
+            if credential_changed(channel_patch.get(secret_field), "notification")? {
+                secret_intents.insert(channel.to_owned());
             }
         }
     }
@@ -348,42 +347,30 @@ async fn set_notification_config(
             secret_intents,
             reset_domain,
             move |config| {
-                let current = config.clone();
-                let mut merged = config_manager::build_merged_config(&current, patch_for_update)?;
+                let mut merged = config_manager::build_merged_config(config, patch_for_update)?;
                 if reset_domain {
                     merged.notifications = bamboo_config::NotificationsConfig::default();
                 }
-                for channel in ["ntfy", "bark"] {
-                    if intents_for_update.contains(channel) {
-                        let value = if channel == "ntfy" {
-                            merged.notifications.ntfy.token.clone()
-                        } else {
-                            merged.notifications.bark.device_key.clone()
-                        };
-                        let configured = value
-                            .as_deref()
-                            .is_some_and(|value| !value.trim().is_empty());
-                        if channel == "ntfy" {
-                            merged.notifications.ntfy.token = value;
-                            merged.notifications.ntfy.configured = configured;
-                        } else {
-                            merged.notifications.bark.device_key = value;
-                            merged.notifications.bark.configured = configured;
-                        }
-                    } else if channel == "ntfy" {
-                        merged.notifications.ntfy.token = current.notifications.ntfy.token.clone();
-                        merged.notifications.ntfy.credential_ref =
-                            current.notifications.ntfy.credential_ref.clone();
-                        merged.notifications.ntfy.configured =
-                            current.notifications.ntfy.configured;
-                    } else {
-                        merged.notifications.bark.device_key =
-                            current.notifications.bark.device_key.clone();
-                        merged.notifications.bark.credential_ref =
-                            current.notifications.bark.credential_ref.clone();
-                        merged.notifications.bark.configured =
-                            current.notifications.bark.configured;
-                    }
+                let ntfy = &mut merged.notifications.ntfy;
+                if intents_for_update.contains("ntfy") {
+                    ntfy.configured = ntfy.token.as_deref().is_some_and(|v| !v.trim().is_empty());
+                } else {
+                    let previous = &config.notifications.ntfy;
+                    ntfy.token = previous.token.clone();
+                    ntfy.credential_ref = previous.credential_ref.clone();
+                    ntfy.configured = previous.configured;
+                }
+                let bark = &mut merged.notifications.bark;
+                if intents_for_update.contains("bark") {
+                    bark.configured = bark
+                        .device_key
+                        .as_deref()
+                        .is_some_and(|v| !v.trim().is_empty());
+                } else {
+                    let previous = &config.notifications.bark;
+                    bark.device_key = previous.device_key.clone();
+                    bark.credential_ref = previous.credential_ref.clone();
+                    bark.configured = previous.configured;
                 }
                 *config = merged;
                 Ok(())
@@ -402,34 +389,21 @@ async fn connect_payload_is_unchanged(
     }
     if patch_obj
         .get("connect")
-        .and_then(|connect| connect.get("platforms"))
-        .and_then(Value::as_array)
+        .and_then(|connect| connect.array_field("platforms"))
         .is_some_and(|platforms| {
             platforms.iter().any(|platform| {
-                platform.as_object().is_some_and(|platform| {
-                    ["token", "app_secret"].iter().any(|field| {
-                        platform
-                            .get(*field)
-                            .and_then(Value::as_str)
-                            .is_some_and(bamboo_config::patch::is_masked_api_key)
-                    })
+                ["token", "app_secret"].iter().any(|field| {
+                    platform
+                        .str_field(field)
+                        .is_some_and(bamboo_config::patch::is_masked_api_key)
                 })
             })
         })
     {
-        return Err(AppError::bad_request(
-            "connect credential value must not be a mask; omit it to keep the existing value",
-        ));
+        return Err(masked_credential_error("connect"));
     }
     let current = app_state.config.read().await.clone();
-    let mut connect_patch = serde_json::Map::new();
-    connect_patch.insert(
-        "connect".to_string(),
-        patch_obj
-            .get("connect")
-            .cloned()
-            .expect("caller checked connect"),
-    );
+    let mut connect_patch = Map::from_iter([("connect".into(), patch_obj["connect"].clone())]);
     config_manager::preserve_masked_connect_secrets(&mut connect_patch, &current);
     let merged = config_manager::build_merged_config(&current, connect_patch)?;
     Ok(merged.connect == current.connect)
@@ -439,31 +413,15 @@ async fn set_connect_config(
     app_state: web::Data<AppState>,
     mut patch_obj: serde_json::Map<String, Value>,
 ) -> Result<HttpResponse, AppError> {
-    let expected_revision = match patch_obj.remove("expected_revision") {
-        Some(value) => value.as_u64().ok_or_else(|| {
-            AppError::bad_request("connect expected_revision must be an unsigned integer")
-        })?,
-        None => {
-            return Err(AppError::bad_request(
-                "connect expected_revision is required",
-            ))
-        }
-    };
-    if patch_obj.len() != 1 {
-        return Err(AppError::bad_request(
-            "connect updates cannot be combined with other config domains; split the request",
-        ));
-    }
+    let expected_revision = take_domain_revision(&mut patch_obj, "connect")?;
     let reset_domain = patch_obj.get("connect").is_some_and(Value::is_null);
     let mut secret_intents = bamboo_config::patch::ConnectSecretIntents::default();
     if !reset_domain {
         let connect = patch_obj
-            .get("connect")
-            .and_then(Value::as_object)
+            .object_field("connect")
             .ok_or_else(|| AppError::bad_request("connect must be an object or null"))?;
         let platforms = connect
-            .get("platforms")
-            .and_then(Value::as_array)
+            .array_field("platforms")
             .ok_or_else(|| AppError::bad_request("connect.platforms must be an array"))?;
         for (index, platform) in platforms.iter().enumerate() {
             let platform = platform
@@ -477,34 +435,17 @@ async fn set_connect_config(
                 "app_secret_credential_ref",
                 "app_secret_configured",
             ] {
-                if platform.contains_key(forbidden) {
-                    return Err(AppError::bad_request(
-                        "connect credential metadata is server-managed",
-                    ));
-                }
+                AppError::bad_request_if(
+                    platform.contains_key(forbidden),
+                    "connect credential metadata is server-managed",
+                )?;
             }
             for (field, intents) in [
                 ("token", &mut secret_intents.token),
                 ("app_secret", &mut secret_intents.app_secret),
             ] {
-                let Some(value) = platform.get(field) else {
-                    continue;
-                };
-                match value {
-                    Value::Null => {
-                        intents.insert(index);
-                    }
-                    Value::String(value) => {
-                        if bamboo_config::patch::is_masked_api_key(value) {
-                            return Err(AppError::bad_request("connect credential value must not be a mask; omit it to keep the existing value"));
-                        }
-                        intents.insert(index);
-                    }
-                    _ => {
-                        return Err(AppError::bad_request(
-                            "connect credential value must be a string or null",
-                        ));
-                    }
+                if credential_changed(platform.get(field), "connect")? {
+                    intents.insert(index);
                 }
             }
         }
@@ -515,14 +456,13 @@ async fn set_connect_config(
     let intents_for_update = secret_intents.clone();
     let (new_config, _, _, _) = app_state
         .update_connect_credentials(expected_revision, secret_intents, move |config| {
-            let current = config.clone();
             let mut patch = patch_for_update;
-            config_manager::preserve_masked_connect_secrets(&mut patch, &current);
-            let mut merged = config_manager::build_merged_config(&current, patch)?;
+            config_manager::preserve_masked_connect_secrets(&mut patch, config);
+            let mut merged = config_manager::build_merged_config(config, patch)?;
             if reset_domain {
                 merged.connect = bamboo_config::ConnectConfig::default();
             }
-            preserve_connect_runtime_authority(&current, &mut merged, &intents_for_update);
+            preserve_connect_runtime_authority(config, &mut merged, &intents_for_update);
             *config = merged;
             Ok(())
         })
@@ -536,32 +476,12 @@ fn preserve_connect_runtime_authority(
     intents: &bamboo_config::patch::ConnectSecretIntents,
 ) {
     for (index, platform) in candidate.connect.platforms.iter_mut().enumerate() {
-        let current_platform = platform
-            .id
-            .as_deref()
-            .and_then(|id| {
-                current
-                    .connect
-                    .platforms
-                    .iter()
-                    .find(|existing| existing.id.as_deref() == Some(id))
-            })
-            .or_else(|| {
-                current
-                    .connect
-                    .platforms
-                    .get(index)
-                    .filter(|existing| existing.platform_type == platform.platform_type)
-            })
-            .or_else(|| {
-                let mut matches = current
-                    .connect
-                    .platforms
-                    .iter()
-                    .filter(|existing| existing.platform_type == platform.platform_type);
-                let first = matches.next();
-                first.filter(|_| matches.next().is_none())
-            });
+        let current_platform = existing_platform(
+            &current.connect,
+            platform.id.as_deref(),
+            &platform.platform_type,
+            index,
+        );
         let Some(existing) = current_platform else {
             continue;
         };

@@ -6,7 +6,6 @@
 //! durable sink sees it. This module never logs the rejected value.
 
 use std::collections::HashSet;
-use std::sync::LazyLock;
 
 use bamboo_memory::auto_dream::{DurableExtractionCandidate, LedgerExtractionCandidate};
 use regex::Regex;
@@ -14,50 +13,39 @@ use regex::Regex;
 pub(crate) const REDACTED_EXTRACTION_SOURCE: &str =
     "[sensitive content omitted before durable-memory extraction]";
 
-static SECRET_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+regex_patterns! {
+    SECRET_ASSIGNMENT_RE =
         r#"(?i)(?:^|[^a-z0-9])(?:(?:api[\s_-]?key|account[\s_-]?key|shared[\s_-]?access[\s_-]?(?:key|signature)|password|passwd|passcode|passphrase|otp|one[\s_-]?time[\s_-]?(?:password|passcode|code)|verification[\s_-]?code|security[\s_-]?code|recovery[\s_-]?code|mfa[\s_-]?code|2fa[\s_-]?code|credential|private[\s_-]?key|secret[\s_-]?key|client[\s_-]?secret|access[\s_-]?key|auth[\s_-]?key|signing[\s_-]?key|encryption[\s_-]?key|(?:basic|proxy|http)[\s_-]?auth|(?:api|auth|access|refresh|bearer)[\s_-]?token|session[\s_-]*(?:cookie|token|id))[\"']?\s*(?::|=)|cookie[\"']?\s*(?::|=))\s*(?:\"{1,3}|'{1,3})?(?P<value>[^\s\"',;]+)"#,
-    )
-    .expect("secret assignment regex must compile")
-});
+        "secret assignment regex must compile";
 
-static GENERIC_SECRET_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:^|[\s(\"'])(?:secret|token)[\"']?\s*(?::|=)\s*(?:\"{1,3}|'{1,3})?(?P<value>[^\s\"',;]+)"#)
-        .expect("generic secret assignment regex must compile")
-});
+    GENERIC_SECRET_ASSIGNMENT_RE =
+        r#"(?i)(?:^|[\s(\"'])(?:secret|token)[\"']?\s*(?::|=)\s*(?:\"{1,3}|'{1,3})?(?P<value>[^\s\"',;]+)"#,
+        "generic secret assignment regex must compile";
+}
 
 // Shared subject for the three tense-specific rules. The assignment
 // syntax has different separators and deliberately uses its own pattern.
 const CREDENTIAL_SUBJECT: &str = r#"(?i)(?:^|[^a-z0-9])(?:(?:api[\s_-]?key|account[\s_-]?key|shared[\s_-]?access[\s_-]?(?:key|signature)|password|passwd|passcode|passphrase|otp|one[\s_-]?time[\s_-]?(?:password|passcode|code)|verification[\s_-]?code|security[\s_-]?code|recovery[\s_-]?code|mfa[\s_-]?code|2fa[\s_-]?code|credential|private[\s_-]?key|secret[\s_-]?key|client[\s_-]?secret|access[\s_-]?key|auth[\s_-]?key|signing[\s_-]?key|encryption[\s_-]?key|(?:basic|proxy|http)[\s_-]?auth|(?:api|auth|access|refresh|bearer)[\s_-]?token|session[\s_-]?(?:cookie|token|id))|(?:my|our|your)\s+(?:secret|token|pin)|(?:account|auth|authentication|login|security|verification|recovery|mfa|2fa|bank|card|payment|unlock|device)[\s_-]+pin|pin[\s_-]+(?:code|number))(?:[ \t]+(?:for|in|on|of)[ \t]+[a-z0-9][a-z0-9_-]{0,31}(?:[ \t]+[a-z0-9][a-z0-9_-]{0,31}){0,3})?[ \t]+"#;
 
-static PRESENT_TENSE_SECRET_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        &[
-            CREDENTIAL_SUBJECT,
-            r#"is(?:[ \t]*(?::|=)[ \t]*|[ \t]+)(?:\"{1,3}|'{1,3})?(?P<value>[^\s\"',;]+)"#,
-        ]
-        .concat(),
-    )
-    .expect("present-tense secret assignment regex must compile")
-});
+regex_patterns! {
+    PRESENT_TENSE_SECRET_ASSIGNMENT_RE = &[
+        CREDENTIAL_SUBJECT,
+        r#"is(?:[ \t]*(?::|=)[ \t]*|[ \t]+)(?:\"{1,3}|'{1,3})?(?P<value>[^\s\"',;]+)"#,
+    ]
+    .concat(),
+        "present-tense secret assignment regex must compile";
 
-static PAST_TENSE_SECRET_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+    PAST_TENSE_SECRET_ASSIGNMENT_RE =
         &[CREDENTIAL_SUBJECT, r#"(?:was|has[ \t]+been|had[ \t]+been)(?:[ \t]*(?::|=)[ \t]*|[ \t]+)(?:\"{1,3}|'{1,3})?(?P<value>[^\s\"',;]+)"#].concat(),
-    )
-    .expect("past-tense secret assignment regex must compile")
-});
+        "past-tense secret assignment regex must compile";
 
-static ACTIVE_PERFECT_SECRET_TRANSITION_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        &[
-            CREDENTIAL_SUBJECT,
-            r#"(?:has|had)[ \t]+(?P<value>changed|configured|reset|rotated|updated)\b"#,
-        ]
-        .concat(),
-    )
-    .expect("active-perfect secret transition regex must compile")
-});
+    ACTIVE_PERFECT_SECRET_TRANSITION_RE = &[
+        CREDENTIAL_SUBJECT,
+        r#"(?:has|had)[ \t]+(?P<value>changed|configured|reset|rotated|updated)\b"#,
+    ]
+    .concat(),
+        "active-perfect secret transition regex must compile";
+}
 
 fn is_credential_state_predicate(value: &str) -> bool {
     matches!(
@@ -146,12 +134,11 @@ fn is_placeholder_only(value: &str) -> bool {
         .is_some_and(|candidate| !candidate.trim().is_empty())
 }
 
-static TEMPLATE_CREDENTIAL_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+regex_patterns! {
+    TEMPLATE_CREDENTIAL_ASSIGNMENT_RE =
         r#"(?im)(?:^|[,{ \t])[\"']?(?P<label>[a-z_][a-z0-9_. -]{0,64})[\"']?\s*(?::|=)\s*(?P<value>\$?\{\{[^\r\n]{1,1024}\}\})"#,
-    )
-    .expect("template credential assignment regex must compile")
-});
+        "template credential assignment regex must compile";
+}
 
 fn contains_literal_template_credential(value: &str) -> bool {
     TEMPLATE_CREDENTIAL_ASSIGNMENT_RE
@@ -277,19 +264,15 @@ fn contains_past_tense_secret_assignment(value: &str) -> bool {
         || captures_credential_state_transition_value(&ACTIVE_PERFECT_SECRET_TRANSITION_RE, value)
 }
 
-static PIN_CREDENTIAL_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+regex_patterns! {
+    PIN_CREDENTIAL_ASSIGNMENT_RE =
         r#"(?i)(?:^|[^a-z0-9])(?:(?:my|our|your)\s+pin\s*(?::|=)|(?:account|auth|authentication|login|security|verification|recovery|mfa|2fa|bank|card|payment|unlock|device)[\s_-]+pin\s*(?::|=)|pin[\s_-]+(?:code|number)\s*(?::|=))\s*(?:\"{1,3}|'{1,3})?(?P<value>[^\s\"',;]+)"#,
-    )
-    .expect("credential-context PIN assignment regex must compile")
-});
+        "credential-context PIN assignment regex must compile";
 
-static SHORT_CREDENTIAL_CONFIG_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+    SHORT_CREDENTIAL_CONFIG_FIELD_RE =
         r#"(?im)(?:^[ \t]*(?:[-*][ \t]+)?|[,;{][ \t]*)[\"']?(?:pwd|pass)[\"']?[ \t]*(?::|=)[ \t]*(?P<value>\"{1,3}[^\"\r\n]{1,1024}\"{1,3}|'{1,3}[^'\r\n]{1,1024}'{1,3}|[^\s\"',;}\]\r\n]{1,1024})"#,
-    )
-    .expect("short credential config-field regex must compile")
-});
+        "short credential config-field regex must compile";
+}
 
 fn contains_short_credential_config_field(value: &str) -> bool {
     SHORT_CREDENTIAL_CONFIG_FIELD_RE
@@ -323,12 +306,11 @@ fn contains_short_credential_config_field(value: &str) -> bool {
         })
 }
 
-static REDIS_PASSWORD_DIRECTIVE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+regex_patterns! {
+    REDIS_PASSWORD_DIRECTIVE_RE =
         r#"(?im)^[ \t]*(?:config[ \t]+set[ \t]+)?(?:requirepass|masterauth)[ \t]+(?P<value>\"{1,3}[^\"\r\n]{1,1024}\"{1,3}|'{1,3}[^'\r\n]{1,1024}'{1,3}|[^\s#;\"']{1,1024})(?:[ \t]*(?:#.*)?)?$"#,
-    )
-    .expect("Redis password directive regex must compile")
-});
+        "Redis password directive regex must compile";
+}
 
 fn contains_redis_cli_password_option(value: &str) -> bool {
     value.lines().any(|line| {
@@ -444,31 +426,23 @@ fn contains_redis_acl_plaintext_password(value: &str) -> bool {
     })
 }
 
-static MARKDOWN_TABLE_CREDENTIAL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+regex_patterns! {
+    MARKDOWN_TABLE_CREDENTIAL_RE =
         r#"(?im)^[ \t]*\|[ \t]*(?:api[\s_-]?key|account[\s_-]?key|password|passwd|pwd|pass|passcode|passphrase|credential|private[\s_-]?key|secret(?:[\s_-]?key)?|client[\s_-]?secret|access[\s_-]?key|auth[\s_-]?key|signing[\s_-]?key|encryption[\s_-]?key|(?:api|auth|access|refresh|bearer|session)[\s_-]?token|session[\s_-]?(?:cookie|id)|pin)[ \t]*\|[ \t]*(?P<value>[^|\r\n]{1,1024}?)[ \t]*(?:\|[^\r\n]*)?$"#,
-    )
-    .expect("Markdown credential table regex must compile")
-});
+        "Markdown credential table regex must compile";
 
-static STANDALONE_PIN_CREDENTIAL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?im)^[ \t]*(?:[-*][ \t]+)?pin[ \t]*(?::|=|\bis\b)[ \t]*(?:\"{1,3}|'{1,3})?[0-9]{3,12}\b"#)
-        .expect("standalone PIN credential regex must compile")
-});
+    STANDALONE_PIN_CREDENTIAL_RE =
+        r#"(?im)^[ \t]*(?:[-*][ \t]+)?pin[ \t]*(?::|=|\bis\b)[ \t]*(?:\"{1,3}|'{1,3})?[0-9]{3,12}\b"#,
+        "standalone PIN credential regex must compile";
 
-static CLI_CREDENTIAL_FLAG_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+    CLI_CREDENTIAL_FLAG_RE =
         r#"(?i)(?:^|\s)--(?:api[-_]?key|account[-_]?key|password|passwd|passcode|passphrase|private[-_]?key|secret[-_]?key|client[-_]?secret|access[-_]?key|auth[-_]?key|signing[-_]?key|encryption[-_]?key|basic[-_]?auth|proxy[-_]?auth|http[-_]?auth|(?:api|auth|access|refresh|bearer|session)[-_]?token|cookie)(?:\s+|=)(?:\"{1,3}|'{1,3})?(?P<value>[^\s\"',;]+)"#,
-    )
-    .expect("CLI credential flag regex must compile")
-});
+        "CLI credential flag regex must compile";
 
-static CURL_USER_CREDENTIAL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+    CURL_USER_CREDENTIAL_RE =
         r#"(?i)\bcurl(?:\.exe)?\b[^\r\n]{0,2048}?(?:[ \t]+--user(?:[ \t]+|=)|[ \t]+-u(?:[ \t]+|=)?)[\"']?(?P<user>[^:\s\"';&|]{0,256}):(?P<password>[^\s\"',;}&|]{1,1024})"#,
-    )
-    .expect("curl user-password regex must compile")
-});
+        "curl user-password regex must compile";
+}
 
 fn contains_curl_user_credential(value: &str) -> bool {
     CURL_USER_CREDENTIAL_RE
@@ -488,12 +462,11 @@ fn contains_curl_user_credential(value: &str) -> bool {
         })
 }
 
-static WALLET_MNEMONIC_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+regex_patterns! {
+    WALLET_MNEMONIC_ASSIGNMENT_RE =
         r#"(?im)(?:^|[^a-z0-9])(?:mnemonic|seed|recovery)(?:[\s_-]+(?:phrase|words?))?\s*(?::|=|\bis\b)\s*(?P<value>[^\r\n]{1,2048})"#,
-    )
-    .expect("wallet mnemonic assignment regex must compile")
-});
+        "wallet mnemonic assignment regex must compile";
+}
 
 fn contains_wallet_mnemonic(value: &str) -> bool {
     WALLET_MNEMONIC_ASSIGNMENT_RE
@@ -518,10 +491,10 @@ fn contains_wallet_mnemonic(value: &str) -> bool {
         })
 }
 
-static OTP_PROVISIONING_URI_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\botpauth://(?:totp|hotp)/(?P<uri>[^\s]+)"#)
-        .expect("OTP provisioning URI regex must compile")
-});
+regex_patterns! {
+    OTP_PROVISIONING_URI_RE = r#"(?i)\botpauth://(?:totp|hotp)/(?P<uri>[^\s]+)"#,
+        "OTP provisioning URI regex must compile";
+}
 
 fn contains_otp_provisioning_secret(value: &str) -> bool {
     const MAX_QUERY_PARAMETERS: usize = 64;
@@ -620,19 +593,15 @@ fn contains_netrc_credential(value: &str) -> bool {
     false
 }
 
-static SQL_PASSWORD_CLAUSE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+regex_patterns! {
+    SQL_PASSWORD_CLAUSE_RE =
         r#"(?is)\b(?:alter|create)\s+(?:role|user)\b[^;]{0,512}\bpassword\s+(?:e|u&)?[\"'][^\"'\r\n]{1,1024}[\"']"#,
-    )
-    .expect("SQL password clause regex must compile")
-});
+        "SQL password clause regex must compile";
 
-static MYSQL_IDENTIFIED_CREDENTIAL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+    MYSQL_IDENTIFIED_CREDENTIAL_RE =
         r#"(?is)\b(?:alter|create)\s+user\b[^;]{0,512}\bidentified\s+(?:(?:with|via)\s+[a-z0-9_.$-]+\s+)?(?:by|as)\s+(?:password\s+)?(?:(?P<generated>random\s+password)|(?P<value>[\"'][^\"'\r\n]{1,1024}[\"']|[^\s;\"',]{1,1024}))"#,
-    )
-    .expect("MySQL identified credential regex must compile")
-});
+        "MySQL identified credential regex must compile";
+}
 
 fn contains_identified_credential(value: &str) -> bool {
     MYSQL_IDENTIFIED_CREDENTIAL_RE
@@ -645,26 +614,19 @@ fn contains_identified_credential(value: &str) -> bool {
         })
 }
 
-static XML_CREDENTIAL_TAG_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+regex_patterns! {
+    XML_CREDENTIAL_TAG_NAME_RE =
         r#"(?i)^\s*(?:[a-z_][a-z0-9_.-]*:)?(?:password|passwd|passcode|passphrase|credential|secret|token|api[-_]?key|private[-_]?key|client[-_]?secret|access[-_]?key|auth[-_]?key|signing[-_]?key|encryption[-_]?key|access[-_]?token|refresh[-_]?token|session[-_]?token|session[-_]?cookie)(?:\s|/|$)"#,
-    )
-    .expect("XML credential tag-name regex must compile")
-});
+        "XML credential tag-name regex must compile";
 
-static XML_CREDENTIAL_ATTRIBUTE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+    XML_CREDENTIAL_ATTRIBUTE_RE =
         r#"(?i)\b(?:password|passwd|passcode|passphrase|credential|secret|token|api[-_]?key|private[-_]?key|client[-_]?secret|access[-_]?key|auth[-_]?key|signing[-_]?key|encryption[-_]?key|access[-_]?token|refresh[-_]?token|session[-_]?token|session[-_]?cookie)\s*=\s*[\"'](?P<value>[^\"'\r\n]{1,1024})[\"']"#,
-    )
-    .expect("XML credential attribute regex must compile")
-});
+        "XML credential attribute regex must compile";
 
-static XML_QUOTED_ATTRIBUTE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+    XML_QUOTED_ATTRIBUTE_RE =
         r#"(?i)(?P<name>[a-z_][a-z0-9_.:-]{0,127})\s*=\s*[\"'](?P<value>[^\"'\r\n]{0,1024})[\"']"#,
-    )
-    .expect("XML quoted attribute regex must compile")
-});
+        "XML quoted attribute regex must compile";
+}
 
 fn xml_tag_has_direct_credential_attribute(tag: &str) -> bool {
     XML_QUOTED_ATTRIBUTE_RE.captures_iter(tag).any(|captures| {
@@ -677,17 +639,15 @@ fn xml_tag_has_direct_credential_attribute(tag: &str) -> bool {
     })
 }
 
-static XML_CREDENTIAL_NAME_ATTRIBUTE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+regex_patterns! {
+    XML_CREDENTIAL_NAME_ATTRIBUTE_RE =
         r#"(?i)\b(?:name|key)\s*=\s*[\"'](?:[a-z_][a-z0-9_-]*[.:]){0,8}(?:password|passwd|passcode|passphrase|credential|secret|token|api[-_]?key|private[-_]?key|client[-_]?secret|access[-_]?key|auth[-_]?key|signing[-_]?key|encryption[-_]?key|access[-_]?token|refresh[-_]?token|session[-_]?token|session[-_]?cookie)[\"']"#,
-    )
-    .expect("XML credential name attribute regex must compile")
-});
+        "XML credential name attribute regex must compile";
 
-static XML_NAME_OR_KEY_ATTRIBUTE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b(?:name|key)\s*=\s*[\"'](?P<name>[^\"'\r\n]{1,1024})[\"']"#)
-        .expect("XML name/key attribute regex must compile")
-});
+    XML_NAME_OR_KEY_ATTRIBUTE_RE =
+        r#"(?i)\b(?:name|key)\s*=\s*[\"'](?P<name>[^\"'\r\n]{1,1024})[\"']"#,
+        "XML name/key attribute regex must compile";
+}
 
 fn xml_property_has_credential_name(tag: &str) -> bool {
     XML_CREDENTIAL_NAME_ATTRIBUTE_RE.is_match(tag)
@@ -697,10 +657,10 @@ fn xml_property_has_credential_name(tag: &str) -> bool {
             .any(|name| structured_environment_name_is_credential(name.as_str()))
 }
 
-static XML_VALUE_ATTRIBUTE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\bvalue\s*=\s*[\"'](?P<value>[^\"'\r\n]{1,1024})[\"']"#)
-        .expect("XML value attribute regex must compile")
-});
+regex_patterns! {
+    XML_VALUE_ATTRIBUTE_RE = r#"(?i)\bvalue\s*=\s*[\"'](?P<value>[^\"'\r\n]{1,1024})[\"']"#,
+        "XML value attribute regex must compile";
+}
 
 fn xml_element_body_contains_literal(body: &str, outer_name: &str) -> bool {
     let mut bounded_end = body.len().min(4_096);
@@ -961,19 +921,15 @@ fn contains_pgpass_record(value: &str) -> bool {
     })
 }
 
-static ENVIRONMENT_CREDENTIAL_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+regex_patterns! {
+    ENVIRONMENT_CREDENTIAL_ASSIGNMENT_RE =
         r#"(?i)(?:^|[^a-z0-9_])(?P<name>(?:[a-z][a-z0-9]*(?:_[a-z0-9]+)*_(?:access_key_id|secret_key_base|storage_account_key|api_key|access_key|secret_key|private_key|client_key|auth_key|basic_auth|proxy_auth|http_auth|signing_key|encryption_key|token|pat|secret|password|passcode|otp)|secret_key_base|pgpassword|basic_auth|proxy_auth|http_auth))\s*(?::|=)\s*[\"']?(?P<value>[^\s\"',;]+)"#,
-    )
-    .expect("environment credential assignment regex must compile")
-});
+        "environment credential assignment regex must compile";
 
-static AMBIGUOUS_ENVIRONMENT_CREDENTIAL_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+    AMBIGUOUS_ENVIRONMENT_CREDENTIAL_ASSIGNMENT_RE =
         r#"(?i)(?:^|[^a-z0-9_])(?:(?:[a-z][a-z0-9]*(?:_[a-z0-9]+)*)_)?(?:auth|login|user|account|admin|root|credential|secret|service|server|client|app|application|device|database|db|sql|postgres|postgresql|pg|mysql|mariadb|redis|mongo|mongodb|cache|broker|smtp|imap|pop3|ftp|sftp|ssh|registry|repository|repo|vault|keystore|keychain)_(?:pass|pwd|pin)\s*(?::|=)\s*[\"']?(?P<value>[^\s\"',;]+)"#,
-    )
-    .expect("ambiguous environment credential assignment regex must compile")
-});
+        "ambiguous environment credential assignment regex must compile";
+}
 
 fn contains_environment_credential_assignment(value: &str) -> bool {
     ENVIRONMENT_CREDENTIAL_ASSIGNMENT_RE
@@ -992,19 +948,15 @@ fn contains_environment_credential_assignment(value: &str) -> bool {
         )
 }
 
-static STRUCTURED_ENVIRONMENT_LITERAL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+regex_patterns! {
+    STRUCTURED_ENVIRONMENT_LITERAL_RE =
         r#"(?im)^[ \t]*(?:-[ \t]*)?(?:name|key)[ \t]*:[ \t]*[\"']?(?P<name>[a-z_][a-z0-9_]*)[\"']?[ \t]*\r?\n[ \t]+value[ \t]*:[ \t]*(?P<value>[^\r\n]{0,1024})$"#,
-    )
-    .expect("structured environment literal regex must compile")
-});
+        "structured environment literal regex must compile";
 
-static REVERSED_STRUCTURED_ENVIRONMENT_LITERAL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+    REVERSED_STRUCTURED_ENVIRONMENT_LITERAL_RE =
         r#"(?im)^[ \t]*(?:-[ \t]*)?value[ \t]*:[ \t]*(?P<value>[^\r\n]{0,1024})\r?\n[ \t]+(?:name|key)[ \t]*:[ \t]*[\"']?(?P<name>[a-z_][a-z0-9_]*)[\"']?[ \t]*$"#,
-    )
-    .expect("reversed structured environment literal regex must compile")
-});
+        "reversed structured environment literal regex must compile";
+}
 
 fn structured_environment_name_is_credential(name: &str) -> bool {
     if name.eq_ignore_ascii_case("_auth") {
@@ -1501,17 +1453,14 @@ fn yaml_contains_kubernetes_secret(value: &serde_yaml::Value) -> bool {
     }
 }
 
-static KUBERNETES_SECRET_KIND_HINT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+regex_patterns! {
+    KUBERNETES_SECRET_KIND_HINT_RE =
         r#"(?i)(?:^|[,{ \t\r\n])[\"']?kind[\"']?[ \t]*:[ \t]*[\"']?secret[\"']?(?:[ \t\r\n,}]|$)"#,
-    )
-    .expect("Kubernetes Secret kind hint regex must compile")
-});
+        "Kubernetes Secret kind hint regex must compile";
 
-static YAML_DOCUMENT_SEPARATOR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^[ \t]*---[ \t]*(?:#.*)?\r?$")
-        .expect("YAML document separator regex must compile")
-});
+    YAML_DOCUMENT_SEPARATOR_RE = r"(?m)^[ \t]*---[ \t]*(?:#.*)?\r?$",
+        "YAML document separator regex must compile";
+}
 
 fn contains_kubernetes_secret(value: &str) -> bool {
     const MAX_YAML_DOCUMENTS: usize = 32;
@@ -1535,17 +1484,14 @@ fn contains_kubernetes_secret(value: &str) -> bool {
     false
 }
 
-static HCL_VARIABLE_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\bvariable\s+\"(?P<name>[a-z_][a-z0-9_-]{0,127})\"\s*\{"#)
-        .expect("HCL variable header regex must compile")
-});
+regex_patterns! {
+    HCL_VARIABLE_HEADER_RE = r#"(?i)\bvariable\s+\"(?P<name>[a-z_][a-z0-9_-]{0,127})\"\s*\{"#,
+        "HCL variable header regex must compile";
 
-static HCL_DEFAULT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+    HCL_DEFAULT_RE =
         r#"(?im)^[ \t]*default[ \t]*=[ \t]*(?:\"(?P<double>(?:\\.|[^\"\\\r\n]){0,1024})\"|'(?P<single>(?:\\.|[^'\\\r\n]){0,1024})'|(?P<bare>[^\s#},\r\n]{1,1024}))"#,
-    )
-    .expect("HCL variable default regex must compile")
-});
+        "HCL variable default regex must compile";
+}
 
 fn bounded_hcl_block_body(value: &str, body_start: usize) -> Option<&str> {
     const MAX_HCL_BLOCK_BYTES: usize = 4_096;
@@ -1662,15 +1608,13 @@ fn contains_hcl_variable_default_credential(value: &str) -> bool {
     })
 }
 
-static DOCKER_AUTH_CONFIG_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[^a-z0-9_])docker_auth_config\s*(?::|=)")
-        .expect("Docker authentication config regex must compile")
-});
+regex_patterns! {
+    DOCKER_AUTH_CONFIG_RE = r"(?i)(?:^|[^a-z0-9_])docker_auth_config\s*(?::|=)",
+        "Docker authentication config regex must compile";
 
-static DOCKER_AUTH_FIELD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?is)[\"']auth[\"']\s*:\s*[\"'][^\"'\s]{4,}[\"']"#)
-        .expect("Docker authentication field regex must compile")
-});
+    DOCKER_AUTH_FIELD_RE = r#"(?is)[\"']auth[\"']\s*:\s*[\"'][^\"'\s]{4,}[\"']"#,
+        "Docker authentication field regex must compile";
+}
 
 fn contains_docker_auth_config(value: &str) -> bool {
     const MAX_DOCKER_CONFIG_BYTES: usize = 64 * 1_024;
@@ -1720,24 +1664,18 @@ fn contains_docker_auth_config(value: &str) -> bool {
     DOCKER_AUTH_FIELD_RE.is_match(&value[auths_index..bounded_end]) || bounded_end < value.len()
 }
 
-static KNOWN_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+regex_patterns! {
+    KNOWN_SECRET_RE =
         r"(?i)(?:\bage-secret-key-1[a-z0-9]{20,}\b|\bsk-(?:proj-)?[a-z0-9_-]{12,}|\bgh[pousr]_[a-z0-9]{20,}|\bgithub_pat_[a-z0-9_]{20,}|\bglpat-[a-z0-9_-]{20,}|\bxox[baprs]-[a-z0-9-]{10,}|\bAIza[a-z0-9_-]{20,}|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\beyJ[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,})",
-    )
-    .expect("known secret regex must compile")
-});
+        "known secret regex must compile";
 
-static AUTHORIZATION_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+    AUTHORIZATION_SECRET_RE =
         r#"(?i)(?:^|[^a-z0-9_-])[\"']?(?:proxy-)?authorization[\"']?\s*(?::|=)\s*(?P<value>\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\r\n]+)"#,
-    )
-    .expect("authorization secret regex must compile")
-});
+        "authorization secret regex must compile";
 
-static BARE_AUTHORIZATION_SCHEME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:bearer|basic)\s+(?P<token>[a-z0-9._~+/=-]{12,})")
-        .expect("bare authorization scheme regex must compile")
-});
+    BARE_AUTHORIZATION_SCHEME_RE = r"(?i)\b(?:bearer|basic)\s+(?P<token>[a-z0-9._~+/=-]{12,})",
+        "bare authorization scheme regex must compile";
+}
 
 fn authorization_value_is_secret(value: &str) -> bool {
     let value = value
@@ -1825,10 +1763,10 @@ fn contains_authorization_secret(value: &str) -> bool {
     )
 }
 
-static CREDENTIAL_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]{0,128}:(?P<value>[^/\s@]{1,128})@")
-        .expect("credential URL regex must compile")
-});
+regex_patterns! {
+    CREDENTIAL_URL_RE = r"[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]{0,128}:(?P<value>[^/\s@]{1,128})@",
+        "credential URL regex must compile";
+}
 
 fn looks_like_technical_path_token(token: &str) -> bool {
     if token.matches('/').count() < 2 {
@@ -1903,19 +1841,15 @@ fn ascii_shannon_entropy(token: &str) -> f64 {
         .sum()
 }
 
-static HASH_LABEL_BEFORE_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+regex_patterns! {
+    HASH_LABEL_BEFORE_TOKEN_RE =
         r"(?i)(?:sha(?:-?(?:1|224|256|384|512))?|md5|hash|digest|checksum|commit|revision|etag|fingerprint|content[-_ ]address|object[-_ ]id)(?:\s+(?:hash|digest|checksum|value|is))?\s*(?::|=|-)?\s*$",
-    )
-    .expect("hash label prefix regex must compile")
-});
+        "hash label prefix regex must compile";
 
-static HASH_LABEL_AFTER_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+    HASH_LABEL_AFTER_TOKEN_RE =
         r"(?i)^\s*(?:\(|\[)?(?:sha(?:-?(?:1|224|256|384|512))?|md5|hash|digest|checksum|commit|revision|etag|fingerprint|content[-_ ]address|object[-_ ]id)\b",
-    )
-    .expect("hash label suffix regex must compile")
-});
+        "hash label suffix regex must compile";
+}
 
 fn bounded_prefix(value: &str, end: usize, max_bytes: usize) -> &str {
     let mut start = end.saturating_sub(max_bytes);
@@ -2165,46 +2099,28 @@ fn field_can_form_credential_label(value: &str) -> bool {
     token_count > 0
 }
 
-fn fields_form_credential_label(fields: &[&str]) -> bool {
-    let label = fields.join(" ");
+fn is_credential_label(label: &str) -> bool {
     contains_non_hex_secret_like_value(&format!("{label}: bamboo-privacy-probe"))
         || contains_non_hex_secret_like_value(&format!("{label} bamboo-privacy-probe"))
 }
 
 fn field_forms_standalone_credential_label(value: &str) -> bool {
-    let tokens = value
+    let mut tokens = value
         .split(|character: char| !character.is_ascii_alphanumeric())
-        .filter(|token| !token.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect::<Vec<_>>();
-    if tokens.len() == 1
-        && matches!(
-            tokens[0].as_str(),
-            "credential" | "otp" | "passcode" | "passphrase" | "passwd" | "password" | "pin"
-        )
-    {
-        return true;
+        .filter(|token| !token.is_empty());
+    if let (Some(token), None) = (tokens.next(), tokens.next()) {
+        match token.to_ascii_lowercase().as_str() {
+            "credential" | "otp" | "passcode" | "passphrase" | "passwd" | "password" | "pin" => {
+                return true
+            }
+            // Useful as fragments of labels such as "access token", but too
+            // ambiguous alone to join to every unrelated field.
+            "auth" | "basic" | "bearer" | "code" | "cookie" | "id" | "key" | "secret"
+            | "session" | "token" => return false,
+            _ => {}
+        }
     }
-    if !fields_form_credential_label(&[value]) {
-        return false;
-    }
-    // These words are useful fragments of labels such as `access token` or
-    // `secret key`, but alone they are common titles and prose. Do not join a
-    // lone ambiguous fragment with every unrelated structured field.
-    !(tokens.len() == 1
-        && matches!(
-            tokens[0].as_str(),
-            "auth"
-                | "basic"
-                | "bearer"
-                | "code"
-                | "cookie"
-                | "id"
-                | "key"
-                | "secret"
-                | "session"
-                | "token"
-        ))
+    is_credential_label(value)
 }
 
 fn starts_with_credential_state_predicate(value: &str) -> bool {
@@ -2253,37 +2169,33 @@ fn structured_sources_contain_secret(sources: &[&str], label_fields: &[(usize, &
     // Bound only the fields that can participate in a reconstructed label.
     // Ordinary large TaskLists can contain many prompt-bearing strings without
     // making this combinatorial check unbounded.
-    for &(first_index, first) in label_fields {
-        for &(second_index, second) in label_fields {
-            if second_index == first_index {
+    let has_value = |label: &str, indices: &[usize]| {
+        sources
+            .iter()
+            .enumerate()
+            .any(|(i, value)| !indices.contains(&i) && labelled_value_contains_secret(label, value))
+    };
+    for &(i, label) in label_fields {
+        if field_forms_standalone_credential_label(label) && has_value(label, &[i]) {
+            return true;
+        }
+    }
+    for &(i, first) in label_fields {
+        for &(j, second) in label_fields {
+            if i == j {
                 continue;
             }
-            let two_field_label = format!("{first} {second}");
-            if fields_form_credential_label(&[first, second]) {
-                for (value_index, value) in sources.iter().enumerate() {
-                    if value_index != first_index
-                        && value_index != second_index
-                        && labelled_value_contains_secret(&two_field_label, value)
-                    {
-                        return true;
-                    }
-                }
+            let pair = format!("{first} {second}");
+            if is_credential_label(&pair) && has_value(&pair, &[i, j]) {
+                return true;
             }
-            for &(third_index, third) in label_fields {
-                if third_index == first_index || third_index == second_index {
+            for &(k, third) in label_fields {
+                if k == i || k == j {
                     continue;
                 }
-                if fields_form_credential_label(&[first, second, third]) {
-                    let three_field_label = format!("{first} {second} {third}");
-                    for (fourth_index, fourth) in sources.iter().enumerate() {
-                        if fourth_index != first_index
-                            && fourth_index != second_index
-                            && fourth_index != third_index
-                            && labelled_value_contains_secret(&three_field_label, fourth)
-                        {
-                            return true;
-                        }
-                    }
+                let triple = format!("{pair} {third}");
+                if is_credential_label(&triple) && has_value(&triple, &[i, j, k]) {
+                    return true;
                 }
             }
         }
@@ -2310,16 +2222,6 @@ pub fn extraction_sources_are_secret_safe(sources: &[&str]) -> bool {
     let Some(label_fields) = structured_label_fields(sources) else {
         return false;
     };
-    for &(label_index, label) in &label_fields {
-        if !field_forms_standalone_credential_label(label) {
-            continue;
-        }
-        if sources.iter().enumerate().any(|(value_index, value)| {
-            value_index != label_index && labelled_value_contains_secret(label, value)
-        }) {
-            return false;
-        }
-    }
     !structured_sources_contain_secret(sources, &label_fields)
 }
 
@@ -2342,30 +2244,18 @@ pub(crate) fn durable_candidate_is_secret_safe(candidate: &DurableExtractionCand
         candidate.kind.as_str(),
         candidate.content.as_str(),
     ];
-    if let Some(scope) = candidate.scope.as_deref() {
-        sources.push(scope);
-    }
+    sources.extend(candidate.scope.as_deref());
     sources.extend(candidate.tags.iter().map(String::as_str));
-    if let Some(confidence) = candidate.confidence.as_deref() {
-        sources.push(confidence);
-    }
+    sources.extend(candidate.confidence.as_deref());
     extraction_sources_are_secret_safe(&sources)
 }
 
 pub(crate) fn ledger_candidate_is_secret_safe(candidate: &LedgerExtractionCandidate) -> bool {
     let mut sources = vec![candidate.title.as_str(), candidate.kind.as_str()];
-    if let Some(due_at) = candidate.due_at.as_deref() {
-        sources.push(due_at);
-    }
-    if let Some(starts_at) = candidate.starts_at.as_deref() {
-        sources.push(starts_at);
-    }
-    if let Some(excerpt) = candidate.excerpt.as_deref() {
-        sources.push(excerpt);
-    }
-    if let Some(confidence) = candidate.confidence.as_deref() {
-        sources.push(confidence);
-    }
+    sources.extend(candidate.due_at.as_deref());
+    sources.extend(candidate.starts_at.as_deref());
+    sources.extend(candidate.excerpt.as_deref());
+    sources.extend(candidate.confidence.as_deref());
     extraction_sources_are_secret_safe(&sources)
 }
 

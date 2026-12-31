@@ -16,10 +16,7 @@ pub(super) fn draft_context(parent: &Session) -> Result<ChildContextPacket, Chil
     let mut recent = parent.messages.iter().rev().filter(|message| {
         matches!(message.role, Role::User | Role::Assistant)
             && !is_hidden_from_ui(message)
-            && message
-                .metadata
-                .as_ref()
-                .is_none_or(|metadata| metadata.get("child_session_id").is_none())
+            && message.metadata_value("child_session_id").is_none()
     });
     let anchor = recent
         .find(|message| message.role == Role::User)

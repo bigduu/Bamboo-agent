@@ -2,6 +2,8 @@
 //! active Sessions and Supervisor grants still have no separate registry.
 
 use super::*;
+use bamboo_domain::io_error::invalid_input;
+use bamboo_domain::ResultContext;
 use bamboo_domain::SessionAuthorityConflict;
 
 pub(super) const ROOT_REVOCATIONS_DIR: &str = ".root-revocations";
@@ -99,7 +101,7 @@ impl SessionStoreV2 {
                 .expect("Root publication fault lock");
             if pending.as_ref() == Some(&fault) {
                 *pending = None;
-                return Err(other_io_error(format!(
+                return Err(Error::other(format!(
                     "injected Root publication failure: {fault:?}"
                 )));
             }
@@ -145,8 +147,8 @@ impl SessionStoreV2 {
             Err(e) => return Err(e),
         }
         let bytes = std::fs::read(path)?;
-        let evidence: RootRevocation = serde_json::from_slice(&bytes)
-            .map_err(|error| invalid(format!("invalid Root revocation: {error}")))?;
+        let evidence: RootRevocation =
+            serde_json::from_slice(&bytes).map_err_context("invalid Root revocation", invalid)?;
         if evidence.version != 1 || evidence.session_id != session_id {
             return Err(invalid("Root revocation identity or version mismatch"));
         }
@@ -174,7 +176,7 @@ impl SessionStoreV2 {
                 compact_main::validate_full_main(&bytes)?;
             }
             let identity: RootBirth = serde_json::from_slice(&bytes)
-                .map_err(|error| invalid(format!("invalid Root deletion identity: {error}")))?;
+                .map_err_context("invalid Root deletion identity", invalid)?;
             if identity.id != session_id
                 || identity.kind != SessionKind::Root
                 || (!identity.root_session_id.is_empty() && identity.root_session_id != session_id)
@@ -222,7 +224,7 @@ impl SessionStoreV2 {
             session_id: session_id.to_string(),
             revoked_through,
         })
-        .map_err(|error| invalid(error.to_string()))?;
+        .map_err_text(invalid)?;
         let path = self.root_revocation_path(session_id);
         super::owned_filesystem_job(guards, move || {
             super::durable_atomic_write_blocking(&path, &bytes, |_| Ok(()))
@@ -330,7 +332,7 @@ impl SessionStoreV2 {
             return Ok(false);
         };
         let parent: Session = serde_json::from_slice(&bytes)
-            .map_err(|error| invalid(format!("invalid parent Root runtime: {error}")))?;
+            .map_err_context("invalid parent Root runtime", invalid)?;
         supervisor::validate_identity(&parent)?;
         if parent.id != *root_id
             || parent.kind != SessionKind::Root
@@ -421,22 +423,18 @@ impl SessionStoreV2 {
         initial_model: &str,
     ) -> io::Result<Session> {
         validate_session_id(session_id)?;
-        if session_id == DEFAULT_SUPERVISOR_SESSION_ID || initial_model.trim().is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "ordinary Root recreation requires a non-reserved ID and a model",
-            ));
-        }
-        let _lifecycle = self.lock_session_lifecycle_exclusive().await?;
-        let _task = self.lock_runtime_task_transaction_exclusive().await?;
+        crate::invalid_input_if(
+            session_id == DEFAULT_SUPERVISOR_SESSION_ID || initial_model.trim().is_empty(),
+            "ordinary Root recreation requires a non-reserved ID and a model",
+        )?;
+        let (_lifecycle, _task) = self.lock_exclusive_lifecycle_and_task().await?;
         self.recover_all_runtime_task_transactions_locked(&_task)
             .await?;
         self.recover_all_session_copy_transactions_locked().await?;
         let session_guard = self.acquire_session_maintenance_lock(session_id).await?;
         let index_guards = Arc::new((session_guard, _task, _lifecycle));
         if self.root_revocation(session_id).await?.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
+            return Err(invalid_input(
                 "Root ID has not been deleted; use ordinary first creation",
             ));
         }
