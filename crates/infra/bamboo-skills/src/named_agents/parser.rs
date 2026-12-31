@@ -20,6 +20,8 @@ struct Frontmatter {
     description: String,
     #[serde(default, deserialize_with = "strict_optional_string")]
     model_hint: Option<String>,
+    #[serde(default, deserialize_with = "delegate_target")]
+    delegate_to_builtin: Option<super::BuiltinDelegate>,
     #[serde(default)]
     tools: ToolDeclarations,
 }
@@ -67,6 +69,16 @@ fn strict_optional_string<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
     Option::<StrictString>::deserialize(deserializer).map(|value| value.map(|v| v.0))
+}
+
+fn delegate_target<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<super::BuiltinDelegate>, D::Error> {
+    match strict_string(deserializer)?.as_str() {
+        "explorer" => Ok(Some(super::BuiltinDelegate::Explorer)),
+        "reviewer" => Ok(Some(super::BuiltinDelegate::Reviewer)),
+        _ => Err(serde::de::Error::custom("invalid built-in delegate")),
+    }
 }
 
 fn strict_string_list<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
@@ -146,6 +158,7 @@ pub(super) fn parse(bytes: &[u8], limits: NamedAgentLimits) -> Result<NamedAgent
         description: header.description,
         revision: hex::encode(Sha256::digest(bytes)),
         model_hint: header.model_hint,
+        delegate_to_builtin: header.delegate_to_builtin,
         tool_allow: header.tools.allow,
         tool_deny: header.tools.deny,
         system_prompt: body.to_owned(),

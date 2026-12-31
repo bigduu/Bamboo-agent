@@ -178,7 +178,7 @@ async fn create_child_action_inner(
             .runtime_metadata
             .get(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY)
             .is_some_and(|v| v == "true");
-    let profile = match pinned_profile {
+    let mut profile = match pinned_profile {
         Some(profile) => Some(profile),
         None if input.subagent_type == LOCAL_CHAT_DELEGATION_ROLE
             && is_local_chat_delegation_parent(&input.parent_session) =>
@@ -212,6 +212,13 @@ async fn create_child_action_inner(
         .get("external.agent_id")
         .map(String::as_str)
         == Some(crate::external_agents::config::LOCAL_ACTOR_AGENT_ID);
+    super::named_profile::delegation::prepare(
+        port,
+        &input,
+        profile.as_mut(),
+        shared_workspace && local,
+    )
+    .await?;
     let mut opening =
         super::opening::Opening::select(&input, shared_workspace && local, profile.as_ref());
     if explicit_model || requested_total {

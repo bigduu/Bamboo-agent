@@ -277,6 +277,20 @@ pub(crate) fn authorized_catalog(
     }
 
     tool_schemas.extend(config.additional_tool_schemas.clone());
+    // A broad registry entry (or a namespaced alias) must not replace the
+    // bounded local port in either native or fallback discovery.
+    use crate::session_app::child_session::named_profile::{delegation, has_named_profile};
+    if has_named_profile(session) {
+        tool_schemas.retain(|s| bamboo_domain::canonical_tool_name(&s.function.name) != "SubAgent");
+        if let Some(tool) = tools.tool_instance_for_exact("SubAgent").filter(|tool| {
+            tool.name() == "SubAgent"
+                && tool.execution_contract() == Some(delegation::CONTRACT)
+                && delegation::target(session)
+                    .is_some_and(|role| tool.parameters_schema() == delegation::parameters(role))
+        }) {
+            tool_schemas.push(tool.to_schema());
+        }
+    }
     // Names, shared registries and contract strings cannot supply framework
     // schemas. Use the concrete Host instance for every installed Session port.
     let framework = SessionToolKind::ALL

@@ -136,6 +136,7 @@ Bind a scheduled role to a [named cluster](./docs/config-reference.md#restrict-a
 
 ### Tools and permissions
 
+- **Member delegation.** A [named coordinator](./docs/config-reference.md#bounded-delegation-for-a-named-member) can assign inspections to a built-in explorer or reviewer and wait for its result. Existing named members keep their current permissions.
 - **Workspace.** Read and edit files, search code, inspect images and run commands. [Permission modes](./docs/config-reference.md#permissions) govern what runs unattended. Model providers and remote tools may receive task context.
 - **Web and desktop.** Use the browser tool for web pages. With a supported browser backend, pass `"instance":"isolated"` on each call for a [separate headless browser](./browser-runtime/README.md#isolated-browser). For native windows, explicitly connect the [Nova desktop service](#desktop-startup-with-nova). On macOS, prepare Nova.app and grant the required OS permissions separately.
 - **Extensions.** Connect [MCP servers](./docs/config-reference.md#mcp-servers), package team instructions as [Skills](./docs/skills-and-project-instructions.md) and automate steps with [hooks](./docs/lifecycle-hooks.md).

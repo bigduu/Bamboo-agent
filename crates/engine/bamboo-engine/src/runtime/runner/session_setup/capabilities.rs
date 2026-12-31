@@ -4,7 +4,9 @@ use super::tool_schemas::{offers_session_control_action, resolve_tool_schemas_fo
 use crate::project_context::{ProjectContextResolver, SessionProjectIdentity};
 use crate::runtime::config::AgentLoopConfig;
 use crate::session_app::child_completion_coordinator::team_continuity;
-use crate::session_app::child_session::named_profile::{has_named_profile, NATIVE_LEAF_ROLE_HINT};
+use crate::session_app::child_session::named_profile::{
+    delegation, has_named_profile, NATIVE_LEAF_ROLE_HINT,
+};
 use bamboo_agent_core::tools::{ToolExecutor, ToolSchema};
 use bamboo_agent_core::{
     ContextBlock, ContextBlockPriority, ContextBlockStability, ContextBlockType, Session,
@@ -235,6 +237,7 @@ struct RequestRoutes<'a> {
     native: Option<EffectiveCallableSet>,
     fallback: bool,
     policy: SessionCapabilities,
+    inspection: Option<bamboo_skills::named_agents::BuiltinDelegate>,
 }
 
 impl<'a> RequestRoutes<'a> {
@@ -264,12 +267,19 @@ impl<'a> RequestRoutes<'a> {
             config.ticket_worker_plan.is_some(),
             has_named_profile(session) || session.metadata.contains_key(NATIVE_LEAF_ROLE_HINT),
         );
+        let inspection = (policy.role == SessionRole::RestrictedChild)
+            .then(|| unique_parameters(eligible, "SubAgent"))
+            .flatten()
+            .and_then(|params| {
+                delegation::target(session).filter(|role| *params == delegation::parameters(*role))
+            });
         Self {
             session,
             eligible,
             wire,
             native,
             policy,
+            inspection,
             fallback: super::super::round_lifecycle::uses_sticky_fallback(mode)
                 && wire
                     .iter()
@@ -316,6 +326,9 @@ impl<'a> RequestRoutes<'a> {
     fn route(&self, name: &str, action: Option<&str>) -> Availability {
         let exposure = self.exposure(name, action);
         match (name, action) {
+            ("SubAgent", None | Some("wait" | "chat")) if self.inspection.is_some() => self
+                .policy
+                .bounded_delegation(exposure, action == Some("chat")),
             ("session_message", Some("send" | "reply")) => self.policy.writable(exposure),
             ("work_update" | "work_dispatch", _) => self.policy.ticket_action(exposure, false),
             ("project_manager_work", Some(action)) => self.policy.manager_action(exposure, action),
@@ -419,6 +432,10 @@ impl<'a> RequestRoutes<'a> {
         }
         if role == SessionRole::RestrictedChild {
             facts["ceiling"] = json!("native_leaf");
+            if let Some(role) = self.inspection {
+                facts["ceiling"] = json!("bounded_delegation");
+                facts["SubAgent.role"] = json!(role);
+            }
             if let Some(label) = self
                 .session
                 .metadata
@@ -537,13 +554,17 @@ impl<'a> RequestRoutes<'a> {
                 let wait = self.route("SubAgent", Some("wait"));
                 facts["SubAgent.wait"] = json!(wait);
                 if wait == Callable {
-                    facts["wait_targets"] = json!(policy.wait_targets());
+                    facts["wait_targets"] = if self.inspection.is_some() {
+                        json!(["direct_child"])
+                    } else {
+                        json!(policy.wait_targets())
+                    };
                 }
                 let inspect = self.route("SubAgent", Some("inspect"));
                 if inspect != Unavailable {
                     facts["SubAgent.inspect"] = json!(inspect);
                 }
-                if self.session.kind == SessionKind::Child {
+                if self.session.kind == SessionKind::Child && self.inspection.is_none() {
                     facts["SubAgent.ask_parent"] =
                         json!(self.route("SubAgent", Some("ask_parent")));
                 }
