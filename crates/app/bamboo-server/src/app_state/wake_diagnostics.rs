@@ -60,6 +60,16 @@ async fn notify(relay: &NotificationRelayDeps, target: &str) {
     }
 }
 
+struct MarkerLock(File);
+
+impl Drop for MarkerLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the open file description alive until
+        // exec. Release our lock even on the identical-stamp early return.
+        let _ = self.0.unlock();
+    }
+}
+
 fn record(path: &Path, stamp: &[u8]) -> io::Result<bool> {
     let directory = path
         .parent()
@@ -74,6 +84,7 @@ fn record(path: &Path, stamp: &[u8]) -> io::Result<bool> {
         .truncate(false)
         .open(path.with_extension("lock"))?;
     lock.try_lock().map_err(io::Error::other)?;
+    let _owner = MarkerLock(lock);
     match fs::symlink_metadata(path) {
         Ok(meta) if !meta.is_file() => return Err(io::Error::other("invalid diagnostic file")),
         Ok(meta) if meta.len() == stamp.len() as u64 => {
@@ -147,6 +158,9 @@ mod tests {
         let path = dir.path().join("marker");
         let owner = File::create(path.with_extension("lock")).unwrap();
         owner.try_lock().unwrap();
+        #[cfg(unix)]
+        let _inherited = owner.try_clone().unwrap();
+        let owner = MarkerLock(owner);
         assert!(record(&path, b"first").is_err());
         drop(owner);
         assert!(!path.exists());
