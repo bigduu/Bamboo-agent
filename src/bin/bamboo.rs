@@ -596,6 +596,28 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum SessionCommands {
+    /// Print the retained visible messages for one server run as JSON.
+    ///
+    /// Requires a running server that still holds the selected output.
+    /// Use the original session creation time and run ID from the submission.
+    /// Standalone -p invocations may have no server record. An unavailable
+    /// selection exits nonzero without fetching the latest session history.
+    Output {
+        /// Original session ID.
+        session_id: String,
+
+        /// Original session creation timestamp (RFC 3339, including fractional seconds).
+        #[arg(long)]
+        session_created_at: String,
+
+        /// Run ID from that session.
+        #[arg(long)]
+        run_id: String,
+
+        #[command(flatten)]
+        conn: ConnArgs,
+    },
+
     /// Show one session's detail (GET /api/v1/sessions/{id}): title, model,
     /// running state, pending question, message count, placement.
     Show {

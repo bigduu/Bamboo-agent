@@ -6,6 +6,12 @@ use bamboo_agent::{admin_cli, plugin_cli, read_cli};
 impl SessionCommands {
     pub(super) async fn run(self) -> anyhow::Result<()> {
         match self {
+            Self::Output {
+                session_id,
+                session_created_at,
+                run_id,
+                conn,
+            } => admin_cli::session_output(conn, &session_id, &session_created_at, &run_id).await,
             Self::Show {
                 session_id,
                 json,
