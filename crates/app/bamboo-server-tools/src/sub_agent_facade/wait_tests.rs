@@ -26,10 +26,11 @@ fn compact_wait_explains_how_to_wait_for_ci_on_one_revision() {
         "conditions": [{"kind": "ci_passed", "target": "42"}]
     });
     let wait = normalize(json!({"intent":"wait","until":example})).unwrap();
-    assert_eq!(wait.args["action"], "wait");
-    assert!(wait.args.get("child_session_ids").is_none());
+    let wait = wait.command().expect("wait command");
+    assert_eq!(wait["action"], "wait");
+    assert!(wait.get("child_session_ids").is_none());
     for (field, value) in example.as_object().unwrap() {
-        assert_eq!(wait.args["until"][field], *value);
+        assert_eq!(wait["until"][field], *value);
     }
     assert!(normalize(json!({"intent":"wait","target":"42","until":example})).is_err());
     let mut missing_head = example;
@@ -50,8 +51,8 @@ fn compact_wait_routes_to_the_existing_native_wait_without_launching() {
         ),
     ] {
         let normalized = normalize(input).expect("the compact caller must expose native wait");
-        assert_eq!(normalized.args, expected);
-        assert!(normalized.projection.is_some());
+        assert_eq!(normalized.command(), Some(&expected));
+        assert_eq!(normalized.projection(), Some(Projection::Wait));
     }
 }
 
@@ -155,8 +156,8 @@ fn compact_wait_rejects_launch_reply_and_policy_arguments() {
             "model":sentinel, "reasoning_effort":sentinel, "reply_to":sentinel,
             "message":sentinel});
         assert_eq!(
-            normalize(args).unwrap().args,
-            json!({"action":"wait", "wait_for":"all"})
+            normalize(args).unwrap().command().unwrap(),
+            &json!({"action":"wait", "wait_for":"all"})
         );
     }
 }
@@ -193,8 +194,8 @@ fn compact_wait_preserves_native_suspension_and_bounds_many_child_observations()
     let legacy =
         normalize(json!({"action":"wait", "child_session_ids":["legacy"], "wait_for":"any"}))
             .unwrap();
-    assert_eq!(legacy.projection, None);
-    assert_eq!(legacy.args["wait_for"], "any");
+    assert_eq!(legacy.projection(), None);
+    assert_eq!(legacy.command().unwrap()["wait_for"], "any");
 }
 
 #[test]

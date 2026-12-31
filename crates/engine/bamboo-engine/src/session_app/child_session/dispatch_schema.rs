@@ -25,7 +25,7 @@ pub fn parameters() -> Value {
             },
             "model": {"type":"string", "maxLength":256, "description":"New built-in Worker only. Omit target, role, reply_to. Copy provider:model from inspect message=models. Unavailable or profile-managed routes fail before launch. Keep choice on rejection."},
             "reasoning_effort": {"type":"string", "enum":["none","low","medium","high","xhigh","max"], "description":"Only with explicit model."},
-            "message": {"type":"string", "description":"Chat task/correction: files, evidence, exact reply fields for that part only. Preserve order and delimiters. Control cancel/retry. Inspect child: overview, diagnostics, messages, message, result, error. Untargeted: models, tree (Root or Host-routed Child subtree), forced_permission_audit (Root only). Stored model_ref/reasoning_effort do not prove inference. If clipped repeat inspect once unchanged (full_result 32 KiB). Page {view,cursor}: same view, unchanged next_cursor. Never decode. Tree change invalidates cursors. message_id only for view=message: required first, optional match later."},
+            "message": {"type":"string", "description":"First task or follow-up. Give paths, evidence, exact reply fields for that part only. Preserve order and delimiters. Control cancel/retry. Inspect child: overview, diagnostics, messages, message, result, error. Untargeted: models, tree (Root or Host-routed Child subtree), forced_permission_audit (Root only). Stored model_ref/reasoning_effort do not prove inference. If clipped repeat inspect once unchanged (full_result 32 KiB). Page {view,cursor}: same view, unchanged next_cursor. Never decode. Tree change invalidates cursors. message_id only for view=message: required first, optional match later."},
             "reply_to": {"type":"string", "description":"Parent chat with exact pending ParentRequest ID. Omit target and role. Use approve_once/deny for forced permission, short text for clarification. Host checks kind, lineage, Project and deadline."}
         }
     })
@@ -51,7 +51,7 @@ pub fn description() -> &'static str {
 }
 
 const READ_DESCRIPTION: &str = concat!(
-    "Delegate independent Reads in one parallel batch. New chat: send just message unless a profile is requested. ",
+    "Delegate independent Reads in parallel. Send message alone to start a member unless a profile is requested. ",
     "Use exact paths, no probes, writes or nested delegation. Check receipts. Reuse actor_id as target for follow-ups. ",
     "Only authorized tools and workspaces. Completions resume you. Wait only for unfinished work. ",
     "For missing replies inspect target with message=result unless Host handles redelivery. Never guess."
@@ -76,7 +76,7 @@ pub(crate) fn compact_read(schema: &mut ToolSchema) -> bool {
         ("target", "Child ActorId. Omit to start a new child. Never use Host or mailbox IDs."),
         ("role", "Omit for worker. Use reviewer for independent review. Unmatched names have no profile limits."),
         ("model", "New worker only. Copy provider:model from inspect models, omit target, role and reply_to."),
-        ("message", "Chat assignment or correction, inspect view, or control cancel/retry."),
+        ("message", "Complete assignment or correction, inspect view, or control cancel/retry."),
         ("reply_to", "Exact pending ParentRequest ID. Omit role and target. Host checks authority."),
         ("write_paths", "Omit for read-only tasks. No permission grant."),
     ] {

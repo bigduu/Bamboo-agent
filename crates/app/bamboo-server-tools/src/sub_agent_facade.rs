@@ -1,6 +1,8 @@
 //! Compact Root → direct Child caller; the existing actions remain internal
 //! compatibility routes. This module grants no placement or lifecycle authority.
 
+mod dispatch;
+pub(super) use dispatch::{MemberMessage, NormalizedCall, Recipient};
 mod terminal_wait;
 #[cfg(test)]
 mod wait_tests;
@@ -70,11 +72,6 @@ impl Projection {
     }
 }
 
-pub(super) struct NormalizedCall {
-    pub args: Value,
-    pub projection: Option<Projection>,
-}
-
 pub(super) fn finish_forwarded_wait(
     result: ToolResult,
     work: Value,
@@ -115,8 +112,8 @@ pub(super) fn forwarded_wait_checkpoint(actor_id: &str, call_id: &str) -> Option
     };
     let (message_id, raw) = assistant_tool_call_for_dispatch(actor_id, call_id, "SubAgent")?;
     let original = normalize(bamboo_agent_core::tools::parse_tool_args_best_effort(&raw).0).ok()?;
-    if original.projection != Some(Projection::Wait)
-        || original.args.get("child_session_ids").is_some()
+    if original.projection() != Some(Projection::Wait)
+        || original.command()?.get("child_session_ids").is_some()
     {
         return None;
     }
@@ -266,7 +263,7 @@ fn normalize_request(mut args: Value) -> Result<NormalizedCall, ToolError> {
                 "Do not combine compact and legacy SubAgent arguments",
             ));
         }
-        return Ok(NormalizedCall {
+        return Ok(NormalizedCall::Command {
             args,
             projection: None,
         });
@@ -353,7 +350,7 @@ fn normalize_request(mut args: Value) -> Result<NormalizedCall, ToolError> {
             .as_deref()
             .ok_or_else(|| invalid("ParentRequest reply requires message"))?;
         crate::parent_request_reply::validate_parent_answer_input(message).map_err(invalid)?;
-        return Ok(NormalizedCall {
+        return Ok(NormalizedCall::Command {
             args: json!({"reply_to":request.as_str(), "message":message}),
             projection: Some(Projection::ParentRequestReply),
         });
@@ -421,49 +418,11 @@ fn normalize_request(mut args: Value) -> Result<NormalizedCall, ToolError> {
             }
             (json!({"question":question}), Projection::ParentQuestionAsk)
         }
-        Intent::Chat => {
-            // Only fresh chats can specify a role. Keep this distinction at
-            // the projection boundary instead of inferring it from a result.
-            let projection = if parsed
-                .role
-                .as_deref()
-                .is_some_and(|role| role != DEFAULT_ROLE)
-            {
-                Projection::RoleChat
-            } else {
-                Projection::Chat
-            };
-            let message = parsed
-                .message
-                .filter(|message| !message.trim().is_empty())
-                .ok_or_else(|| invalid("chat requires a non-empty complete message"))?;
-            let args = if let Some(target) = parsed.target {
-                json!({"action":"send_message", "child_session_id":target, "message":message})
-            } else {
-                let title = child_session::chat_title(&message);
-                let mut create = json!({"action":"create", "title":title,
-                    "responsibility":child_session::CHAT_RESPONSIBILITY,
-                    "prompt":message, "subagent_type":parsed.role.unwrap_or_else(|| DEFAULT_ROLE.into())});
-                if let Some(seconds) = parsed.max_total_secs {
-                    create["max_total_secs"] = json!(seconds);
-                }
-                if let Some(paths) = parsed.write_paths {
-                    create["write_paths"] = json!(paths);
-                }
-                if let Some(model) = parsed.model {
-                    create["model"] = json!(model);
-                }
-                if let Some(effort) = parsed.reasoning_effort {
-                    create["reasoning_effort"] = json!(effort);
-                }
-                create
-            };
-            (args, projection)
-        }
+        Intent::Chat => return NormalizedCall::chat(parsed),
         Intent::Inspect => {
             let Some(target) = parsed.target else {
                 if parsed.message.as_deref() == Some("models") {
-                    return Ok(NormalizedCall {
+                    return Ok(NormalizedCall::Command {
                         args: json!({"action":"list_models"}),
                         projection: Some(Projection::Models),
                     });
@@ -472,7 +431,7 @@ fn normalize_request(mut args: Value) -> Result<NormalizedCall, ToolError> {
                     if has_target {
                         return Err(invalid("forced_permission_audit requires omitted target"));
                     }
-                    return Ok(NormalizedCall {
+                    return Ok(NormalizedCall::Command {
                         args: json!({}),
                         projection: Some(Projection::ForcedPermissionAudit),
                     });
@@ -499,7 +458,7 @@ fn normalize_request(mut args: Value) -> Result<NormalizedCall, ToolError> {
                 if let Some(cursor) = cursor {
                     args["cursor"] = json!(cursor);
                 }
-                return Ok(NormalizedCall {
+                return Ok(NormalizedCall::Command {
                     args,
                     projection: Some(Projection::Tree),
                 });
@@ -575,7 +534,7 @@ fn normalize_request(mut args: Value) -> Result<NormalizedCall, ToolError> {
             )
         }
     };
-    Ok(NormalizedCall {
+    Ok(NormalizedCall::Command {
         args,
         projection: Some(projection),
     })
@@ -1513,6 +1472,28 @@ pub(super) fn inspect_tree<'a>(
 mod tests {
     use super::*;
 
+    fn fresh(call: &NormalizedCall) -> (&str, &dispatch::NewMember) {
+        let NormalizedCall::Chat(MemberMessage {
+            body,
+            recipient: Recipient::New(options),
+        }) = call
+        else {
+            panic!("expected first message")
+        };
+        (body, options)
+    }
+
+    fn followup(call: &NormalizedCall) -> (&str, &str) {
+        let NormalizedCall::Chat(MemberMessage {
+            body,
+            recipient: Recipient::Existing(target),
+        }) = call
+        else {
+            panic!("expected follow-up")
+        };
+        (body, target)
+    }
+
     #[test]
     fn malformed_wait_shows_valid_forms_without_relaxing_validation() {
         let error = normalize(json!({"intent":"wait","deadline_ms":5000}))
@@ -1553,14 +1534,25 @@ mod tests {
                     }
                 }
                 let normalized = normalize(args.clone()).expect("valid compact call");
-                let expected = match normalized.projection {
+                let expected = match normalized.projection() {
                     Some(
                         Projection::ParentQuestionAsk
                         | Projection::ParentRequestReply
                         | Projection::ForcedPermissionAudit
                         | Projection::Tree,
                     ) => None,
-                    _ => check_permissions("SubAgent", &normalized.args).unwrap(),
+                    Some(Projection::Chat | Projection::RoleChat) => {
+                        let action = match &normalized {
+                            NormalizedCall::Chat(MemberMessage {
+                                recipient: Recipient::Existing(_),
+                                ..
+                            }) => "send_message",
+                            NormalizedCall::Chat(_) => "create",
+                            _ => panic!("chat must use the typed route"),
+                        };
+                        check_permissions("SubAgent", &json!({"action": action})).unwrap()
+                    }
+                    _ => check_permissions("SubAgent", normalized.command().unwrap()).unwrap(),
                 };
                 assert_eq!(
                     check_permissions("SubAgent", &args).unwrap(),
@@ -1580,11 +1572,11 @@ mod tests {
             "conditions":[{"kind":"change_merged","target":"5"}]});
         let normalized = normalize(json!({"intent":"wait","until":until})).unwrap();
         assert_eq!(
-            normalized.args["until"]["delivery_v3"],
+            normalized.command().unwrap()["until"]["delivery_v3"],
             until["delivery_v3"]
         );
         assert_eq!(
-            normalized.args["until"]["conditions"][0]["kind"],
+            normalized.command().unwrap()["until"]["conditions"][0]["kind"],
             "pr_merged"
         );
         until["delivery_v3"]["source"]["token"] = json!("forbidden");
@@ -1598,12 +1590,11 @@ mod tests {
     fn child_time_limit_requires_a_fresh_chat_and_positive_integer_seconds() {
         for seconds in [1, 30, u32::MAX] {
             let call = normalize(json!({"message":"Audit", "max_total_secs":seconds})).unwrap();
-            assert_eq!(call.args["max_total_secs"], seconds);
+            assert_eq!(fresh(&call).1.max_total_secs.unwrap().get(), seconds);
         }
-        assert!(normalize(json!({"message":"Audit"}))
-            .unwrap()
-            .args
-            .get("max_total_secs")
+        assert!(fresh(&normalize(json!({"message":"Audit"})).unwrap())
+            .1
+            .max_total_secs
             .is_none());
         for invalid in [
             json!(null),
@@ -1675,41 +1666,40 @@ mod tests {
             "intent":"chat", "target":"", "role":"explorer", "message":message, "reply_to":""
         }))
         .unwrap();
-        assert_eq!(captured.projection, Some(Projection::RoleChat));
-        assert_eq!(captured.args["action"], "create");
-        assert_eq!(captured.args["subagent_type"], "explorer");
-        assert_eq!(captured.args["prompt"], message);
+        assert_eq!(captured.projection(), Some(Projection::RoleChat));
+        assert_eq!(fresh(&captured).1.role, "explorer");
+        assert_eq!(fresh(&captured).0, message);
 
         for sentinel in [json!(""), Value::Null] {
             let worker = normalize(json!({"target":sentinel, "role":sentinel,
                 "reply_to":sentinel, "message":message}))
             .unwrap();
-            assert_eq!(worker.args["subagent_type"], "worker");
+            assert_eq!(fresh(&worker).1.role, "worker");
             let correction = normalize(json!({"target":"child", "role":sentinel,
                 "reply_to":sentinel, "message":message}))
             .unwrap();
-            assert_eq!(correction.args["action"], "send_message");
+            assert_eq!(followup(&correction), (message, "child"));
             let tree = normalize(json!({"intent":"inspect", "target":sentinel,
                 "role":sentinel, "reply_to":sentinel}))
             .unwrap();
-            assert_eq!(tree.projection, Some(Projection::Tree));
+            assert_eq!(tree.projection(), Some(Projection::Tree));
             let audit = normalize(json!({"intent":"inspect", "target":sentinel,
                 "role":sentinel, "reply_to":sentinel, "message":"forced_permission_audit"}))
             .unwrap();
-            assert_eq!(audit.projection, Some(Projection::ForcedPermissionAudit));
+            assert_eq!(audit.projection(), Some(Projection::ForcedPermissionAudit));
             let cancel = normalize(json!({"intent":"control", "target":"child",
                 "role":sentinel, "reply_to":sentinel, "message":"cancel"}))
             .unwrap();
-            assert_eq!(cancel.args["action"], "cancel");
+            assert_eq!(cancel.command().unwrap()["action"], "cancel");
             let reply = normalize(json!({"intent":"chat", "target":sentinel,
                 "role":sentinel, "reply_to":"request_123", "message":"deny"}))
             .unwrap();
-            assert_eq!(reply.projection, Some(Projection::ParentRequestReply));
-            assert_eq!(reply.args["reply_to"], "request_123");
+            assert_eq!(reply.projection(), Some(Projection::ParentRequestReply));
+            assert_eq!(reply.command().unwrap()["reply_to"], "request_123");
             let question = normalize(json!({"intent":"ask_parent", "target":sentinel,
                 "role":sentinel, "reply_to":sentinel, "message":"Which option?"}))
             .unwrap();
-            assert_eq!(question.projection, Some(Projection::ParentQuestionAsk));
+            assert_eq!(question.projection(), Some(Projection::ParentQuestionAsk));
         }
     }
 
@@ -1717,24 +1707,22 @@ mod tests {
     fn complete_message_and_target_normalize_before_owner_classification() {
         let message = "  Keep this full task 🪷\n\nDo not trim the ending.  ";
         let create = normalize(json!({"message":message})).unwrap();
-        assert_eq!(create.args["action"], "create");
-        assert_eq!(create.args["prompt"], message);
-        assert_eq!(create.projection, Some(Projection::Chat));
-        assert_eq!(create.args["subagent_type"], "worker");
+        assert_eq!(fresh(&create).0, message);
+        assert_eq!(create.projection(), Some(Projection::Chat));
+        assert_eq!(fresh(&create).1.role, "worker");
         for role in ["explorer", "implementer", "reviewer", "unknown-label"] {
             let selected = normalize(json!({"role":role,"message":message})).unwrap();
-            assert_eq!(selected.args["subagent_type"], role);
-            assert_eq!(selected.args["prompt"], message);
+            assert_eq!(fresh(&selected).1.role, role);
+            assert_eq!(fresh(&selected).0, message);
         }
         let chat = normalize(json!({"target":"child", "message":message})).unwrap();
-        assert_eq!(chat.args["action"], "send_message");
-        assert_eq!(chat.args["message"], message);
+        assert_eq!(followup(&chat), (message, "child"));
         let retry =
             normalize(json!({"intent":"control", "target":"child", "message":"retry"})).unwrap();
-        assert_eq!(retry.args["action"], "run");
+        assert_eq!(retry.command().unwrap()["action"], "run");
         let inspect = normalize(json!({"intent":"inspect", "target":"child"})).unwrap();
-        assert_eq!(inspect.args["action"], "get");
-        assert_eq!(inspect.projection, Some(Projection::Overview));
+        assert_eq!(inspect.command().unwrap()["action"], "get");
+        assert_eq!(inspect.projection(), Some(Projection::Overview));
     }
 
     #[test]
@@ -1762,10 +1750,7 @@ mod tests {
         assert!(target.contains("prior/") && target.contains("omit role"));
         let alias = "prior/1234567890abcdef";
         let request = normalize(json!({"target":alias,"message":"next"})).unwrap();
-        assert_eq!(
-            request.args,
-            json!({"action":"send_message","child_session_id":alias,"message":"next"})
-        );
+        assert_eq!(followup(&request), ("next", alias));
         for invalid in [
             json!({"intent":"wait","target":alias}),
             json!({"intent":"inspect","target":alias}),
@@ -1777,8 +1762,8 @@ mod tests {
             assert!(normalize(invalid).is_err());
         }
         assert_eq!(
-            normalize(json!({"message":"next"})).unwrap().args["action"],
-            "create"
+            fresh(&normalize(json!({"message":"next"})).unwrap()).0,
+            "next"
         );
     }
 
@@ -1789,10 +1774,10 @@ mod tests {
             "intent":"chat", "message":"Inspect an issue", "model":model, "reasoning_effort":"max"
         }))
         .unwrap();
-        assert_eq!(request.args["action"], "create");
-        assert_eq!(request.args["subagent_type"], "worker");
-        assert_eq!(request.args["model"], model);
-        assert_eq!(request.args["reasoning_effort"], "max");
+        let (_, options) = fresh(&request);
+        assert_eq!(options.role, "worker");
+        assert_eq!(options.model.as_deref(), Some(model));
+        assert_eq!(json!(options.reasoning_effort), "max");
 
         for invalid in [
             json!({"message":"task", "model":model, "role":"reviewer"}),
@@ -1811,7 +1796,7 @@ mod tests {
     fn compact_model_observation_catalog_uses_admitted_references() {
         let call = normalize(json!({"intent":"inspect", "message":"models"}))
             .expect("the configured catalog is available without spawning a child");
-        assert_eq!(call.args, json!({"action":"list_models"}));
+        assert_eq!(call.command().unwrap(), &json!({"action":"list_models"}));
 
         let input = json!({
             "default_provider":"configured",
@@ -1822,7 +1807,7 @@ mod tests {
             }],
             "api_key":"secret credential"
         });
-        let observed = project(call.projection.unwrap(), &input);
+        let observed = project(call.projection().unwrap(), &input);
         assert_eq!(observed["default_provider"], "configured");
         assert_eq!(observed["providers"][0]["provider"], "configured");
         assert_eq!(
@@ -1873,8 +1858,8 @@ mod tests {
             json!({"action":"create", "title":"task", "responsibility":"work", "prompt":"body", "subagent_type":"explorer"}),
         ] {
             let normalized = normalize(args.clone()).unwrap();
-            assert_eq!(normalized.args, args);
-            assert_eq!(normalized.projection, None);
+            assert_eq!(normalized.command(), Some(&args));
+            assert_eq!(normalized.projection(), None);
         }
         for args in [
             json!({"action":"list"}),
@@ -1902,14 +1887,14 @@ mod tests {
         let request = SessionMessageId::new();
         let approve =
             normalize(json!({"reply_to":request.as_str(),"message":"approve_once"})).unwrap();
-        assert_eq!(approve.projection, Some(Projection::ParentRequestReply));
-        assert_eq!(approve.args["reply_to"], request.as_str());
-        assert_eq!(approve.args["message"], "approve_once");
+        assert_eq!(approve.projection(), Some(Projection::ParentRequestReply));
+        assert_eq!(approve.command().unwrap()["reply_to"], request.as_str());
+        assert_eq!(approve.command().unwrap()["message"], "approve_once");
         let deny = normalize(json!({"reply_to":request.as_str(),"message":"deny"})).unwrap();
-        assert_eq!(deny.args["message"], "deny");
+        assert_eq!(deny.command().unwrap()["message"], "deny");
         let answer =
             normalize(json!({"reply_to":request.as_str(),"message":"Use option A"})).unwrap();
-        assert_eq!(answer.args["message"], "Use option A");
+        assert_eq!(answer.command().unwrap()["message"], "Use option A");
         for bad in [
             json!({"reply_to":" ","message":"deny"}),
             json!({"reply_to":" request ","message":"deny"}),
@@ -1928,13 +1913,17 @@ mod tests {
     #[test]
     fn ask_parent_keeps_existing_compact_fields_and_bounded_question() {
         let call = normalize(json!({"intent":"ask_parent","message":"Which option?"})).unwrap();
-        assert_eq!(call.projection, Some(Projection::ParentQuestionAsk));
-        assert_eq!(call.args, json!({"question":"Which option?"}));
+        assert_eq!(call.projection(), Some(Projection::ParentQuestionAsk));
+        assert_eq!(
+            call.command().unwrap(),
+            &json!({"question":"Which option?"})
+        );
         let maximum = "x".repeat(bamboo_domain::PARENT_QUESTION_TEXT_MAX_BYTES);
         assert_eq!(
             normalize(json!({"intent":"ask_parent","message":maximum.clone()}))
                 .unwrap()
-                .args["question"]
+                .command()
+                .unwrap()["question"]
                 .as_str(),
             Some(maximum.as_str())
         );
@@ -1955,17 +1944,17 @@ mod tests {
         let call = normalize(json!({"intent":"inspect", "target":"child",
             "message":r#"{"view":"message","cursor":"cursor","message_id":"message"}"#}))
         .unwrap();
-        assert_eq!(call.args["cursor"], "cursor");
-        assert_eq!(call.args["message_id"], "message");
-        assert_eq!(call.args["max_bytes"], 4096);
+        assert_eq!(call.command().unwrap()["cursor"], "cursor");
+        assert_eq!(call.command().unwrap()["message_id"], "message");
+        assert_eq!(call.command().unwrap()["max_bytes"], 4096);
         assert_eq!(
-            normalize(json!({"intent":"inspect"})).unwrap().projection,
+            normalize(json!({"intent":"inspect"})).unwrap().projection(),
             Some(Projection::Tree)
         );
         assert_eq!(
             normalize(json!({"intent":"inspect","message":"forced_permission_audit"}))
                 .unwrap()
-                .projection,
+                .projection(),
             Some(Projection::ForcedPermissionAudit)
         );
         for args in [
@@ -2003,8 +1992,8 @@ mod tests {
         let normalized = normalize(json!({"intent":"inspect",
             "message":json!({"view":"tree","cursor":stale}).to_string()}))
         .unwrap();
-        assert_eq!(normalized.projection, Some(Projection::Tree));
-        assert_eq!(normalized.args["cursor"], stale);
+        assert_eq!(normalized.projection(), Some(Projection::Tree));
+        assert_eq!(normalized.command().unwrap()["cursor"], stale);
 
         let mut seen = Vec::new();
         let mut cursor = None;
@@ -2178,7 +2167,7 @@ mod tests {
     fn only_a_fresh_role_chat_projects_an_explicit_false_profile_flag() {
         let role = normalize(json!({"message":"task","role":"auditor"}))
             .unwrap()
-            .projection
+            .projection()
             .unwrap();
         let mut receipt = json!({"child_session_id":"child","status":"running_in_background"});
         let original = project(Projection::Chat, &receipt);
@@ -2202,7 +2191,7 @@ mod tests {
             json!({"intent":"control","message":"retry","target":"child"}),
             json!({"intent":"control","message":"cancel","target":"child"}),
         ] {
-            let projection = normalize(request).unwrap().projection.unwrap();
+            let projection = normalize(request).unwrap().projection().unwrap();
             assert!(project(projection, &receipt)
                 .get("named_profile_applied")
                 .is_none());
@@ -2258,9 +2247,9 @@ mod tests {
             "message": "diagnostics",
         }))
         .unwrap();
-        assert_eq!(call.args["action"], "get");
-        assert_eq!(call.args["view"], "diagnostics");
-        assert_eq!(call.projection, Some(Projection::Diagnostics));
+        assert_eq!(call.command().unwrap()["action"], "get");
+        assert_eq!(call.command().unwrap()["view"], "diagnostics");
+        assert_eq!(call.projection(), Some(Projection::Diagnostics));
         let projected = project(
             Projection::Diagnostics,
             &json!({
@@ -2390,7 +2379,7 @@ mod tests {
             let projection =
                 normalize(json!({"intent":"control", "target":"child", "message":action}))
                     .unwrap()
-                    .projection;
+                    .projection();
             for error in [
                 ToolError::InvalidArguments("private path".into()),
                 ToolError::Execution("private host detail".into()),

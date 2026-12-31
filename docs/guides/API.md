@@ -577,6 +577,12 @@ subscription can be read from session history. [HTTP quickstart](./GETTING_START
 
 Use a team when each part can be checked independently. For example, two members can review separate regions while the main session checks the accounting rule and adds the totals. A single short file, steps that depend on one another, or edits to the same lines usually work better in one session.
 
+##### Start a member or send a follow-up
+
+The model can call `SubAgent` with just `{"message":"Read server/routes.rs and report the authentication rule with line numbers."}`. Bamboo saves the first message with the new assignment before starting work. To ask for a clarification, check the receipt and send `{"target":"<actor_id>","message":"Does that rule include the health route?"}`. Omit role and model when continuing. A receipt confirms admission. Check the member's result for the answer.
+
+Use `session_message` to contact a separate Session with its own permissions. A peer address cannot be used as an owned Child target.
+
 ##### Assign the first batch
 
 Name the owners, say when to reuse them, specify the evidence you need, and explain when to check the original files. You can use the message directly in an ordinary Root session. HTTP clients send these examples to `POST /api/v1/chat`. They assume a configured default model and readable input files in the active workspace.
@@ -647,6 +653,12 @@ See the [Chat API](#create-chat-message) and [event and history examples](GETTIN
 适合把工作分成互不依赖且可单独验收的部分。比如两名成员各查一个地区的账单，主会话核对口径并汇总。只有一份短文件、第二步依赖第一步，或多人需要同时改同一段代码时，主会话直接做通常更简单。
 
 在普通主会话开启委派提示后，如果两项调查各自需要多次读取不同材料，主会话可以派一名合适的成员检查回归测试，自己同时追踪服务端请求。规划中的并行步骤提供了一次权衡分工成本的机会，不会自动启动成员或改变已有分工。
+
+##### 新建成员和追问
+
+模型可以直接调用 `SubAgent`，传入 `{"message":"阅读 server/routes.rs，给出认证规则和行号。"}`。Bamboo 先把首条消息和新任务一起保存，再启动成员。核对回执中的成员身份后，用 `{"target":"<actor_id>","message":"健康检查也适用这条规则吗？"}` 追问，省略角色和模型。收到回执表示派工已被接受，实际答案要看成员的工作结果。
+
+联系独立会话时使用 `session_message`。对方按自身权限处理，不能把其他会话的地址当作直属成员的 `target`。
 
 ##### 首批约定分工
 

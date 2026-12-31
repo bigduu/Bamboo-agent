@@ -47,6 +47,7 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Changed
 
+- Deliver a member’s first task and follow-ups through one `SubAgent` chat interface. The first message and the assignment are saved together (#5497).
 - Overlap missing Jiandu and Nova version checks with local setup in the default one-shot CLI. Downloads and installation still wait for session admission and local service reconciliation.
 - New OpenAI setups and the Docker example use `gpt-6.3-astra`. Unpinned
   OpenAI accounts use Responses for this model so agent tools work on the
