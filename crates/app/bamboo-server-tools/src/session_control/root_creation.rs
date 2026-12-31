@@ -31,6 +31,50 @@ pub struct SupervisedRootCreateRequest {
     pub thinking_mode: Option<RootThinkingMode>,
 }
 
+/// One independent Manager per objective, even when every objective belongs
+/// to the same Project. Destination selection is explicit on this route.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Goal {
+    scope: GoalScope,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GoalScope {
+    Standalone,
+    Project,
+}
+
+impl Goal {
+    pub(super) fn prepare(
+        self,
+        request: &mut SupervisedRootCreateRequest,
+    ) -> Result<(), ToolError> {
+        request.validate()?;
+        match (self.scope, request.project_id.is_some()) {
+            (GoalScope::Standalone,false) | (GoalScope::Project,true) => {},
+            _ => return Err(ToolError::InvalidArguments(
+                "goal.scope=project requires a verified project_id and workspace_path from scope. For intentionally unassigned work use goal.scope=standalone and omit both fields. Never infer a Project.".into()
+            )),
+        }
+        // Keep this input stable across retries. The Host fingerprints these
+        // bytes and checks the original caller, workspace and subscription.
+        const INSTRUCTION:&str=concat!(
+            "Manage this single goal in this Session. Keep the user's constraints and acceptance criteria. ",
+            "Create a Task graph with one independently verifiable step per work item. Use dependsOn for prerequisites. ",
+            "For parallel work use one isolated SubAgent per ready step in bounded waves, with disjoint writes. ",
+            "Keep detailed evidence in its Worker. Advance independent work, then use SubAgent intent=wait for outstanding children. Avoid status polling. ",
+            "On timeout or failure check the affected child and any side effects. Continue the same child for safe corrections. Never repeat an uncertain write. ",
+            "Review actual evidence before marking criteriaMet. Resolve local blockers, escalate missing authority, decisions and unresolved risks. ",
+            "Deliver one summary with the result, evidence and remaining risks. Preserve any required user acceptance.\n\nGoal\n"
+        );
+        request.message.insert_str(0, INSTRUCTION);
+        request.notify_on_material_event = true;
+        request.validate()
+    }
+}
+
 impl SupervisedRootCreateRequest {
     pub fn validate(&self) -> Result<(), ToolError> {
         if self.project_id.is_some() != self.workspace_path.is_some() {
@@ -184,6 +228,58 @@ pub(super) fn request_schema() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manager_requires_an_explicit_destination_and_reuses_one_operation() {
+        use super::super::SessionControlArgs;
+        let request = json!({"operation_id":uuid::Uuid::new_v4(),"expected_state_revision":4,"message":"Review compatibility"});
+        let prepare = |goal: Value,
+                       request: Value|
+         -> Result<SupervisedRootCreateRequest, String> {
+            let SessionControlArgs::Create { mut request, goal } =
+                serde_json::from_value(json!({"action":"create","request":request,"goal":goal}))
+                    .map_err(|e| e.to_string())?
+            else {
+                unreachable!()
+            };
+            goal.unwrap()
+                .prepare(&mut request)
+                .map_err(|e| e.to_string())?;
+            Ok(request)
+        };
+        let assigned = json!({"scope":"project"});
+        let independent = json!({"scope":"standalone"});
+        for invalid in [
+            json!(null),
+            json!({}),
+            json!({"scope":"auto"}),
+            assigned.clone(),
+        ] {
+            assert!(prepare(invalid, request.clone()).is_err());
+        }
+        let first = prepare(independent.clone(), request.clone()).unwrap();
+        assert!(first.notify_on_material_event && first.project_id.is_none());
+        assert!(first.message.contains("SubAgent intent=wait"));
+        assert!(first.message.contains("Never repeat an uncertain write"));
+        assert!(
+            first.message.contains("Task graph") && first.message.ends_with("Review compatibility")
+        );
+        let retry = prepare(independent.clone(), request.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(first).unwrap(),
+            serde_json::to_value(retry).unwrap()
+        );
+        let mut explicit = request;
+        explicit["project_id"] = json!("only-project");
+        assert!(prepare(assigned.clone(), explicit.clone()).is_err());
+        explicit["workspace_path"] = json!("/verified");
+        assert!(prepare(independent, explicit.clone()).is_err());
+        let bound = prepare(assigned.clone(), explicit.clone()).unwrap();
+        assert_eq!(bound.project_id.unwrap().as_str(), "only-project");
+        assert_eq!(bound.workspace_path.as_deref(), Some("/verified"));
+        explicit["message"] = json!("x".repeat(16384));
+        assert!(prepare(assigned, explicit).is_err());
+    }
 
     #[test]
     fn standalone_location_is_optional_and_bound_requests_keep_their_wire_encoding() {
