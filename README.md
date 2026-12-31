@@ -190,6 +190,14 @@ The on-demand build sent the first task earlier in all 12 pairs, with a median p
 
 ### When to delegate
 
+When another session already holds a fact, [ask it directly](./docs/guides/SESSION_MESSAGING.md#send-and-reply).
+For a question or answer consisting only of ASCII identifiers, a `scope=current_user`
+`send` or `reply` can set `message_fields` to the requested count (1–16).
+For example, `"message":"build-42 linux_x64","message_fields":2` checks for
+two identifiers made of letters, digits, underscores or hyphens, separated by one space.
+Omit the check for prose or other formats. A mismatch rejects that attempt before
+delivery. Each sender chooses independently. The check verifies shape only.
+
 On ten small ledger and table-join inputs, a two-worker team got one more answer right and took longer. Start with one session for work this small.
 
 | DeepSeek V4.1 Flash · local run | Correct | Median CLI time | Total requests |

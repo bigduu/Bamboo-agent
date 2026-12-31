@@ -54,6 +54,8 @@ the SemVer sections below are retained for the historical `0.x` releases.
   first request (#3918).
 - Raised the minimum supported Rust version from 1.84 to 1.95 to match the
   locked dependency graph, with an explicit MSRV CI lane and graph audit.
+- Local peer questions and replies can use `message_fields` to check the count
+  and format of ASCII identifiers before sending. Free text remains supported (#5496).
 
 ### Fixed
 
