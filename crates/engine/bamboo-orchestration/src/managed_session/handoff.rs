@@ -124,7 +124,17 @@ pub fn worker_handoff_context(session: &Session, run_id: Option<&str>) -> Option
             end = SUMMARY_END,
         );
         if super::goal::active(session) {
-            body.push_str("\n\nSend all ready SubAgent assignments together. The Host waits for this batch automatically. Combine Task updates and launches in one turn. Review the actual receipts before accepting a step. Use one untargeted wait only if work remains outstanding.");
+            if session.task_list.is_none() {
+                body.push_str(concat!(
+                    "\n\nFor a self-contained read-only computation, if Task.dispatch is available, use it now. Send just ONE Task call with ",
+                    r#"{"dispatch":{"mode":"ready","rework":[{"id":"step_id","message":"specific correction"}]},"tasks":[...]}."#,
+                    " Give every Worker one pending step with id, self-contained content (input, rule, exact reply format), and dependsOn IDs. ",
+                    "The Host launches a distinct SubAgent per step, waits, sends each specified correction to its original Worker after the first receipt, then attaches the latest direct prerequisite results automatically. ",
+                    "Omit rework when unnecessary. Do not put corrections in initial instructions or create extra steps for them. Do not launch separately. ",
+                    "Only use this when provisional results may flow downstream before your review. For writes or prior approval use manual delegation."
+                ));
+            }
+            body.push_str("\n\nReview actual receipts before accepting any steps. For Host dispatch, inspect all results, correct mistakes on the original Workers, then mark verified steps together in one Task update and report. If execution stops early, resume manually from existing receipts. Never repeat an admitted launch. For manual dispatch send ready assignments together. The Host waits for this batch automatically.");
         }
         if report_git {
             body.push_str("\n\n");

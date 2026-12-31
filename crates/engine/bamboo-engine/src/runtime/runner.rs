@@ -8,6 +8,7 @@ use bamboo_agent_core::{AgentError, Session};
 
 pub(crate) mod auxiliary_budget;
 mod desktop;
+pub(crate) mod goal_dispatch;
 pub mod image_fallback;
 mod logging;
 mod loop_execution;

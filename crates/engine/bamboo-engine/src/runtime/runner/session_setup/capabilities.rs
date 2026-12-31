@@ -69,6 +69,7 @@ pub(crate) async fn round_schemas(
         _ => None,
     };
     let mut schemas = resolve_tool_schemas_for_round(config, tools, session);
+    super::super::goal_dispatch::offer(session, config, tools, &mut schemas);
     // For a bounded parallel Read assignment the parent waits for its own
     // children only. Leave the registry, permission checks and other rounds
     // untouched. Never change a schema with required condition parameters.

@@ -39,7 +39,10 @@ impl SupervisedChildWait {
             || main.root_final_message_candidate.is_some()
             || receipt.role != Role::Tool
             || receipt.tool_success != Some(true)
-            || !matches!(meta["tool_name"].as_str(), Some("SubAgent" | "Task"))
+            || !matches!(
+                meta["tool_name"].as_str(),
+                Some("SubAgent" | "Task" | "session_message")
+            )
             || join["run_id"] != fence.run_id
             || join["admitted_through"] != main.session_inbox_admission()?.last_admitted_sequence
         {
