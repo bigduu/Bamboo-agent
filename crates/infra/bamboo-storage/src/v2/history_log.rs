@@ -426,11 +426,22 @@ pub(super) fn history_was_replaced(error: &io::Error) -> bool {
 // A current read can straddle a durable replacement: Main was read before
 // rename, but the old generation was retired before we could open it.
 // Snapshot, index and writer reads must stay tied to their original bytes.
-pub(super) fn hydrate_current(
+pub(super) fn hydrate_current(main: &Path, bytes: Vec<u8>, limit: usize) -> io::Result<Vec<u8>> {
+    Ok(hydrate_snapshot(main, bytes, limit)?.bytes)
+}
+
+/// The range, if present, is the logical top-level messages array produced
+/// by this read. It never describes an inline field or the provider stream.
+pub(super) struct Hydrated {
+    pub(super) bytes: Vec<u8>,
+    pub(super) messages: Option<(Uuid, std::ops::Range<usize>)>,
+}
+
+pub(super) fn hydrate_snapshot(
     main: &Path,
     mut bytes: Vec<u8>,
     limit: usize,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<Hydrated> {
     const MAX_REPLACEMENTS: usize = 3;
     let mut replacements = 0;
     loop {
@@ -481,7 +492,7 @@ pub(super) fn hydrate_observed(
     limit: usize,
     observe: impl FnMut(Stream, &Path, &File, u64),
 ) -> io::Result<Vec<u8>> {
-    hydrate_inner(main, bytes, limit, observe, None, |_| {})
+    Ok(hydrate_inner(main, bytes, limit, observe, None, |_| {})?.bytes)
 }
 
 // JSONL objects occupy the same bytes in the hydrated snapshot, except
@@ -618,7 +629,7 @@ pub(super) fn checked(
     bytes: Vec<u8>,
     logs: &mut Vec<CheckedLog>,
 ) -> io::Result<Vec<u8>> {
-    hydrate_inner(main, bytes, usize::MAX, |_, _, _, _| {}, Some(logs), |_| {})
+    Ok(hydrate_inner(main, bytes, usize::MAX, |_, _, _, _| {}, Some(logs), |_| {})?.bytes)
 }
 fn hydrate_inner(
     main: &Path,
@@ -627,16 +638,20 @@ fn hydrate_inner(
     mut observe: impl FnMut(Stream, &Path, &File, u64),
     mut checked: Option<&mut Vec<CheckedLog>>,
     mut on_open_error: impl FnMut(&Path),
-) -> io::Result<Vec<u8>> {
+) -> io::Result<Hydrated> {
     let bytes = if !cold_main::is_archived(&bytes) && bytes.contains(&0) {
         super::checkpoint_log::decode(bytes, limit)?
     } else {
         bytes
     };
     if memchr::memmem::find(&bytes, b"_bamboo_jsonl_v1").is_none() {
-        return Ok(bytes);
+        return Ok(Hydrated {
+            bytes,
+            messages: None,
+        });
     }
     let mut result = Vec::new();
+    let mut messages = None;
     let mut start = 0;
     for (kind, value) in fields(&bytes)? {
         let Some(prefix) = reference(value)? else {
@@ -647,6 +662,7 @@ fn hydrate_inner(
         let path = kind.path(main, prefix.generation);
         let mut file = open(&path, false).inspect_err(|_| on_open_error(&path))?;
         observe(kind, &path, &file, prefix.bytes);
+        let array_start = result.len();
         let rows = read_array(
             &mut file,
             &prefix,
@@ -655,6 +671,9 @@ fn hydrate_inner(
             bytes.len() - offset,
             checked.is_some(),
         )?;
+        if kind == Stream::Messages {
+            messages = Some((prefix.generation, array_start..result.len()));
+        }
         if let Some(logs) = &mut checked {
             logs.push(CheckedLog {
                 generation: prefix.generation,
@@ -667,13 +686,19 @@ fn hydrate_inner(
         start = offset + value.get().len();
     }
     if start == 0 {
-        return Ok(bytes);
+        return Ok(Hydrated {
+            bytes,
+            messages: None,
+        });
     }
     result.extend_from_slice(&bytes[start..]);
     if result.len() > limit {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
-    Ok(result)
+    Ok(Hydrated {
+        bytes: result,
+        messages,
+    })
 }
 
 // Caches of recent messages, status and recovery candidates must observe

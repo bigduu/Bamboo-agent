@@ -1237,7 +1237,11 @@ impl SessionMessageEnvelope {
 /// marker carrying the full idempotency-defining envelope semantics, not
 /// against cursor membership alone.
 pub fn is_matching_session_message(message: &Message, envelope: &SessionMessageEnvelope) -> bool {
-    validate_session_message_match(message, envelope).is_ok()
+    // Transcript scans can reject unrelated rows without rendering the input
+    // and its proof for each one. Keep diagnostic ordering in the validator.
+    message.id == envelope.id.as_str()
+        && message.role == Role::User
+        && validate_session_message_match(message, envelope).is_ok()
 }
 
 pub(super) fn validate_session_message_match(
@@ -3194,6 +3198,30 @@ pub trait SessionActivationPort: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_match_requires_the_full_proof_and_preserves_diagnostic_order() {
+        let mut input = SessionMessageEnvelope::user_input("root", "same content");
+        let original = input.to_provider_message().unwrap();
+        assert!(is_matching_session_message(&original, &input));
+
+        let mut unrelated = original.clone();
+        unrelated.id.push_str("-other");
+        assert!(!is_matching_session_message(&unrelated, &input));
+        let mut wrong_role = original.clone();
+        wrong_role.role = Role::Assistant;
+        assert!(!is_matching_session_message(&wrong_role, &input));
+        let mut missing_proof = original;
+        missing_proof.metadata = None;
+        assert!(!is_matching_session_message(&missing_proof, &input));
+
+        input.target_session_id.clear();
+        assert!(!is_matching_session_message(&unrelated, &input));
+        assert_eq!(
+            validate_session_message_match(&unrelated, &input),
+            Err("input envelope cannot be rendered as a message")
+        );
+    }
 
     #[test]
     fn task_retry_distinguishes_prompt_refresh_from_other_inputs() {
