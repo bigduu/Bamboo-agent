@@ -130,6 +130,7 @@ Bind a scheduled role to a [named cluster](./docs/config-reference.md#restrict-a
 
 ### Keep a task moving
 
+- **Divide longer investigations.** With Agent Team guidance enabled, give each independent check a goal and the evidence you need. Bamboo can suggest splitting a long investigation while keeping a single batch of reads local. The coordinator checks the results and handles gaps. [See an example](./docs/guides/API.md#continue-in-the-same-session).
 - **Resume and steer.** Continue a saved session with `bamboo -s SESSION_ID -p "Check the failing test again."`. During a run, [queue a correction](./docs/session-guidance.md) for the next model call or the next run. In long conversations the default context strategy lets the agent retrieve earlier turns from [local history](./docs/architecture.md#sessions-and-recovery). [Adaptive retention](./docs/guides/GETTING_STARTED.md#try-adaptive-retrieval-windows) keeps extra evidence while it fits below the compression trigger.
 - **Track commitments.** Confirm a suggested [Ledger todo](./docs/guides/API.md#ledger-todos), change its due date, snooze a reminder or mark it done. Use [schedules](./docs/config-reference.md#schedules-schedulesjson) for recurring tasks and [workflows](./docs/guides/WORKFLOW-DEFINITION-AUTHORING.md) for repeatable steps.
 - **Remember decisions.** Ask [Jiandu](#local-memory) to save or retrieve a project decision across sessions. Project memory requires a project binding. Automatic recall is optional.

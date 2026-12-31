@@ -19,9 +19,10 @@ const COMPARE: &str = "[Delta review] Match the unverified reply to its assignme
 const REVISITED: &str = "[Delta review] Your Read used a path mentioned in the assignment. Match the unverified reply to this assignment before tracing further. Recheck only gaps, conflicts, changes or required checks. Never guess paths.";
 const WINDOW: usize = 96;
 
-const ASSIGNED: &str = "[Input ownership] Leave the last batch's accepted chat assignments to their owners, including linked inputs. Advance separate work. Revisit assigned inputs for gaps, conflicts, changes or required checks.";
-const DELIVERED: &str = "[Member findings] Match the unverified report to this turn's assignment. Combine supported findings with your own work now if sufficient. Reopen only specific gaps, conflicts, changed inputs or required checks.";
-const AFTER_LOCAL_READ: &str = "[Member findings] Match this unverified report to the current assignment. Merge supported findings. Recheck only gaps, conflicts, changes or required checks. Follow exact authorized paths from the user request or your own Read results. Never guess paths.";
+const ASSIGNED: &str = "[Input ownership] Keep the goal and acceptance criteria. Leave assigned inputs and links to their owners. Do separate work. Recheck only gaps, conflicts, changes or required checks.";
+const OWNER_PENDING: &str = "[Owner pending] No report yet for this assignment. Finish your part. If blocked, use only available waiting options. Save budget for conflicts and required checks. Avoid retracing assigned inputs.";
+const DELIVERED: &str = "[Member findings] Match the unverified report to the goal and required fields. Use supported findings directly. Reopen only gaps, conflicts, changes or required checks.";
+const AFTER_LOCAL_READ: &str = "[Member findings] Check unverified fields against the assignment. Merge supported findings now. Reopen only gaps, conflicts, changes or required checks on authorized paths from the user or your own Read results. Never guess paths.";
 
 // The Host can resume from a Child outcome without a new Human activation.
 // Bind the exact sequence of inbox rows starting at the latest human input,
@@ -114,7 +115,9 @@ pub(super) fn advice(
                     .as_ref()
                     .is_some_and(|m| m["tool_name"] == "SubAgent")
             });
-    let review = !dispatched
+    // The first separate Read batch after an accepted chat is also a
+    // decision point. Do not add the same reminder to later local batches.
+    let progress = !dispatched
         && last.role == Role::Tool
         && last
             .metadata
@@ -125,9 +128,15 @@ pub(super) fn advice(
             .iter()
             .rev()
             .take(WINDOW)
-            .find(|row| row.role == Role::User)
-            .is_some_and(team_outcome);
-    if !(team_outcome(last) || dispatched || review)
+            .find(|m| {
+                m.role == Role::User
+                    || (m.role == Role::Tool
+                        && m.metadata
+                            .as_ref()
+                            .is_some_and(|v| v["tool_name"] == "SubAgent"))
+            })
+            .is_some_and(|m| m.role == Role::Tool || team_outcome(m));
+    if !(team_outcome(last) || dispatched || progress)
         || !session.root_orchestration_prompt_enabled()
         || session.task_list.is_some()
         || session.has_runtime_wait()
@@ -152,9 +161,11 @@ pub(super) fn advice(
     let mut batch = false;
     let mut chat = false;
     let mut local_read = false;
+    let mut follows_assignment = false;
     for (i, row) in rows.iter().enumerate() {
         match row.role {
             Role::Assistant if pending.is_empty() => {
+                follows_assignment = batch && chat;
                 pending = row.tool_calls.as_deref()?;
                 batch = !pending.is_empty();
                 chat = false;
@@ -164,7 +175,7 @@ pub(super) fn advice(
                 pending = remaining;
                 let meta = row.metadata.as_ref()?;
                 if call.id.is_empty()
-                    || (review && !call_ids.insert(&call.id))
+                    || !call_ids.insert(&call.id)
                     || row.tool_call_id.as_deref() != Some(&call.id)
                     || meta["tool_name"] != call.function.name
                 {
@@ -181,6 +192,18 @@ pub(super) fn advice(
                     }
                 }
                 let read = success && call.function.name == "Read";
+                if follows_assignment && reports.is_empty() {
+                    follows_assignment = read
+                        && call.tool_type == "function"
+                        && !row.content.trim().is_empty()
+                        && unique_json(&call.function.arguments)
+                            .ok()
+                            .is_some_and(|args| {
+                                args["file_path"]
+                                    .as_str()
+                                    .is_some_and(|path| !path.trim().is_empty())
+                            });
+                }
                 local_read |= read;
                 batch &= read;
             }
@@ -208,7 +231,15 @@ pub(super) fn advice(
             DELIVERED
         };
         Some(advice.into())
-    } else if review && pending.is_empty() && owners.len() == 1 && reports.len() == 1 {
+    } else if progress
+        && pending.is_empty()
+        && owners.len() == 1
+        && reports.is_empty()
+        && batch
+        && follows_assignment
+    {
+        Some(OWNER_PENDING.into())
+    } else if progress && pending.is_empty() && owners.len() == 1 && reports.len() == 1 {
         delta_review(rows, owners.values().next()?)
     } else {
         (pending.is_empty() && batch && chat).then(|| ASSIGNED.into())

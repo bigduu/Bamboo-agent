@@ -169,6 +169,78 @@ fn read(root: &mut Session, id: &str, path: &str) {
 }
 
 #[tokio::test]
+async fn owner_pending_is_ephemeral_and_only_after_the_first_separate_read_batch() {
+    let _lock = isolate_prompt_safe_env_cache().await;
+    let (mut root, config, tools) = fixture(false);
+    for id in ["one", "two"] {
+        read(&mut root, id, "/private-entry.py");
+        let durable = root.messages.clone();
+        let llm = request(&mut root, &config, &tools).await;
+        assert_eq!(root.messages, durable);
+        let wire = llm.requested_messages.lock().unwrap();
+        let notes: Vec<_> = wire
+            .iter()
+            .filter(|msg| msg.content.contains("[Owner pending]"))
+            .collect();
+        assert_eq!(notes.len(), usize::from(id == "one"));
+        for note in notes {
+            assert!(note.content.contains("use only available waiting options"));
+            assert!(note.content.contains("required checks"));
+            assert!(!note.content.contains("private-"));
+        }
+    }
+}
+
+#[test]
+fn owner_pending_requires_an_intact_assignment_and_read() {
+    for case in [
+        "ok",
+        "failed",
+        "empty",
+        "repeat",
+        "mismatch",
+        "changed",
+        "incomplete",
+        "no_writer",
+        "bad_path",
+        "plan",
+        "cancelled",
+    ] {
+        let (mut root, mut config, tools) = fixture(false);
+        read(&mut root, "local", "/private/entry.py");
+        match case {
+            "failed" => root.messages[4].tool_success = Some(false),
+            "empty" => root.messages[4].content.clear(),
+            "repeat" => {
+                root.messages[1].tool_calls.as_mut().unwrap()[0].id = "local".into();
+                root.messages[2].tool_call_id = Some("local".into());
+            }
+            "mismatch" => root.messages[4].tool_call_id = Some("other".into()),
+            "changed" => root.messages[2].metadata.as_mut().unwrap()["tool_name"] = json!("Read"),
+            "incomplete" => root.messages[3]
+                .tool_calls
+                .as_mut()
+                .unwrap()
+                .push(ToolCall::function("missing", "Read", "{}")),
+            "no_writer" => {
+                config.persistence = None;
+            }
+            "bad_path" => {
+                root.messages[3].tool_calls.as_mut().unwrap()[0]
+                    .function
+                    .arguments = "{}".into()
+            }
+            "plan" => config.permission_mode = Some(bamboo_domain::PermissionMode::Plan),
+            "cancelled" => root.messages[2].tool_success = Some(false),
+            _ => {}
+        }
+        let note =
+            super::super::handoff::advice(&root, &config, &browser_history_prepared(&root), &tools);
+        assert_eq!(note.is_some(), case == "ok", "{case}");
+    }
+}
+
+#[tokio::test]
 async fn fixed_report_survives_local_reads_without_repeating_the_same_review() {
     let _lock = isolate_prompt_safe_env_cache().await;
     let (mut root, config, tools) = fixture(true);

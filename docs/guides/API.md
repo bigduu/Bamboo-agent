@@ -606,6 +606,10 @@ List each path explicitly when assigning a check to a built-in `explorer`. For a
 
 ##### Continue in the same session
 
+With Agent Team guidance enabled for an ordinary Root, give each check an entry, a goal and the evidence to return. For example, ask one member to trace pricing from its failing test while you trace billing. Compare the findings against the acceptance criteria and reopen only missing, changed or conflicting evidence and required checks.
+
+The first decision can use successful Read batches from the immediately preceding comparable turn. One batch suggests local work. Several batches with additional inputs can justify considering a split. An older archive is never used for this estimate. If the new request and previous answer remain fully visible, the coordinator can still consider the new work on its own merits. A suggestion grants no authority. Complete short Read reports may omit repeated parent identifiers in model input. Inspection and durable history retain the original.
+
 Wait for the batch to finish, then substitute the returned `session_id`. Leaving the flag out preserves the setting. Asking for a plan alone leaves the choice to delegate to the model.
 
 ```json
@@ -680,6 +684,10 @@ See the [Chat API](#create-chat-message) and [event and history examples](GETTIN
 向内建 `explorer` 派工时，请逐项列出文件路径。如果它在同一批次完成一至四次完整读取并随即提交简短结论，Host 可以向派工的 Worker 提示实际读取次数。每条路径都必须与本次派工匹配，复用成员时也一样。计数不包含文件内容，不授予权限，结论仍需核验。
 
 ##### 继续同一会话
+
+普通 Root 开启 Agent Team 提示后，可以为每项检查给出入口、目标和返回证据。例如，成员从计价失败用例追查依赖，主会话同时核对账单。主会话按验收条件合并结论，遇到证据缺失、变更、冲突或必须复核的内容再查原件。
+
+首轮决策可参考上一道同类任务中实际成功的读取批次。一批能看完的工作适合本地处理，多批追查额外输入的任务才值得考虑分工。归档过的历史不参与估算。只要上一轮完整答复与新请求仍然可见，协调人仍可依据新任务本身判断是否分工。提示不会授予权限。已核对来源的简短读取回执在模型输入中省去重复的父会话标识，原始回执和历史保持完整。
 
 等本批完成，使用返回的 `session_id` 替换占位符。后续消息省略委派选项就会沿用原选择。下例只要求规划和交付，模型仍能自行决定是否派工。
 
