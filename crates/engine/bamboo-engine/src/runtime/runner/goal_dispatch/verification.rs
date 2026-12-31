@@ -149,21 +149,86 @@ fn integer(text: &str) -> Option<i64> {
     (value.to_string() == text).then_some(value)
 }
 
+fn deterministic_rule(criteria: &[String]) -> Option<&str> {
+    let [rule] = criteria else { return None };
+    (rule == "sum_i64" || rule.strip_prefix("exact=").is_some_and(valid_text)).then_some(rule)
+}
+
 fn matches<'a>(
     criteria: &[String],
     result: &str,
     mut inputs: impl Iterator<Item = &'a str>,
 ) -> Option<&'static str> {
-    let [rule] = criteria else { return None };
+    let rule = deterministic_rule(criteria)?;
     if let Some(expected) = rule.strip_prefix("exact=") {
-        return (valid_text(expected) && expected == result).then_some("exact");
-    }
-    if rule != "sum_i64" {
-        return None;
+        return (expected == result).then_some("exact");
     }
     let first = integer(inputs.next()?)?;
     let sum = inputs.try_fold(first, |acc, value| acc.checked_add(integer(value)?))?;
     (integer(result)? == sum).then_some("sum_i64")
+}
+
+fn matching_rule(wave: &Wave<'_>, index: usize) -> Option<&'static str> {
+    let task = wave.plan.items.get(index)?;
+    let row = wave.results.get(&index)?;
+    let inputs = task
+        .depends_on
+        .iter()
+        .map(|dep| {
+            let slot = wave.plan.items.iter().position(|input| input.id == *dep)?;
+            Some(wave.results.get(&slot)?.text.as_str())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    matches(&task.completion_criteria, &row.text, inputs.into_iter())
+}
+
+pub(super) const REVIEW_DECLINED: &str = "Task updates not saved. A verified Goal needs a current Child result matching its deterministic criterion. Keep the item open, report the discrepancy or ask the same Child to correct it, then review again.";
+
+// The Manager can review individual items after automatic verification
+// declined the whole graph. C1 names a criterion, it does not prove it.
+pub(in crate::runtime::runner) async fn validate_review(
+    session: &Session,
+    config: &AgentLoopConfig,
+    call: &ToolCall,
+    next: &TaskList,
+) -> Result<(), &'static str> {
+    let Some(plan) = session.task_list.as_ref().filter(|_| goal::active(session)) else {
+        return Ok(());
+    };
+    let Some(snapshot) = admitted_snapshot(session) else {
+        return Ok(());
+    };
+    if !snapshot.source.verify_results || !snapshot.matches_plan(plan) {
+        return Ok(());
+    }
+    let changed = plan
+        .items
+        .iter()
+        .zip(&next.items)
+        .enumerate()
+        .filter_map(|(i, (prior, item))| {
+            (prior.status != TaskItemStatus::Completed
+                && item.status == TaskItemStatus::Completed
+                && deterministic_rule(&prior.completion_criteria).is_some())
+            .then_some(i)
+        })
+        .collect::<Vec<_>>();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let Some(State::Ready(wave)) = inbox::fold_history(session, Some(call)) else {
+        return Err(REVIEW_DECLINED);
+    };
+    let stale = wave.stale().ok_or(REVIEW_DECLINED)?;
+    if changed
+        .into_iter()
+        .any(|i| stale.contains(&i) || matching_rule(&wave, i).is_none())
+    {
+        return Err(REVIEW_DECLINED);
+    }
+    wave.verify_latest(config, session)
+        .await
+        .ok_or(REVIEW_DECLINED)
 }
 
 pub(super) fn check(session: &Session, wave: &Wave<'_>, committed: bool) -> Option<Check> {
@@ -191,15 +256,7 @@ pub(super) fn check(session: &Session, wave: &Wave<'_>, committed: bool) -> Opti
         if !actors.insert(&row.actor) || row.revision.number == 0 {
             return None;
         }
-        let inputs = task
-            .depends_on
-            .iter()
-            .map(|dep| {
-                let slot = wave.plan.items.iter().position(|input| input.id == *dep)?;
-                Some(wave.results.get(&slot)?.text.as_str())
-            })
-            .collect::<Option<Vec<_>>>()?;
-        let rule = matches(&task.completion_criteria, &row.text, inputs.into_iter())?;
+        let rule = matching_rule(wave, i)?;
         let proof = format!(
             "Host verified {rule} at revision {} using Worker {} result {}",
             row.revision.number,

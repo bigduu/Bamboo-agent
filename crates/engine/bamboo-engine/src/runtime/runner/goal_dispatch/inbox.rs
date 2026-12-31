@@ -217,11 +217,29 @@ fn repair<'a>(
 }
 
 pub(super) fn fold(session: &Session) -> Option<State<'_>> {
+    fold_history(session, None)
+}
+
+pub(super) fn fold_history<'a>(
+    session: &'a Session,
+    review: Option<&ToolCall>,
+) -> Option<State<'a>> {
     let plan = session.task_list.as_ref()?;
     if plan.session_id != session.id {
         return None;
     }
     let (ledger, mut history) = plan_history(session)?;
+    // A status write is checked before its Tool receipt exists. Exclude
+    // only that exact in-flight Assistant call, never an earlier turn.
+    if let Some(call) = review {
+        let (intent, previous) = history.split_last()?;
+        if intent.role != Role::Assistant
+            || intent.tool_calls.as_deref() != Some(std::slice::from_ref(call))
+        {
+            return None;
+        }
+        history = previous;
+    }
     // A new user message, manual call, extra tool, interrupted checkpoint,
     // incomplete batch or duplicate receipt gives control back to the model.
     let [request, receipt, rest @ ..] = history else {
@@ -270,9 +288,10 @@ pub(super) fn fold(session: &Session) -> Option<State<'_>> {
                 return None;
             };
             let (reply, rest) = tail.split_first()?;
-            if discovery(intent, reply) || wave.review_update(call, reply).is_some() {
+            let declined = rejected_task(call, intent, reply, verification::REVIEW_DECLINED);
+            if declined || discovery(intent, reply) || wave.review_update(call, reply).is_some() {
                 history = rest;
-                if history.is_empty() {
+                if history.is_empty() && review.is_none() {
                     return None;
                 }
                 continue;
@@ -385,10 +404,14 @@ pub(super) fn fold(session: &Session) -> Option<State<'_>> {
 }
 
 #[cfg(test)]
+#[path = "review_tests.rs"]
+mod review_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn send(
+    pub(super) fn send(
         parent: &Session,
         child: &Session,
     ) -> (

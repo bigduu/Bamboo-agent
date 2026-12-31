@@ -20,7 +20,7 @@ mod verification;
 use inbox::{fold, State};
 pub(super) use revisions::reopen_changed_results;
 use revisions::Revision;
-pub(super) use verification::{retract_unreported, status_receipt};
+pub(super) use verification::{retract_unreported, status_receipt, validate_review};
 
 pub(crate) const VERIFICATION_ORIGIN: &str = "host_goal_verification";
 pub(crate) const ORIGIN: &str = "host_goal_dispatch";
@@ -411,21 +411,25 @@ fn paired<'a>(tools: &'a [Message], call: &ToolCall) -> Option<&'a Message> {
         .then_some(t)
 }
 
+fn rejected_task(call: &ToolCall, request: &Message, notice: &Message, reason: &str) -> bool {
+    request.role == Role::Assistant
+        && call.function.name == "Task"
+        && !call.id.is_empty()
+        && notice.role == Role::Tool
+        && notice.tool_call_id.as_ref() == Some(&call.id)
+        && notice.tool_success == Some(false)
+        && notice.content == reason
+        && notice
+            .metadata
+            .as_ref()
+            .is_some_and(|m| m["tool_name"] == "Task")
+}
+
 // Skip only the two pre-commit failures. Neither a mixed turn nor a generic
 // tool error proves that the Manager has not already started work.
 fn rejected_plan(request: &Message, notice: &Message) -> bool {
     if let Some([call]) = request.tool_calls.as_deref() {
-        return request.role == Role::Assistant
-            && call.function.name == "Task"
-            && !call.id.is_empty()
-            && notice.role == Role::Tool
-            && notice.tool_call_id.as_ref() == Some(&call.id)
-            && notice.tool_success == Some(false)
-            && notice.content == INVALID_PLAN
-            && notice
-                .metadata
-                .as_ref()
-                .is_some_and(|m| m["tool_name"] == "Task");
+        return rejected_task(call, request, notice, INVALID_PLAN);
     }
     // An all-rejected JSON turn never reached a tool. The runtime stores its
     // private rejection immediately after the assistant.
@@ -663,15 +667,19 @@ mod tests {
     }
 
     fn assigned_with_verification(verify_results: bool) -> Session {
+        assigned_with_rules(verify_results, ["exact=2", "exact=3", "sum_i64"])
+    }
+
+    pub(super) fn assigned_with_rules(verify_results: bool, rules: [&str; 3]) -> Session {
         use bamboo_domain::*;
         let mut source = Session::new(DEFAULT_SUPERVISOR_SESSION_ID, "model");
         let incarnation_id = uuid::Uuid::new_v4();
         source.authority_identity = SessionAuthorityIdentity::Supervisor { incarnation_id };
         let mut list = plan().1;
         list.session_id.clone_from(&source.id);
-        list.items[0].completion_criteria = vec!["exact=2".into()];
-        list.items[1].completion_criteria = vec!["exact=3".into()];
-        list.items[2].completion_criteria = vec!["sum_i64".into()];
+        for (task, rule) in list.items.iter_mut().zip(rules) {
+            task.completion_criteria = vec![rule.into()];
+        }
         source.set_task_list(list);
         source.set_task_list_version_meta("3");
         let graph = GoalTaskSource {
