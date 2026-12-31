@@ -246,6 +246,25 @@ async fn project_opt_in_reaches_a_real_local_reviewer_and_waits() {
     let id = state.reviewer.lock().unwrap().clone().unwrap();
     let reviewer = store.expect_session(&id).await;
     assert_eq!(reviewer.last_run_status().as_deref(), Some("completed"));
+    // A terminal notice can race a failed wait. Verify the tool receipts
+    // independently of the completion text returned by the provider.
+    for (owner, call, succeeded) in [
+        (&parent, "coordinator", true),
+        (&parent, "wait-coordinator", true),
+        (&coordinator, "shadowed", false),
+        (&coordinator, "review", true),
+        (&coordinator, "wait-review", true),
+        (&coordinator, "revoked", false),
+        (&reviewer, "inspect-file", true),
+    ] {
+        let outcomes: Vec<_> = owner
+            .messages
+            .iter()
+            .filter(|m| m.tool_call_id.as_deref() == Some(call))
+            .map(|m| m.tool_success)
+            .collect();
+        assert_eq!(outcomes, vec![Some(succeeded)], "{call}");
+    }
     assert_eq!(reviewer.spawn_depth, 2);
     assert_eq!(
         store
