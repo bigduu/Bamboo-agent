@@ -161,9 +161,15 @@ impl SessionMessageTool {
             .current_user_messaging()
             .ok_or_else(|| scoped_send_error(ScopedSessionSendError::AuthorityUnavailable))?;
         check_message_fields(&mut args)?;
-        let args: CurrentUserMessage = serde_json::from_value(args).map_err(|_| {
-            ToolError::InvalidArguments("invalid current_user session_message arguments".into())
-        })?;
+        let malformed = match args["action"].as_str() {
+            // Explain the original route before the model retries. A malformed
+            // reply has no delivery to recover by switching to a new thread.
+            Some("reply") => "No delivery. Retry reply with scope=current_user, reply_to=message_id, target_session_id=source.session_id, operation_id, message and delivery_intent. Use trigger_turn for a needed answer now when allowed, queue_only if required or for later (no idle wake). Omit peer_ref.",
+            Some("send") => "No delivery. For scope=current_user send, include target_session_id and peer_ref from list_targets, operation_id, message and delivery_intent. Use trigger_turn for immediate work when allowed, queue_only if required or for later (no idle wake).",
+            _ => "invalid current_user session_message arguments",
+        };
+        let args: CurrentUserMessage = serde_json::from_value(args)
+            .map_err(|_| ToolError::InvalidArguments(malformed.into()))?;
         let (recipient, operation, message, intent) = match &args {
             CurrentUserMessage::ListTargets {
                 query,
@@ -422,7 +428,7 @@ impl Tool for SessionMessageTool {
                 "description":"Optional current_user send/reply check. Count of ASCII IDs in message, each [A-Za-z0-9_-]+, separated by single spaces. Checks format only. Omit for other formats."});
             props["target_session_id"]["description"] = json!("Logical recipient for send or steer. For current_user reply, must equal the received peer sender.");
             props["target_ref"]["description"] = json!("Legacy Supervisor followup only, without scope. Copy current_user_target from session_history.");
-            props["delivery_intent"]["description"] = json!("Required for current_user send/reply. queue_only never starts an idle receiver, trigger_turn permits activation. Both respect waits. Keep unchanged on retry.");
+            props["delivery_intent"]["description"] = json!("Required for current_user send/reply. Use trigger_turn when needed now and allowed, queue_only if required or later (no idle wake). Respect waits. Keep unchanged on retry.");
         }
         schema
     }

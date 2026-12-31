@@ -229,6 +229,48 @@ async fn current_user_message_fields_reject_before_delivery_and_allow_correction
 }
 
 #[tokio::test]
+async fn current_user_recovery_keeps_the_reply_route_and_does_not_echo_contents() {
+    let f = Fixture::new().await;
+    let tool = f.tool();
+    for action in ["send", "reply"] {
+        for intent in [None, Some(json!("wrong")), Some(Value::Null)] {
+            let mut args = address(&f, &f.sender, &f.recipient).await;
+            args["message"] = json!("sensitive-payload");
+            args.as_object_mut().unwrap().remove("delivery_intent");
+            if action == "reply" {
+                args["action"] = json!("reply");
+                args["reply_to"] = json!("received-id");
+                args.as_object_mut().unwrap().remove("peer_ref");
+            }
+            if let Some(value) = intent {
+                args["delivery_intent"] = value;
+            }
+            let err = tool
+                .invoke(args, Fixture::ctx(&f.sender))
+                .await
+                .unwrap_err()
+                .to_string();
+            for required in [
+                "scope=current_user",
+                "delivery_intent",
+                "trigger_turn",
+                "queue_only",
+                "no idle wake",
+            ] {
+                assert!(err.contains(required), "{required}");
+            }
+            assert_eq!(err.contains("reply_to=message_id"), action == "reply");
+            assert!(!err.contains("sensitive-payload") && !err.contains("received-id"));
+        }
+    }
+    assert_eq!(
+        f.inbox.inspect(&f.recipient.id).await.unwrap().generation,
+        0
+    );
+    assert!(f.activation.requests.lock().await.is_empty());
+}
+
+#[tokio::test]
 async fn current_user_unstructured_message_keeps_the_requested_separators() {
     let f = Fixture::new().await;
     let mut args = address(&f, &f.sender, &f.recipient).await;
