@@ -915,8 +915,13 @@ mod tests {
             ))),
             ..Default::default()
         };
-        let mut root = assigned_with_verification(true);
-        let args = serde_json::from_str(&snapshot_call(&root).unwrap().function.arguments).unwrap();
+        // The assignment fixture supplies the authenticated review inputs.
+        // Exercise the ordinary Task store separately. Only the running Host
+        // can create the supervised outcome ledger through an Actor fence.
+        let assignment = assigned_with_verification(true);
+        let mut root = Session::new(&assignment.id, "model");
+        let args =
+            serde_json::from_str(&snapshot_call(&assignment).unwrap().function.arguments).unwrap();
         let mut plan = bamboo_tools::TaskTool::task_list_from_args(&args, &root.id).unwrap();
         plan.items[0].evidence.push(bamboo_domain::TaskEvidence {
             summary: "Prior review".into(),
@@ -931,6 +936,9 @@ mod tests {
             key: "job".into(),
             results: BTreeMap::new(),
         };
+        root.set_task_list(plan.clone());
+        root.set_task_list_version_meta("6");
+        store.save_session(&root).await.unwrap();
         let mut workers = Vec::new();
         for (i, text) in ["2", "3", "5"].into_iter().enumerate() {
             let id = format!("worker-{i}");
@@ -951,7 +959,7 @@ mod tests {
             workers.push(child);
         }
         wave.verify_latest(&config, &root).await.unwrap();
-        let check = verification::check(&root, &wave, false).unwrap();
+        let check = verification::check(&assignment, &wave, false).unwrap();
         let updates = serde_json::from_str(&check.update.function.arguments).unwrap();
         let saved = bamboo_tools::TaskTool::task_list_from_args_with_existing(
             &updates,
@@ -970,16 +978,22 @@ mod tests {
         receipt.metadata = Some(json!({"tool_name":"Task"}));
         root.add_message(receipt);
         store.save_session(&root).await.unwrap();
+        root = store.load_session(&root.id).await.unwrap().unwrap();
         wave.plan = &saved;
-        let verified = || verification::check(&root, &wave, true).unwrap();
+        let verified = || verification::check(&assignment, &wave, true).unwrap();
         let replay = verified();
         assert_eq!(
             verified().publish(&root, &config).await.unwrap(),
             replay.report
         );
         // Interleave a second committed result with the two Host checks.
-        finish(&mut workers[0], "new-result", "4");
-        store.save_session(&workers[0]).await.unwrap();
+        let current = store.load_session(&workers[0].id).await.unwrap().unwrap();
+        store.begin_host_run(&current, "new-result").await.unwrap();
+        let mut successor = store.load_session(&current.id).await.unwrap().unwrap();
+        let corrected = finish(&mut successor, "new-result", "4");
+        store.save_session(&successor).await.unwrap();
+        let latest = store.load_session(&current.id).await.unwrap().unwrap();
+        assert_eq!(corrected.result(&latest, &root).as_deref(), Some("4"));
         assert!(wave.verify_latest(&config, &root).await.is_none());
         let (events, _rx) = mpsc::channel(16);
         root.add_message(Message::user("Please confirm again."));
