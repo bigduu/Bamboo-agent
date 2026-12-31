@@ -67,6 +67,8 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Fixed
 
+- Agent Team now checks the preceding investigation for serial lookups before suggesting a split across file entries. Explicit assignments still take priority (#5556).
+
 - Release optional retrieval evidence when it would keep the window at the
   compression trigger after archival (#5205).
 

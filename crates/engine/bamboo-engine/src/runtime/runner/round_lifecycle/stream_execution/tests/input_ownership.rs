@@ -7,8 +7,8 @@ use bamboo_domain::{CapabilityLoadingMode, RootActorRuntimeWrite, SessionMessage
 
 const MARKER: &str = "let each owner read their inputs first";
 const BRANCH: &str = "[Work split]";
-const SERIAL: &str = "previous task took several local Read batches";
-const LOCAL: &str = "If you need every entry again";
+const SERIAL: &str = "previous checks used serial Reads";
+const COST: &str = "Batch independent Reads locally";
 const ENTRIES: &str = "Trace both entry points.\nalpha /vault/src/a.rs\nbeta /vault/src/b.rs";
 
 struct Checkpoint(RootActorRuntimeWrite);
@@ -21,7 +21,7 @@ impl bamboo_domain::RuntimeSessionPersistence for Checkpoint {
     async fn save_runtime_session(&self, session: &mut Session) -> std::io::Result<()> {
         assert!(!serde_json::to_string(session).unwrap().contains(MARKER));
         assert!(!serde_json::to_string(session).unwrap().contains(BRANCH));
-        assert!(!serde_json::to_string(session).unwrap().contains(LOCAL));
+        assert!(!serde_json::to_string(session).unwrap().contains(COST));
         Ok(())
     }
 }
@@ -72,15 +72,49 @@ fn previous_turns(case: &str, generation: u64) -> Session {
             for result in results {
                 root.add_message(result);
             }
+            if case == "read_parallel" {
+                for (left, right) in [("c.rs", "d.rs"), ("e.rs", "f.rs")] {
+                    let calls = [left, right].map(|name| {
+                        ToolCall::function(
+                            format!("{i}-{name}"),
+                            "Read",
+                            serde_json::json!({"file_path":format!("/vault/src/{name}")})
+                                .to_string(),
+                        )
+                    });
+                    root.add_message(Message::assistant("", Some(calls.to_vec())));
+                    for call in calls {
+                        let mut row = Message::tool_result(&call.id, "data");
+                        row.metadata = Some(serde_json::json!({"tool_name":"Read","success":true}));
+                        root.add_message(row);
+                    }
+                }
+            }
             if matches!(
                 case,
-                "read_deep" | "read_retry" | "read_mixed" | "read_short"
+                "read_deep"
+                    | "read_old"
+                    | "read_retry"
+                    | "read_mixed"
+                    | "read_short"
+                    | "read_range"
+                    | "read_chat"
             ) {
                 for file in ["c.rs", "d.rs"] {
                     let path = if case == "read_retry" { "c.rs" } else { file };
-                    let name = if case == "read_mixed" { "Bash" } else { "Read" };
+                    let name = match case {
+                        "read_mixed" => "Bash",
+                        "read_chat" => "SubAgent",
+                        _ => "Read",
+                    };
                     let id = format!("{i}-{file}");
-                    let args = serde_json::json!({"file_path":format!("/vault/src/{path}")});
+                    let mut args = serde_json::json!({"file_path":format!("/vault/src/{path}")});
+                    if case == "read_range" {
+                        args["limit"] = 20.into();
+                    }
+                    if case == "read_chat" {
+                        args = serde_json::json!({"message":"review"});
+                    }
                     root.add_message(Message::assistant(
                         "",
                         Some(vec![ToolCall::function(&id, name, args.to_string())]),
@@ -101,8 +135,21 @@ fn previous_turns(case: &str, generation: u64) -> Session {
 
 // Invalid transcripts can independently reset the provider prefix during
 // reconciliation. Exercise the eligibility decision before that repair.
+fn next_turn(case: &str) -> (Session, PreparedContext) {
+    let mut root = previous_turns(case, 6);
+    let input = SessionMessageEnvelope::user_input(&root.id, ENTRIES);
+    root.add_message(input.to_provider_message().unwrap());
+    root.session_inbox_admission_mut().record(input.id, 6);
+    let context = PreparedContext {
+        messages: root.messages.clone(),
+        ..workspace_prepared_context()
+    };
+    (root, context)
+}
+
 #[test]
-fn incomplete_or_ambiguous_history_cannot_select_local_allocation() {
+fn only_full_single_reads_after_covered_entries_count_as_serial() {
+    use super::super::input_ownership::serial_followups;
     for case in [
         "read_both",
         "read_partial",
@@ -115,18 +162,116 @@ fn incomplete_or_ambiguous_history_cannot_select_local_allocation() {
         "read_short",
         "read_retry",
         "read_mixed",
+        "read_parallel",
+        "read_range",
+        "read_chat",
     ] {
-        let root = previous_turns(case, 6);
+        let (root, context) = next_turn(case);
         assert_eq!(
-            super::super::input_ownership::recent_work(&root, &root.messages, 2),
+            serial_followups(&root, &context, 2),
             match case {
-                "read_both" => Some(super::super::input_ownership::RecentWork::OneBatch),
-                "read_deep" => Some(super::super::input_ownership::RecentWork::RepeatedBatches),
+                "read_both" => Some(0),
+                "read_short" => Some(1),
+                "read_deep" => Some(2),
                 _ => None,
             },
             "{case}"
         );
     }
+}
+
+fn last_batch(root: &Session, name: &str) -> usize {
+    root.messages
+        .iter()
+        .rposition(|row| {
+            row.tool_calls
+                .as_ref()
+                .is_some_and(|calls| calls.iter().any(|call| call.id.ends_with(name)))
+        })
+        .expect("Read batch in the preceding turn")
+}
+
+#[test]
+fn discard_retracing_and_incomplete_reads_but_keep_full_read_defaults() {
+    use super::super::input_ownership::serial_followups;
+    for (path, params, body, expected) in [
+        ("c.rs", r#","offset":0"#, "data", Some(2)),
+        ("c.rs", r#","offset":null,"limit":null"#, "data", Some(2)),
+        ("c.rs", r#","offset":1"#, "data", None),
+        ("c.rs", r#","limit":0"#, "data", None),
+        ("c.rs", r#","extra":null"#, "data", None),
+        ("a.rs ", "", "data", None),
+        ("./a.rs", "", "data", None),
+        ("/b.rs", "", "data", None),
+        ("../a.rs", "", "data", None),
+        ("directory/", "", "item", None),
+        ("c.rs", "", "[Binary file omitted]", None),
+        ("c.rs", "", "data\n[TRUNCATED] Showing lines", None),
+        (
+            "c.rs",
+            "",
+            "data\n[... tool output truncated: 900 tokens ...]",
+            None,
+        ),
+    ] {
+        let (mut root, mut context) = next_turn("read_deep");
+        let batch = last_batch(&root, "-c.rs");
+        let call = &mut root.messages[batch].tool_calls.as_mut().unwrap()[0];
+        call.function.arguments = format!(r#"{{"file_path":"/vault/src/{path}"{params}}}"#);
+        root.messages[batch + 1].content = body.into();
+        context.messages.clone_from(&root.messages);
+        assert_eq!(
+            serial_followups(&root, &context, 2),
+            expected,
+            "{path} {params} {body}"
+        );
+    }
+}
+
+#[test]
+fn mixing_a_dependency_into_the_entry_batch_cannot_show_serial_cost() {
+    use super::super::input_ownership::serial_followups;
+    let (mut root, mut context) = next_turn("read_deep");
+    let first_followup = last_batch(&root, "-c.rs");
+    let entries = last_batch(&root, "-a.rs");
+    let calls = root.messages[entries].tool_calls.as_mut().unwrap();
+    let args = serde_json::json!({"file_path":"/vault/src/dependency.rs"});
+    calls.push(ToolCall::function("mixed", "Read", args.to_string()));
+    let mut result = Message::tool_result("mixed", "data");
+    result.metadata = Some(serde_json::json!({"tool_name":"Read","success":true}));
+    root.messages.insert(first_followup, result);
+    context.messages.clone_from(&root.messages);
+    assert_eq!(serial_followups(&root, &context, 2), None);
+}
+
+#[test]
+fn gaps_in_either_projection_or_admissions_erase_the_serial_estimate() {
+    use super::super::input_ownership::serial_followups;
+    let (mut root, mut context) = next_turn("read_deep");
+    assert_eq!(serial_followups(&root, &context, 2), Some(2));
+    assert_eq!(serial_followups(&root, &context, 3), None);
+    context.messages.remove(last_batch(&root, "-d.rs") + 1);
+    assert_eq!(serial_followups(&root, &context, 2), None);
+    context.messages.clone_from(&root.messages);
+    let previous = root
+        .messages
+        .iter()
+        .rev()
+        .filter(|m| bamboo_domain::is_new_user_request(m))
+        .nth(1)
+        .unwrap()
+        .id
+        .clone();
+    let current = root.messages.last().unwrap().id.clone();
+    let skipped = SessionMessageEnvelope::user_input(&root.id, "deferred");
+    let cursor = root.session_inbox_admission_mut();
+    let prev_id = cursor.receipt_for(&previous).unwrap().id;
+    let curr_id = cursor.receipt_for(&current).unwrap().id;
+    *cursor = Default::default();
+    cursor.record(prev_id, 5);
+    cursor.record(skipped.id, 6);
+    cursor.record(curr_id, 7);
+    assert_eq!(serial_followups(&root, &context, 2), None);
 }
 
 async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: &str) -> bool {
@@ -334,37 +479,28 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
             assert!(note.content.contains("saves time or context"));
             assert!(note.content.contains("If authorized"));
             assert!(note.content.contains("discovery and verification"));
-        } else if marker == LOCAL {
-            assert!(note.content.contains("Follow user limits and assignments"));
-            assert!(note.content.contains("batch parallel Reads locally"));
-            assert!(!note.content.contains("/vault/"));
-            assert!(!wire.iter().any(|row| row.content.contains(BRANCH)));
         } else {
-            let conditions = if marker == SERIAL {
-                [
-                    "If these chains are independent and costly",
-                    "authorized SubAgent chat within budget",
-                    "check gaps or conflicts",
-                    "exact reply fields",
-                ]
-            } else {
-                [
-                    "Keep one-batch Reads local.",
-                    "independent multi-step checks",
-                    "before reading it",
-                    "Read a different entry in parallel",
-                ]
-            };
-            for condition in conditions.into_iter().chain([
+            for phrase in [
                 "Follow user limits and assignments",
-                "Reuse a suitable member",
                 "within budget",
                 "exact reply fields",
-            ]) {
-                assert!(note.content.contains(condition), "{condition}");
+            ] {
+                assert!(note.content.contains(phrase), "{phrase}");
             }
-            assert!(!note.content.contains("batch parallel Reads locally"));
-            assert!(!note.content.contains("start one SubAgent chat"));
+            if marker == COST {
+                assert!(note.content.contains("when requested"));
+                assert!(note.content.contains("handoff and recheck costs"));
+                assert!(!wire.iter().any(|row| row.content.contains(BRANCH)));
+            } else {
+                assert!(note.content.contains(BRANCH));
+                assert!(note.content.contains(SERIAL));
+                assert!(note.content.contains("authorized SubAgent chat"));
+                assert!(note.content.contains("only those fields or a blocker"));
+                assert!(note.content.contains("Reuse a suitable member"));
+                assert!(note.content.contains("Check gaps or conflicts"));
+                assert!(!wire.iter().any(|row| row.content.contains(COST)));
+            }
+            assert!(!note.content.contains("delegate one now"));
             assert!(!note.content.contains("/vault/"));
             assert!(!wire.iter().any(|row| row.content.contains(MARKER)));
         }
@@ -393,10 +529,10 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
 async fn separate_entries_compare_local_batches_and_delegation_on_each_new_input() {
     let _env = isolate_prompt_safe_env_cache().await;
     for generation in [1, 2, 6] {
-        assert!(request("initial", 4096, generation, ENTRIES, BRANCH).await);
-        assert!(!request("initial", 0, generation, ENTRIES, BRANCH).await);
+        assert!(request("initial", 4096, generation, ENTRIES, COST).await);
+        assert!(!request("initial", 0, generation, ENTRIES, COST).await);
     }
-    assert!(request("reuse", 4096, 2, ENTRIES, BRANCH).await);
+    assert!(request("reuse", 4096, 2, ENTRIES, COST).await);
     // The same cost comparison defers to the user's explicit scope. Input
     // words alone neither grant permission nor select a member.
     for direction in [
@@ -404,8 +540,8 @@ async fn separate_entries_compare_local_batches_and_delegation_on_each_new_input
         "Have an explorer independently review the second package.",
     ] {
         let text = format!("{direction}\n{ENTRIES}");
-        assert!(request("initial", 4096, 2, &text, BRANCH).await);
-        assert!(!request("no_capacity", 4096, 2, &text, BRANCH).await);
+        assert!(request("initial", 4096, 2, &text, COST).await);
+        assert!(!request("no_capacity", 4096, 2, &text, COST).await);
     }
     for case in [
         "pending",
@@ -423,7 +559,7 @@ async fn separate_entries_compare_local_batches_and_delegation_on_each_new_input
         "unscoped",
         "unadmitted",
     ] {
-        assert!(!request(case, 4096, 2, ENTRIES, BRANCH).await, "{case}");
+        assert!(!request(case, 4096, 2, ENTRIES, COST).await, "{case}");
     }
     for text in [
         "Same input again",
@@ -431,7 +567,7 @@ async fn separate_entries_compare_local_batches_and_delegation_on_each_new_input
         "/a/file.rs /a/info.toml\n/b/file.rs /b/info.toml",
         "https://a.org/file.rs\nhttps://b.org/file.rs",
     ] {
-        assert!(!request("initial", 4096, 2, text, BRANCH).await, "{text}");
+        assert!(!request("initial", 4096, 2, text, COST).await, "{text}");
         assert!(!request("initial", 4096, 2, text, MARKER).await, "{text}");
     }
 }
@@ -443,32 +579,33 @@ async fn allocation_follows_current_entry_shape_without_inferring_intent_from_wo
     // with known files in one batch must not inherit the chain advice.
     let flat = "Trace the imports.\n/vault/a.rs /vault/b.rs\n/vault/c.rs /vault/d.rs";
     for generation in [1, 6] {
-        assert!(!request("initial", 4096, generation, flat, BRANCH).await);
+        assert!(!request("initial", 4096, generation, flat, COST).await);
         assert_eq!(
             request("initial", 4096, generation, flat, MARKER).await,
             generation == 1
         );
     }
     let separate = "分别检查两个包\n甲 /vault/a.rs\n乙 /vault/b.rs";
-    assert!(request("initial", 4096, 6, separate, BRANCH).await);
-    assert!(!request("no_chat", 4096, 6, separate, BRANCH).await);
+    assert!(request("initial", 4096, 6, separate, COST).await);
+    assert!(!request("no_chat", 4096, 6, separate, COST).await);
 }
 
 #[tokio::test]
 async fn visible_new_work_can_use_a_team_after_unrelated_archives() {
     let _env = isolate_prompt_safe_env_cache().await;
     for case in ["archived", "archived_other"] {
-        assert!(request(case, 4096, 6, ENTRIES, BRANCH).await, "{case}");
-        assert!(!request(case, 4096, 1, ENTRIES, BRANCH).await, "{case}");
+        assert!(request(case, 4096, 6, ENTRIES, COST).await, "{case}");
+        assert!(!request(case, 4096, 1, ENTRIES, COST).await, "{case}");
     }
     for case in ["archived_current", "archived_previous"] {
-        assert!(!request(case, 4096, 6, ENTRIES, BRANCH).await, "{case}");
+        assert!(!request(case, 4096, 6, ENTRIES, COST).await, "{case}");
     }
     for list in [
         "- Check billing\n- Trace startup",
         "1. 核对上游接口\n2. 检查回归测试",
     ] {
         assert!(request("initial", 4096, 6, list, MARKER).await);
+        assert!(!request("initial", 4096, 6, list, COST).await);
         assert!(!request("initial", 4096, 6, list, BRANCH).await);
         assert!(!request("no_capacity", 4096, 6, list, MARKER).await);
     }
@@ -481,22 +618,29 @@ async fn visible_new_work_can_use_a_team_after_unrelated_archives() {
 async fn consider_recent_local_coverage_without_assuming_the_new_inputs_are_the_same() {
     let _env = isolate_prompt_safe_env_cache().await;
     let next = "Follow imports\n/vault/new/c.rs\n/vault/new/d.rs";
-    assert!(request("read_both", 4096, 2, next, LOCAL).await);
+    assert!(request("read_both", 4096, 2, next, COST).await);
     assert!(request("read_deep", 4096, 6, next, SERIAL).await);
     assert!(!request("read_deep", 0, 6, next, SERIAL).await);
-    assert!(!request("read_deep", 4096, 6, next, LOCAL).await);
-    for case in ["read_retry", "read_mixed", "read_short"] {
-        assert!(!request(case, 4096, 2, next, SERIAL).await);
+    assert!(!request("read_deep", 4096, 6, next, COST).await);
+    for case in [
+        "read_retry",
+        "read_mixed",
+        "read_short",
+        "read_parallel",
+        "read_range",
+        "read_chat",
+    ] {
+        assert!(request(case, 4096, 2, next, COST).await, "{case}");
     }
     for case in ["low_calls", "low_rounds", "one_call_batch"] {
-        assert!(!request(case, 4096, 1, next, BRANCH).await);
+        assert!(!request(case, 4096, 1, next, COST).await);
     }
-    assert!(!request("read_both", 0, 2, next, LOCAL).await);
-    assert!(!request("read_both", 4096, 2, "Single /vault/c.rs", LOCAL).await);
+    assert!(!request("read_both", 0, 2, next, COST).await);
+    assert!(!request("read_both", 4096, 2, "Single /vault/c.rs", COST).await);
     let wider = format!("{next}\n/vault/new/e.rs");
-    assert!(request("read_both", 4096, 2, &wider, BRANCH).await);
+    assert!(request("read_deep", 4096, 2, &wider, COST).await);
     for case in ["read_partial", "read_failed", "read_old"] {
-        assert!(request(case, 4096, 6, next, BRANCH).await, "{case}");
+        assert!(request(case, 4096, 6, next, COST).await, "{case}");
     }
 }
 
