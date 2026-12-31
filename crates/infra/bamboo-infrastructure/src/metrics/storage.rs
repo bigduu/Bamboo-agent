@@ -95,7 +95,8 @@ use crate::metrics::types::{
     ModelCallPrefixCacheUsage, ModelMetrics, ModelMetricsDateFilter, PromptMemoryExposureItem,
     PromptMemoryExposureObservation, PromptMemoryRecallOutcome, RoundMetrics, RoundStatus,
     SessionCommandPollUsage, SessionDetail, SessionMetrics, SessionMetricsFilter,
-    SessionPrefixCacheUsage, SessionStatus, TokenUsage, ToolCallMetrics,
+    SessionPrefixCacheUsage, SessionStatus, TokenUsage, ToolCallMetrics, ToolDecision,
+    ToolDecisionCounts, ToolDecisionSummary,
 };
 
 pub use super::mutations::{MetricsMutation, MetricsWrite, MAX_METRICS_BATCH_SIZE};
@@ -374,6 +375,18 @@ pub trait MetricsStorage: Send + Sync {
         Err(MetricsError::InvalidData(
             "prompt-memory exposure observations are not supported by this metrics storage"
                 .to_string(),
+        ))
+    }
+
+    /// Records a handled decision outside the executor's start/completion stream.
+    async fn record_tool_decision(
+        &self,
+        _round_id: &str,
+        _tool_call_id: &str,
+        _decision: ToolDecision,
+    ) -> MetricsResult<()> {
+        Err(MetricsError::InvalidData(
+            "tool decisions are not supported by this metrics storage".to_string(),
         ))
     }
 
@@ -1147,6 +1160,16 @@ impl MetricsStorage for SqliteMetricsStorage {
                     FOREIGN KEY(session_id) REFERENCES session_metrics(session_id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS tool_decision_rounds (
+                    round_id TEXT PRIMARY KEY NOT NULL REFERENCES round_metrics(round_id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS tool_decision_metrics (
+                    round_id TEXT NOT NULL REFERENCES tool_decision_rounds(round_id) ON DELETE CASCADE,
+                    tool_call_id TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    PRIMARY KEY(round_id, tool_call_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS model_call_prefix_cache (
                     call_id TEXT PRIMARY KEY NOT NULL,
                     session_id TEXT NOT NULL,
@@ -1510,6 +1533,20 @@ impl MetricsStorage for SqliteMetricsStorage {
                 refresh_session_aggregates(connection, &session_id, compressed_at)?;
                 Ok(())
             })
+        })
+        .await
+    }
+
+    async fn record_tool_decision(
+        &self,
+        round_id: &str,
+        tool_call_id: &str,
+        decision: ToolDecision,
+    ) -> MetricsResult<()> {
+        self.write_one(MetricsMutation::ToolDecision {
+            round_id: round_id.to_owned(),
+            tool_call_id: tool_call_id.to_owned(),
+            decision,
         })
         .await
     }
@@ -1892,6 +1929,8 @@ impl MetricsStorage for SqliteMetricsStorage {
                 },
             )?;
 
+            let tool_decisions = load_tool_decision_summary(connection, &round_clause, &round_params)?;
+
             let (tool_source, tool_clause, tool_params) = if model.is_some() {
                 model_tool_query_parts(connection, start_date, end_date, model.as_deref(), false)?
             } else {
@@ -1907,6 +1946,7 @@ impl MetricsStorage for SqliteMetricsStorage {
             )?;
 
             let mut summary = MetricsSummary {
+                tool_decisions,
                 total_sessions: session_stats.0 as u64,
                 total_tokens: TokenUsage {
                     prompt_tokens: round_stats.0 as u64,
@@ -3623,8 +3663,81 @@ fn load_session_command_polls(
     }))
 }
 
+const TOOL_DECISION_COUNTS_SQL: &str = "
+    COUNT(CASE WHEN decision = 'discovery_succeeded' THEN 1 END),
+    COUNT(CASE WHEN decision = 'discovery_failed' THEN 1 END),
+    COUNT(CASE WHEN decision = 'refused_before_dispatch' THEN 1 END),
+    COUNT(CASE WHEN decision = 'skipped' THEN 1 END)";
+
+fn tool_decision_counts(row: &rusqlite::Row<'_>) -> rusqlite::Result<ToolDecisionCounts> {
+    Ok(ToolDecisionCounts {
+        successful_discoveries: row.get::<_, i64>(0)? as u64,
+        failed_discoveries: row.get::<_, i64>(1)? as u64,
+        refused_before_dispatch: row.get::<_, i64>(2)? as u64,
+        skipped: row.get::<_, i64>(3)? as u64,
+    })
+}
+
+// Read-only clients can open a database before the first writer migrates it.
+fn has_tool_decisions(connection: &Connection) -> MetricsResult<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tool_decision_metrics')",
+        [], |row| row.get(0),
+    )?)
+}
+
+fn load_tool_decision_summary(
+    connection: &Connection,
+    round_clause: &str,
+    params: &[String],
+) -> MetricsResult<Option<ToolDecisionSummary>> {
+    if !has_tool_decisions(connection)? {
+        return Ok(None);
+    }
+    // Keep the one-to-many join out of the round and token aggregates.
+    let (measured_rounds, unmeasured_rounds) = connection.query_row(
+        &format!("SELECT COUNT(measured.round_id), COUNT(*) - COUNT(measured.round_id)
+            FROM round_metrics LEFT JOIN tool_decision_rounds AS measured USING(round_id) {round_clause}"),
+        params_from_iter(params.iter()),
+        |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64)),
+    )?;
+    let counts = connection.query_row(
+        &format!(
+            "SELECT {TOOL_DECISION_COUNTS_SQL}
+            FROM tool_decision_metrics JOIN round_metrics USING(round_id) {round_clause}"
+        ),
+        params_from_iter(params.iter()),
+        tool_decision_counts,
+    )?;
+    Ok(Some(ToolDecisionSummary {
+        counts,
+        measured_rounds,
+        unmeasured_rounds,
+    }))
+}
+
+fn session_tool_decisions(
+    connection: &Connection,
+    session_id: &str,
+) -> MetricsResult<HashMap<String, ToolDecisionCounts>> {
+    if !has_tool_decisions(connection)? {
+        return Ok(HashMap::new());
+    }
+    let mut stmt = connection.prepare(&format!(
+        "SELECT {TOOL_DECISION_COUNTS_SQL}, round_id
+         FROM round_metrics JOIN tool_decision_rounds USING(round_id)
+         LEFT JOIN tool_decision_metrics USING(round_id)
+         WHERE session_id = ?1 GROUP BY round_id"
+    ))?;
+    let rows = stmt.query_map([session_id], |row| {
+        Ok((row.get(4)?, tool_decision_counts(row)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 fn load_rounds(connection: &Connection, session_id: &str) -> MetricsResult<Vec<RoundMetrics>> {
     let mut stmt = connection.prepare(LOAD_ROUNDS_SQL)?;
+    let mut decisions = session_tool_decisions(connection, session_id)?;
     let mut rows = stmt.query(params![session_id])?;
     let mut rounds = Vec::new();
 
@@ -3645,6 +3758,7 @@ fn load_rounds(connection: &Connection, session_id: &str) -> MetricsResult<Vec<R
             completed_at,
             token_usage: token_usage_from_row(row, 6)?,
             tool_calls: load_tool_calls(connection, &round_id)?,
+            tool_decisions: decisions.remove(&round_id),
             status,
             prompt_cached_tool_outputs: row.get::<_, i64>(9)? as u32,
             prompt_cached_tool_tokens_saved: row.get::<_, i64>(10)? as u32,

@@ -87,6 +87,44 @@ impl SessionStatus {
     }
 }
 
+/// A handled decision with a receipt and no executor start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolDecision {
+    DiscoverySucceeded,
+    DiscoveryFailed,
+    RefusedBeforeDispatch,
+    Skipped,
+}
+
+impl ToolDecision {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::DiscoverySucceeded => "discovery_succeeded",
+            Self::DiscoveryFailed => "discovery_failed",
+            Self::RefusedBeforeDispatch => "refused_before_dispatch",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+/// These decisions never contribute to the started-call count or its success rate.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDecisionCounts {
+    pub successful_discoveries: u64,
+    pub failed_discoveries: u64,
+    pub refused_before_dispatch: u64,
+    pub skipped: u64,
+}
+
+/// Counts apply only to measured rounds, attributed by round start and model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolDecisionSummary {
+    #[serde(flatten)]
+    pub counts: ToolDecisionCounts,
+    pub measured_rounds: u64,
+    pub unmeasured_rounds: u64,
+}
+
 /// Metrics for a single tool call
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolCallMetrics {
@@ -123,6 +161,9 @@ pub struct RoundMetrics {
     pub token_usage: TokenUsage,
     /// Tool calls made during this round
     pub tool_calls: Vec<ToolCallMetrics>,
+    /// None for a round recorded before decision coverage was available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_decisions: Option<ToolDecisionCounts>,
     /// Round execution status
     pub status: RoundStatus,
     /// Error message if round failed
@@ -346,6 +387,9 @@ pub struct DailyMetrics {
 /// Overall metrics summary
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MetricsSummary {
+    /// None when the reporting backend predates decision coverage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_decisions: Option<ToolDecisionSummary>,
     /// Total number of sessions
     pub total_sessions: u64,
     /// Total token usage
