@@ -721,7 +721,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // Storage's test-utils gates and all 22 additive cases are unchanged.
 // #5502 registers goal_dispatch in runner.rs. The dispatch and receipt tests
 // run in default Engine (packages-3). The test-utils gate and additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "2116b6b469f769bb557152806867bbc50919090784ddc9d46e638ed473a7c96f";
+// Consolidate Ticket publication cfg branches in FileStore::publish_operation.
+// The default path still calls publish. The test-utils fault injection and
+// workspace_files cases keep their owners. Feature contexts are unchanged.
+const FEATURE_SOURCE_SHA256 = "b85b4aadb6cf78d550ec5364f4bc575ac710bfa6f6c6c372c635644bac9f535f";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
