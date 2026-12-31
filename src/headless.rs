@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use actix_web::{body, web};
 
+use crate::cli_approval::{Approval, UNAVAILABLE};
 use bamboo_agent_core::storage::Storage as _;
 use bamboo_agent_core::{AgentEvent, Message, Role, Session, SessionKind, TokenUsage};
 use bamboo_engine::config::RunDeadline;
@@ -19,7 +20,9 @@ use bamboo_engine::session_app::child_session::{review_delivery, ReviewDelivery}
 use bamboo_server::app_state::AppState;
 use bamboo_server::handlers::agent::execute::{handle_execute, ExecuteRequest, ExecuteResponse};
 use bamboo_server::handlers::agent::plugin::HeadlessDiscovery;
-use bamboo_server::handlers::agent::respond::{submit_response, RespondRequest};
+use bamboo_server::handlers::agent::respond::{
+    get_pending_question, submit_permission_decision, submit_response, RespondRequest,
+};
 use bamboo_tools::permission::PermissionMode;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -120,6 +123,54 @@ fn resolve_headless_permission(
             pending.question.trim()
         ),
     }
+}
+
+/// Re-read an approval through the Host's redacted pending view. The
+/// question shown and the subsequent one-shot decision must identify
+/// the operation that paused this session.
+async fn pending_for_cli(
+    data: &web::Data<AppState>,
+    session_id: &str,
+) -> Result<Option<(bamboo_agent_core::PendingQuestion, Option<Approval>)>, &'static str> {
+    let session = data
+        .storage
+        .load_session(session_id)
+        .await
+        .map_err(|_| "Could not check the saved question.")?
+        .ok_or("Saved session unavailable.")?;
+    let Some(pending) = session.pending_question.as_ref() else {
+        return Ok(None);
+    };
+    let Some(message) = saved_approval(&session) else {
+        return Ok(Some((pending.clone(), None)));
+    };
+    let generation = bamboo_domain::permission_request_generation(message).ok_or(UNAVAILABLE)?;
+    let response = get_pending_question(data.clone(), web::Path::from(session_id.to_owned()))
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    if !response.status().is_success() {
+        return Err(UNAVAILABLE);
+    }
+    let bytes = body::to_bytes(response.into_body())
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    let view: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| UNAVAILABLE)?;
+    let approval = Approval::pending(session_id, &view)?.ok_or(UNAVAILABLE)?;
+    if approval.generation() != generation || view["tool_call_id"] != pending.tool_call_id {
+        return Err("Permission request changed before review.");
+    }
+    let mut display = pending.clone();
+    display.question = view["question"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+        .ok_or(UNAVAILABLE)?
+        .to_owned();
+    display.options = approval.choices();
+    if display.options.is_empty() {
+        return Err(UNAVAILABLE);
+    }
+    display.allow_custom = false;
+    Ok(Some((display, Some(approval))))
 }
 
 /// Prompt the operator on the terminal for a parked pending question (typically a
@@ -1382,14 +1433,20 @@ async fn run_session(
         if cancelled || exit.is_err() || output.is_machine() || terminal.stdout_failed {
             break 'run;
         }
-        let pending = data
-            .storage
-            .load_session(&session_id)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|session| session.pending_question);
-        let Some(pending) = pending else { break 'run };
+        let (pending, approval) =
+            match before_stop(&mut stop, pending_for_cli(&data, &session_id)).await {
+                Ok(Ok(Some(question))) => question,
+                Ok(Ok(None)) => break 'run,
+                Ok(Err(error)) => {
+                    exit = Err(error.into());
+                    break 'run;
+                }
+                Err(expired) => {
+                    timed_out = expired;
+                    cancelled = true;
+                    break 'run;
+                }
+            };
 
         let response = match before_stop(&mut stop, prompt_pending_response(&pending)).await {
             Ok(response) => response,
@@ -1410,23 +1467,44 @@ async fn run_session(
         // Re-subscribe before resuming so no event of the resumed segment is lost.
         events = data.get_session_event_sender(&session_id).await.subscribe();
         terminal.enter(RunStage::Respond);
-        let respond = Box::pin(submit_response(
-            data.clone(),
-            web::Path::from(session_id.clone()),
-            web::Json(RespondRequest {
-                response,
-                expected_tool_call_id: Some(pending.tool_call_id.clone()),
-                model: model_selection.model.clone(),
-                provider: session_model_ref
-                    .as_ref()
-                    .map(|target| target.provider.clone())
-                    .or_else(|| model_selection.provider.clone()),
-                model_ref: session_model_ref
-                    .clone()
-                    .or_else(|| model_selection.model_ref.clone()),
-                reasoning_effort,
-            }),
-        ));
+        let decision = match approval.as_ref().map(|a| a.decision(&response)).transpose() {
+            Ok(decision) => decision,
+            Err(error) => {
+                exit = Err(error.into());
+                break 'run;
+            }
+        };
+        let respond = Box::pin(async {
+            if let Some(decision) = decision {
+                use actix_web::ResponseError;
+                let http = submit_permission_decision(
+                    data.clone(),
+                    web::Path::from(session_id.clone()),
+                    web::Json(decision),
+                )
+                .await
+                .unwrap_or_else(|error| error.error_response());
+                return Ok(http);
+            }
+            submit_response(
+                data.clone(),
+                web::Path::from(session_id.clone()),
+                web::Json(RespondRequest {
+                    response,
+                    expected_tool_call_id: Some(pending.tool_call_id.clone()),
+                    model: model_selection.model.clone(),
+                    provider: session_model_ref
+                        .as_ref()
+                        .map(|target| target.provider.clone())
+                        .or_else(|| model_selection.provider.clone()),
+                    model_ref: session_model_ref
+                        .clone()
+                        .or_else(|| model_selection.model_ref.clone()),
+                    reasoning_effort,
+                }),
+            )
+            .await
+        });
         let resp = match before_stop(&mut stop, respond).await {
             Ok(response) => response,
             Err(expired) => {
@@ -1436,12 +1514,38 @@ async fn run_session(
             }
         };
         match resp {
-            Ok(http) if http.status().is_success() => terminal.enter(RunStage::Agent),
+            Ok(http) if http.status().is_success() => {
+                if approval.is_some() {
+                    // A replay receipt can arrive after another surface
+                    // resolved the gate. Never wait for a nonexistent runner.
+                    let result = body::to_bytes(http.into_body())
+                        .await
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+                    match result
+                        .as_ref()
+                        .and_then(|r| r["auto_resume_status"].as_str())
+                    {
+                        Some("started" | "already_running") => {}
+                        Some("completed") => break 'run,
+                        _ => {
+                            exit=Err("Permission decision returned without a confirmed resume. Check the saved session.".into());
+                            break 'run;
+                        }
+                    }
+                }
+                terminal.enter(RunStage::Agent);
+            }
             Ok(http) => {
                 if let Some(artifacts) = terminal.artifacts.as_mut() {
                     artifacts.rejected(http.status().as_u16());
                 }
-                exit = Err(format!("respond rejected: HTTP {}", http.status()));
+                let action = if approval.is_some() {
+                    "Permission decision rejected. Check access and the current pending request"
+                } else {
+                    "respond rejected"
+                };
+                exit = Err(format!("{action}: HTTP {}", http.status()));
                 break 'run;
             }
             Err(error) => {

@@ -82,8 +82,22 @@ bamboo -p "List the files here and tell me what this project does."
 ```
 
 The command starts the agent runtime, runs one turn, prints the result, and
-exits. Answer tool or clarification prompts in the same terminal. The
-`bamboo respond` command applies to separate runs owned by `bamboo serve`.
+exits. Answer tool or clarification prompts in the same terminal. Permission
+choices apply once. With piped input, Bamboo denies the request once if
+permitted. Otherwise it leaves the request pending. JSON modes pause for an
+operator without reading an answer.
+
+For a run owned by `bamboo serve`, review the current question first.
+
+```bash
+bamboo respond "$SID" --pending
+bamboo respond "$SID" Deny --request-generation "$GENERATION"
+```
+
+Use the generation shown by `--pending` for the exact operation you reviewed.
+Choose `Approve` or `Deny` only when offered. If the request changes, inspect
+it again before deciding. An ordinary clarification takes a text answer
+without `--request-generation`.
 
 For a conversation with follow-up questions, use the web interface from a build
 with the frontend. Run `bamboo serve` and open [localhost:9562](http://127.0.0.1:9562).
