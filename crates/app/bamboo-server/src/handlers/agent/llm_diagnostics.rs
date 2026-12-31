@@ -155,6 +155,20 @@ mod tests {
 
     #[test]
     fn timeout_live_sse_websocket_and_cold_error_share_one_exact_receipt() {
+        use bamboo_agent_core::StreamTimeoutPhase::*;
+        use bamboo_domain::StreamActivity::*;
+        for phase in [FirstSemantic, SemanticIdle] {
+            for activity in [TransportMarker, EmptyDelta, Usage, Protocol, Unknown] {
+                check_timeout_event(phase, Some(activity));
+            }
+        }
+        check_timeout_event(TransportIdle, None);
+    }
+
+    fn check_timeout_event(
+        phase: bamboo_agent_core::StreamTimeoutPhase,
+        activity: Option<bamboo_domain::StreamActivity>,
+    ) {
         use bamboo_agent_core::{AgentError, StreamTimeoutError, StreamTimeoutPhase};
         use std::time::Duration;
 
@@ -162,15 +176,18 @@ mod tests {
         session.agent_runtime_state = Some(bamboo_domain::AgentRuntimeState::new(
             uuid::Uuid::new_v4().to_string(),
         ));
-        let timeout = StreamTimeoutError::new(
-            StreamTimeoutPhase::TransportIdle,
-            Duration::from_secs(120),
+        let mut timeout = StreamTimeoutError::new(
+            phase,
+            Duration::from_secs(3),
             Some("provider-id".into()),
             Some("gpt-6-astra".into()),
-            Duration::from_millis(120_002),
-            Some(Duration::from_millis(120_002)),
-            true,
+            Duration::from_secs(if activity.is_some() { 1 } else { 3 }),
+            (phase != StreamTimeoutPhase::FirstSemantic).then_some(Duration::from_secs(3)),
+            false,
         );
+        if let Some(activity) = activity {
+            timeout = timeout.with_last_activity(activity);
+        }
         let diagnostic = timeout.diagnostic(&session).unwrap();
         let message = AgentError::StreamTimeout(timeout).to_string();
         let event = AgentEvent::Error {
@@ -187,6 +204,12 @@ mod tests {
             serde_json::to_value(&diagnostic).unwrap()
         );
         assert_eq!(websocket["message"], message);
+        assert_eq!(
+            websocket["diagnostic"]
+                .get("last_activity")
+                .and_then(|v| v.as_str()),
+            activity.map(|a| a.as_str())
+        );
 
         session.record_llm_request_diagnostic(diagnostic);
         session.set_last_run_error(message.clone());

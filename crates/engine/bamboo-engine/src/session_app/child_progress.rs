@@ -235,6 +235,23 @@ impl ChildCompletionCoordinator {
     }
 }
 
+/// Initial watchdog observation and pre-delivery recheck must include the
+/// same shell activity, fenced to the same run and child birth.
+pub(super) fn activity_at(
+    runner: &AgentRunner,
+    scheduler: Option<&SpawnScheduler>,
+    child_id: &str,
+    birth: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> DateTime<Utc> {
+    let shell =
+        scheduler.and_then(|s| s.shell_wait_activity_at(child_id, &runner.run_id, birth, now));
+    runner
+        .last_activity_at()
+        .max(shell)
+        .unwrap_or(runner.started_at)
+}
+
 #[cfg(test)]
 mod dispatch_tests {
     use super::*;
@@ -406,21 +423,4 @@ mod dispatch_tests {
                 .await
         );
     }
-}
-
-/// Initial watchdog observation and pre-delivery recheck must include the
-/// same shell activity, fenced to the same run and child birth.
-pub(super) fn activity_at(
-    runner: &AgentRunner,
-    scheduler: Option<&SpawnScheduler>,
-    child_id: &str,
-    birth: DateTime<Utc>,
-    now: DateTime<Utc>,
-) -> DateTime<Utc> {
-    let shell =
-        scheduler.and_then(|s| s.shell_wait_activity_at(child_id, &runner.run_id, birth, now));
-    runner
-        .last_activity_at()
-        .max(shell)
-        .unwrap_or(runner.started_at)
 }
