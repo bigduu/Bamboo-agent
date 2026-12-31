@@ -394,6 +394,14 @@ pub(super) fn validate_tool_call_arguments_for_execution(
     Ok(())
 }
 
+/// Only retain the last counted cause. Never retain command text or output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExecFailure {
+    Exit(i64),
+    Process,
+    Executor,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ToolPolicyPrecheckViolation {
     Stalled,
@@ -407,6 +415,7 @@ pub(super) enum ToolPolicyPrecheckViolation {
         consecutive_failures: usize,
         limit: usize,
         scope: &'static str,
+        last_exec_failure: Option<ExecFailure>,
     },
 }
 
@@ -428,9 +437,23 @@ impl ToolPolicyPrecheckViolation {
                 consecutive_failures,
                 limit,
                 scope,
-            } => format!(
-                "Tool policy blocked '{tool_name}': {consecutive_failures} consecutive failures reached circuit limit ({limit}) {scope}"
-            ),
+                last_exec_failure,
+            } => {
+                let message = format!(
+                    "Tool policy blocked '{tool_name}': {consecutive_failures} consecutive failures reached circuit limit ({limit}) {scope}"
+                );
+                let cause = match last_exec_failure {
+                    Some(ExecFailure::Exit(code)) => format!("a completed process with exit code {code}"),
+                    Some(ExecFailure::Process) => "an unsuccessful process result".into(),
+                    Some(ExecFailure::Executor) => "an executor error".into(),
+                    None => return message,
+                };
+                format!(
+                    "{message}. This call did not start. The last failure counted against the shared \
+                     limit was {cause}. Check prior results and reconsider skipped calls next round. \
+                     Use Grep for file searches where no matches are expected."
+                )
+            }
         }
     }
 }
@@ -441,6 +464,7 @@ pub(crate) struct ToolPolicyGuard {
     max_consecutive_failures_per_tool: usize,
     executed_calls: usize,
     consecutive_failures: HashMap<ToolCircuitKey, usize>,
+    last_exec_failure: Option<ExecFailure>,
     inspection_cooling_down: bool,
     pub(super) observations: super::observation_guard::Guard,
     pub(super) learning: super::learning::Learning,
@@ -463,6 +487,7 @@ impl ToolPolicyGuard {
             max_consecutive_failures_per_tool,
             executed_calls: 0,
             consecutive_failures: HashMap::new(),
+            last_exec_failure: None,
             inspection_cooling_down: false,
             observations: Default::default(),
             learning: Default::default(),
@@ -490,6 +515,7 @@ impl ToolPolicyGuard {
         self.max_tool_calls_per_round = max_tool_calls_per_round;
         self.max_consecutive_failures_per_tool = max_consecutive_failures_per_tool;
         self.executed_calls = 0;
+        self.last_exec_failure = None;
         // Inspection streaks span turns, but an open read circuit only blocks
         // the rest of the failing round and one full subsequent tool round.
         // Advance here so neither a blocked call nor a different projection
@@ -689,6 +715,9 @@ impl ToolPolicyGuard {
                 consecutive_failures: failures,
                 limit: self.max_consecutive_failures_per_tool,
                 scope: key.scope(self.inspection_cooling_down),
+                last_exec_failure: self
+                    .last_exec_failure
+                    .filter(|_| admitted_execution_name == Some("exec_command")),
             });
         }
 
@@ -756,8 +785,22 @@ impl ToolPolicyGuard {
                 self.observation_progress.current = None;
                 return;
             }
-            super::per_call::ShellAccountingOutcome::Terminal(success) => success,
+            super::per_call::ShellAccountingOutcome::Terminal(exit) => exit == Some(0),
         };
+
+        if admitted_execution_name == Some("exec_command") {
+            self.last_exec_failure = if succeeded {
+                None
+            } else {
+                Some(match shell_accounting {
+                    super::per_call::ShellAccountingOutcome::Terminal(Some(code)) => {
+                        ExecFailure::Exit(code)
+                    }
+                    _ if outcome.is_err() => ExecFailure::Executor,
+                    _ => ExecFailure::Process,
+                })
+            };
+        }
 
         // Compression/budget enforcement can turn raw success into failure.
         // Such a round must not produce a successful-observation advisory.
@@ -1492,3 +1535,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod shell_feedback_tests;

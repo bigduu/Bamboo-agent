@@ -261,7 +261,9 @@ impl ToolExecutionOutcome {
 pub(super) enum ShellAccountingOutcome {
     Ordinary,
     Pending,
-    Terminal(bool),
+    /// Transport succeeded and the process completed with a numeric exit,
+    /// or None for all other terminal failures.
+    Terminal(Option<i64>),
 }
 
 pub(super) fn shell_accounting_outcome(
@@ -302,14 +304,11 @@ pub(super) fn shell_accounting_outcome(
     if status == Some("running") {
         return ShellAccountingOutcome::Pending;
     }
-    ShellAccountingOutcome::Terminal(
-        result.success
-            && status == Some("completed")
-            && envelope
-                .as_ref()
-                .and_then(|value| value["exit_code"].as_i64())
-                == Some(0),
-    )
+    let completed_exit = envelope
+        .as_ref()
+        .filter(|_| result.success && status == Some("completed"))
+        .and_then(|value| value["exit_code"].as_i64());
+    ShellAccountingOutcome::Terminal(completed_exit)
 }
 
 fn task_progress_result_for_outcome(
@@ -320,13 +319,13 @@ fn task_progress_result_for_outcome(
     match shell_accounting_outcome(outcome, None) {
         ShellAccountingOutcome::Ordinary => TaskProgressResult::Ordinary,
         ShellAccountingOutcome::Pending => TaskProgressResult::Skip,
-        ShellAccountingOutcome::Terminal(success) => {
+        ShellAccountingOutcome::Terminal(exit) => {
             let mut result = outcome
                 .result
                 .as_ref()
                 .expect("terminal shell result")
                 .clone();
-            result.success = success;
+            result.success = exit == Some(0);
             TaskProgressResult::CommandOutcome(result)
         }
     }
