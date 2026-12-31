@@ -897,9 +897,11 @@ async fn run_fixture() {
     let running = server.run();
     let server_handle = running.handle();
     actix_web::rt::spawn(running);
+    // The Parent probe requires one ticket-creator guide. Ordinary SubAgent
+    // chat remains available without that role, and no Ticket needs dispatch.
     std::fs::write(home.join("config.json"), serde_json::to_vec(&json!({
         "provider":"openai",
-        "features":{"provider_model_ref":true},
+        "features":{"provider_model_ref":true,"ticket_mutation":true,"ticket_dispatch":false},
         "memory":{"auto_dream_enabled":false},
         "providers":{"openai":{"api_key":"local-fixture-only","base_url":base_url,"model":PARENT_MODEL,
             "runtime_models":[MODEL,PARENT_MODEL]}},
@@ -923,6 +925,7 @@ async fn run_fixture() {
         .collect();
     {
         let config = state.config.read().await;
+        assert!(config.features.ticket_mutation && !config.features.ticket_dispatch);
         assert!(bamboo_engine::external_agents::runtime::requires_legacy_child_runtime(&config));
         assert_eq!(
             config.subagents().worker_bin.as_deref(),
