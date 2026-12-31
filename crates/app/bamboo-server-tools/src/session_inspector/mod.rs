@@ -301,7 +301,7 @@ impl Tool for SessionInspectorTool {
                     "worker_board"
                 ]);
                 properties["action"]["description"] =
-                    json!("Use read_slice to page one oversized message. Supervisor or Project Manager can use worker_board for assignment states and reports. Use offset, limit (1..20) and optionally message_id=goal_id.");
+                    json!("read_slice pages messages. worker_board takes offset, limit and optional message_id=goal_id.");
                 properties["ranking"] = json!({
                     "type":"string", "enum":["relevance"],
                     "description":"search_current ranks related terms, paths or task IDs by turn (8 hits, 1024 tokens max). Verify via read_around or read_slice. Omit for literal or lexical search."
@@ -310,7 +310,7 @@ impl Tool for SessionInspectorTool {
                     json!("Hit ID for read_around or read_slice. For kind=arguments use read_slice with returned ID (<assistant-id>.args.<zero-based call index>) and offset.");
                 properties["offset"] = json!({
                     "type": "integer", "minimum": 0,
-                    "description": "read_slice zero-based Unicode scalar index (default 0). Resume with next_offset."
+                    "description": "read_slice Unicode offset from zero. Resume with next_offset."
                 });
                 properties["max_chars"]["description"] = json!(
                     "Hard cap. Default 12000 for read_current/read_around, 2000 for read_slice (saved text and user multipart text joined by blank lines)."
