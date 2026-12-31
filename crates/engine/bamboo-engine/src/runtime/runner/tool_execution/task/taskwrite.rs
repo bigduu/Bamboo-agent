@@ -100,7 +100,11 @@ pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
         Ok(pair) => pair,
         Err(error) => return Some(ToolResult::text(false, error.to_string())),
     };
+    use crate::runtime::runner::goal_dispatch;
     use bamboo_orchestration::managed_session::goal;
+    if !goal_dispatch::validate(session, &args, &task_list, tool_call) {
+        return Some(ToolResult::text(false, goal_dispatch::INVALID_PLAN));
+    }
     let reopened = match (
         args["updates"].as_array(),
         tracked_plan.as_ref().or(existing_task_list),
@@ -204,7 +208,13 @@ pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
         reinitialize_task_context(task_context, session, session_id, false);
     }
     // A saved list may have generated or reused IDs. Return its actual references.
-    let receipt = feedback.receipt(session.task_list.as_ref()?)?;
+    let plan = session.task_list.as_ref()?;
+    let receipt = goal_dispatch::creation_receipt(
+        tool_call,
+        plan,
+        feedback.receipt(plan),
+        args.get("dispatch").is_some() && config.persistence.is_some(),
+    )?;
     let mut resolved = result.clone();
     resolved.result = format!("{}\n{receipt}", resolved.result);
     Some(resolved)

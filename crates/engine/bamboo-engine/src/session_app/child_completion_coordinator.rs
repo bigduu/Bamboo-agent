@@ -376,6 +376,46 @@ fn parked_manager_wait_all(parent: &Session, wait: &WaitingForChildrenState) -> 
         })
 }
 
+/// A broad wait alone does not delegate progress supervision. Only the
+/// original dispatch and its exact persisted join can suppress quiet wakes.
+fn parked_host_dispatch(parent: &Session, wait: &WaitingForChildrenState) -> bool {
+    use bamboo_orchestration::managed_session::goal;
+    if wait.wait_for != ChildWaitPolicy::All
+        || wait.registered_by_tool_call_id.is_some()
+        || !wait.provisional_deliveries.is_empty()
+        || !parked_manager_wait_all(parent, wait)
+    {
+        return false;
+    }
+    let Some(meta) = parent.messages.last().and_then(|m| m.metadata.as_ref()) else {
+        return false;
+    };
+    let Some(ledger) = parent
+        .runtime_metadata
+        .as_ref()
+        .and_then(|m| m.supervised_root_outcomes.as_ref())
+    else {
+        return false;
+    };
+    goal::owns_join(meta, wait)
+        && ledger.facts.last().is_some_and(|fact| {
+            meta[bamboo_domain::SupervisedChildWait::JOIN]["run_id"] == fact.run_id
+                && ledger.material_inputs(fact).next().is_some()
+        })
+        && parent
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role != Role::Tool)
+            .and_then(|m| m.metadata.as_ref())
+            .is_some_and(|m| m["tool_origin"] == crate::runtime::runner::goal_dispatch::ORIGIN)
+        && goal::last_dispatch(parent).is_some_and(|launched| {
+            wait.child_session_ids
+                .iter()
+                .all(|id| launched.binary_search(id).is_ok())
+        })
+}
+
 fn is_error_like(status: &str) -> bool {
     matches!(status, "error" | "timeout" | "cancelled")
 }
@@ -1024,6 +1064,25 @@ fn child_notice_body(
             host["report_validated"] == true,
         );
         message
+    } else if committed.is_some()
+        && completion.status == "completed"
+        && parent
+            .agent_runtime_state
+            .as_ref()
+            .and_then(|s| s.waiting_for_children.as_ref())
+            .is_some_and(|wait| {
+                wait.child_session_ids
+                    .contains(&completion.child_session_id)
+                    && parked_host_dispatch(parent, wait)
+            })
+    {
+        // Keep the full result in ChildOutcome. Do not append an inspection
+        // tutorial and a request to reason to each automatic receipt.
+        let body = serde_json::json!({
+            "completed_child":completion.child_session_id,
+            "untrusted_result":answer
+        });
+        plain_child_notice(completion, body.to_string(), true)
     } else {
         runtime_resume_message(completion, remaining, answer)
     }
@@ -9562,7 +9621,7 @@ mod tests {
         }
     }
 
-    async fn completion_inbox_fixture() -> (
+    pub(super) async fn completion_inbox_fixture() -> (
         tempfile::TempDir,
         Arc<bamboo_storage::SessionStoreV2>,
         Arc<dyn SessionInboxPort>,

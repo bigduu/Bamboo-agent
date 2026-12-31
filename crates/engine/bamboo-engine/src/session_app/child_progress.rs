@@ -61,6 +61,16 @@ impl ProgressCheck {
             tool_running: runner.last_tool_phase.as_deref() == Some("begin"),
             stop_unconfirmed: false,
         };
+        // Silence alone cannot advance a delegated graph. Keep explicit
+        // stalls, blockers, budget and approval signals on the normal path.
+        let live = if parked_host_dispatch(parent, wait) {
+            Activity {
+                last_event: None,
+                ..live
+            }
+        } else {
+            live
+        };
         let action = intervention(child, live, now).filter(|action| action.warrants_notice())?;
         Some(Self {
             child_id: child.id.clone(),
@@ -152,6 +162,182 @@ impl ChildCompletionCoordinator {
             .last_activity_at()
             .max(shell)
             .unwrap_or(runner.started_at);
-        ProgressCheck::observe(parent, wait, child, &runner, activity, now).as_ref() == Some(check)
+        // The sweep sees only the control plane. Re-evaluate against the
+        // transcript that carries the original dispatch and persisted join.
+        ProgressCheck::observe(&snapshot, wait, child, &runner, activity, now).as_ref()
+            == Some(check)
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+    use bamboo_domain::{
+        ActorActivationFence, FunctionCall, SupervisedRootOutcomeInput,
+        SupervisedRootOutcomeInputOrigin, SupervisedRootOutcomeResult, SupervisedRootOutcomes,
+        SupervisorCurrentUserTarget, SupervisorReference, ToolCall,
+    };
+    use serde_json::json;
+
+    fn delegated_wait() -> (Session, WaitingForChildrenState) {
+        let mut parent = Session::new("manager", "model");
+        let target = SupervisorCurrentUserTarget::capture(&parent).unwrap();
+        let supervisor = SupervisorReference {
+            session_id: bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID.into(),
+            incarnation_id: uuid::Uuid::new_v4(),
+        };
+        let operation_id = SessionMessageId::parse("op").unwrap();
+        let receipt_id = bamboo_domain::supervisor_current_user_message_id(
+            &supervisor,
+            &target,
+            operation_id.as_str(),
+        );
+        let fence = ActorActivationFence {
+            schema_version: bamboo_domain::ACTOR_DIRECTORY_SCHEMA_VERSION,
+            actor_id: parent.id.clone(),
+            activation_id: "activation-1".into(),
+            attempt: 1,
+            run_id: "run-1".into(),
+            lease_owner: "owner".into(),
+            lease_epoch: 1,
+        };
+        let mut ledger = SupervisedRootOutcomes::new(&parent.id, parent.created_at).unwrap();
+        ledger.reserve(&fence, None).unwrap();
+        parent
+            .session_inbox_admission_mut()
+            .record(receipt_id.clone(), 1);
+        ledger
+            .record_input(
+                &fence,
+                SupervisedRootOutcomeInput {
+                    receipt_id,
+                    generation: 1,
+                    supervisor_origin: Some(SupervisedRootOutcomeInputOrigin::CurrentUser {
+                        supervisor,
+                        supervisor_created_at: Utc::now(),
+                        caller: None,
+                        requires_host_scope: None,
+                        notify_on_material_event: true,
+                        target,
+                        operation_id,
+                    }),
+                },
+            )
+            .unwrap();
+        let mut intent = Message::assistant(
+            "",
+            Some(
+                ["child", "other"]
+                    .into_iter()
+                    .map(|id| ToolCall {
+                        id: id.into(),
+                        tool_type: "function".into(),
+                        function: FunctionCall {
+                            name: "SubAgent".into(),
+                            arguments: json!({"message":"read"}).to_string(),
+                        },
+                    })
+                    .collect(),
+            ),
+        );
+        intent.metadata =
+            Some(json!({"tool_origin":crate::runtime::runner::goal_dispatch::ORIGIN}));
+        parent.add_message(intent);
+        for id in ["child", "other"] {
+            let mut receipt = Message::tool_result(
+                id,
+                json!({"actor_id":id,"observed_status":"running_in_background"}).to_string(),
+            );
+            receipt.metadata = Some(json!({"tool_name":"SubAgent"}));
+            parent.add_message(receipt);
+        }
+        let mut runtime = AgentRuntimeState::new(&parent.id);
+        runtime.status = AgentStatusState::Suspended;
+        let wait = crate::session_app::child_wait_policy::runner_wait(
+            vec!["child".into(), "other".into()],
+            ChildWaitPolicy::All,
+            Utc::now(),
+        );
+        runtime.waiting_for_children = Some(wait.clone());
+        parent.agent_runtime_state = Some(runtime.clone());
+        parent.set_last_run_status("suspended");
+        parent
+            .runtime_metadata
+            .get_or_insert_with(Default::default)
+            .supervised_root_outcomes = Some(ledger.clone());
+        bamboo_orchestration::managed_session::goal::mark_join(
+            &mut parent,
+            &runtime,
+            &wait.child_session_ids,
+        );
+        ledger
+            .finalize_from_main(&fence, SupervisedRootOutcomeResult::Suspended, &parent)
+            .unwrap();
+        parent
+            .runtime_metadata
+            .as_mut()
+            .unwrap()
+            .supervised_root_outcomes = Some(ledger);
+        (parent, wait)
+    }
+
+    #[test]
+    fn delegated_wait_ignores_silence_only_for_its_own_join() {
+        let (mut parent, wait) = delegated_wait();
+        assert!(parked_host_dispatch(&parent, &wait));
+        let mut other = wait.clone();
+        other.registered_at += chrono::TimeDelta::seconds(1);
+        assert!(!parked_host_dispatch(&parent, &other));
+        let mut targeted = wait.clone();
+        targeted.registered_by_tool_call_id = Some("manual".into());
+        assert!(!parked_host_dispatch(&parent, &targeted));
+        parent.messages[0].metadata = None;
+        assert!(!parked_host_dispatch(&parent, &wait));
+    }
+
+    #[tokio::test]
+    async fn delegated_wait_rechecks_the_full_transcript_before_waking_a_quiet_manager() {
+        let (_home, _store, _, coordinator, _, _) =
+            super::super::tests::completion_inbox_fixture().await;
+        let (parent, wait) = delegated_wait();
+        // Reproduce the watchdog's two views. Supply the full fixture via
+        // the coordinator cache without writing an unfenced Root ledger.
+        let mut control = parent.clone();
+        control.messages.clear();
+        coordinator.sessions.insert(
+            parent.id.clone(),
+            Arc::new(crate::SessionSnapshot::new(parent.clone())),
+        );
+        let mut child = Session::new_child_of("child", &parent, "m", "Child");
+        let mut runner = AgentRunner::new();
+        let now = Utc::now();
+        runner.status = AgentStatus::Running;
+        runner.started_at = now - chrono::TimeDelta::seconds(180);
+        let activity = now - chrono::TimeDelta::seconds(160);
+        runner.last_event_at = Some(activity);
+        child.set_host_run_id(&runner.run_id);
+        child.set_last_run_status("running");
+        let check =
+            ProgressCheck::observe(&control, &wait, &child, &runner, activity, now).unwrap();
+        coordinator
+            .agent_runners
+            .write()
+            .await
+            .insert(child.id.clone(), runner);
+        assert!(
+            !coordinator
+                .progress_still_current(&control, &wait, &child, &check)
+                .await
+        );
+        // An explicit stall remains actionable on exactly the same join.
+        child.metadata.insert(
+            bamboo_orchestration::conditions::PROGRESS.into(),
+            json!({"stalled":true}).to_string(),
+        );
+        assert!(
+            coordinator
+                .progress_still_current(&control, &wait, &child, &check)
+                .await
+        );
     }
 }

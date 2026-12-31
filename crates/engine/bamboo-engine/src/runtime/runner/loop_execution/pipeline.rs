@@ -1672,6 +1672,11 @@ async fn maybe_suspend_for_orphaned_children(
     maybe_suspend_for_children(session, config, runtime_state, None).await
 }
 
+fn goal_join_targets(session: &Session) -> Option<Vec<String>> {
+    bamboo_orchestration::managed_session::goal::last_dispatch(session)
+        .or_else(|| super::super::goal_dispatch::repair_wait(session))
+}
+
 /// The same completion-serialized wait gate serves both end-of-turn safety and
 /// repeated Supervisor observations. An inspection can select only currently
 /// active ordinary direct children; it cannot replace an existing wait policy.
@@ -1830,7 +1835,7 @@ async fn maybe_suspend_for_children(
         // Main tool rows are append-only. Stamp the same candidate that
         // commits the wait while still holding the resume lock.
         use bamboo_orchestration::managed_session::goal;
-        if goal::active(&candidate) && goal::last_dispatch(&candidate).as_deref() == Some(ids) {
+        if goal::active(&candidate) && goal_join_targets(&candidate).as_deref() == Some(ids) {
             goal::mark_join(&mut candidate, &candidate_runtime, ids);
         }
         persistence
@@ -3886,7 +3891,7 @@ async fn handle_tool_calls_path(
             {
                 return None;
             }
-            goal::last_dispatch(session)
+            goal_join_targets(session)
         });
         if let Some(targets) = targets {
             waiting_for_children =
@@ -3900,8 +3905,16 @@ async fn handle_tool_calls_path(
     if round_status == MetricsRoundStatus::Success
         && !awaiting_clarification
         && !waiting_for_children
-        && session.supervisor_incarnation_id().is_some()
         && !unchanged_targets.is_empty()
+        && (session.supervisor_incarnation_id().is_some()
+            || bamboo_orchestration::managed_session::goal::active(session))
+        && !cancel_token.is_cancelled()
+        && frame.config.persistence.is_some()
+        && bamboo_agent_core::tools::suspension_allowed()
+        && !crate::runtime::loop_control::suspension::active(frame.config)
+        && !runtime_state.has_background_wait()
+        && runtime_state.plan_mode.is_none()
+        && !session.has_pending_question()
     {
         waiting_for_children = maybe_suspend_for_children(
             session,
@@ -4718,11 +4731,16 @@ async fn run_pipeline_inner(
                 .hook_runner
                 .has_hooks_for(AgentHookPoint::BeforeRound)
         {
-            if let Some(peer) = pending_review.as_ref().and_then(|review| {
-                review.pending_peer(session, state.runtime_state.waiting_for_children.as_ref())
-            }) {
+            let wait = state.runtime_state.waiting_for_children.as_ref();
+            let pending = if let Some(review) = pending_review.as_ref() {
+                review
+                    .pending_peer(session, wait)
+                    .map(|peer| vec![peer.to_owned()])
+            } else {
+                wait.and_then(|w| super::super::goal_dispatch::pending(session, w))
+            };
+            if let Some(targets) = pending {
                 receipt.settle().await?;
-                let targets = [peer.to_owned()];
                 if maybe_suspend_for_children(
                     session,
                     config,
@@ -5052,7 +5070,11 @@ async fn run_pipeline_inner(
                 request_tools,
                 (ordinary && pending_observation.is_none()
                     && report_retry.is_none() && !cancel_token.is_cancelled()
-                    && ((turn_counter == 0 && matches!(&team_check, Some(TeamCheck::NeedRead { repeat: false })))
+                    && ((delivery_eligible && !fresh_human_input && !resumed_progress_question
+                            && !buffer_acceptance && !delivery.pending()
+                            && session.task_list.is_some()
+                            && bamboo_orchestration::managed_session::goal::active(session))
+                        || (turn_counter == 0 && matches!(&team_check, Some(TeamCheck::NeedRead { repeat: false })))
                         || (direct_dispatch && pending_review.is_some() && !fresh_human_input
                             && !resumed_progress_question)))
                     .then_some(&tools),

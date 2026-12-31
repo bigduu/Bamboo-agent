@@ -166,6 +166,11 @@ async fn create_child_action_inner(
 
     let creation_started = std::time::Instant::now();
     input.parent_session = super::validate_spawn_parent(port, &input.parent_session).await?;
+    // A Host-scheduled computation can only narrow the parent's authority.
+    input.read_only |= crate::runtime::runner::goal_dispatch::read_only_assignment(
+        &input.parent_session,
+        &input.assignment_prompt,
+    );
     if shared_workspace {
         // Recompute from this creator's own durable reload, not the tool's
         // earlier observation. A parent change must not leave a stale pin.
