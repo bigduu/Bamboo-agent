@@ -153,15 +153,20 @@ pub(crate) fn hard_error_record(
     error_message: &str,
 ) -> ToolErrorRecord {
     let canonical = bamboo_domain::canonical_tool_name(tool_name).to_ascii_lowercase();
+    let error_signature = signature::classify(&canonical, ToolErrorKind::Hard, error_message);
     ToolErrorRecord {
         ts: Utc::now().to_rfc3339(),
         session_id: session_id.to_string(),
         round,
         tool_name: tool_name.to_string(),
         tool_call_id: tool_call_id.to_string(),
-        args_preview: error_preview(&canonical, arguments),
+        args_preview: if error_signature == "read_path_missing" {
+            "[redacted]".into()
+        } else {
+            error_preview(&canonical, arguments)
+        },
         error_kind: ToolErrorKind::Hard,
-        error_signature: signature::classify(&canonical, ToolErrorKind::Hard, error_message),
+        error_signature,
         error_message: error_preview(&canonical, error_message),
         result_snippet: None,
     }
@@ -194,6 +199,48 @@ pub(crate) fn soft_failure_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn missing_read_signature_redacts_the_path_and_requires_a_hard_read_failure() {
+        use bamboo_agent_core::{ToolCall, ToolExecutor};
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("private-name");
+        let call = ToolCall {
+            id: "missing".into(),
+            tool_type: "function".into(),
+            function: bamboo_domain::FunctionCall {
+                name: "default::read_file".into(),
+                arguments: serde_json::json!({"path":missing}).to_string(),
+            },
+        };
+        let failure = bamboo_tools::BuiltinToolExecutor::new()
+            .execute(&call)
+            .await
+            .unwrap_err()
+            .to_string();
+        record_hard_error("s", 1, &call, &failure, Some(dir.path())).await;
+        let row = tokio::fs::read_to_string(dir.path().join("tool_errors.jsonl"))
+            .await
+            .unwrap();
+        let record: serde_json::Value = serde_json::from_str(&row).unwrap();
+        assert_eq!(record["error_signature"], "read_path_missing");
+        assert_eq!(record["args_preview"], "[redacted]");
+        assert!(!row.contains("private-name"));
+        for record in [
+            hard_error_record("s", 2, "Write", "call", "{}", &failure),
+            soft_failure_record("s", 2, "Read", "call", "{}", &failure),
+            hard_error_record(
+                "s",
+                2,
+                "Read",
+                "call",
+                "{}",
+                "Execution failed: permission denied",
+            ),
+        ] {
+            assert_eq!(record.error_signature, "execution");
+        }
+    }
 
     #[test]
     fn signatures_are_scoped_to_tools_and_bounded_receipts() {

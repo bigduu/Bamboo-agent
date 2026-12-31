@@ -27,7 +27,7 @@ impl TicketApplication {
         let limit = session_page_size(limit)?;
         let query = query.as_deref().map(str::trim).unwrap_or_default();
         if query.chars().count() > MAX_SESSION_QUERY_CHARS {
-            return Err(Error::InvalidTransition("Session query is too long".into()));
+            return Err(Error::invalid("Session query is too long"));
         }
         let query = query.to_lowercase();
         if let Some(cursor) = &cursor {
@@ -39,14 +39,15 @@ impl TicketApplication {
             .await?
             .is_some()
         {
-            return Err(Error::ScopeDenied(
-                "Project Session history requires local Project authority".into(),
+            return Err(Error::denied(
+                "Project Session history requires local Project authority",
             ));
         }
 
-        let host = self.managed_work_host.get().ok_or_else(|| {
-            Error::AuthorityUnavailable("Project Session Host is unavailable".into())
-        })?;
+        let host = self
+            .managed_work_host
+            .get()
+            .ok_or_else(|| Error::unavailable("Project Session Host is unavailable"))?;
         let store = &host.creator.store;
         if cursor.is_none() {
             store.refresh_session_list_snapshot().await?;
@@ -94,8 +95,8 @@ impl TicketApplication {
                             ErrorKind::PermissionDenied | ErrorKind::NotFound
                         ) => {}
                     Err(_) => {
-                        return Err(Error::AuthorityUnavailable(
-                            "Project Session directory is unavailable".into(),
+                        return Err(Error::unavailable(
+                            "Project Session directory is unavailable",
                         ));
                     }
                 }
@@ -119,7 +120,7 @@ impl TicketApplication {
             .load_session(&caller.session_id)
             .await?
             .filter(|manager| caller.matches_session(manager))
-            .ok_or_else(|| Error::ScopeDenied("Project Manager Session changed".into()))?;
+            .ok_or_else(|| Error::denied("Project Manager Session changed"))?;
         let board = tickets
             .get_or_init(|| async {
                 let (service, _) = self.authority(coordinator()).await.ok()?;
@@ -244,7 +245,7 @@ impl TicketApplication {
         }
         let current = self.verify_project_manager(caller).await?;
         if current.id != project.id || current.revision != project.revision {
-            return Err(Error::ScopeDenied("Project Manager binding changed".into()));
+            return Err(Error::denied("Project Manager binding changed"));
         }
         Ok(json!({
             "project_id":project.id, "sessions":sessions,
@@ -266,7 +267,7 @@ impl TicketApplication {
             .storage
             .load_same_project_root_history(caller, session_id)
             .await
-            .map_err(|_| Error::ScopeDenied("Project Session is unavailable".into()))?;
+            .map_err(|_| Error::denied("Project Session is unavailable"))?;
         let project = self.verify_project_manager(caller).await?;
         Ok(json!({
             "session": self.session_summary(caller, &project, &session, &TicketPage::new()).await.0,
@@ -305,8 +306,8 @@ fn annotate_conflicts(rows: &mut [Value], writes: &[(usize, String, ObservedWrit
 fn session_page_size(limit: Option<usize>) -> Result<usize> {
     let limit = limit.unwrap_or(MAX_SESSION_PAGE_SIZE);
     if !(1..=MAX_SESSION_PAGE_SIZE).contains(&limit) {
-        return Err(Error::InvalidTransition(
-            "Session page limit must be between 1 and 20".into(),
+        return Err(Error::invalid(
+            "Session page limit must be between 1 and 20",
         ));
     }
     Ok(limit)
@@ -314,7 +315,7 @@ fn session_page_size(limit: Option<usize>) -> Result<usize> {
 
 pub(super) fn validate_session_target(id: &str) -> Result<()> {
     bamboo_domain::validate_supervisor_target_id(id)
-        .map_err(|_| Error::InvalidTransition("Invalid Project Session ID".into()))
+        .map_err(|_| Error::invalid("Invalid Project Session ID"))
 }
 
 impl TicketApplication {

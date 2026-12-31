@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use tokio::sync::broadcast;
 
-use bamboo_agent_core::tools::ToolExecutionContext;
+use crate::app_state::resume_adapter::replay::{Origin, PendingReplay, Successor};
 use bamboo_agent_core::{AgentEvent, Session};
 use bamboo_engine::execution::{
     create_event_forwarder_with_root_actor, get_or_create_event_sender, reserve_session_execution,
@@ -30,12 +30,10 @@ use bamboo_engine::execution::{
 use bamboo_engine::runtime::execution::agent_spawn::{
     spawn_session_execution, SessionExecutionArgs,
 };
+#[cfg(test)]
 use bamboo_engine::session_app::approval_replay::{
-    apply_permission_replay_result, find_permission_replay_target,
-    refresh_retained_approval_replay_posture, repark_permission_replay,
-    resolve_permission_replay_owner, restore_permission_replay_authorization,
-    restore_permission_replay_caller, restore_permission_replay_execution,
-    validate_permission_replay_authority, PermissionReplayTarget,
+    apply_permission_replay_result as apply_tool_result,
+    find_permission_replay_target as find_pending_tool_call,
 };
 use bamboo_engine::session_app::execute::consume_pending_clarification_resume;
 use bamboo_engine::session_app::repository::SessionAccess;
@@ -43,7 +41,7 @@ use bamboo_engine::session_app::resolution::resolve_resume_config_snapshot_for_e
 use bamboo_engine::session_app::respond::{
     acquire_pending_response_guard, inspect_pending_response_guarded,
     submit_pending_response_checked_guarded, validate_pending_response,
-    PERMISSION_REEXECUTE_GENERATION_METADATA_KEY, PERMISSION_REEXECUTE_METADATA_KEY,
+    PERMISSION_REEXECUTE_METADATA_KEY,
 };
 use bamboo_engine::session_app::resume::{ResumeExecutionPort, ResumeSpawnRequest};
 use bamboo_engine::session_app::types::RespondInput;
@@ -1033,7 +1031,7 @@ impl ConnectResumePort {
     async fn spawn_resume_with_origin(&self, request: ResumeSpawnRequest, from_config: bool) {
         let ResumeSpawnRequest {
             session_id,
-            mut session,
+            session,
             mut execution_reservation,
             event_sender,
             config,
@@ -1138,405 +1136,27 @@ impl ConnectResumePort {
             }
         }
 
-        // If the user just approved a permission prompt, the gated tool call
-        // was intercepted before it ran — its recorded result is only a
-        // placeholder. Re-execute it for real now (the grant was already
-        // applied to `ctx.permission_checker` in `EngineResponder`), write
-        // the output back, then start the loop — mirrors
-        // `app_state::resume_adapter::AppStateResumeRef::spawn_resume_execution`
-        // exactly, minus the `AppState`-specific plumbing.
-        let reexecute_tool_call_id = session
-            .metadata
-            .get(PERMISSION_REEXECUTE_METADATA_KEY)
-            .cloned();
-        let reexecute_request_generation = session
-            .metadata
-            .get(PERMISSION_REEXECUTE_GENERATION_METADATA_KEY)
-            .cloned();
-
-        let Some(reexecute_tool_call_id) = reexecute_tool_call_id else {
-            if reexecute_request_generation.is_some() {
-                tracing::error!(
-                    %session_id,
-                    "connect found orphaned permission replay generation marker; refusing to resume"
-                );
-                return;
-            }
-            consume_pending_clarification_resume(&mut session);
-            spawn_session_execution(SessionExecutionArgs {
-                agent: resume_agent.clone(),
+        // An approved tool has only a placeholder result. Complete its replay
+        // through the shared adapter before the model sees the transcript.
+        let next = Successor {
+            session_id,
+            session,
+            execution_reservation,
+            config,
+            mpsc_tx,
+            history_commit_barrier,
+        };
+        let start = move |ctx: &ConnectContext, next: Successor| {
+            let Successor {
                 session_id,
-                session,
+                mut session,
                 execution_reservation,
-                tools_override: Some(self.ctx.tools.clone()),
-                provider_override: provider_override.clone(),
-                model_roster,
-                reasoning_effort,
-                reasoning_effort_source: "connect_resume".to_string(),
-                auxiliary_model_resolver: Some(auxiliary_model_resolver.clone()),
-                disabled_filter_resolver: None,
-                disabled_tools: Some(config.disabled_tools.clone()),
-                disabled_skill_ids: Some(config.disabled_skill_ids.clone()),
-                selected_skill_ids: None,
-                selected_skill_mode: None,
+                config,
                 mpsc_tx,
                 history_commit_barrier,
-                image_fallback: config.image_fallback.clone(),
-                gold_config: config.gold_config.clone(),
-                guardian_config: None,
-                guardian_spawner: None,
-                bash_resume_hook: None,
-                bash_completion_sink: None,
-                app_data_dir: self.ctx.app_data_dir.clone(),
-                // No per-request override on this path; the config-level
-                // default (issue #221) still applies.
-                run_budget: None,
-                runners: self.ctx.agent_runners.clone(),
-                sessions_cache: self.ctx.session_repo.cache().clone(),
-                on_complete: None,
-                // Connect drives root sessions; a child finishing on this
-                // path is backstopped by the child-wait watchdog (#546).
-                child_completion_handler: None,
-            });
-            return;
-        };
-
-        let ctx = self.ctx.clone();
-        tokio::spawn(async move {
-            let mut session = session;
-
-            if let Some(replay_target) = find_pending_tool_call(
-                &session,
-                &reexecute_tool_call_id,
-                reexecute_request_generation.as_deref(),
-            ) {
-                if reexecute_request_generation.is_none()
-                    && replay_target.request_generation().is_some()
-                {
-                    tracing::error!(
-                        %session_id,
-                        tool_call_id = %reexecute_tool_call_id,
-                        "connect typed permission replay is missing its generation marker; refusing to resume"
-                    );
-                    return;
-                }
-                let tool_call = replay_target.tool_call().clone();
-                let tool_name = tool_call.function.name.clone();
-                let executor = ctx.tools.clone();
-                let executor = executor.for_session(&session).unwrap_or(executor);
-                let replay_owner = match resolve_permission_replay_owner(
-                    &session,
-                    &replay_target,
-                    executor.as_ref(),
-                ) {
-                    Ok(owner) => owner,
-                    Err(error) => {
-                        tracing::error!(%session_id, %error, "retained permission operation refused; pending markers preserved");
-                        return;
-                    }
-                };
-                if replay_owner.is_none() && reexecute_request_generation.is_some() {
-                    tracing::error!(%session_id, %tool_name, "connect approved replay has no registered execution owner; markers retained");
-                    return;
-                }
-                let executing_supervisor = match validate_permission_replay_authority(
-                    &session,
-                    &replay_target,
-                    replay_owner.as_deref().unwrap_or(&tool_name),
-                ) {
-                    Ok(observation) => observation,
-                    Err(error) => {
-                        tracing::error!(%session_id, %error, "Supervisor approval replay binding failed closed");
-                        return;
-                    }
-                };
-                let executing_caller = match restore_permission_replay_caller(
-                    &session,
-                    &replay_target,
-                ) {
-                    Ok(observation) => observation,
-                    Err(error) => {
-                        tracing::error!(%session_id, %error, "original caller replay binding failed closed; markers preserved");
-                        return;
-                    }
-                };
-                let retained_execution = match restore_permission_replay_execution(
-                    &session,
-                    &replay_target,
-                    replay_owner.as_deref().unwrap_or(&tool_name),
-                ) {
-                    Ok(execution) => execution,
-                    Err(error) => {
-                        tracing::error!(%session_id, %error, "retained contract refused; markers preserved");
-                        return;
-                    }
-                };
-                let configured_mode = ctx
-                    .permission_checker
-                    .permission_config()
-                    .map(|config| config.mode())
-                    .unwrap_or_default();
-                let decision = match refresh_retained_approval_replay_posture(
-                    ctx.session_repo.storage().as_ref(),
-                    &mut session,
-                    configured_mode,
-                    replay_owner.as_deref(),
-                    retained_execution.as_ref(),
-                )
-                .await
-                {
-                    Ok(decision) => decision,
-                    Err(error) => {
-                        tracing::error!(
-                            %session_id,
-                            tool_call_id = %reexecute_tool_call_id,
-                            %error,
-                            "connect approval replay posture refresh failed closed"
-                        );
-                        return;
-                    }
-                };
-                let blocked_by_tool_authority = decision.requires_guarded_resolution();
-                session.metadata.remove(PERMISSION_REEXECUTE_METADATA_KEY);
-                session
-                    .metadata
-                    .remove(PERMISSION_REEXECUTE_GENERATION_METADATA_KEY);
-
-                let (content, success) = match decision.execution_flags(&tool_name) {
-                    Err(reason) => (reason, false),
-                    Ok(flags) => {
-                        let replay_owner = replay_owner
-                            .as_deref()
-                            .expect("Execute requires a registered execution owner");
-                        let Some(permission_config) = ctx.permission_checker.permission_config()
-                        else {
-                            tracing::error!(
-                                %session_id,
-                                tool_call_id = %reexecute_tool_call_id,
-                                "connect typed approval replay has no permission configuration; refusing to resume"
-                            );
-                            return;
-                        };
-                        if let Err(error) = restore_permission_replay_authorization(
-                            permission_config.as_ref(),
-                            &session,
-                            &replay_target,
-                            replay_owner,
-                        ) {
-                            tracing::error!(
-                                %session_id,
-                                tool_call_id = %reexecute_tool_call_id,
-                                %error,
-                                "connect typed approval replay authorization recovery failed closed"
-                            );
-                            return;
-                        }
-                        let is_mutating = bamboo_tools::orchestrator::classify_tool(&tool_name)
-                            == bamboo_tools::orchestrator::ToolMutability::Mutating;
-                        if let Some(persistence) = execution_reservation.execution_persistence() {
-                            match persistence.load_runtime_session(&session_id).await {
-                                Ok(Some(_)) => {}
-                                result => {
-                                    tracing::warn!(%session_id, ?result, "Root Connect replay lost its owner before tool handoff");
-                                    return;
-                                }
-                            }
-                        }
-                        let mut emitter =
-                            bamboo_tools::ToolEmitter::new(&tool_call.id, &tool_name, is_mutating);
-                        emitter.set_auto_approved(true);
-                        let _ = mpsc_tx
-                            .send(emitter.begin().clone().into_agent_event())
-                            .await;
-                        let exec_result =
-                            bamboo_tools::permission::with_permission_replay_generation(
-                                session.id.as_str(),
-                                reexecute_tool_call_id.as_str(),
-                                reexecute_request_generation.as_deref(),
-                                bamboo_agent_core::tools::with_retained_tool_execution(
-                                    retained_execution,
-                                    bamboo_agent_core::tools::with_executing_session_caller(
-                                        executing_caller.map(std::sync::Arc::new),
-                                        bamboo_engine::runner::execute_approved_tool(
-                                            executor.as_ref(),
-                                            &session,
-                                            Some(ctx.config.as_ref()),
-                                            &config.disabled_tools,
-                                            &tool_call,
-                                            replay_owner,
-                                            ToolExecutionContext {
-                                                executing_supervisor,
-                                                session_id: Some(session.id.as_str()),
-                                                root_session_id: Some(
-                                                    if session.root_session_id.trim().is_empty() {
-                                                        session.id.as_str()
-                                                    } else {
-                                                        session.root_session_id.as_str()
-                                                    },
-                                                ),
-                                                tool_call_id: reexecute_tool_call_id.as_str(),
-                                                event_tx: Some(&mpsc_tx),
-                                                available_tool_schemas: None,
-                                                bypass_permissions: flags.bypass_permissions,
-                                                auto_approve_permissions: flags
-                                                    .auto_approve_permissions,
-                                                plan_read_only: flags.plan_read_only,
-                                                can_async_resume: false,
-                                                bash_completion_sink: None,
-                                                pre_parsed_args: None,
-                                            },
-                                        ),
-                                    ),
-                                ),
-                            )
-                            .await
-                            .map(bamboo_agent_core::tools::ToolOutcome::into_tool_result);
-
-                        match exec_result {
-                            Ok(tool_result) => {
-                                match repark_permission_replay(
-                                    &mut session,
-                                    &replay_target,
-                                    &tool_result,
-                                    replay_owner,
-                                ) {
-                                    Ok(Some(reparked)) => {
-                                        let _ = mpsc_tx
-                                            .send(
-                                                emitter
-                                                    .finish(Some(
-                                                        "Awaiting additional permission approval"
-                                                            .to_string(),
-                                                    ))
-                                                    .clone()
-                                                    .into_agent_event(),
-                                            )
-                                            .await;
-                                        let _ = mpsc_tx
-                                            .send(AgentEvent::ToolComplete {
-                                                tool_call_id: tool_call.id.clone(),
-                                                result: tool_result,
-                                            })
-                                            .await;
-                                        let _ = mpsc_tx
-                                            .send(AgentEvent::NeedClarification {
-                                                question: reparked.question,
-                                                options: (!reparked.options.is_empty())
-                                                    .then_some(reparked.options),
-                                                tool_call_id: Some(tool_call.id.clone()),
-                                                tool_name: Some(tool_name.clone()),
-                                                allow_custom: reparked.allow_custom,
-                                                source: Some(
-                                                    bamboo_agent_core::PendingQuestionSource::PauseTool,
-                                                ),
-                                            })
-                                            .await;
-                                        if let Some(persistence) =
-                                            execution_reservation.execution_persistence()
-                                        {
-                                            if let Err(error) = persistence
-                                                .save_finalized_runtime_session(&mut session)
-                                                .await
-                                            {
-                                                tracing::warn!(%session_id, %error, "Root Connect repark checkpoint rejected");
-                                                return;
-                                            }
-                                        } else {
-                                            ctx.session_repo.save_and_cache(&mut session).await;
-                                        }
-                                        if !history_commit_barrier
-                                            .send_and_wait(&mpsc_tx, session_id.clone())
-                                            .await
-                                        {
-                                            tracing::warn!(%session_id, "Root Connect repark history publication was not confirmed");
-                                            return;
-                                        }
-                                        execution_reservation
-                                            .finish_root_actor(
-                                                bamboo_domain::ActorActivationFinish::Succeeded,
-                                            )
-                                            .await;
-                                        execution_reservation.abandon().await;
-                                        return;
-                                    }
-                                    Ok(None) => {}
-                                    Err(error) => {
-                                        tracing::error!(
-                                            %session_id,
-                                            tool_call_id = %reexecute_tool_call_id,
-                                            %error,
-                                            "connect additional permission replay could not be re-parked; refusing to resume"
-                                        );
-                                        return;
-                                    }
-                                }
-                                let _ = mpsc_tx
-                                    .send(
-                                        emitter
-                                            .finish(Some("Re-executed after approval".to_string()))
-                                            .clone()
-                                            .into_agent_event(),
-                                    )
-                                    .await;
-                                let _ = mpsc_tx
-                                    .send(AgentEvent::ToolComplete {
-                                        tool_call_id: tool_call.id.clone(),
-                                        result: tool_result.clone(),
-                                    })
-                                    .await;
-                                (tool_result.result, tool_result.success)
-                            }
-                            Err(error) => {
-                                let message =
-                                    format!("Tool re-execution after approval failed: {error}");
-                                let _ = mpsc_tx
-                                    .send(emitter.error(message.clone()).clone().into_agent_event())
-                                    .await;
-                                (message, false)
-                            }
-                        }
-                    }
-                };
-
-                tracing::info!(
-                    "[{}] connect: resolved approved tool replay '{}' ({}) -> success={}",
-                    session_id,
-                    tool_name,
-                    reexecute_tool_call_id,
-                    success
-                );
-                if !apply_tool_result(&mut session, &replay_target, content, success) {
-                    tracing::error!(
-                        %session_id,
-                        tool_call_id = %reexecute_tool_call_id,
-                        "connect approved tool replay result target changed unexpectedly; refusing to resume"
-                    );
-                    return;
-                }
-                if let Some(persistence) = execution_reservation.execution_persistence() {
-                    if let Err(error) = persistence.save_runtime_session(&mut session).await {
-                        tracing::warn!(%session_id, %error, "Root Connect replay checkpoint rejected before continuation");
-                        return;
-                    }
-                } else if blocked_by_tool_authority {
-                    if let Err(error) = ctx.session_repo.save_replay_resolution(&mut session).await
-                    {
-                        tracing::error!(%session_id, %error, "connect blocked approval replay result failed to persist; refusing to resume");
-                        return;
-                    }
-                } else {
-                    ctx.session_repo.save_and_cache(&mut session).await;
-                }
-            } else {
-                tracing::error!(
-                    %session_id,
-                    tool_call_id = %reexecute_tool_call_id,
-                    request_generation = ?reexecute_request_generation,
-                    "connect permission replay target missing or generation-mismatched; markers retained and resume refused"
-                );
-                return;
-            }
-
+            } = next;
+            // Only clear the in-memory startup marker at synchronous handoff.
+            // The runner’s first checkpoint makes its takeover durable.
             consume_pending_clarification_resume(&mut session);
             spawn_session_execution(SessionExecutionArgs {
                 agent: resume_agent,
@@ -1550,14 +1170,14 @@ impl ConnectResumePort {
                 reasoning_effort_source: "connect_resume".to_string(),
                 auxiliary_model_resolver: Some(auxiliary_model_resolver),
                 disabled_filter_resolver: None,
-                disabled_tools: Some(config.disabled_tools.clone()),
-                disabled_skill_ids: Some(config.disabled_skill_ids.clone()),
+                disabled_tools: Some(config.disabled_tools),
+                disabled_skill_ids: Some(config.disabled_skill_ids),
                 selected_skill_ids: None,
                 selected_skill_mode: None,
                 mpsc_tx,
                 history_commit_barrier,
-                image_fallback: config.image_fallback.clone(),
-                gold_config: config.gold_config.clone(),
+                image_fallback: config.image_fallback,
+                gold_config: config.gold_config,
                 guardian_config: None,
                 guardian_spawner: None,
                 bash_resume_hook: None,
@@ -1573,31 +1193,37 @@ impl ConnectResumePort {
                 // path is backstopped by the child-wait watchdog (#546).
                 child_completion_handler: None,
             });
+        };
+        let (call_id, generation) = match next.pending_replay() {
+            PendingReplay::Approved {
+                call_id,
+                generation,
+            } => (call_id, generation),
+            PendingReplay::OrphanedGeneration => {
+                tracing::error!(
+                    session_id = %next.session_id,
+                    "connect found orphaned permission replay generation marker; refusing to resume"
+                );
+                return;
+            }
+            PendingReplay::Ordinary => {
+                start(&self.ctx, next);
+                return;
+            }
+        };
+        let ctx = self.ctx.clone();
+        tokio::spawn(async move {
+            let origin = Origin::Connect(&ctx);
+            if let Some(next) = next.replay(origin, call_id, generation).await {
+                start(&ctx, next);
+            }
         });
     }
 }
 
-/// Find the concrete approved invocation, newest-first and generation-bound.
-fn find_pending_tool_call(
-    session: &Session,
-    tool_call_id: &str,
-    request_generation: Option<&str>,
-) -> Option<PermissionReplayTarget> {
-    find_permission_replay_target(session, tool_call_id, request_generation)
-}
-
-/// Overwrite only the exact generation-bound tool-result message.
-fn apply_tool_result(
-    session: &mut Session,
-    target: &PermissionReplayTarget,
-    content: String,
-    success: bool,
-) -> bool {
-    apply_permission_replay_result(session, target, content, success)
-}
-
 #[cfg(test)]
 mod tests {
+    use crate::test_http::TestApp as _;
 
     // Consumer-level resolver/dispatch regression; it does not launch an
     // approval session or claim an end-to-end Connect resume.
@@ -1780,7 +1406,7 @@ mod tests {
             .await;
     }
 
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use bamboo_agent_core::tools::ToolCall;
     use bamboo_agent_core::Message;
 
     use super::*;
@@ -2040,7 +1666,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_cancel_before_submit_still_publishes_committed_answer() {
-        use actix_web::{test, web, App};
+        use actix_web::web;
         let (_dir, state, providers) = crate::model_routing_test_support::state().await;
         let state = web::Data::new(state);
         let mut session = Session::new("response-cancel-before-submit", "chat-model");
@@ -2070,27 +1696,19 @@ mod tests {
                 .respond_and_resume(&session_id, Some("call-before"), "Approve".into())
                 .await
         });
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         tokio::time::timeout(std::time::Duration::from_secs(5), hook.reached.notified())
             .await
             .expect("owner must reach the gate before submission");
-        let before = state
-            .storage
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let before = state.storage.expect_session(&session.id).await;
         caller.abort();
         let cancelled = matches!(caller.await, Err(error) if error.is_cancelled());
-        let patch = test::call_service(&app, test::TestRequest::patch()
-            .uri(&format!("/api/v1/sessions/{}", session.id))
-            .set_json(serde_json::json!({"model_ref": {"provider": "fast-c", "model": "cheap-model"}}))
-            .to_request()).await;
+        let patch = app
+            .patch_json(
+                &format!("/api/v1/sessions/{}", session.id),
+                serde_json::json!({"model_ref": {"provider": "fast-c", "model": "cheap-model"}}),
+            )
+            .await;
         hook.resume.notify_one();
         assert!(cancelled);
         assert!(before.pending_question.is_some());
@@ -2114,12 +1732,7 @@ mod tests {
             }
         }
         assert!(saw_error);
-        let saved = state
-            .storage
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = state.storage.expect_session(&session.id).await;
         assert!(saved.pending_question.is_none());
         assert_eq!(
             saved.model_ref,
@@ -2236,12 +1849,7 @@ mod tests {
             *providers["chat-b"].models.lock().unwrap(),
             vec!["chat-model"]
         );
-        let mut saved = state
-            .storage
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut saved = state.storage.expect_session(&session.id).await;
         let canonical = bamboo_domain::ProviderModelRef::new("chat-b", "chat-model")
             .with_reasoning_effort(bamboo_domain::ReasoningEffort::High);
         assert_eq!(saved.model_ref, Some(canonical.clone()));
@@ -2287,7 +1895,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_response_profile_change_after_commit_publishes_without_resuming() {
-        use actix_web::{test, web, App};
+        use actix_web::web;
         for cancel_caller in [false, true] {
             let (_dir, state, providers) = crate::model_routing_test_support::state().await;
             let state = web::Data::new(state);
@@ -2322,25 +1930,12 @@ mod tests {
                     .respond_and_resume(&session_id, Some("call-race"), "Approve".into())
                     .await
             });
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(crate::routes::configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
             tokio::time::timeout(std::time::Duration::from_secs(5), hook.reached.notified())
                 .await
                 .expect("response must commit before the startup gate");
-            let committed = state
-                .storage
-                .load_session(&session.id)
-                .await
-                .unwrap()
-                .unwrap();
-            let patch = test::call_service(&app, test::TestRequest::patch()
-                .uri(&format!("/api/v1/sessions/{}", session.id))
-                .set_json(serde_json::json!({"model_ref": {"provider": "fast-c", "model": "cheap-model"}}))
-                .to_request()).await;
+            let committed = state.storage.expect_session(&session.id).await;
+            let patch = app.patch_json(&format!("/api/v1/sessions/{}", session.id), serde_json::json!({"model_ref": {"provider": "fast-c", "model": "cheap-model"}})).await;
             if cancel_caller {
                 answer.abort();
             }
@@ -2382,12 +1977,7 @@ mod tests {
                 }
             }
             assert!(saw_error);
-            let saved = state
-                .storage
-                .load_session(&session.id)
-                .await
-                .unwrap()
-                .unwrap();
+            let saved = state.storage.expect_session(&session.id).await;
             assert!(saved.pending_question.is_none());
             assert_eq!(
                 saved.model_ref,
@@ -2892,14 +2482,11 @@ mod tests {
     ) {
         session.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: call_id.to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "Write".to_string(),
-                    arguments: arguments.to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                call_id.to_string(),
+                "Write",
+                arguments.to_string(),
+            )]),
         ));
         let mut result = Message::tool_result(
             call_id,

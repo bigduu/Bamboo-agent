@@ -9,8 +9,13 @@ use bamboo_domain::{
     SupervisorCurrentUserScope, SupervisorCurrentUserTarget, MAX_SUPERVISOR_DIRECTORY_PAGE,
 };
 
-const DIRECTORY_CANDIDATE_BATCH: usize = 64;
+pub(in crate::v2) const DIRECTORY_CANDIDATE_BATCH: usize = 64;
 const DIRECTORY_ROOT_LIMIT: usize = 4096;
+
+enum CurrentUserView {
+    OrdinaryTarget,
+    LocalPeer,
+}
 
 #[derive(Debug)]
 pub(in crate::v2) struct DirectorySnapshot {
@@ -20,6 +25,12 @@ pub(in crate::v2) struct DirectorySnapshot {
 }
 
 impl DirectorySnapshot {
+    pub(in crate::v2) fn scan_through(&self, last_catalog_id: Option<String>) -> String {
+        last_catalog_id
+            .max(self.local_ids.last().cloned())
+            .unwrap_or_default()
+    }
+
     fn root(&self, id: &str) -> Option<&Arc<DirectoryRootCandidates>> {
         self.roots
             .binary_search_by(|root| root.observed.id.as_str().cmp(id))
@@ -324,15 +335,41 @@ impl SessionStoreV2 {
         Ok(current_user_scope(reference, &current))
     }
 
-    /// This first read only selects canonical lock locations. It uses the
-    /// existing ambiguity-rejecting Actor locator, never a derived index hint.
-    /// The complete observations are checked again by the retained final set.
     async fn current_user_target_source(
         &self,
         target_id: &str,
         wait: SessionLockWait,
     ) -> io::Result<Option<(Session, HostScopeSessionObservation)>> {
         target_id_is_valid(target_id)?;
+        self.current_user_source(target_id, wait, CurrentUserView::OrdinaryTarget)
+            .await
+    }
+
+    /// Select canonical lock locations for messaging. The Supervisor can be a
+    /// peer, but is still excluded from managed targets and ordinary history.
+    /// Recheck these observations under the final retained lock set.
+    pub(in crate::v2) async fn current_user_peer_source(
+        &self,
+        target_id: &str,
+        wait: SessionLockWait,
+    ) -> io::Result<Option<(Session, HostScopeSessionObservation)>> {
+        validate_session_id(target_id)?;
+        self.current_user_source(target_id, wait, CurrentUserView::LocalPeer)
+            .await
+    }
+
+    pub(in crate::v2) fn local_peer_origin(session: &Session) -> bool {
+        !session
+            .metadata
+            .contains_key(bamboo_domain::CONNECT_SESSION_ORIGIN_KEY)
+    }
+
+    async fn current_user_source(
+        &self,
+        target_id: &str,
+        wait: SessionLockWait,
+        view: CurrentUserView,
+    ) -> io::Result<Option<(Session, HostScopeSessionObservation)>> {
         let _lifecycle = self.lock_session_lifecycle_shared().await?;
         let _task = self.lock_runtime_task_sidecar_shared().await?;
         let _target = match wait {
@@ -344,15 +381,28 @@ impl SessionStoreV2 {
             .await
             .map_err(io::Error::other)?;
         let (_, root_id) = Self::copy_source_identity_from_rel(target_id, &relative)?;
-        self.load_root_authority_unchecked(&root_id)
+        let root = self
+            .load_root_authority_unchecked(&root_id)
             .await?
             .ok_or_else(|| denied("canonical target Root authority is unavailable"))?;
+        // Connect chat descendants need not carry the external-origin marker.
+        // Exclude their whole tree without breaking an unrelated directory page.
+        if matches!(view, CurrentUserView::LocalPeer) && !Self::local_peer_origin(&root) {
+            return Ok(None);
+        }
         let target = self
             .peer_delivery_control_session(target_id, &root_id)
             .await?;
+        if matches!(view, CurrentUserView::LocalPeer) && !Self::local_peer_origin(&target) {
+            return Ok(None);
+        }
         let actor = bamboo_domain::ActorSession::from_session(&target)
             .map_err(|error| denied(&error.to_string()))?;
-        if !target.authority_identity.is_ordinary() {
+        if target_id == DEFAULT_SUPERVISOR_SESSION_ID {
+            if target.supervisor_incarnation_id().is_none() {
+                return Err(denied("invalid Supervisor peer identity"));
+            }
+        } else if !target.authority_identity.is_ordinary() {
             return Err(denied("current-user target must be an ordinary Session"));
         }
         // Pre-schema children predate ancestor birth proofs: no `parent_created_at`
@@ -362,10 +412,18 @@ impl SessionStoreV2 {
         if target.kind == bamboo_domain::SessionKind::Child && target.parent_created_at.is_none() {
             return Ok(None);
         }
-        let ancestors = self
-            .validate_actor_control_lineage(&actor)
-            .await
-            .map_err(|error| other_io_error(error.to_string()))?;
+        // A removed or replaced intermediate Child can leave a persisted
+        // descendant. It cannot be contacted, but unrelated peers remain
+        // reachable. Preserve actual storage failures and management errors.
+        let ancestors = match self.validate_actor_control_lineage(&actor).await {
+            Ok(ancestors) => ancestors,
+            Err(ActorDirectoryError::NotFound(_) | ActorDirectoryError::InvalidIdentity)
+                if matches!(view, CurrentUserView::LocalPeer) =>
+            {
+                return Ok(None)
+            }
+            Err(error) => return Err(other_io_error(error.to_string())),
+        };
         let observation = HostScopeSessionObservation::capture(&target, ancestors)
             .map_err(|error| denied(&error.to_string()))?;
         Ok(Some((target, observation)))
@@ -615,7 +673,7 @@ impl SessionStoreV2 {
             .map_err(io::Error::other)?
     }
 
-    async fn current_user_directory_snapshot(
+    pub(in crate::v2) async fn current_user_directory_snapshot(
         &self,
     ) -> io::Result<(Arc<DirectorySnapshot>, Option<String>)> {
         let mut snapshot = self.current_user_directory.lock().await;
@@ -780,6 +838,32 @@ impl SessionStoreV2 {
         Ok(Some(target))
     }
 
+    /// Merge the durable index and Sessions committed before indexing. These
+    /// IDs only select candidates. Each caller applies its own authority.
+    pub(in crate::v2) async fn directory_candidates(
+        &self,
+        snapshot: &DirectorySnapshot,
+        after: &str,
+    ) -> io::Result<Vec<String>> {
+        let mut ids = self
+            .session_list_index
+            .ordered_ids_after(after, DIRECTORY_CANDIDATE_BATCH)
+            .await?;
+        let next_local = snapshot
+            .local_ids
+            .partition_point(|id| id.as_str() <= after);
+        ids.extend(
+            snapshot.local_ids[next_local..]
+                .iter()
+                .take(DIRECTORY_CANDIDATE_BATCH)
+                .cloned(),
+        );
+        ids.sort_unstable();
+        ids.dedup();
+        ids.truncate(DIRECTORY_CANDIDATE_BATCH);
+        Ok(ids)
+    }
+
     pub(crate) async fn current_user_supervisor_page(
         &self,
         reference: &SupervisorReference,
@@ -797,31 +881,15 @@ impl SessionStoreV2 {
         }
         let scope = self.current_user_supervisor_scope(reference).await?;
         let query = query
-            .map(str::trim)
-            .filter(|q| !q.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
             .map(str::to_lowercase);
         let (snapshot, last_catalog_id) = self.current_user_directory_snapshot().await?;
         let mut scan_after = after.unwrap_or_default().to_owned();
         // Keep the scan's upper key fixed while other Stores publish new IDs.
-        let scan_through = last_catalog_id
-            .max(snapshot.local_ids.last().cloned())
-            .unwrap_or_default();
+        let scan_through = snapshot.scan_through(last_catalog_id);
         let mut targets = Vec::with_capacity(limit + 1);
         'scan: while scan_after < scan_through {
-            let mut ids = self
-                .session_list_index
-                .ordered_ids_after(&scan_after, DIRECTORY_CANDIDATE_BATCH)
-                .await?;
-            let next_local = snapshot.local_ids.partition_point(|id| id <= &scan_after);
-            ids.extend(
-                snapshot.local_ids[next_local..]
-                    .iter()
-                    .take(DIRECTORY_CANDIDATE_BATCH)
-                    .cloned(),
-            );
-            ids.sort_unstable();
-            ids.dedup();
-            ids.truncate(DIRECTORY_CANDIDATE_BATCH);
+            let ids = self.directory_candidates(&snapshot, &scan_after).await?;
             let Some(last) = ids.last() else {
                 break;
             };

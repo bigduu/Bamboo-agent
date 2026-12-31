@@ -2,7 +2,7 @@ use super::*;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
 
-use bamboo_agent_core::{FunctionCall, ToolCall, ToolError, ToolResult, ToolSchema};
+use bamboo_agent_core::{ToolCall, ToolError, ToolResult, ToolSchema};
 use bamboo_llm::{LLMChunk, LLMError, LLMRequestOptions, LLMStream};
 use futures::{stream, StreamExt};
 use serde_json::json;
@@ -101,20 +101,17 @@ impl LLMProvider for FinalProvider {
         if options.and_then(|options| options.request_purpose.as_deref()) == Some("gold_evaluation")
         {
             assert_eq!(tools[0].function.name, "report_gold_evaluation");
-            let report = ToolCall {
-                id: "goal-final-evidence-report".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "report_gold_evaluation".into(),
-                    arguments: json!({
-                        "decision": "blocked",
-                        "confidence": "high",
-                        "reasoning": "The required verification dependency is unavailable.",
-                        "missing_information": ["the artifact store must be restored by its owner"],
-                    })
-                    .to_string(),
-                },
-            };
+            let report = ToolCall::function(
+                "goal-final-evidence-report",
+                "report_gold_evaluation",
+                json!({
+                    "decision": "blocked",
+                    "confidence": "high",
+                    "reasoning": "The required verification dependency is unavailable.",
+                    "missing_information": ["the artifact store must be restored by its owner"],
+                })
+                .to_string(),
+            );
             return Ok(Box::pin(futures::stream::iter([
                 Ok(LLMChunk::ToolCalls(vec![report])),
                 Ok(LLMChunk::Done),
@@ -164,20 +161,17 @@ impl LLMProvider for FinalProvider {
         } else {
             "check-1"
         };
-        let report = ToolCall {
-            id: "evidence-report".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "report_final_evidence_check".into(),
-                arguments: json!({
-                    "verdict": "revise",
-                    "corrected_answer": CORRECTED,
-                    "reason": "The recorded check failed.",
-                    "evidence_ids": [evidence_id]
-                })
-                .to_string(),
-            },
-        };
+        let report = ToolCall::function(
+            "evidence-report",
+            "report_final_evidence_check",
+            json!({
+                "verdict": "revise",
+                "corrected_answer": CORRECTED,
+                "reason": "The recorded check failed.",
+                "evidence_ids": [evidence_id]
+            })
+            .to_string(),
+        );
         Ok(Box::pin(stream::iter(vec![
             Ok(LLMChunk::ToolCalls(vec![report])),
             Ok(provider_usage(7, 3)),
@@ -256,14 +250,11 @@ fn fixture(enabled: bool) -> (Session, AgentLoopConfig, LoopRunState) {
     session.add_message(Message::user("Run the check and report the result."));
     session.add_message(Message::assistant(
         "Checking",
-        Some(vec![ToolCall {
-            id: "check-1".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Bash".into(),
-                arguments: r#"{"command":"cargo test"}"#.into(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "check-1",
+            "Bash",
+            r#"{"command":"cargo test"}"#,
+        )]),
     ));
     session.add_message(Message::tool_result_with_status(
         "check-1",
@@ -275,13 +266,7 @@ fn fixture(enabled: bool) -> (Session, AgentLoopConfig, LoopRunState) {
         model_name: Some("model".into()),
         fast_model_name: Some("fast-model".into()),
         provider_type: Some("openai".into()),
-        prompt_memory_flags: crate::runtime::config::PromptMemoryFlags {
-            project_prompt_injection: false,
-            relevant_recall: false,
-            relevant_recall_rerank: false,
-            project_first_dream: false,
-            ledger_agenda: false,
-        },
+        prompt_memory_flags: crate::runtime::config::PromptMemoryFlags::default(),
         ..Default::default()
     };
     let state = LoopRunState {

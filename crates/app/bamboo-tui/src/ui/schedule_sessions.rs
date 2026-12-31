@@ -1,15 +1,16 @@
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::app::{App, ScheduleSessionsContent};
 use crate::keymap::{ActionContext, ActionId};
 use crate::theme::colors;
 
+use super::catalog::visible_window;
 use super::schedules::clip_schedule_text;
-use super::sessions::{session_row_line_with_activity, visible_window};
+use super::sessions::session_row_line_with_activity;
 
 pub(super) fn render(frame: &mut Frame, app: &App) {
     let Some(pane) = &app.schedule_sessions else {
@@ -39,12 +40,7 @@ pub(super) fn render(frame: &mut Frame, app: &App) {
     let opening = app.schedule_session_is_opening();
     let close = format!("{} close", key(ActionId::Cancel));
 
-    let mut lines = vec![label(
-        &pane.name,
-        Style::default()
-            .fg(colors::brand())
-            .add_modifier(Modifier::BOLD),
-    )];
+    let mut lines = vec![label(&pane.name, crate::theme::bold(colors::brand()))];
     match &pane.content {
         ScheduleSessionsContent::Loading => {
             lines.push(label("Loading sessions…", muted));
@@ -97,12 +93,8 @@ pub(super) fn render(frame: &mut Frame, app: &App) {
 
     frame.render_widget(Clear, area);
     frame.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(colors::brand()))
-                .title(" Schedule Sessions "),
-        ),
+        Paragraph::new(lines)
+            .block(crate::theme::bordered(colors::brand()).title(" Schedule Sessions ")),
         area,
     );
 }

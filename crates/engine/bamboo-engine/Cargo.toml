@@ -72,6 +72,8 @@ rust_ocr = "0.1.5"
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [dev-dependencies]
+bamboo-storage = { path = "../../infra/bamboo-storage", features = ["test-utils"] }
+bamboo-domain = { path = "../../core/bamboo-domain", features = ["test-utils"] }
 bamboo-infrastructure = { path = "../../infra/bamboo-infrastructure", features = ["test-utils"] }
 bamboo-plugin = { path = "../../infra/bamboo-plugin" }
 mockall = "0.15"

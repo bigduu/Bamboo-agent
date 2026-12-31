@@ -250,8 +250,8 @@ pub(super) async fn forward(
 mod tests {
     use super::*;
     use bamboo_domain::{
-        ActorActivationClaim, ActorActivationFinish, ActorDirectoryPort, FunctionCall, Message,
-        ToolCall, PARENT_QUESTION_RESOLUTION_KEY,
+        ActorActivationClaim, ActorActivationFinish, ActorDirectoryPort, Message, ToolCall,
+        PARENT_QUESTION_RESOLUTION_KEY,
     };
     use std::{sync::Mutex, time::Duration};
 
@@ -288,7 +288,7 @@ mod tests {
         }
         async fn with_history(answered_question: Option<bool>, root_mib: usize) -> Self {
             let home = tempfile::tempdir().unwrap();
-            let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+            let store = SessionStoreV2::shared_for_test(home.path()).await;
             let mut root = Session::new("event-root", "model");
             // Synthetic history predates the live FTS indexing window. Otherwise
             // background SQLite work contaminates process CPU during forwarding.
@@ -310,14 +310,11 @@ mod tests {
             if let Some(answered) = answered_question {
                 child.messages.push(Message::assistant(
                     "",
-                    Some(vec![ToolCall {
-                        id: "question-call".into(),
-                        tool_type: "function".into(),
-                        function: FunctionCall {
-                            name: "AskUserQuestion".into(),
-                            arguments: "{}".into(),
-                        },
-                    }]),
+                    Some(vec![ToolCall::function(
+                        "question-call",
+                        "AskUserQuestion",
+                        "{}",
+                    )]),
                 ));
                 child.messages.push(Message::tool_result_with_status(
                     "question-call",
@@ -655,13 +652,12 @@ mod tests {
                 Some(AgentEvent::Token { .. })
             ));
             // Wait for the independent observer check to complete before mutating.
-            tokio::time::timeout(Duration::from_secs(10), async {
+            bamboo_infrastructure::test_support::within_secs(10, async {
                 while f.observer.0.lock().unwrap().len() < 2 {
                     tokio::task::yield_now().await;
                 }
             })
-            .await
-            .unwrap();
+            .await;
             if retire {
                 f.retire().await;
             } else {

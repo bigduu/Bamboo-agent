@@ -247,11 +247,7 @@ pub(crate) fn prepare_resuming_session(
         return Some(saved.clone());
     }
     if saved.last_run_status().as_deref() != Some("suspended")
-        || saved
-            .metadata
-            .get("runtime.suspend_reason")
-            .map(String::as_str)
-            != Some(SUSPEND_REASON)
+        || saved.suspend_reason() != Some(SUSPEND_REASON)
     {
         return None;
     }
@@ -282,8 +278,9 @@ pub(crate) fn prepare_resuming_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_agent_core::{FunctionCall, Message, Role, ToolCall};
+    use bamboo_agent_core::{Message, Role, ToolCall};
     use bamboo_domain::{ActorActivationClaim, ActorDirectoryPort, RootActorRuntimeWrite, Storage};
+    use bamboo_infrastructure::test_support::within_secs;
     use bamboo_storage::{LockedSessionStore, SessionStoreV2};
     use chrono::{Duration, Utc};
     use std::sync::Arc;
@@ -291,7 +288,7 @@ mod tests {
     #[tokio::test]
     async fn update_parks_only_after_checkpointing_the_completed_tool_round() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(dir.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(dir.path()).await;
         let router = crate::session_activation::SessionActivationRouter::new();
         let mut session = Session::new("update-fixture", "local-model");
         session.set_provider_name("local-provider");
@@ -301,15 +298,13 @@ mod tests {
 
         let now = Utc::now();
         let actor = store
-            .claim_activation(&ActorActivationClaim {
-                actor_id: session.id.as_str().into(),
-                run_id: "owned-root".into(),
-                lease_owner: "local-host".into(),
-                lease_expires_at: now + Duration::minutes(1),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                session.id.as_str().into(),
+                "owned-root".into(),
+                "local-host".into(),
                 now,
-            })
+                Duration::minutes(1),
+            ))
             .await
             .unwrap();
         store.start_activation(&actor.fence(), now).await.unwrap();
@@ -342,14 +337,7 @@ mod tests {
         };
         session.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "tool-1".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "Read".into(),
-                    arguments: "{}".into(),
-                },
-            }]),
+            Some(vec![ToolCall::function("tool-1", "Read", "{}")]),
         ));
         let result = Message::tool_result("tool-1", "durable tool result");
         let result_id = result.id.clone();
@@ -376,7 +364,7 @@ mod tests {
             );
             session
         });
-        let parked = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let parked = within_secs(5, async {
             loop {
                 if let Some(root) = update.parked_roots().await.into_iter().next() {
                     return root;
@@ -388,14 +376,9 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert_eq!(parked.fence.run_id, "owned-root");
-        let saved = store
-            .load_session(&parked.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = store.expect_session(&parked.session_id).await;
         let tail = saved.messages.last().unwrap();
         assert_eq!(tail.role, Role::Tool);
         assert_eq!(tail.id, result_id);
@@ -412,10 +395,7 @@ mod tests {
         assert!(!task.is_finished());
 
         drop(update);
-        let resumed = tokio::time::timeout(std::time::Duration::from_secs(5), task)
-            .await
-            .unwrap()
-            .unwrap();
+        let resumed = within_secs(5, task).await.unwrap();
         assert_eq!(resumed.created_at, parked.created_at);
         assert_eq!(resumed.messages.last().unwrap().id, result_id);
         assert!(router.owns_run(&resumed.id, "owned-root").await);

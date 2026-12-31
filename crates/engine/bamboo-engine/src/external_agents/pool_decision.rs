@@ -73,16 +73,25 @@ impl PoolInventory {
         pool: &str,
         cluster: Option<&str>,
     ) -> Self {
-        let mut result = Self {
-            members: cluster.map(|name| Self::members(&config.cluster_fabric, name, pool)),
-            ..Default::default()
-        };
         let same_broker = config
             .subagents()
             .broker
             .as_ref()
             .is_some_and(|b| b.endpoint == endpoint);
-        for node in config.cluster_fabric.nodes.iter().filter(|n| !n.enabled) {
+        Self::from_fabric(&config.cluster_fabric, same_broker, pool, cluster)
+    }
+
+    pub(super) fn from_fabric(
+        fabric: &ClusterFabricConfig,
+        same_broker: bool,
+        pool: &str,
+        cluster: Option<&str>,
+    ) -> Self {
+        let mut result = Self {
+            members: cluster.map(|name| Self::members(fabric, name, pool)),
+            ..Default::default()
+        };
+        for node in fabric.nodes.iter().filter(|n| !n.enabled) {
             if node.deploy.worker_role() == pool {
                 result.paused_hosts.insert(node.id.clone());
             }
@@ -122,6 +131,10 @@ impl PoolInventory {
             }
         }
         members
+    }
+
+    pub(super) fn empty_cluster(&self) -> bool {
+        self.members.as_ref().is_some_and(BTreeMap::is_empty)
     }
 
     pub(crate) fn blocker(&self, host: &str, mailbox: &str) -> Option<PlacementBlocker> {
@@ -263,13 +276,23 @@ pub(crate) fn worker_label(
         .iter()
         .filter(|node| node.state.as_ref().and_then(|s| s.worker_id.as_deref()) == Some(mailbox));
     let node = matches.next()?;
-    let label = node.label.trim();
-    (matches.next().is_none()
-        && node.enabled
-        && node
+    if matches.next().is_some()
+        || !node
             .state
             .as_ref()
             .is_some_and(|s| s.status == bamboo_config::cluster_fabric::NodeStatus::Running)
+    {
+        return None;
+    }
+    display_label(node, mailbox)
+}
+
+pub(super) fn display_label(
+    node: &bamboo_config::cluster_fabric::Node,
+    mailbox: &str,
+) -> Option<String> {
+    let label = node.label.trim();
+    (node.enabled
         && !label.is_empty()
         && label.len() <= 80
         && label != mailbox
@@ -399,9 +422,7 @@ mod tests {
     #[tokio::test]
     async fn scheduled_child_index_follows_confirmed_worker_across_activations() {
         let home = tempfile::tempdir().unwrap();
-        let store = bamboo_storage::SessionStoreV2::new(home.path().into())
-            .await
-            .unwrap();
+        let store = bamboo_storage::SessionStoreV2::for_test(home.path()).await;
         let root = Session::new("parent", "model");
         store.save_session(&root).await.unwrap();
         let mut child = Session::new_child_of("child", &root, "model", "child");
@@ -422,7 +443,7 @@ mod tests {
                 drop(attempt);
             }
             store.save_session(&child).await.unwrap();
-            child = store.load_session(&child.id).await.unwrap().unwrap();
+            child = store.expect_session(&child.id).await;
             let indexed = store
                 .get_index_entry(&child.id)
                 .await

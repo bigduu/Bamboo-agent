@@ -17,11 +17,7 @@ fn seed_profile(root: &std::path::Path, id: &str) -> PathBuf {
 #[tokio::test]
 async fn dev_reset_purges_closed_and_orphaned_profiles_and_fences_old_ids() {
     let data = tempfile::tempdir().unwrap();
-    let state = web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     for id in ["reset-closed", "reset-never-opened"] {
         state
             .session_store
@@ -64,11 +60,7 @@ async fn dev_reset_purges_closed_and_orphaned_profiles_and_fences_old_ids() {
 #[tokio::test]
 async fn dev_reset_reports_profile_lock_failure_without_claiming_success() {
     let data = tempfile::tempdir().unwrap();
-    let state = web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     state
         .session_store
         .save_session(&Session::new("reset-blocked", "synthetic-model"))
@@ -112,11 +104,7 @@ fn dev_reset_reaps_active_host_fences_old_arcs_and_allows_new_chats() {
 #[tokio::test]
 async fn unqualified_bounded_storage_refuses_reset_before_canonical_history_deletion() {
     let data = tempfile::tempdir().unwrap();
-    let state = web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     state
         .session_store
         .save_session(&Session::new("bounded-reset-preserve", "synthetic-model"))
@@ -221,7 +209,7 @@ fn dev_reset_active_host_fixture() {
         .build()
         .unwrap()
         .block_on(async {
-            let mut state = crate::app_state::AppState::new(data.clone()).await.unwrap();
+            let mut state = crate::app_state::AppState::for_test(data.clone()).await;
             state.browser = Arc::new(BrowserManager::with_fixture_profile_root(
                 data.join("browser-profiles"),
             ));
@@ -326,20 +314,13 @@ fn reset_gate_blocks_a_new_key_in_an_independent_manager() {
 #[tokio::test]
 async fn partial_reset_evicts_revoked_children_even_when_index_publication_fails() {
     let data = tempfile::tempdir().unwrap();
-    let state = web::Data::new(
-        crate::app_state::AppState::new(data.path().into())
-            .await
-            .unwrap(),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     let parent = Session::new("partial-reset-parent", "synthetic-model");
     let child = Session::new_child_of("partial-reset-child", &parent, "synthetic-model", "fixture");
     state.session_store.save_session(&parent).await.unwrap();
     state.session_store.save_session(&child).await.unwrap();
     state.session_store.flush_search_index().await;
-    state.sessions.insert(
-        child.id.clone(),
-        Arc::new(bamboo_engine::SessionSnapshot::new(child.clone())),
-    );
+    state.sessions.publish(child.clone());
     let token = tokio_util::sync::CancellationToken::new();
     state
         .cancel_tokens
@@ -400,17 +381,10 @@ async fn partial_reset_evicts_revoked_children_even_when_index_publication_fails
 #[tokio::test]
 async fn partial_reset_preserves_a_still_canonical_root_and_its_runtime_state() {
     let data = tempfile::tempdir().unwrap();
-    let state = web::Data::new(
-        crate::app_state::AppState::new(data.path().into())
-            .await
-            .unwrap(),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     let session = Session::new("partial-reset-survivor", "synthetic-model");
     state.session_store.save_session(&session).await.unwrap();
-    state.sessions.insert(
-        session.id.clone(),
-        Arc::new(bamboo_engine::SessionSnapshot::new(session.clone())),
-    );
+    state.sessions.publish(session.clone());
     let root = data.path().join("browser-profiles");
     let profile = seed_profile(&root, &session.id);
     let children = data
@@ -445,11 +419,7 @@ async fn partial_reset_preserves_a_still_canonical_root_and_its_runtime_state() 
 #[tokio::test]
 async fn dev_reset_retries_when_the_canonical_sessions_directory_is_missing() {
     let data = tempfile::tempdir().unwrap();
-    let state = web::Data::new(
-        crate::app_state::AppState::new(data.path().into())
-            .await
-            .unwrap(),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     let session = Session::new("interrupted-reset", "synthetic-model");
     state.session_store.save_session(&session).await.unwrap();
     let root = data.path().join("browser-profiles");

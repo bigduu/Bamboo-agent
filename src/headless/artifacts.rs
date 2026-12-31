@@ -347,11 +347,7 @@ impl RunArtifacts {
             .and_then(|value| bamboo_domain::reasoning::ReasoningEffort::parse(value))
             .or(session.reasoning_effort);
         settings["reasoning_effort"] = json!(effort);
-        let session_mode = session
-            .agent_runtime_state
-            .as_ref()
-            .map(|state| state.effective_permission_mode())
-            .unwrap_or_default();
+        let session_mode = session.runtime_permission_mode();
         settings["permission_mode"] = json!(self.configured_permission_mode.map(|mode| {
             bamboo_domain::resolve_permission_mode(session_mode, mode)
                 .effective
@@ -503,7 +499,7 @@ fn trajectory_steps(messages: &[Message]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use bamboo_agent_core::tools::ToolCall;
 
     #[test]
     fn acceptance_guidance_and_reporting_are_distinct_from_completion() {
@@ -672,14 +668,11 @@ mod tests {
             Message::user("write a file"),
             Message::assistant(
                 "",
-                Some(vec![ToolCall {
-                    id: "write-1".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "Write".into(),
-                        arguments: r#"{"path":"answer.txt"}"#.into(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(
+                    "write-1",
+                    "Write",
+                    r#"{"path":"answer.txt"}"#,
+                )]),
             ),
             result,
             Message::assistant("done", None),

@@ -4,7 +4,7 @@
 use super::*;
 use actix_web::web;
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolSchema};
+use bamboo_agent_core::tools::{ToolCall, ToolSchema};
 use bamboo_domain::{
     Message, ObserverStageOutcome, ObserverViewChange, ProviderModelRef, Session,
     SessionInboxError, SessionInboxPort, SessionPermissionMode,
@@ -13,6 +13,7 @@ use bamboo_engine::session_app::child_session::{
     create_child_action, ChildSessionPort, CreateChildInput,
 };
 use bamboo_engine::session_app::supervisor::SupervisorSessionService;
+use bamboo_infrastructure::test_support::await_within;
 use bamboo_llm::{Config, LLMChunk, LLMError, LLMProvider, LLMStream, ProviderRegistry};
 use bamboo_tools::permission::PermissionDecisionKind;
 use serde_json::{json, Value};
@@ -192,20 +193,17 @@ impl LLMProvider for Probe {
                 && options.session_id.as_deref() == Some(ROOT_B)
         }) {
             return Ok(Box::pin(futures::stream::iter([
-                Ok(LLMChunk::ToolCalls(vec![ToolCall {
-                    id: "managed-wait-goal-verdict".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "report_gold_evaluation".into(),
-                        arguments: json!({
-                            "decision": "need_input",
-                            "confidence": "high",
-                            "reasoning": "The managed assignment requires a user-owned document.",
-                            "missing_information": ["the user's verification document"],
-                        })
-                        .to_string(),
-                    },
-                }])),
+                Ok(LLMChunk::ToolCalls(vec![ToolCall::function(
+                    "managed-wait-goal-verdict",
+                    "report_gold_evaluation",
+                    json!({
+                        "decision": "need_input",
+                        "confidence": "high",
+                        "reasoning": "The managed assignment requires a user-owned document.",
+                        "missing_information": ["the user's verification document"],
+                    })
+                    .to_string(),
+                )])),
                 Ok(LLMChunk::Done),
             ])));
         }
@@ -292,16 +290,9 @@ impl LLMProvider for Probe {
                         );
                     } else {
                         return Ok(Box::pin(futures::stream::iter([
-                            Ok(LLMChunk::ToolCalls(vec![ToolCall {
-                                id: id.into(),
-                                tool_type: "function".into(),
-                                function: FunctionCall {
-                                    name: "exec_command".into(),
-                                    arguments: json!({
+                            Ok(LLMChunk::ToolCalls(vec![ToolCall::function(id, "exec_command", json!({
                                         "cmd": format!("pwd -P && printf '%s\n' {HANDOFF_COMMAND_OUTPUT}"),
-                                    }).to_string(),
-                                },
-                            }])),
+                                    }).to_string())])),
                             Ok(LLMChunk::Done),
                         ])));
                     }
@@ -365,8 +356,7 @@ impl LLMProvider for Probe {
                         change.sequence
                     ))
                 } else {
-                    LLMChunk::ToolCalls(vec![ToolCall{id,tool_type:"function".into(),function:FunctionCall{
-                        name:"session_history".into(),arguments:json!({"action":"read_context","session_id":change.target_session_id,"revision":change.view_revision,"file":"status","offset":0,"limit":40}).to_string()}}])
+                    LLMChunk::ToolCalls(vec![ToolCall::function(id, "session_history", json!({"action":"read_context","session_id":change.target_session_id,"revision":change.view_revision,"file":"status","offset":0,"limit":40}).to_string())])
                 }
             }
             WORK => {
@@ -405,14 +395,11 @@ impl LLMProvider for Probe {
                     .any(|message| message.content.contains("managed task blocker"))
                 {
                     let task = |id: &str, tasks: Value| {
-                        LLMChunk::ToolCalls(vec![ToolCall {
-                            id: id.into(),
-                            tool_type: "function".into(),
-                            function: FunctionCall {
-                                name: "Task".into(),
-                                arguments: json!({"tasks":tasks}).to_string(),
-                            },
-                        }])
+                        LLMChunk::ToolCalls(vec![ToolCall::function(
+                            id,
+                            "Task",
+                            json!({"tasks":tasks}).to_string(),
+                        )])
                     };
                     let blocker = json!({
                         "id":"dependency", "content":"Waiting for dependency", "status":"blocked"
@@ -519,19 +506,16 @@ impl LLMProvider for Probe {
                                 serde_json::from_str(&calls[0].function.arguments).unwrap();
                             calls.insert(
                                 0,
-                                ToolCall {
-                                    id: SCOPED_DELIVERY_VERIFY.into(),
-                                    tool_type: "function".into(),
-                                    function: FunctionCall {
-                                        name: "session_control".into(),
-                                        arguments: json!({
-                                            "action":"verify_delivery",
-                                            "target_ref":followup["target_ref"],
-                                            "expected_run_id":delivered["run_id"],
-                                        })
-                                        .to_string(),
-                                    },
-                                },
+                                ToolCall::function(
+                                    SCOPED_DELIVERY_VERIFY,
+                                    "session_control",
+                                    json!({
+                                        "action":"verify_delivery",
+                                        "target_ref":followup["target_ref"],
+                                        "expected_run_id":delivered["run_id"],
+                                    })
+                                    .to_string(),
+                                ),
                             );
                             return Ok(Box::pin(futures::stream::iter([
                                 Ok(LLMChunk::Token(UNRELATED_DELIVERY_RECAP.into())),
@@ -859,7 +843,7 @@ impl Fixture {
     }
 }
 async fn load(state: &AppState, id: &str) -> Session {
-    state.storage.load_session(id).await.unwrap().unwrap()
+    state.storage.expect_session(id).await
 }
 
 async fn supervisor_dispatch(f: &Fixture, call: ToolCall, input: &str) -> Message {
@@ -899,14 +883,7 @@ fn supervisor_receipt(message: Message) -> Value {
 
 pub(in crate::app_state) async fn exercise_supervisor_personal_ledger() {
     async fn run(f: &Fixture, id: &str, args: Value) -> Value {
-        let call = ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "personal_ledger".into(),
-                arguments: args.to_string(),
-            },
-        };
+        let call = ToolCall::function(id, "personal_ledger", args.to_string());
         supervisor_receipt(
             supervisor_dispatch(f, call, "Help me track a personal follow-up.").await,
         )
@@ -982,14 +959,11 @@ pub(in crate::app_state) async fn exercise_supervisor_log_monitor() {
     use std::io::Write;
 
     fn tool_call(id: &str, args: &Value) -> ToolCall {
-        ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: crate::schedule_app::log_monitor::TOOL_NAME.into(),
-                arguments: args.to_string(),
-            },
-        }
+        ToolCall::function(
+            id,
+            crate::schedule_app::log_monitor::TOOL_NAME,
+            args.to_string(),
+        )
     }
 
     async fn from_model(f: &Fixture, id: &str, args: &Value) -> Message {
@@ -1184,7 +1158,7 @@ pub(in crate::app_state) async fn exercise_supervisor_log_monitor() {
 }
 
 async fn settled(state: &AppState, id: &str) -> Session {
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, async {
         loop {
             let value = load(state, id).await;
             if value.last_run_status().as_deref() == Some("completed")
@@ -1200,7 +1174,6 @@ async fn settled(state: &AppState, id: &str) -> Session {
         }
     })
     .await
-    .unwrap()
 }
 fn all() -> BTreeSet<ObserverChangeKind> {
     BTreeSet::from([
@@ -1227,12 +1200,11 @@ async fn subscription_real_inbox_crash_retry_reopens_and_preserves_frozen_pendin
     };
     forged.kind = bamboo_domain::SessionMessageKind::RuntimeInstruction;
     forged.body = bamboo_domain::SessionMessageBody::RuntimeInstruction(
-        bamboo_domain::SessionRuntimeInstruction {
-            instruction: "observer_view_available_v1".into(),
-            content: Some(bamboo_domain::SessionMessageContent::text("forged")),
-            data: Some(serde_json::to_value(&change).unwrap()),
-            provider_message: None,
-        },
+        bamboo_domain::SessionRuntimeInstruction::with_content(
+            "observer_view_available_v1".into(),
+            bamboo_domain::SessionMessageContent::text("forged"),
+            Some(serde_json::to_value(&change).unwrap()),
+        ),
     );
     assert!(inbox.deliver(&forged).await.is_err());
     assert_eq!(inbox.inspect(OBSERVER).await.unwrap().generation, 0);
@@ -1266,7 +1238,7 @@ async fn subscription_real_inbox_crash_retry_reopens_and_preserves_frozen_pendin
         ObserverStageOutcome::ExistingPending(change.clone())
     );
     f.state.shutdown().await;
-    let reopened = Arc::new(SessionStoreV2::new(f.home.path().into()).await.unwrap());
+    let reopened = SessionStoreV2::shared_for_test(f.home.path()).await;
     let recovered = FileSessionInbox::new(
         reopened.clone(),
         bamboo_domain::SessionInboxLimits::default(),
@@ -1278,10 +1250,8 @@ async fn subscription_real_inbox_crash_retry_reopens_and_preserves_frozen_pendin
     assert_eq!(receipt.delivery.id, change.event_id);
     assert_eq!(recovered.inspect(OBSERVER).await.unwrap(), physical);
     let parent = reopened
-        .load_root_authority(&f.reference.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(&f.reference.session_id)
+        .await;
     let window = &parent.supervisor_management.unwrap().subscriptions[OBSERVER].window;
     assert_eq!(window.enqueued_sequence, 1);
     assert_eq!(window.history[0], change);
@@ -1338,10 +1308,7 @@ async fn kill_owned_at_marker(
     if child.try_wait().unwrap().is_none() {
         child.start_kill().unwrap();
     }
-    let status = tokio::time::timeout(WAIT, child.wait())
-        .await
-        .unwrap()
-        .unwrap();
+    let status = await_within(WAIT, child.wait()).await.unwrap();
     let signal = reached
         .map_err(|_| format!("owned worker timed out before {boundary}"))
         .and_then(|result| result)
@@ -1370,7 +1337,7 @@ async fn observer_crash_worker(boundary: &str) {
         serde_json::from_str(&std::env::var("BAMBOO_1053_SUPERVISOR").unwrap()).unwrap();
     let revision = std::env::var("BAMBOO_1053_VIEW_REVISION").unwrap();
     let marker = std::path::PathBuf::from(std::env::var_os("BAMBOO_1053_MARKER").unwrap());
-    let store = Arc::new(SessionStoreV2::new(home).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home).await;
     let now = Utc::now();
     let ObserverStageOutcome::Staged(change) = store
         .stage_supervisor_observation(&reference, OBSERVER, ROOT_A, &revision, now)
@@ -1474,16 +1441,12 @@ pub(in crate::app_state) async fn subscription_recovers_across_owned_process_cra
         let change: ObserverViewChange = serde_json::from_value(signal["change"].clone()).unwrap();
 
         tokio::time::timeout(WAIT, async {
-            let reopened = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+            let reopened = SessionStoreV2::shared_for_test(home.path()).await;
             let inbox = FileSessionInbox::new(
                 reopened.clone(),
                 bamboo_domain::SessionInboxLimits::default(),
             );
-            let parent = reopened
-                .load_root_authority(&reference.session_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let parent = reopened.expect_root_authority(&reference.session_id).await;
             let before_window =
                 &parent.supervisor_management.unwrap().subscriptions[OBSERVER].window;
             assert_eq!(before_window.enqueued_sequence, 0);
@@ -1508,11 +1471,7 @@ pub(in crate::app_state) async fn subscription_recovers_across_owned_process_cra
             if boundary == "after-inbox" {
                 assert_eq!(after, before, "retry must not enqueue a duplicate");
             }
-            let parent = reopened
-                .load_root_authority(&reference.session_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let parent = reopened.expect_root_authority(&reference.session_id).await;
             let window = &parent.supervisor_management.unwrap().subscriptions[OBSERVER].window;
             assert_eq!(window.enqueued_sequence, 1);
             assert_eq!(window.history, vec![change]);
@@ -1544,14 +1503,7 @@ async fn invoke_managed_control(
         .await
         .unwrap()
         .unwrap();
-    let call = ToolCall {
-        id: id.to_owned(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "session_control".into(),
-            arguments: args.to_string(),
-        },
-    };
+    let call = ToolCall::function(id.to_owned(), "session_control", args.to_string());
     let mut ctx = ToolExecutionContext::none(&call.id);
     ctx.session_id = Some(&supervisor.id);
     ctx.root_session_id = Some(&supervisor.id);
@@ -2630,7 +2582,7 @@ pub(in crate::app_state) async fn exercise_subscribed_create_handoff(
     repeat: bool,
     verify_delivery_scope: bool,
 ) {
-    use actix_web::{http::StatusCode, test, App};
+    use actix_web::{http::StatusCode, test};
     use bamboo_tools::permission::{PermissionMatcher, PermissionMatcherKind, PermissionType};
 
     if repeat {
@@ -2685,14 +2637,7 @@ pub(in crate::app_state) async fn exercise_subscribed_create_handoff(
     *f.probe.parent_dispatch.lock().unwrap() = Some(
         ["dispatch", "dispatch-retry"]
             .into_iter()
-            .map(|id| ToolCall {
-                id: id.into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "session_control".into(),
-                    arguments: args.to_string(),
-                },
-            })
+            .map(|id| ToolCall::function(id, "session_control", args.to_string()))
             .collect(),
     );
     f.state
@@ -2731,12 +2676,7 @@ pub(in crate::app_state) async fn exercise_subscribed_create_handoff(
     assert_eq!(f.probe.parent_calls.load(Ordering::SeqCst), 2);
     assert_eq!(f.probe.source_calls.load(Ordering::SeqCst), 1);
 
-    let app = test::init_service(
-        App::new()
-            .app_data(f.state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(f.state.clone(), crate::routes::configure_routes).await;
     let session_uri = format!("/api/v1/sessions/{target}");
     let worker = load(&f.state, target).await;
     assert_eq!(
@@ -2864,21 +2804,18 @@ pub(in crate::app_state) async fn exercise_subscribed_create_handoff(
                         .await
                         .subscribe();
                     let followup_id = "continue-only-the-delivered-task";
-                    *f.probe.parent_dispatch.lock().unwrap() = Some(vec![ToolCall {
-                        id: followup_id.into(),
-                        tool_type: "function".into(),
-                        function: FunctionCall {
-                            name: "session_control".into(),
-                            arguments: json!({
-                                "action":"followup",
-                                "target_session_id":ROOT_A,
-                                "target_ref":independent,
-                                "operation_id":followup_id,
-                                "message":"Check the follow-up evidence for this same task."
-                            })
-                            .to_string(),
-                        },
-                    }]);
+                    *f.probe.parent_dispatch.lock().unwrap() = Some(vec![ToolCall::function(
+                        followup_id,
+                        "session_control",
+                        json!({
+                            "action":"followup",
+                            "target_session_id":ROOT_A,
+                            "target_ref":independent,
+                            "operation_id":followup_id,
+                            "message":"Check the follow-up evidence for this same task."
+                        })
+                        .to_string(),
+                    )]);
                     f.probe.parent_delivery_recap.store(true, Ordering::SeqCst);
                     let admitted = invoke_managed_control(
                         &f.state,
@@ -3295,19 +3232,14 @@ async fn read_supervisor_approval_receipt(
     request_id: &str,
     request_generation: &str,
 ) -> (actix_web::http::StatusCode, Value) {
-    use actix_web::{http, test, App};
+    use actix_web::{http, test};
 
     let query = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("session_id", session_id)
         .append_pair("request_id", request_id)
         .append_pair("request_generation", request_generation)
         .finish();
-    let service = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let service = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let response = test::call_service(
         &service,
         test::TestRequest::get()
@@ -3378,14 +3310,11 @@ pub(in crate::app_state) async fn exercise_ordinary_approval_handoff(
     target
         .metadata
         .insert("session.origin.v1".into(), "supervisor_created".into());
-    let tool_call = ToolCall {
-        id: call.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "Write".into(),
-            arguments: json!({"file_path":file,"content":"test\n"}).to_string(),
-        },
-    };
+    let tool_call = ToolCall::function(
+        call,
+        "Write",
+        json!({"file_path":file,"content":"test\n"}).to_string(),
+    );
     target.add_message(Message::assistant("", Some(vec![tool_call.clone()])));
     let request = PermissionRequest {
         request_id: call.into(),
@@ -3925,18 +3854,15 @@ pub(in crate::app_state) async fn exercise_subscribed_wait_yields_to_inbox() {
     assert_eq!(observed["status"], "running");
     let run = observed["run_id"].as_str().unwrap();
     let wait_id = "supervisor-wait-for-subscribed-root";
-    *f.probe.parent_dispatch.lock().unwrap() = Some(vec![ToolCall {
-        id: wait_id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "session_control".into(),
-            arguments: json!({
-                "action":"wait_run", "target_session_id":ROOT_A, "target_ref":target,
-                "expected_run_id":run,
-            })
-            .to_string(),
-        },
-    }]);
+    *f.probe.parent_dispatch.lock().unwrap() = Some(vec![ToolCall::function(
+        wait_id,
+        "session_control",
+        json!({
+            "action":"wait_run", "target_session_id":ROOT_A, "target_ref":target,
+            "expected_run_id":run,
+        })
+        .to_string(),
+    )]);
     f.state
         .session_messenger
         .send(bamboo_domain::SessionMessageEnvelope::user_input(
@@ -3979,7 +3905,7 @@ pub(in crate::app_state) async fn exercise_subscribed_wait_yields_to_inbox() {
 }
 
 pub(in crate::app_state) async fn exercise_managed_notice_during_mid_turn_summary() {
-    use actix_web::{test, App};
+    use actix_web::test;
 
     let probe = Arc::new(Probe {
         summary: Some(SummaryGate::default()),
@@ -4018,23 +3944,18 @@ pub(in crate::app_state) async fn exercise_managed_notice_during_mid_turn_summar
     )
     .await;
     assert_eq!(dispatch["notify_on_material_event"], true);
-    tokio::time::timeout(WAIT, f.probe.source_entered[0].notified())
-        .await
-        .unwrap();
+    await_within(WAIT, f.probe.source_entered[0].notified()).await;
     let worker_run = f
         .state
         .session_activation_router
         .current_run_id(ROOT_A)
         .await
         .unwrap();
-    *f.probe.parent_dispatch.lock().unwrap() = Some(vec![ToolCall {
-        id: "inspect-active-worker".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "session_control".into(),
-            arguments: json!({"action":"observe_run", "target_ref":target}).to_string(),
-        },
-    }]);
+    *f.probe.parent_dispatch.lock().unwrap() = Some(vec![ToolCall::function(
+        "inspect-active-worker",
+        "session_control",
+        json!({"action":"observe_run", "target_ref":target}).to_string(),
+    )]);
     let mut events = f
         .state
         .get_session_event_sender(parent_id)
@@ -4072,17 +3993,8 @@ pub(in crate::app_state) async fn exercise_managed_notice_during_mid_turn_summar
         .await
         .unwrap();
 
-    let app = test::init_service(
-        App::new()
-            .app_data(f.state.clone())
-            .configure(crate::routes::agent_routes),
-    )
-    .await;
-    let request = || {
-        test::TestRequest::get()
-            .uri(&format!("/api/v1/sessions/{parent_id}/compact"))
-            .to_request()
-    };
+    let app = crate::test_http::app(f.state.clone(), crate::routes::agent_routes).await;
+    let request = || crate::test_http::get(&format!("/api/v1/sessions/{parent_id}/compact"));
     let active: Value = test::call_and_read_body_json(&app, request()).await;
     assert_eq!(active["active"]["phase"], "summarizing", "{active}");
     let part = active["active"]["part"].as_u64().unwrap();
@@ -4518,18 +4430,17 @@ pub(in crate::app_state) async fn exercise_material_root_notifications() {
             (&second, "notifying-second", "managed wait second"),
         ]
         .into_iter()
-        .map(|(target, operation, message)| ToolCall {
-            id: operation.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "session_control".into(),
-                arguments: json!({
+        .map(|(target, operation, message)| {
+            ToolCall::function(
+                operation,
+                "session_control",
+                json!({
                     "action":"followup", "target_session_id":target.session_id,
                     "target_ref":target, "operation_id":operation, "message":message,
                     "notify_on_material_event":true,
                 })
                 .to_string(),
-            },
+            )
         })
         .collect(),
     );
@@ -4655,9 +4566,7 @@ pub(in crate::app_state) async fn exercise_material_root_notifications() {
     assert_eq!(f.probe.source_calls.load(Ordering::SeqCst), 2);
 
     f.probe.source_release[0].notify_one();
-    tokio::time::timeout(WAIT, f.probe.task_written.notified())
-        .await
-        .unwrap();
+    await_within(WAIT, f.probe.task_written.notified()).await;
     drive_material_notices(&f, 3).await;
     {
         let requests = f.probe.parent_inputs.lock().unwrap();
@@ -4679,9 +4588,7 @@ pub(in crate::app_state) async fn exercise_material_root_notifications() {
     );
 
     f.probe.source_release[0].notify_one();
-    tokio::time::timeout(WAIT, f.probe.task_rewritten.notified())
-        .await
-        .unwrap();
+    await_within(WAIT, f.probe.task_rewritten.notified()).await;
     settle_material_notices(&f).await;
     let reads = f
         .state
@@ -4746,9 +4653,7 @@ pub(in crate::app_state) async fn exercise_material_root_notifications() {
         .pause_full_save_before_filesystem_commit_for_test(ROOT_A);
     let store = Arc::clone(&f.state.session_store);
     let save = tokio::spawn(async move { store.save_session(&root).await });
-    tokio::time::timeout(WAIT, write_reached.wait())
-        .await
-        .unwrap();
+    await_within(WAIT, write_reached.wait()).await;
     f.state
         .observer_subscriptions
         .material_cache
@@ -4759,7 +4664,7 @@ pub(in crate::app_state) async fn exercise_material_root_notifications() {
         .delivered
         .clear();
     f.probe.source_release[1].notify_one();
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, async {
         while f
             .state
             .session_activation_router
@@ -4770,8 +4675,7 @@ pub(in crate::app_state) async fn exercise_material_root_notifications() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     f.state
         .session_messenger
         .send(bamboo_domain::SessionMessageEnvelope::user_input(
@@ -4780,9 +4684,7 @@ pub(in crate::app_state) async fn exercise_material_root_notifications() {
         ))
         .await
         .unwrap();
-    tokio::time::timeout(WAIT, f.probe.source_entered[1].notified())
-        .await
-        .unwrap();
+    await_within(WAIT, f.probe.source_entered[1].notified()).await;
     let successor = f
         .state
         .session_activation_router
@@ -4811,7 +4713,7 @@ pub(in crate::app_state) async fn exercise_material_root_notifications() {
     f.probe.finish_blocker.notify_one();
     drive_material_notices(&f, 5).await;
     f.probe.source_release[1].notify_one();
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, async {
         while f
             .state
             .session_activation_router
@@ -4827,8 +4729,7 @@ pub(in crate::app_state) async fn exercise_material_root_notifications() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
 
     let Fixture {
         home,
@@ -4902,13 +4803,12 @@ pub(in crate::app_state) async fn exercise_material_notification_cache_fairness(
             .unwrap();
         ids.push(id);
     }
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, async {
         while f.probe.source_calls.load(Ordering::SeqCst) != 17 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     let mut runs = Vec::new();
     for id in &ids[..9] {
         runs.push(
@@ -4920,7 +4820,7 @@ pub(in crate::app_state) async fn exercise_material_notification_cache_fairness(
         );
     }
     f.probe.source_release[1].notify_waiters();
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, async {
         loop {
             let mut active = false;
             for id in &ids[..9] {
@@ -4937,8 +4837,7 @@ pub(in crate::app_state) async fn exercise_material_notification_cache_fairness(
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     // Keep eight unchanged active sources ahead of nine older handoffs.
     for id in &ids[9..] {
         let mut session = load(&f.state, id).await;
@@ -4983,7 +4882,7 @@ pub(in crate::app_state) async fn exercise_material_notification_cache_fairness(
             <= 16
     );
     f.probe.source_release[0].notify_waiters();
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, async {
         for id in &ids[9..] {
             while f
                 .state
@@ -4996,8 +4895,7 @@ pub(in crate::app_state) async fn exercise_material_notification_cache_fairness(
             }
         }
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 pub(in crate::app_state) async fn exercise_managed_wait_blocker() {
@@ -5044,9 +4942,7 @@ pub(in crate::app_state) async fn exercise_managed_wait_blocker() {
     let cursor = result["blocker"]["cursor"].as_u64().unwrap();
     assert!(cursor > 0);
     assert_eq!(cursor, version);
-    tokio::time::timeout(WAIT, f.probe.task_written.notified())
-        .await
-        .unwrap();
+    await_within(WAIT, f.probe.task_written.notified()).await;
     assert_eq!(
         router.current_run_id(ROOT_A).await.as_deref(),
         Some(run.as_str())
@@ -5059,7 +4955,7 @@ pub(in crate::app_state) async fn exercise_managed_wait_blocker() {
 
     // A fresh store reads the exact evidence without an in-memory runner
     // signal. Cursors and the run selector must independently exclude replay.
-    let reopened = Arc::new(SessionStoreV2::new(f.home.path().into()).await.unwrap());
+    let reopened = SessionStoreV2::shared_for_test(f.home.path()).await;
     let inbox = FileSessionInbox::new(reopened, bamboo_domain::SessionInboxLimits::default());
     let supervisor = load(&f.state, &f.reference.session_id).await;
     let caller = SessionCallerReference::from(&supervisor);
@@ -5865,9 +5761,8 @@ async fn subscription_rotates_derived_shards_has_gap_and_revocation_is_final() {
         }
         std::fs::remove_file(&file).unwrap();
         std::fs::write(&file, original).unwrap();
-        tokio::time::timeout(WAIT, f.state.storage.inspect_supervisor_scope(&f.reference))
+        await_within(WAIT, f.state.storage.inspect_supervisor_scope(&f.reference))
             .await
-            .unwrap()
             .unwrap();
         assert_eq!(f.subscription().await.window.enqueued_sequence, before);
         assert!(result.is_ok(), "FIFO {name} blocked canonical authority");
@@ -5951,9 +5846,7 @@ async fn subscription_native_two_projects_changes_and_restart_do_not_clear_origi
         .await
         .unwrap();
     creator.enqueue_child_run(&parent, &work).await.unwrap();
-    tokio::time::timeout(WAIT, f.probe.work_entered.notified())
-        .await
-        .unwrap();
+    await_within(WAIT, f.probe.work_entered.notified()).await;
     let wait = load(&f.state, &parent.id)
         .await
         .agent_runtime_state
@@ -5980,13 +5873,12 @@ async fn subscription_native_two_projects_changes_and_restart_do_not_clear_origi
     let now = Utc::now() + chrono::Duration::seconds(2);
     f.state.observer_subscriptions.tick(now).await;
     settled(&f.state, OBSERVER).await;
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, async {
         while f.probe.observed.lock().unwrap().len() < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(f.subscription().await.window.enqueued_sequence, 2);
     assert_eq!(f.probe.calls.load(Ordering::SeqCst), 4);
     assert_eq!(
@@ -6147,13 +6039,12 @@ async fn subscription_native_two_projects_changes_and_restart_do_not_clear_origi
         .observer_subscriptions
         .tick(now + chrono::Duration::seconds(8))
         .await;
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, async {
         while f.probe.observed.lock().unwrap().len() < 3 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(f.probe.calls.load(Ordering::SeqCst), calls + 2);
     state.shutdown().await;
 }
@@ -6201,9 +6092,7 @@ async fn subscription_owned_and_active_backpressure_coalesces_until_real_consump
         .observer_subscriptions
         .tick(now + chrono::Duration::seconds(3))
         .await;
-    tokio::time::timeout(WAIT, f.probe.reader_entered.notified())
-        .await
-        .unwrap();
+    await_within(WAIT, f.probe.reader_entered.notified()).await;
     let sequence = f.subscription().await.window.enqueued_sequence;
     f.state
         .observer_subscriptions
@@ -6220,13 +6109,12 @@ async fn subscription_owned_and_active_backpressure_coalesces_until_real_consump
         .observer_subscriptions
         .tick(now + chrono::Duration::seconds(5))
         .await;
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, async {
         while f.probe.observed.lock().unwrap().len() < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(
         f.subscription().await.window.enqueued_sequence,
         sequence + 1
@@ -6496,12 +6384,10 @@ async fn subscription_unavailable_observer_retries_are_bounded_without_borrowing
             revoked
         );
         f.state.shutdown().await;
-        let reopened = SessionStoreV2::new(f.home.path().into()).await.unwrap();
+        let reopened = SessionStoreV2::for_test(f.home.path()).await;
         let parent = reopened
-            .load_root_authority(&f.reference.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_root_authority(&f.reference.session_id)
+            .await;
         let durable = &parent.supervisor_management.as_ref().unwrap().subscriptions[OBSERVER];
         assert_eq!(
             (durable.failures, durable.retry_at, durable.last_error),

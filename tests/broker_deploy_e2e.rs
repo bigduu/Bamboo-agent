@@ -32,10 +32,7 @@ async fn start_broker() -> (String, tempfile::TempDir) {
 }
 
 fn orchestrator() -> AgentRef {
-    AgentRef {
-        session_id: "orchestrator".into(),
-        role: None,
-    }
+    AgentRef::session("orchestrator")
 }
 
 #[tokio::test]

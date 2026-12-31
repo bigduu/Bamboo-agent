@@ -15,10 +15,11 @@ use bamboo_skills::runtime_metadata::{
     SKILL_RUNTIME_SELECTION_SOURCE_KEY,
 };
 use bamboo_skills::SkillManager;
+use bamboo_skills::WorkflowActivationErrorCode::{ProviderFailed, ProviderOutputInvalid};
 
 use bamboo_agent_core::tools::{
-    FunctionCall, Tool, ToolCall, ToolCtx, ToolError, ToolExecutionContext,
-    ToolExecutionSessionFlags, ToolExecutor, ToolOutcome, ToolResult,
+    Tool, ToolCall, ToolCtx, ToolError, ToolExecutionContext, ToolExecutionSessionFlags,
+    ToolExecutor, ToolOutcome, ToolResult,
 };
 
 use super::{skill_access_error_to_tool_error, validate_runtime_activation, SkillToolAccess};
@@ -159,11 +160,7 @@ impl LoadSkillTool {
                 status: bamboo_skills::WorkflowActivationStatus::Degraded,
                 stop_on_failure: true,
                 content: String::new(),
-                diagnostic: Some(bamboo_skills::WorkflowActivationDiagnostic {
-                    code: bamboo_skills::WorkflowActivationErrorCode::ProviderOutputInvalid,
-                    message: message.to_string(),
-                    recoverable: true,
-                }),
+                diagnostic: Some(ProviderOutputInvalid.recoverable(message)),
             }]
         };
         let declarations = match skill
@@ -192,23 +189,27 @@ impl LoadSkillTool {
                 "workflow declares too many dynamic context providers",
             ));
         }
+        let degraded = |declaration: bamboo_skills::DynamicContextDeclaration,
+                        provenance: &str,
+                        diagnostic| bamboo_skills::DynamicContextBlock {
+            provider_id: declaration.id,
+            tool: declaration.tool,
+            provenance: provenance.to_string(),
+            generated_at: now,
+            expires_at: None,
+            status: bamboo_skills::WorkflowActivationStatus::Degraded,
+            stop_on_failure: declaration.stop_on_failure,
+            content: String::new(),
+            diagnostic: Some(diagnostic),
+        };
         let Some(permission_config) = self.dynamic_context_permission_config.as_ref() else {
             return Ok(declarations
                 .into_iter()
-                .map(|declaration| bamboo_skills::DynamicContextBlock {
-                    provider_id: declaration.id,
-                    tool: declaration.tool,
-                    provenance: "typed_authority_unavailable".to_string(),
-                    generated_at: now,
-                    expires_at: None,
-                    status: bamboo_skills::WorkflowActivationStatus::Degraded,
-                    stop_on_failure: declaration.stop_on_failure,
-                    content: String::new(),
-                    diagnostic: Some(bamboo_skills::WorkflowActivationDiagnostic {
-                        code: bamboo_skills::WorkflowActivationErrorCode::ProviderFailed,
-                        message: "dynamic context provider authority is unavailable until the typed permission dependency is active".to_string(),
-                        recoverable: true,
-                    }),
+                .map(|declaration| {
+                    let diagnostic = ProviderFailed.recoverable(
+                        "dynamic context provider authority is unavailable until the typed permission dependency is active",
+                    );
+                    degraded(declaration, "typed_authority_unavailable", diagnostic)
                 })
                 .collect());
         };
@@ -235,6 +236,7 @@ impl LoadSkillTool {
         let mut blocks = Vec::new();
         let mut total_chars = 0usize;
         for declaration in declarations {
+            let stop_on_failure = declaration.stop_on_failure;
             if declaration.id.trim().is_empty()
                 || declaration.tool.trim().is_empty()
                 || !REGISTERED_DYNAMIC_CONTEXT_TOOLS
@@ -261,18 +263,12 @@ impl LoadSkillTool {
             {
                 Ok(input) => input,
                 Err(diagnostic) => {
-                    blocks.push(bamboo_skills::DynamicContextBlock {
-                        provider_id: declaration.id,
-                        tool: declaration.tool,
-                        provenance: "workspace_confinement_denied".to_string(),
-                        generated_at: now,
-                        expires_at: None,
-                        status: bamboo_skills::WorkflowActivationStatus::Degraded,
-                        stop_on_failure: declaration.stop_on_failure,
-                        content: String::new(),
-                        diagnostic: Some(diagnostic),
-                    });
-                    if declaration.stop_on_failure {
+                    blocks.push(degraded(
+                        declaration,
+                        "workspace_confinement_denied",
+                        diagnostic,
+                    ));
+                    if stop_on_failure {
                         break;
                     }
                     continue;
@@ -309,39 +305,22 @@ impl LoadSkillTool {
                 bamboo_tools::exposure::canonical_tool_name(&schema.function.name)
                     == canonical_provider
             }) {
-                let diagnostic = bamboo_skills::WorkflowActivationDiagnostic {
-                    code: bamboo_skills::WorkflowActivationErrorCode::ProviderFailed,
-                    message: format!(
-                        "dynamic context provider '{}' is not registered",
-                        declaration.id
-                    ),
-                    recoverable: true,
-                };
-                blocks.push(bamboo_skills::DynamicContextBlock {
-                    provider_id: declaration.id,
-                    tool: declaration.tool,
-                    provenance: "registered_tool".to_string(),
-                    generated_at: now,
-                    expires_at: None,
-                    status: bamboo_skills::WorkflowActivationStatus::Degraded,
-                    stop_on_failure: declaration.stop_on_failure,
-                    content: String::new(),
-                    diagnostic: Some(diagnostic),
-                });
-                if declaration.stop_on_failure {
+                let diagnostic = ProviderFailed.recoverable(format!(
+                    "dynamic context provider '{}' is not registered",
+                    declaration.id
+                ));
+                blocks.push(degraded(declaration, "registered_tool", diagnostic));
+                if stop_on_failure {
                     break;
                 }
                 continue;
             }
             let call_id = format!("dynamic-context-{}-{}", skill.id, declaration.id);
-            let call = ToolCall {
-                id: call_id.clone(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: declaration.tool.clone(),
-                    arguments: provider_input.to_string(),
-                },
-            };
+            let call = ToolCall::function(
+                call_id.clone(),
+                declaration.tool.clone(),
+                provider_input.to_string(),
+            );
             let (fallback_tx, _fallback_rx) = tokio::sync::mpsc::channel(1);
             let event_tx = ctx.event_tx.as_ref().unwrap_or(&fallback_tx);
             let execution_context = ToolExecutionContext::for_dispatch(
@@ -367,23 +346,13 @@ impl LoadSkillTool {
             // the incoming lifetime, even if that ID was recreated meanwhile.
             .with_executing_supervisor(ctx.executing_supervisor_for(&session.id));
             if !plan_allows_dynamic_provider(ctx.plan_read_only, &call.function.name) {
-                blocks.push(bamboo_skills::DynamicContextBlock {
-                    provider_id: declaration.id,
-                    tool: declaration.tool,
-                    provenance: "registered_tool_permission_checked".to_string(),
-                    generated_at: now,
-                    expires_at: None,
-                    status: bamboo_skills::WorkflowActivationStatus::Degraded,
-                    stop_on_failure: declaration.stop_on_failure,
-                    content: String::new(),
-                    diagnostic: Some(bamboo_skills::WorkflowActivationDiagnostic {
-                        code: bamboo_skills::WorkflowActivationErrorCode::ProviderFailed,
-                        message: "Plan mode blocked a mutating dynamic context provider"
-                            .to_string(),
-                        recoverable: true,
-                    }),
-                });
-                if declaration.stop_on_failure {
+                blocks.push(degraded(
+                    declaration,
+                    "registered_tool_permission_checked",
+                    ProviderFailed
+                        .recoverable("Plan mode blocked a mutating dynamic context provider"),
+                ));
+                if stop_on_failure {
                     break;
                 }
                 continue;
@@ -399,9 +368,8 @@ impl LoadSkillTool {
             .await
             .map(|outcome| outcome.map(ToolOutcome::enforce_suspension_restriction));
             if bamboo_agent_core::tools::suspension_running_violated() {
-                return Err(ToolError::Execution(
-                    "suspension_disabled: dynamic context returned Running; stop unconfirmed"
-                        .into(),
+                return Err(ToolError::execution(
+                    "suspension_disabled: dynamic context returned Running; stop unconfirmed",
                 ));
             }
             let block = match result {
@@ -425,14 +393,12 @@ impl LoadSkillTool {
                         expires_at: (ttl > 0)
                             .then(|| now + chrono::Duration::seconds(ttl as i64)),
                         status: bamboo_skills::WorkflowActivationStatus::Active,
-                        stop_on_failure: declaration.stop_on_failure,
+                        stop_on_failure,
                         content,
-                        diagnostic: truncated.then(|| bamboo_skills::WorkflowActivationDiagnostic {
-                            code: bamboo_skills::WorkflowActivationErrorCode::ProviderOutputInvalid,
-                            message: format!(
+                        diagnostic: truncated.then(|| {
+                            ProviderOutputInvalid.recoverable(format!(
                                 "dynamic context output was truncated from {original_chars} to {output_chars} characters"
-                            ),
-                            recoverable: true,
+                            ))
                         }),
                     }
                 }
@@ -455,21 +421,11 @@ impl LoadSkillTool {
                             "provider attempted detached execution".to_string()
                         }
                     };
-                    bamboo_skills::DynamicContextBlock {
-                        provider_id: declaration.id,
-                        tool: declaration.tool,
-                        provenance: "registered_tool_permission_checked".to_string(),
-                        generated_at: now,
-                        expires_at: None,
-                        status: bamboo_skills::WorkflowActivationStatus::Degraded,
-                        stop_on_failure: declaration.stop_on_failure,
-                        content: String::new(),
-                        diagnostic: Some(bamboo_skills::WorkflowActivationDiagnostic {
-                            code: bamboo_skills::WorkflowActivationErrorCode::ProviderFailed,
-                            message: reason,
-                            recoverable: true,
-                        }),
-                    }
+                    degraded(
+                        declaration,
+                        "registered_tool_permission_checked",
+                        ProviderFailed.recoverable(reason),
+                    )
                 }
             };
             tracing::info!(
@@ -515,13 +471,9 @@ impl LoadSkillTool {
 }
 
 fn confinement_diagnostic() -> bamboo_skills::WorkflowActivationDiagnostic {
-    bamboo_skills::WorkflowActivationDiagnostic {
-        code: bamboo_skills::WorkflowActivationErrorCode::ProviderFailed,
-        message:
-            "dynamic context provider input is not confined to the canonical session workspace"
-                .to_string(),
-        recoverable: true,
-    }
+    ProviderFailed.recoverable(
+        "dynamic context provider input is not confined to the canonical session workspace",
+    )
 }
 
 fn tool_result_requires_approval(result: &ToolResult) -> bool {
@@ -743,7 +695,7 @@ fn redact_dynamic_context(raw: &str) -> String {
 #[allow(clippy::items_after_test_module)]
 mod redaction_tests {
     use super::{confine_dynamic_provider_input, redact_dynamic_context};
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolExecutor};
+    use bamboo_agent_core::tools::{ToolCall, ToolExecutor};
     use bamboo_agent_core::Session;
     use bamboo_tools::BuiltinToolExecutorBuilder;
 
@@ -752,14 +704,7 @@ mod redaction_tests {
         name: &str,
         input: serde_json::Value,
     ) -> bamboo_agent_core::tools::ToolResult {
-        let call = ToolCall {
-            id: format!("test-{name}"),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: input.to_string(),
-            },
-        };
+        let call = ToolCall::function(format!("test-{name}"), name.to_string(), input.to_string());
         executor.execute(&call).await.expect("builtin executes")
     }
 
@@ -929,13 +874,13 @@ impl Tool for LoadSkillTool {
         })?;
         let skill_id = parsed.skill_id.trim();
         if skill_id.is_empty() {
-            return Err(ToolError::InvalidArguments(
-                "skill_id must be a non-empty string".to_string(),
+            return Err(ToolError::invalid_arguments(
+                "skill_id must be a non-empty string",
             ));
         }
 
         let session_id = ctx.session_id().ok_or_else(|| {
-            ToolError::Execution("load_skill requires a session_id in tool context".to_string())
+            ToolError::execution("load_skill requires a session_id in tool context")
         })?;
         let store = self.access.skill_store(ctx.session_id()).await?;
         let reused_published_activation =
@@ -950,9 +895,8 @@ impl Tool for LoadSkillTool {
                 access_control::selected_skill_allowlist(&self.access, ctx.session_id())
                     .await
                     .ok_or_else(|| {
-                        ToolError::Execution(
-                            "load_skill cannot pin a request with no published skill selection"
-                                .to_string(),
+                        ToolError::execution(
+                            "load_skill cannot pin a request with no published skill selection",
                         )
                     })?
                     .into_iter()
@@ -976,13 +920,10 @@ impl Tool for LoadSkillTool {
             .pinned_activation_catalog_entries(session_id)
             .await
             .and_then(|entries| entries.into_iter().find(|entry| entry.id == skill_id))
-            .ok_or_else(|| {
-                ToolError::Execution("pinned workflow catalog entry is missing".to_string())
-            })?;
+            .ok_or_else(|| ToolError::execution("pinned workflow catalog entry is missing"))?;
         if catalog_entry.kind != bamboo_skills::WorkflowKind::Instruction {
-            return Err(ToolError::InvalidArguments(
-                "orchestration workflows cannot be loaded as instruction skills; use workflow_run"
-                    .to_string(),
+            return Err(ToolError::invalid_arguments(
+                "orchestration workflows cannot be loaded as instruction skills; use workflow_run",
             ));
         }
         let mut session = self
@@ -997,8 +938,8 @@ impl Tool for LoadSkillTool {
         )
         .map_err(ToolError::Execution)?;
         if reused_published_activation && !validated_current_pin {
-            return Err(ToolError::Execution(
-                "Pinned workflow activation changed before loading".into(),
+            return Err(ToolError::execution(
+                "Pinned workflow activation changed before loading",
             ));
         }
         let automatic_selection = validated_current_pin
@@ -1016,8 +957,8 @@ impl Tool for LoadSkillTool {
                         && active.id != skill_id
                 })
         {
-            return Err(ToolError::InvalidArguments(
-                "An automatic Skill is already active for this execution".into(),
+            return Err(ToolError::invalid_arguments(
+                "An automatic Skill is already active for this execution",
             ));
         }
         // Direct SDK/tool integrations may pin through the guarded fallback
@@ -1032,14 +973,11 @@ impl Tool for LoadSkillTool {
             let pinned_catalog = store
                 .pinned_activation_catalog_entries(session_id)
                 .await
-                .ok_or_else(|| {
-                    ToolError::Execution("pinned workflow catalog is unavailable".to_string())
-                })?;
+                .ok_or_else(|| ToolError::execution("pinned workflow catalog is unavailable"))?;
             session.metadata.insert(
                 bamboo_skills::runtime_metadata::SKILL_RUNTIME_SELECTED_CATALOG_KEY.to_string(),
-                serde_json::to_string(&pinned_catalog).map_err(|_| {
-                    ToolError::Execution("pinned workflow catalog is invalid".to_string())
-                })?,
+                serde_json::to_string(&pinned_catalog)
+                    .map_err(|_| ToolError::execution("pinned workflow catalog is invalid"))?,
             );
         }
         if automatic_selection
@@ -1055,14 +993,11 @@ impl Tool for LoadSkillTool {
             } else {
                 store.export_activation_snapshot(session_id).await
             }
-            .ok_or_else(|| {
-                ToolError::Execution("pinned workflow snapshot is unavailable".to_string())
-            })?;
+            .ok_or_else(|| ToolError::execution("pinned workflow snapshot is unavailable"))?;
             session.metadata.insert(
                 bamboo_skills::runtime_metadata::SKILL_RUNTIME_PINNED_SNAPSHOT_KEY.to_string(),
-                serde_json::to_string(&snapshot).map_err(|_| {
-                    ToolError::Execution("pinned workflow snapshot is invalid".to_string())
-                })?,
+                serde_json::to_string(&snapshot)
+                    .map_err(|_| ToolError::execution("pinned workflow snapshot is invalid"))?,
             );
         }
         if let Some(selection) = session
@@ -1181,12 +1116,9 @@ impl Tool for LoadSkillTool {
                 "workflow loaded state could not be persisted",
             )
             .await?;
-            return Ok(ToolOutcome::Completed(ToolResult {
-                success: true,
-                result: receipt.to_string(),
-                display_preference: Some("Collapsible".to_string()),
-                images: Vec::new(),
-            }));
+            return Ok(ToolOutcome::Completed(
+                ToolResult::text(true, receipt.to_string()).with_display_preference("Collapsible"),
+            ));
         }
         let active = match bamboo_skills::record_loaded_workflow_activation(
             &mut session.metadata,
@@ -1215,19 +1147,20 @@ impl Tool for LoadSkillTool {
                     "degraded workflow activation could not be persisted",
                 )
                 .await?;
-                return Ok(ToolOutcome::Completed(ToolResult {
-                    success: true,
-                    result: json!({
-                        "skill_id": skill_id,
-                        "revision": revision,
-                        "source": catalog_entry.source,
-                        "kind": catalog_entry.kind,
-                        "activation_status": "degraded",
-                    })
-                    .to_string(),
-                    display_preference: Some("Collapsible".to_string()),
-                    images: Vec::new(),
-                }));
+                return Ok(ToolOutcome::Completed(
+                    ToolResult::text(
+                        true,
+                        json!({
+                            "skill_id": skill_id,
+                            "revision": revision,
+                            "source": catalog_entry.source,
+                            "kind": catalog_entry.kind,
+                            "activation_status": "degraded",
+                        })
+                        .to_string(),
+                    )
+                    .with_display_preference("Collapsible"),
+                ));
             }
         };
         self.persist_owned_metadata(
@@ -1240,9 +1173,7 @@ impl Tool for LoadSkillTool {
             .metadata
             .get(bamboo_skills::WORKFLOW_ACTIVATION_EVENT_METADATA_KEY)
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-            .ok_or_else(|| {
-                ToolError::Execution("workflow activation event metadata is invalid".to_string())
-            })?;
+            .ok_or_else(|| ToolError::execution("workflow activation event metadata is invalid"))?;
         let activation_event = bamboo_agent_core::AgentEvent::WorkflowActivated {
             event_id: bamboo_skills::workflow_lifecycle_event_id(session_id, &pending_event),
             session_id: session_id.to_string(),
@@ -1266,11 +1197,8 @@ impl Tool for LoadSkillTool {
             }
         }
 
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result: receipt.to_string(),
-            display_preference: Some("Collapsible".to_string()),
-            images: Vec::new(),
-        }))
+        Ok(ToolOutcome::Completed(
+            ToolResult::text(true, receipt.to_string()).with_display_preference("Collapsible"),
+        ))
     }
 }

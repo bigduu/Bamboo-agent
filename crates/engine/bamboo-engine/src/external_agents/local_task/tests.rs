@@ -10,6 +10,7 @@ use bamboo_domain::{
     ActorSnapshotPrincipal, PublicLocalTaskReason, PublicLocalTaskState, SessionActivationPort,
     SessionInboxPort, SessionMessageEnvelope,
 };
+use bamboo_infrastructure::test_support::await_within;
 use bamboo_llm::{LLMChunk, LLMError, LLMProvider, LLMStream};
 use std::sync::atomic::AtomicUsize;
 use tokio::sync::{broadcast, oneshot, RwLock};
@@ -38,7 +39,7 @@ async fn planned_update_waits_for_child_preparation_and_actual_finalization() {
     assert!(runner.try_hold_for_update().unwrap().is_none());
     assert!(!runner.closed.is_cancelled());
     finish.send(()).unwrap();
-    let hold = tokio::time::timeout(WAIT, async {
+    let hold = await_within(WAIT, async {
         loop {
             if let Some(hold) = runner.try_hold_for_update().unwrap() {
                 return hold;
@@ -46,8 +47,7 @@ async fn planned_update_waits_for_child_preparation_and_actual_finalization() {
             tokio::task::yield_now().await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert!(lock(&runner.coordinators).is_empty());
     assert!(runner.preparations.try_acquire().is_err());
     drop(hold);
@@ -60,7 +60,7 @@ async fn planned_update_refuses_a_child_finalizer_with_unconfirmed_completion() 
     let runner = LocalTaskChildRunner::new(&Config::default(), None, None);
     let task = tokio::spawn(async { Err("child publication unconfirmed".to_string()) });
     lock(&runner.coordinators).push(task);
-    let error = tokio::time::timeout(WAIT, async {
+    let error = await_within(WAIT, async {
         loop {
             match runner.try_hold_for_update() {
                 Err(error) => return error,
@@ -69,8 +69,7 @@ async fn planned_update_refuses_a_child_finalizer_with_unconfirmed_completion() 
             }
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert!(error.to_string().contains("child publication unconfirmed"));
     assert!(runner.try_hold_for_update().is_err());
     assert!(!runner.closed.is_cancelled());
@@ -522,7 +521,7 @@ impl Harness {
 
     async fn assert_retryable_admission_refusal(&self, child: &Session) {
         assert!(self.router.current_run_id(&child.id).await.is_none());
-        let saved = self.store.load_session(&child.id).await.unwrap().unwrap();
+        let saved = self.store.expect_session(&child.id).await;
         assert_eq!(saved.last_run_status(), child.last_run_status());
         assert!(saved.host_run_id().is_none());
         match self.store.inspect_actor(&child.id).await {
@@ -565,10 +564,8 @@ impl Harness {
     async fn assert_terminal(&self, child: &Session, status: &str) -> Session {
         // Reopen the canonical store to avoid accepting an in-memory cache as
         // persistence or a synthesized lifecycle event as actual completion.
-        let reopened = bamboo_storage::SessionStoreV2::new(self.home.clone())
-            .await
-            .unwrap();
-        let saved = reopened.load_session(&child.id).await.unwrap().unwrap();
+        let reopened = bamboo_storage::SessionStoreV2::for_test(self.home.clone()).await;
+        let saved = reopened.expect_session(&child.id).await;
         assert_eq!(saved.created_at, child.created_at);
         assert_eq!(saved.parent_created_at, Some(self.parent.created_at));
         assert_eq!(
@@ -670,22 +667,12 @@ async fn terminal_runtime_native_preparation_refusal_does_not_create_ownerless_h
     let mut control = ProviderControl::new();
     let harness = Harness::open(home.path(), &root_id(), control.provider.clone(), 1).await;
     let child = harness.child("refused", "must not enter a provider").await;
-    let before = serde_json::to_value(
-        harness
-            .store
-            .load_session(&child.id)
-            .await
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap();
+    let before = serde_json::to_value(harness.store.expect_session(&child.id).await).unwrap();
     harness.runner.shutdown().await.unwrap();
     let error = harness.launch(&child).await.unwrap_err();
     assert!(error.contains("shutting down"), "{error}");
-    let reopened = bamboo_storage::SessionStoreV2::new(home.path().into())
-        .await
-        .unwrap();
-    let current = reopened.load_session(&child.id).await.unwrap().unwrap();
+    let reopened = bamboo_storage::SessionStoreV2::for_test(home.path()).await;
+    let current = reopened.expect_session(&child.id).await;
     assert!(current.host_run_id().is_none());
     assert_eq!(serde_json::to_value(&current).unwrap(), before);
     assert!(matches!(
@@ -832,7 +819,7 @@ async fn native_root_admission_parent_cancels_only_the_waiting_generation() {
     let (id, status, _) = harness.completion().await;
     assert_eq!(id, child.id);
     assert_eq!(status, "cancelled");
-    let saved = harness.store.load_session(&id).await.unwrap().unwrap();
+    let saved = harness.store.expect_session(&id).await;
     assert!(saved.is_child_launch_cancelled(generation));
     assert!(saved.host_run_id().is_none());
     assert!(harness.router.current_run_id(&id).await.is_none());
@@ -1150,12 +1137,7 @@ async fn production_local_task_completes_in_host_and_commits_history_before_pare
         source.result(&saved, &harness.parent).as_deref(),
         Some("native result")
     );
-    let root = harness
-        .store
-        .load_session(&harness.parent.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let root = harness.store.expect_session(&harness.parent.id).await;
     assert!(root
         .messages
         .iter()
@@ -1244,12 +1226,7 @@ async fn production_local_task_cancellation_waits_for_owned_execution_and_persis
         .messages
         .iter()
         .all(|message| !message.content.contains("late response")));
-    let root = harness
-        .store
-        .load_session(&harness.parent.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let root = harness.store.expect_session(&harness.parent.id).await;
     assert!(root
         .messages
         .iter()
@@ -1387,7 +1364,7 @@ async fn assert_native_total_timeout_notice(with_sibling: bool) {
     let _ = timed_out_call
         .reply
         .send(ProviderReply::Complete("unconfirmed child output".into()));
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, async {
         loop {
             let finished = lock(&harness.runner.coordinators)
                 .iter()
@@ -1398,15 +1375,9 @@ async fn assert_native_total_timeout_notice(with_sibling: bool) {
             tokio::task::yield_now().await;
         }
     })
-    .await
-    .unwrap();
+    .await;
 
-    let before = harness
-        .store
-        .load_session(&child.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let before = harness.store.expect_session(&child.id).await;
     assert_eq!(
         before.metadata["runtime.local_task.state"],
         "stop_unconfirmed"
@@ -1427,7 +1398,7 @@ async fn assert_native_total_timeout_notice(with_sibling: bool) {
         .coordinator
         .sweep_child_wait_at_for_test(&root.id, wait.clone(), grace_check)
         .await;
-    let still_waiting = harness.store.load_session(&root.id).await.unwrap().unwrap();
+    let still_waiting = harness.store.expect_session(&root.id).await;
     assert_eq!(
         still_waiting
             .agent_runtime_state
@@ -1453,7 +1424,7 @@ async fn assert_native_total_timeout_notice(with_sibling: bool) {
             control.calls.try_recv().is_err(),
             "the notice cannot wake a different wait or replace a Child outcome"
         );
-        let saved_root = harness.store.load_session(&root.id).await.unwrap().unwrap();
+        let saved_root = harness.store.expect_session(&root.id).await;
         assert_eq!(
             saved_root.agent_runtime_state.unwrap().waiting_for_children,
             Some(wait.clone())
@@ -1527,7 +1498,7 @@ async fn assert_native_total_timeout_notice(with_sibling: bool) {
     })
     .await
     .expect("the Root continuation settled");
-    let saved_root = harness.store.load_session(&root.id).await.unwrap().unwrap();
+    let saved_root = harness.store.expect_session(&root.id).await;
     assert_eq!(
         saved_root.agent_runtime_state.unwrap().waiting_for_children,
         Some(wait.clone())
@@ -1574,10 +1545,8 @@ async fn assert_native_total_timeout_notice(with_sibling: bool) {
         1,
         "expiry must retain one historical diagnostic"
     );
-    let cold = bamboo_storage::SessionStoreV2::new(physical_home)
-        .await
-        .unwrap();
-    let saved_root = cold.load_session(&root.id).await.unwrap().unwrap();
+    let cold = bamboo_storage::SessionStoreV2::for_test(physical_home).await;
+    let saved_root = cold.expect_session(&root.id).await;
     let receipt = CommittedChildWaitExpiry::from_session(&saved_root).unwrap();
     assert_eq!(receipt.expiry.wait, wait);
     assert!(saved_root
@@ -1585,7 +1554,7 @@ async fn assert_native_total_timeout_notice(with_sibling: bool) {
         .unwrap()
         .waiting_for_children
         .is_none());
-    let saved_child = cold.load_session(&child.id).await.unwrap().unwrap();
+    let saved_child = cold.expect_session(&child.id).await;
     assert_eq!(saved_child.metadata, before.metadata);
     assert_eq!(saved_child.last_run_status(), before.last_run_status());
     assert_eq!(
@@ -1599,7 +1568,7 @@ async fn assert_native_total_timeout_notice(with_sibling: bool) {
     );
 
     expiry_turn.complete("Parent verified the remaining unknown.");
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, async {
         loop {
             if matches!(harness.parent_events.recv().await.unwrap(), AgentEvent::Token { content }
                 if content == "Parent verified the remaining unknown.")
@@ -1608,8 +1577,7 @@ async fn assert_native_total_timeout_notice(with_sibling: bool) {
             }
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert!(harness.runner.shutdown().await.is_err());
 }
 
@@ -1666,10 +1634,7 @@ async fn production_local_task_natural_completion_wins_late_cancel_without_poiso
         );
     }
     release_drain.send(()).unwrap();
-    tokio::time::timeout(WAIT, drained_task)
-        .await
-        .unwrap()
-        .unwrap();
+    await_within(WAIT, drained_task).await.unwrap();
     let (id, status, error) = harness.completion().await;
     assert_eq!(id, child.id);
     assert_eq!(status, "completed", "{error:?}");
@@ -1707,12 +1672,7 @@ async fn production_local_task_natural_completion_wins_late_cancel_without_poiso
         .unwrap();
     let successor = control.next().await;
     assert!(successor.sees("natural completion won"));
-    let running = harness
-        .store
-        .load_session(&child.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let running = harness.store.expect_session(&child.id).await;
     assert_eq!(running.metadata["runtime.local_task.state"], "running");
     assert_ne!(running.metadata["runtime.local_task.run_id"], run_id);
     assert_eq!(
@@ -1815,12 +1775,7 @@ async fn production_local_task_panic_quarantines_unknown_stop_and_preserves_heal
     })
     .await
     .expect("panic must reach the production quarantine boundary");
-    let saved = harness
-        .store
-        .load_session(&child.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = harness.store.expect_session(&child.id).await;
     assert_eq!(saved.last_run_status().as_deref(), Some("error"));
     assert!(saved
         .last_run_error()
@@ -1846,10 +1801,8 @@ async fn production_local_task_panic_quarantines_unknown_stop_and_preserves_heal
     );
     chrono::DateTime::parse_from_rfc3339(&saved.metadata["runtime.local_task.observed_at"])
         .unwrap();
-    let reopened = bamboo_storage::SessionStoreV2::new(physical_home)
-        .await
-        .unwrap();
-    let cold = reopened.load_session(&child.id).await.unwrap().unwrap();
+    let reopened = bamboo_storage::SessionStoreV2::for_test(physical_home).await;
+    let cold = reopened.expect_session(&child.id).await;
     for key in LOCAL_TASK_OBSERVATION_KEYS {
         assert_eq!(
             saved.metadata.get(key),
@@ -2276,12 +2229,7 @@ async fn production_local_restart_rejects_unknown_stop_without_relaunch_or_false
         control.calls.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
-    let saved = reopened
-        .store
-        .load_session(&child.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = reopened.store.expect_session(&child.id).await;
     assert_eq!(saved.last_run_status().as_deref(), Some("running"));
     assert_eq!(
         serde_json::to_value(&saved.messages).unwrap(),
@@ -2366,9 +2314,7 @@ async fn production_local_task_queued_cancellation_does_not_enter_provider_or_bl
         .unwrap();
     assert!(queued_node.actor.placement_class.is_none());
 
-    let foreign_store = bamboo_storage::SessionStoreV2::new(physical_home)
-        .await
-        .unwrap();
+    let foreign_store = bamboo_storage::SessionStoreV2::for_test(physical_home).await;
     let foreign_view = foreign_store
         .actor_subtree_snapshot_v2(
             ActorSnapshotPrincipal::host_owner(),
@@ -2467,12 +2413,7 @@ async fn assert_parent_resumed(harness: &Harness) {
     })
     .await
     .expect("real Root successor must durably finish");
-    let saved = harness
-        .store
-        .load_session(&parent.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = harness.store.expect_session(&parent.id).await;
     assert_eq!(saved.last_run_status().as_deref(), Some("completed"));
     assert!(saved
         .agent_runtime_state
@@ -2683,10 +2624,7 @@ async fn local_admission_stays_occupied_through_publication_tail_then_releases_w
         "tracking must transfer admission to the actual coordinator, not release it"
     );
     release_finish.send(()).unwrap();
-    tokio::time::timeout(WAIT, finish_observed)
-        .await
-        .unwrap()
-        .unwrap();
+    await_within(WAIT, finish_observed).await.unwrap();
     assert!(lock(&harness.runner.executions).get(&child.id).is_none());
     assert_eq!(
         harness
@@ -2728,7 +2666,7 @@ async fn local_admission_stays_occupied_through_publication_tail_then_releases_w
     assert_eq!(status, "error");
     assert_eq!(error.as_deref(), Some(reason));
     assert!(harness.router.current_run_id(&id).await.is_none());
-    let closed = harness.store.load_session(&id).await.unwrap().unwrap();
+    let closed = harness.store.expect_session(&id).await;
     assert_eq!(closed.last_run_status().as_deref(), Some("error"));
     assert!(harness
         .store
@@ -2830,9 +2768,7 @@ async fn local_shutdown_keeps_harvested_panic_and_wakes_both_finish_and_shutdown
         let runner = harness.runner.clone();
         tokio::spawn(async move { runner.shutdown().await })
     };
-    tokio::time::timeout(WAIT, cancel.cancelled())
-        .await
-        .unwrap();
+    await_within(WAIT, cancel.cancelled()).await;
     // Cancellation is sent after shutdown snapshots accepted execution. Wait
     // for its persistent watch subscription before creating the other waiter.
     tokio::time::timeout(WAIT, async {
@@ -2859,10 +2795,7 @@ async fn local_shutdown_keeps_harvested_panic_and_wakes_both_finish_and_shutdown
                 .unwrap();
         })
     };
-    tokio::time::timeout(WAIT, finish_entered)
-        .await
-        .unwrap()
-        .unwrap();
+    await_within(WAIT, finish_entered).await.unwrap();
     tokio::time::timeout(WAIT, async {
         while execution.launch_handoff.receiver_count() < 2 {
             tokio::task::yield_now().await;
@@ -2942,10 +2875,8 @@ async fn local_unstarted_cleanup_failure_records_durable_unknown_stop() {
         reports.next().is_none(),
         "re-reading a failed drain must not log twice"
     );
-    let cold = bamboo_storage::SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
-    let saved = cold.load_session(&child.id).await.unwrap().unwrap();
+    let cold = bamboo_storage::SessionStoreV2::for_test(home.path()).await;
+    let saved = cold.expect_session(&child.id).await;
     assert_eq!(
         saved.metadata["runtime.local_task.state"],
         "stop_unconfirmed"
@@ -2988,21 +2919,14 @@ async fn local_unstarted_safe_abandon_persists_typed_failure_and_cache_after_reo
         .await
         .unwrap();
     harness.store.begin_host_run(&child, run).await.unwrap();
-    let child = harness
-        .store
-        .load_session(&child.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = harness.store.expect_session(&child.id).await;
     harness
         .runner
         .abandon_child_execution(&child, run)
         .await
         .unwrap();
-    let cold = bamboo_storage::SessionStoreV2::new(home.path().into())
-        .await
-        .unwrap();
-    let saved = cold.load_session(&child.id).await.unwrap().unwrap();
+    let cold = bamboo_storage::SessionStoreV2::for_test(home.path()).await;
+    let saved = cold.expect_session(&child.id).await;
     assert_eq!(saved.last_run_status().as_deref(), Some("error"));
     assert_eq!(
         saved.agent_runtime_state.as_ref().unwrap().status,
@@ -3115,9 +3039,7 @@ async fn local_coordinator_abort_joins_agent_and_late_writer_before_unknown_obse
         })
         .unwrap();
     abort.abort();
-    tokio::time::timeout(WAIT, execution.cancel.cancelled())
-        .await
-        .unwrap();
+    await_within(WAIT, execution.cancel.cancelled()).await;
     // The coordinator is already joined before it cancels this token. The
     // supervisor must now own the actual Agent join mutex while the gated
     // resource keeps that Agent unfinished. An implementation that only
@@ -3160,11 +3082,8 @@ async fn local_coordinator_abort_joins_agent_and_late_writer_before_unknown_obse
     );
     assert!(lock(&execution.stop).is_none());
     release_write.send(()).unwrap();
-    tokio::time::timeout(WAIT, late_write)
-        .await
-        .unwrap()
-        .unwrap();
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, late_write).await.unwrap();
+    await_within(WAIT, async {
         while !lock(&harness.runner.coordinators)
             .iter()
             .all(|task| task.is_finished())
@@ -3172,16 +3091,10 @@ async fn local_coordinator_abort_joins_agent_and_late_writer_before_unknown_obse
             tokio::task::yield_now().await;
         }
     })
-    .await
-    .unwrap();
-    tokio::time::timeout(WAIT, event_drain)
-        .await
-        .unwrap()
-        .unwrap();
-    let cold = bamboo_storage::SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
-    let saved = cold.load_session(&child.id).await.unwrap().unwrap();
+    .await;
+    await_within(WAIT, event_drain).await.unwrap();
+    let cold = bamboo_storage::SessionStoreV2::for_test(home.path()).await;
+    let saved = cold.expect_session(&child.id).await;
     assert_eq!(
         saved.metadata["runtime.local_task.state"],
         "stop_unconfirmed"
@@ -3237,7 +3150,7 @@ async fn local_confirmed_stop_without_publication_keeps_admission_after_coordina
         .runner
         .track_child_task(&child.id, run_id, coordinator)
         .is_none());
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, async {
         while !lock(&harness.runner.coordinators)
             .iter()
             .all(|task| task.is_finished())
@@ -3245,20 +3158,14 @@ async fn local_confirmed_stop_without_publication_keeps_admission_after_coordina
             tokio::task::yield_now().await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert!(
         lock(&execution.stop).is_some(),
         "the no-work execution actually drained"
     );
     assert!(!execution.finalized.load(Ordering::Acquire));
     assert_eq!(harness.runner.admission.available_permits(), before - 1);
-    let saved = harness
-        .store
-        .load_session(&child.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = harness.store.expect_session(&child.id).await;
     assert_eq!(
         saved.metadata["runtime.local_task.state"], "stopped",
         "failed publication must not erase confirmed physical stop"

@@ -4,6 +4,7 @@ use bamboo_domain::{
     ActorDirectoryPort, SessionActivationPolicy, SessionInboxReceipt, SessionMessageEnvelope,
     SessionMessageId,
 };
+use bamboo_infrastructure::test_support::within_secs;
 
 async fn request_headers(
     state: &web::Data<AppState>,
@@ -61,15 +62,7 @@ async fn chat(state: &web::Data<AppState>, id: &str, message: &str) -> Value {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let mut body = body;
-    body["session_created_at"] = json!(
-        state
-            .storage
-            .load_session(id)
-            .await
-            .unwrap()
-            .unwrap()
-            .created_at
-    );
+    body["session_created_at"] = json!(state.storage.expect_session(id).await.created_at);
     body
 }
 fn durable_receipt(value: &Value) -> SessionInboxReceipt {
@@ -192,15 +185,7 @@ async fn receipt_run_actual_selected_user_skills_multiple_rounds_and_ack_leave_s
     let earlier = chat(&state, id, "EARLIER_ELIGIBLE_SIBLING").await;
     let (status,mut selected)=http(&state,"/__test/chat/admit",json!({"session_id":id,"message":"Read the proof and perform the action","workspace_path":home.path(),"workflow_selection":selection(&state,"native-proof").await})).await;
     assert_eq!(status, StatusCode::CREATED, "{selected}");
-    selected["session_created_at"] = json!(
-        state
-            .storage
-            .load_session(id)
-            .await
-            .unwrap()
-            .unwrap()
-            .created_at
-    );
+    selected["session_created_at"] = json!(state.storage.expect_session(id).await.created_at);
     let headers = receipt_headers(&selected, "real-selected");
     let body = json!({"skill_mode":"code"});
     let (status, started, response_headers) = request_headers(
@@ -243,12 +228,7 @@ async fn receipt_run_actual_selected_user_skills_multiple_rounds_and_ack_leave_s
         );
     }
     let run = started["run_id"].as_str().unwrap();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        provider.entered.notified(),
-    )
-    .await
-    .unwrap();
+    within_secs(30, provider.entered.notified()).await;
     let activation = state
         .session_store
         .inspect_actor(id)
@@ -569,12 +549,7 @@ async fn receipt_run_exact_cancel_revokes_real_execution_and_delayed_cancel_cann
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{started}");
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        provider.entered.notified(),
-    )
-    .await
-    .unwrap();
+    within_secs(30, provider.entered.notified()).await;
     let executor = bindings()
         .lock()
         .unwrap()
@@ -594,8 +569,8 @@ async fn receipt_run_exact_cancel_revokes_real_execution_and_delayed_cancel_cann
     assert!(!executor.run.cancel.is_cancelled());
     let exact = vec![("Bamboo-Run-Id", started["run_id"].as_str().unwrap().into())];
     let legacy = state.cancel_tokens.write().await;
-    let (status, body, _) = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+    let (status, body, _) = within_secs(
+        5,
         request_headers(
             &state,
             &format!("/api/v1/sessions/{id}/stop"),
@@ -603,19 +578,17 @@ async fn receipt_run_exact_cancel_revokes_real_execution_and_delayed_cancel_cann
             &exact,
         ),
     )
-    .await
-    .unwrap();
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(executor.run.cancel.is_cancelled());
     drop(legacy);
     assert!(matches!(done(&state, id).await, AgentStatus::Cancelled));
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    within_secs(30, async {
         while executor.run.live.load(Ordering::Acquire) {
             tokio::task::yield_now().await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert!(executor.run.check_live().is_err());
     assert!(!provider.inner.trace.lock().unwrap().task_started);
     let mut successor = crate::app_state::AgentRunner::new();
@@ -720,7 +693,7 @@ async fn receipt_run_specific_wait_and_legacy_ingress_are_rejected_without_admis
         let id = format!("receipt-run-excluded-{mode}");
         seed(&state, &id).await;
         let input = chat(&state, &id, "pending").await;
-        let mut session = state.storage.load_session(&id).await.unwrap().unwrap();
+        let mut session = state.storage.expect_session(&id).await;
         if mode == "wait" {
             let runtime = session
                 .agent_runtime_state
@@ -784,13 +757,7 @@ async fn receipt_run_old_lifetime_cannot_select_recreated_roots_reused_id_and_ge
         .unwrap();
     assert_eq!(current.generation, old["ingress_seq"].as_u64().unwrap());
     assert_ne!(
-        state
-            .storage
-            .load_session(id)
-            .await
-            .unwrap()
-            .unwrap()
-            .created_at,
+        state.storage.expect_session(id).await.created_at,
         old["session_created_at"]
             .as_str()
             .unwrap()

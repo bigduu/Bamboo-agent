@@ -1,4 +1,4 @@
-use actix_web::HttpResponse;
+use actix_web::{http::StatusCode, HttpResponse};
 
 mod compression_sweep;
 pub(crate) use compression_sweep::SweepCache;
@@ -21,7 +21,5 @@ pub use types::{
 pub use unified_handlers::{v2_unified_summary, v2_unified_timeline};
 
 fn internal_error(error: impl std::fmt::Display) -> HttpResponse {
-    HttpResponse::InternalServerError().json(serde_json::json!({
-        "error": crate::error::error_value(error.to_string()),
-    }))
+    crate::error::json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
 }

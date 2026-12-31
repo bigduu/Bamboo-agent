@@ -192,7 +192,7 @@ mod generation_tests {
         Session,
     ) {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let zero = source();
         let mut session = if nonzero {
             next_conversation(&zero)

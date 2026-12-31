@@ -14,8 +14,18 @@ pub(crate) struct Target {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CodingConsent {
+    AllowHostCommands,
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::app_state::ticket_application) struct Selection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coding: Option<CodingConsent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    correction: Option<PullRequestCorrection>,
     project_revision: u64,
     section_id: Option<String>,
     worktree: String,
@@ -42,6 +52,24 @@ pub(in crate::app_state::ticket_application) enum Initiator<'a> {
 }
 
 impl Initiator<'_> {
+    pub(in crate::app_state::ticket_application) fn correction(
+        &self,
+    ) -> Option<&PullRequestCorrection> {
+        match self {
+            Self::Owner(_, selection) => selection.correction.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(in crate::app_state::ticket_application) fn owner_coding_operation(
+        &self,
+    ) -> Option<uuid::Uuid> {
+        match self {
+            Self::Owner(_, selection) if selection.coding.is_some() => Some(selection.operation_id),
+            _ => None,
+        }
+    }
+
     fn validate_now(&self) -> Result<()> {
         if let Self::Goal(_, _, selected) = self {
             if !selected.fence.valid() {
@@ -61,31 +89,17 @@ impl Initiator<'_> {
         Ok(())
     }
 
-    /// Only automatic starts retain the existing Project admission fence.
+    /// Automatic starts and owner coding grants pin the Project until commit.
     /// Use it for the synchronous Ticket transaction, never across enqueue.
     pub(in crate::app_state::ticket_application) fn retain_for_start(
         &self,
         app: &TicketApplication,
         project: &ProjectManifest,
     ) -> Result<Option<bamboo_projects::ProjectManagerAdmissionLease>> {
-        if !matches!(self, Self::Goal(..)) {
+        if !matches!(self, Self::Goal(..)) && self.owner_coding_operation().is_none() {
             return Ok(None);
         }
-        let lease = app
-            .project_work_host()?
-            .creator
-            .projects
-            .retain_for_manager_admission(&project.id)
-            .map_err(|_| Error::RevisionConflict)?;
-        let current = &lease.manifest;
-        if current.revision != project.revision
-            || current.status != bamboo_domain::ProjectStatus::Active
-            || current.project_manager != project.project_manager
-            || current.project_path != project.project_path
-            || current.created_at != project.created_at
-        {
-            return Err(Error::RevisionConflict);
-        }
+        let lease = retain_project(app, project)?;
         self.validate_commit(app)?;
         Ok(Some(lease))
     }
@@ -135,7 +149,13 @@ impl Initiator<'_> {
     ) -> Result<()> {
         let replay = bamboo_orchestration::dispatch::published(board, key, &ticket.id)?.is_some();
         match self {
-            Self::Owner(target, _) => target.validate(board, ticket, replay),
+            Self::Owner(target, selection) => {
+                target.validate(board, ticket, replay)?;
+                if !replay && selection.coding.is_some() && !ticket.supports_owner_coding() {
+                    return Err(Error::ScopeDenied("Coding requires a reviewable Ticket with Read and without bounded output requirements".into()));
+                }
+                Ok(())
+            }
             Self::Goal(_, revision, selection) => {
                 if replay || *revision != ticket.record_revision {
                     return Err(Error::RevisionConflict);
@@ -169,6 +189,28 @@ impl Target {
         }
         Ok(())
     }
+}
+
+pub(in crate::app_state::ticket_application) fn retain_project(
+    app: &TicketApplication,
+    project: &ProjectManifest,
+) -> Result<bamboo_projects::ProjectManagerAdmissionLease> {
+    let lease = app
+        .project_work_host()?
+        .creator
+        .projects
+        .retain_for_manager_admission(&project.id)
+        .map_err(|_| Error::RevisionConflict)?;
+    let current = &lease.manifest;
+    if current.revision != project.revision
+        || current.status != bamboo_domain::ProjectStatus::Active
+        || current.project_manager != project.project_manager
+        || current.project_path != project.project_path
+        || current.created_at != project.created_at
+    {
+        return Err(Error::RevisionConflict);
+    }
+    Ok(lease)
 }
 
 // All callers already passed the live feature gates. Use the same card policy
@@ -207,6 +249,12 @@ pub(crate) async fn run(
     let Request { target, start } = request.into_inner();
     let project = active_project(&state.project_store, &target.project_id)?;
     if let Some(selection) = start {
+        if let Some(change) = &selection.correction {
+            if selection.coding.is_none() {
+                return Err(Error::denied("PR correction requires explicit coding consent").into());
+            }
+            correction::plan(change, &selection.head)?;
+        }
         if selection.project_revision != project.revision || selection.operation_id.is_nil() {
             return Err(Error::RevisionConflict.into());
         }
@@ -239,10 +287,10 @@ pub(crate) async fn run(
         .get(&target.work_id)
         .ok_or(Error::RevisionConflict)?;
     target.validate(&board, ticket, false)?;
+    let coding_available = ticket.supports_owner_coding();
     let projects = state.project_store.clone();
     let options = tokio::task::spawn_blocking(move || {
-        let choices = dispatch_worktrees(&projects, &project, None)
-            .map_err(|e| Error::AuthorityUnavailable(e.to_string()))?;
+        let choices = dispatch_worktrees(&projects, &project, None).map_err(Error::unavailable)?;
         let worktrees: Vec<_> = choices
             .worktrees
             .into_iter()
@@ -263,10 +311,11 @@ pub(crate) async fn run(
             .collect();
         Ok::<_, Error>(json!({
             "target": target, "project_revision": project.revision,
-            "sections": sections, "worktrees": worktrees
+            "sections": sections, "worktrees": worktrees,
+            "coding_available":coding_available
         }))
     })
     .await
-    .map_err(|e| Error::AuthorityUnavailable(e.to_string()))??;
+    .map_err(Error::unavailable)??;
     Ok(HttpResponse::Ok().json(options))
 }

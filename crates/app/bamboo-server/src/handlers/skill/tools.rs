@@ -69,9 +69,8 @@ pub async fn get_filtered_tools(
             .map_err(AppError::BadRequest)?;
             let tools = pinned.map(|(tools, _)| tools);
             if runner_owned_activation && tools.is_none() {
-                return Err(AppError::BadRequest(
-                    "Pinned workflow activation is unavailable; retry as a new activation"
-                        .to_string(),
+                return Err(AppError::bad_request(
+                    "Pinned workflow activation is unavailable; retry as a new activation",
                 ));
             }
             tools
@@ -81,9 +80,8 @@ pub async fn get_filtered_tools(
     let allowed_tools = if let Some(tools) = pinned_allowed_tools {
         tools
     } else if runner_owned_activation {
-        return Err(AppError::BadRequest(
-            "Pinned workflow activation tools are unavailable; retry as a new activation"
-                .to_string(),
+        return Err(AppError::bad_request(
+            "Pinned workflow activation tools are unavailable; retry as a new activation",
         ));
     } else if let Some(workspace) = workspace.as_deref() {
         state

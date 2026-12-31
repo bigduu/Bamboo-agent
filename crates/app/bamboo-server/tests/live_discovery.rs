@@ -816,14 +816,7 @@ fn one_good_guess_is_not_a_successful_lookup() {
     let call = |id: &str, name: &str, arguments: Value| {
         Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: id.into(),
-                tool_type: "function".into(),
-                function: bamboo_agent_core::FunctionCall {
-                    name: name.into(),
-                    arguments: arguments.to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(id, name, arguments.to_string())]),
         )
     };
     let mut messages = vec![
@@ -928,14 +921,7 @@ fn a_successful_read_may_arrive_too_late_for_a_model_request() {
     let call = |name: &str, args: Value| {
         Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "reused".into(),
-                tool_type: "function".into(),
-                function: bamboo_agent_core::FunctionCall {
-                    name: name.into(),
-                    arguments: args.to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function("reused", name, args.to_string())]),
         )
     };
     let mut history = vec![];

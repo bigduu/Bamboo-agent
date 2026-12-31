@@ -1,5 +1,5 @@
 use super::*;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolSchema};
+use bamboo_agent_core::tools::{ToolCall, ToolSchema};
 use bamboo_domain::Storage;
 use bamboo_engine::runtime::counted_loop::LoopStatus;
 use bamboo_llm::{LLMChunk, LLMProvider, LLMStream};
@@ -29,17 +29,14 @@ impl LLMProvider for ScriptedProvider {
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         let chunk = if self.complete_task && call == 2 {
             assert!(tools.iter().any(|tool| tool.function.name == "Task"));
-            LLMChunk::ToolCalls(vec![ToolCall {
-                id: "task-completion".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "Task".into(),
-                    arguments: serde_json::json!({
-                        "updates": [{"id": "verify", "status": "completed"}]
-                    })
-                    .to_string(),
-                },
-            }])
+            LLMChunk::ToolCalls(vec![ToolCall::function(
+                "task-completion",
+                "Task",
+                serde_json::json!({
+                    "updates": [{"id": "verify", "status": "completed"}]
+                })
+                .to_string(),
+            )])
         } else {
             if self.complete_task && call == 3 {
                 assert!(messages.iter().any(|message| {
@@ -79,12 +76,11 @@ pub(super) fn seed_task(session: &mut Session, status: TaskItemStatus) {
     session.set_task_list(TaskList {
         session_id: session.id.clone(),
         title: "Verification".into(),
-        items: vec![TaskItem {
-            id: "verify".into(),
-            description: "Verify the work".into(),
+        items: vec![TaskItem::new(
+            "verify".into(),
+            "Verify the work".into(),
             status,
-            ..TaskItem::default()
-        }],
+        )],
         created_at: session.created_at,
         updated_at: session.created_at,
     });

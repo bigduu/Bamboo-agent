@@ -94,15 +94,6 @@ fn update_field(digest: &mut Sha256, bytes: &[u8]) {
     digest.update(bytes);
 }
 
-fn role_name(role: &Role) -> &'static str {
-    match role {
-        Role::System => "system",
-        Role::User => "user",
-        Role::Assistant => "assistant",
-        Role::Tool => "tool",
-    }
-}
-
 fn snapshot_sha256(messages: &[Message]) -> String {
     let mut digest = Sha256::new();
     for message in messages {
@@ -206,7 +197,7 @@ fn fitting_message_page(
             json!({
                 "index": start + relative_index,
                 "message_id": inspection_message_id(message),
-                "role": role_name(&message.role),
+                "role": message.role.as_str(),
                 "phase": message.phase.as_ref().map(|phase| phase.as_str()),
                 "created_at": message.created_at.to_rfc3339(),
                 "content_preview": content_preview,
@@ -364,7 +355,7 @@ fn content_slice(
         "available": true,
         "message_id": inspection_id,
         "message_index": index,
-        "role": role_name(&message.role),
+        "role": message.role.as_str(),
         "last_run_status": if result { child.last_run_status() } else { None },
         "current_run_final": if result { Some(current_run_final) } else { None },
         "content_sha256": digest,
@@ -772,14 +763,11 @@ mod tests {
         let arguments = "文件🙂".repeat(3000);
         child.add_message(Message::assistant(
             "",
-            Some(vec![bamboo_domain::ToolCall {
-                id: "call-1".into(),
-                tool_type: "function".into(),
-                function: bamboo_domain::FunctionCall {
-                    name: "Read".into(),
-                    arguments: arguments.clone(),
-                },
-            }]),
+            Some(vec![bamboo_domain::ToolCall::function(
+                "call-1",
+                "Read",
+                arguments.clone(),
+            )]),
         ));
         let page = message_page(&child, None, Some(1)).unwrap();
         let item = &page["messages"][0];

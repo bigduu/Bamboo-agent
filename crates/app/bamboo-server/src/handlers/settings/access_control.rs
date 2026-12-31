@@ -29,7 +29,7 @@ use bamboo_config::{Config, DeviceCredential};
 
 fn access_section_revision(app_state: &AppState) -> Result<u64, AppError> {
     let facade = app_state.config_facade.as_ref().ok_or_else(|| {
-        AppError::BadRequest("access settings require the modular configuration facade".to_string())
+        AppError::bad_request("access settings require the modular configuration facade")
     })?;
     Ok(facade.registry().access_control.snapshot().revision)
 }
@@ -280,9 +280,8 @@ fn server_password_required(req: &HttpRequest) -> bool {
 
 pub(crate) fn ensure_password_can_be_cleared(req: &HttpRequest) -> Result<(), AppError> {
     if server_password_required(req) {
-        return Err(AppError::BadRequest(
-            "This Bamboo listener requires an access password. Change the password instead."
-                .to_string(),
+        return Err(AppError::bad_request(
+            "This Bamboo listener requires an access password. Change the password instead.",
         ));
     }
     Ok(())
@@ -391,9 +390,8 @@ fn generate_access_verifier(password: &str) -> Result<(String, String), AppError
     let mut salt = [0_u8; 16];
     rand::rng().fill(&mut salt);
     let salt = hex::encode(salt);
-    let hash = compute_password_hash(password, &salt).ok_or_else(|| {
-        AppError::InternalError(anyhow::anyhow!("failed to compute password hash"))
-    })?;
+    let hash = compute_password_hash(password, &salt)
+        .ok_or_else(|| anyhow::anyhow!("failed to compute password hash"))?;
     Ok((hash, salt))
 }
 
@@ -888,7 +886,7 @@ pub(crate) fn bootstrap_access_snapshot(
 
 /// Explicit local settings operations accept the usual open-Host flow, but
 /// do not treat loopback as a credential on a protected Host.
-pub(super) fn authorize_manual_local_integration(req: &HttpRequest, config: &Config) -> bool {
+pub(crate) fn authorize_manual_local_integration(req: &HttpRequest, config: &Config) -> bool {
     if !request_is_authorized(req, config) {
         return false;
     }
@@ -1107,7 +1105,7 @@ pub async fn verify_access_password(
 ) -> Result<HttpResponse, AppError> {
     let password = payload.password.trim();
     if password.is_empty() {
-        return Err(AppError::BadRequest("password is required".to_string()));
+        return Err(AppError::bad_request("password is required"));
     }
 
     // #190: per-IP brute-force throttle. A local/desktop request is exempt
@@ -1156,8 +1154,8 @@ pub async fn update_access_password(
         ensure_password_can_be_cleared(&req)?;
     }
     if !payload.value.is_empty() && !payload.new_password.is_empty() {
-        return Err(AppError::BadRequest(
-            "password replace must use either value or new_password, not both".to_string(),
+        return Err(AppError::bad_request(
+            "password replace must use either value or new_password, not both",
         ));
     }
     let replacement = if payload.value.is_empty() {
@@ -1166,22 +1164,20 @@ pub async fn update_access_password(
         payload.value.trim()
     };
     if matches!(action, AccessPasswordAction::Replace) && replacement.is_empty() {
-        return Err(AppError::BadRequest(
-            "password replace requires a nonempty value".to_string(),
+        return Err(AppError::bad_request(
+            "password replace requires a nonempty value",
         ));
     }
     if matches!(action, AccessPasswordAction::Replace)
         && bamboo_config::patch::is_masked_api_key(replacement)
     {
-        return Err(AppError::BadRequest(
-            "password value must not be a mask".to_string(),
-        ));
+        return Err(AppError::bad_request("password value must not be a mask"));
     }
     if matches!(action, AccessPasswordAction::Clear)
         && !(payload.value.is_empty() && payload.new_password.is_empty())
     {
-        return Err(AppError::BadRequest(
-            "password clear must not include a replacement value".to_string(),
+        return Err(AppError::bad_request(
+            "password clear must not include a replacement value",
         ));
     }
 
@@ -1228,15 +1224,11 @@ pub async fn update_access_password(
         .as_ref()
         .is_some_and(|access| access.password_configured);
     let section = section.ok_or_else(|| {
-        AppError::InternalError(anyhow::anyhow!(
-            "access-control mutation completed without a typed section envelope"
-        ))
+        anyhow::anyhow!("access-control mutation completed without a typed section envelope")
     })?;
     let reference =
         bamboo_config::config_crypto::access_password_credential_ref().map_err(|error| {
-            AppError::InternalError(anyhow::anyhow!(
-                "access-control credential reference is invalid: {error}"
-            ))
+            anyhow::anyhow!("access-control credential reference is invalid: {error}")
         })?;
     let credential_status = metadata.status(&reference);
     let credential = credential_status_view(
@@ -1299,7 +1291,7 @@ pub async fn pair_device(
 ) -> Result<HttpResponse, AppError> {
     let label = payload.label.trim();
     if label.is_empty() {
-        return Err(AppError::BadRequest("label is required".to_string()));
+        return Err(AppError::bad_request("label is required"));
     }
 
     let code = payload.code.trim();
@@ -1314,8 +1306,8 @@ pub async fn pair_device(
         return pair_device_with_root_password(&req, &app_state, root_password, label).await;
     }
 
-    Err(AppError::BadRequest(
-        "provide either a root_password or a one-time pairing code".to_string(),
+    Err(AppError::bad_request(
+        "provide either a root_password or a one-time pairing code",
     ))
 }
 
@@ -1347,9 +1339,7 @@ async fn pair_device_with_root_password(
         .map(|access| access.password_enabled)
         .unwrap_or(false);
     if !password_enabled {
-        return Err(AppError::BadRequest(
-            "set an access password first: the owner root password is required to authorize device pairing".to_string(),
-        ));
+        return Err(AppError::bad_request("set an access password first: the owner root password is required to authorize device pairing"));
     }
 
     if !verify_password(&config, root_password) {
@@ -1888,6 +1878,7 @@ pub async fn rotate_device(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::TestApp as _;
     use actix_web::{
         body::to_bytes,
         http::StatusCode,
@@ -1898,22 +1889,10 @@ mod tests {
     use bamboo_config::AccessControlConfig;
     use bamboo_engine::external_agents::actor_adapter::CodexRunTokenAuthority as _;
 
-    macro_rules! test_config {
-        (@assign $config:ident, providers, $value:expr) => { *$config.providers_mut() = $value; };
-        (@assign $config:ident, memory, $value:expr) => { *$config.memory_mut() = $value; };
-        (@assign $config:ident, subagents, $value:expr) => { *$config.subagents_mut() = $value; };
-        (@assign $config:ident, $field:ident, $value:expr) => { $config.$field = $value; };
-        ($($field:ident: $value:expr),* $(,)?) => {{
-            let mut config = Config::default();
-            $(test_config!(@assign config, $field, $value);)*
-            config
-        }};
-    }
-
     #[actix_web::test]
     async fn public_access_status_exposes_revision_without_section_data_or_paths() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         state.config.write().await.access_control = Some(AccessControlConfig {
             devices: vec![bamboo_config::DeviceCredential {
                 device_id: "private-device-id".to_string(),
@@ -1979,7 +1958,7 @@ mod tests {
         )
         .unwrap();
 
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         assert!(state
             .config
             .read()
@@ -2019,20 +1998,13 @@ mod tests {
         assert!(!serialized_status.contains("access_repair."));
         assert!(!serialized_status.contains(secret_fragment));
 
-        let list =
-            test::call_service(&app, TestRequest::get().uri("/credentials").to_request()).await;
+        let list = app.get("/credentials").await;
         assert_eq!(list.status(), StatusCode::OK);
         let serialized_list = String::from_utf8(test::read_body(list).await.to_vec()).unwrap();
         assert!(!serialized_list.contains("access_repair."));
         assert!(!serialized_list.contains(secret_fragment));
 
-        let direct = test::call_service(
-            &app,
-            TestRequest::get()
-                .uri("/credentials/access_repair.root.payload")
-                .to_request(),
-        )
-        .await;
+        let direct = app.get("/credentials/access_repair.root.payload").await;
         assert_eq!(direct.status(), StatusCode::BAD_REQUEST);
         let direct = String::from_utf8(test::read_body(direct).await.to_vec()).unwrap();
         assert!(!direct.contains(secret_fragment));
@@ -2042,7 +2014,7 @@ mod tests {
     #[actix_web::test]
     async fn access_status_reports_valid_ciphertext_with_invalid_verifier_as_error() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         state
             .update_access_control_credentials(0, true, BTreeSet::new(), |config| {
                 config.access_control = Some(AccessControlConfig {
@@ -2131,7 +2103,7 @@ mod tests {
     async fn password_replace_and_clear_use_access_revision_and_preserve_devices() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0xd3; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let (device, _token) = issue_device_token("paired-device");
         let device_id = device.device_id.clone();
         let device_intent = device_id.clone();
@@ -2158,18 +2130,16 @@ mod tests {
         )
         .await;
 
-        let replace = test::call_service(
-            &app,
-            TestRequest::post()
-                .uri("/access/password")
-                .set_json(serde_json::json!({
+        let replace = app
+            .post_json(
+                "/access/password",
+                serde_json::json!({
                     "expected_revision": 1,
                     "action": "replace",
                     "value": "root-replacement-secret"
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(replace.status(), StatusCode::OK);
         let replace: serde_json::Value = test::read_body_json(replace).await;
         assert_eq!(replace["revision"], 2);
@@ -2178,7 +2148,7 @@ mod tests {
         assert_eq!(replace["credential"]["state"], "configured");
         assert!(!replace.to_string().contains("root-replacement-secret"));
         assert!(!replace.to_string().contains("********"));
-        let event = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let event = bamboo_infrastructure::test_support::within_secs(2, async {
             loop {
                 let event = events.recv().await.unwrap();
                 if matches!(
@@ -2190,26 +2160,23 @@ mod tests {
                 }
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert!(matches!(
             event.event,
             bamboo_agent_core::AgentEvent::ConfigChanged { ref section, revision: 2 }
                 if section == "access-control"
         ));
 
-        let clear = test::call_service(
-            &app,
-            TestRequest::post()
-                .uri("/access/password")
-                .set_json(serde_json::json!({
+        let clear = app
+            .post_json(
+                "/access/password",
+                serde_json::json!({
                     "expected_revision": 2,
                     "action": "clear",
                     "current_password": "root-replacement-secret"
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(clear.status(), StatusCode::OK);
         let clear: serde_json::Value = test::read_body_json(clear).await;
         assert_eq!(clear["revision"], 3);
@@ -2222,18 +2189,16 @@ mod tests {
         assert_eq!(access.devices[0].device_id, device_id);
         assert!(!access.password_enabled);
 
-        let stale = test::call_service(
-            &app,
-            TestRequest::post()
-                .uri("/access/password")
-                .set_json(serde_json::json!({
+        let stale = app
+            .post_json(
+                "/access/password",
+                serde_json::json!({
                     "expected_revision": 2,
                     "action": "replace",
                     "value": "stale-root-secret"
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(stale.status(), StatusCode::CONFLICT);
         let stale = String::from_utf8(test::read_body(stale).await.to_vec()).unwrap();
         assert!(!stale.contains("stale-root-secret"));
@@ -2241,60 +2206,52 @@ mod tests {
         assert_eq!(access.devices.len(), 1);
         assert!(!access.password_enabled);
 
-        let missing_revision = test::call_service(
-            &app,
-            TestRequest::post()
-                .uri("/access/password")
-                .set_json(serde_json::json!({
+        let missing_revision = app
+            .post_json(
+                "/access/password",
+                serde_json::json!({
                     "action": "replace",
                     "value": "missing-revision-secret"
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(missing_revision.status(), StatusCode::BAD_REQUEST);
 
-        let masked = test::call_service(
-            &app,
-            TestRequest::post()
-                .uri("/access/password")
-                .set_json(serde_json::json!({
+        let masked = app
+            .post_json(
+                "/access/password",
+                serde_json::json!({
                     "expected_revision": 3,
                     "action": "replace",
                     "value": "****...****"
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(masked.status(), StatusCode::BAD_REQUEST);
 
-        let ambiguous = test::call_service(
-            &app,
-            TestRequest::post()
-                .uri("/access/password")
-                .set_json(serde_json::json!({
+        let ambiguous = app
+            .post_json(
+                "/access/password",
+                serde_json::json!({
                     "expected_revision": 3,
                     "action": "replace",
                     "value": "ambiguous-value-secret",
                     "new_password": "ambiguous-legacy-secret"
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(ambiguous.status(), StatusCode::BAD_REQUEST);
 
-        let clear_with_value = test::call_service(
-            &app,
-            TestRequest::post()
-                .uri("/access/password")
-                .set_json(serde_json::json!({
+        let clear_with_value = app
+            .post_json(
+                "/access/password",
+                serde_json::json!({
                     "expected_revision": 3,
                     "action": "clear",
                     "value": "unexpected-clear-secret"
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(clear_with_value.status(), StatusCode::BAD_REQUEST);
 
         let access_file = std::fs::read_to_string(dir.path().join("access-control.json")).unwrap();
@@ -2316,7 +2273,7 @@ mod tests {
     #[actix_web::test]
     async fn stale_process_old_password_cannot_authorize_newer_access_generation() {
         let dir = tempfile::tempdir().unwrap();
-        let writer = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let writer = AppState::for_test(dir.path()).await;
 
         let old_password = uuid::Uuid::new_v4().to_string();
         let old_salt = "11".repeat(16);
@@ -2335,7 +2292,7 @@ mod tests {
             .await
             .unwrap();
 
-        let mut stale = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut stale = AppState::for_test(dir.path()).await;
         stale.stop_config_watcher_for_test();
         assert_eq!(
             stale
@@ -2426,7 +2383,7 @@ mod tests {
         }
 
         let data_dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(data_dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(data_dir.path()).await;
         let tokens = state.codex_run_tokens.clone();
         let issued = tokens.issue("codex-child-570").unwrap();
         let app = test::init_service(
@@ -2549,20 +2506,7 @@ mod tests {
 
     #[test]
     fn password_hash_roundtrip_verifies() {
-        let salt_hex = hex::encode([1_u8; 16]);
-        let hash = compute_password_hash("secret", &salt_hex).unwrap();
-        let config = test_config! {
-            access_control: Some(AccessControlConfig {
-                password_enabled: true,
-                repair_required: false,
-                password_hash: Some(hash),
-                password_salt: Some(salt_hex),
-                password_credential_ref: None,
-                password_configured: false,
-                updated_at: None,
-                devices: Vec::new(),
-            }),
-        };
+        let config = config_with_password();
 
         assert!(verify_password(&config, "secret"));
         assert!(!verify_password(&config, "wrong"));
@@ -2573,18 +2517,16 @@ mod tests {
     fn config_with_password() -> Config {
         let salt_hex = hex::encode([1_u8; 16]);
         let hash = compute_password_hash("secret", &salt_hex).unwrap();
-        test_config! {
-            access_control: Some(AccessControlConfig {
-                password_enabled: true,
-                repair_required: false,
-                password_hash: Some(hash),
-                password_salt: Some(salt_hex),
-                password_credential_ref: None,
-                password_configured: false,
-                updated_at: None,
-                devices: Vec::new(),
-            }),
-        }
+        let mut config = Config::default();
+        config.access_control = Some(AccessControlConfig {
+            password_enabled: true,
+            repair_required: false,
+            password_hash: Some(hash),
+            password_salt: Some(salt_hex),
+            password_configured: false,
+            ..Default::default()
+        });
+        config
     }
 
     #[test]
@@ -2736,18 +2678,13 @@ mod tests {
 
     #[test]
     fn enabled_password_with_missing_verifier_fails_closed_for_remote_requests() {
-        let config = test_config! {
-            access_control: Some(AccessControlConfig {
-                password_enabled: true,
-                repair_required: false,
-                password_hash: None,
-                password_salt: None,
-                password_credential_ref: None,
-                password_configured: false,
-                updated_at: None,
-                devices: Vec::new(),
-            }),
-        };
+        let mut config = Config::default();
+        config.access_control = Some(AccessControlConfig {
+            password_enabled: true,
+            repair_required: false,
+            password_configured: false,
+            ..Default::default()
+        });
         let remote = remote_req();
         let local = local_req();
         assert!(build_access_status(&config, &remote).password_enabled);
@@ -2761,18 +2698,14 @@ mod tests {
     fn device_presence_requires_credential_even_without_password() {
         // A device paired but no root password still gates remote access.
         let (cred, _t) = issue_device_token("d");
-        let config = test_config! {
-            access_control: Some(AccessControlConfig {
-                password_enabled: false,
-                repair_required: false,
-                password_hash: None,
-                password_salt: None,
-                password_credential_ref: None,
-                password_configured: false,
-                updated_at: None,
-                devices: vec![cred],
-            }),
-        };
+        let mut config = Config::default();
+        config.access_control = Some(AccessControlConfig {
+            password_enabled: false,
+            repair_required: false,
+            password_configured: false,
+            devices: vec![cred],
+            ..Default::default()
+        });
         assert!(build_access_status(&config, &remote_req()).requires_password);
         // Local still bypasses.
         assert!(!build_access_status(&config, &local_req()).requires_password);
@@ -2823,18 +2756,14 @@ mod tests {
     fn request_is_authorized_remote_with_devices_and_no_creds_is_denied() {
         // Remote + a credential mechanism configured + no presented credential.
         let (cred, _t) = issue_device_token("d");
-        let config = test_config! {
-            access_control: Some(AccessControlConfig {
-                password_enabled: false,
-                repair_required: false,
-                password_hash: None,
-                password_salt: None,
-                password_credential_ref: None,
-                password_configured: false,
-                updated_at: None,
-                devices: vec![cred],
-            }),
-        };
+        let mut config = Config::default();
+        config.access_control = Some(AccessControlConfig {
+            password_enabled: false,
+            repair_required: false,
+            password_configured: false,
+            devices: vec![cred],
+            ..Default::default()
+        });
         assert!(!request_is_authorized(&remote_req(), &config));
     }
 
@@ -3064,12 +2993,11 @@ mod tests {
         // Device-only policy and a valid bearer + companion device id.
         let (device, device_token) = issue_device_token("bootstrap-device");
         let device_id = device.device_id.clone();
-        let device_only = test_config! {
-            access_control: Some(AccessControlConfig {
-                devices: vec![device.clone()],
-                ..Default::default()
-            }),
-        };
+        let mut device_only = Config::default();
+        device_only.access_control = Some(AccessControlConfig {
+            devices: vec![device.clone()],
+            ..Default::default()
+        });
         assert_snapshot(
             &device_only,
             &remote_req(),
@@ -3129,12 +3057,11 @@ mod tests {
         let (mut revoked_device, revoked_token) = issue_device_token("revoked-device");
         let revoked_device_id = revoked_device.device_id.clone();
         revoked_device.revoked = true;
-        let revoked_only = test_config! {
-            access_control: Some(AccessControlConfig {
-                devices: vec![revoked_device],
-                ..Default::default()
-            }),
-        };
+        let mut revoked_only = Config::default();
+        revoked_only.access_control = Some(AccessControlConfig {
+            devices: vec![revoked_device],
+            ..Default::default()
+        });
         let revoked_request = TestRequest::default()
             .insert_header((header::HOST, "bamboo.example.com"))
             .insert_header((header::AUTHORIZATION, format!("Bearer {revoked_token}")))

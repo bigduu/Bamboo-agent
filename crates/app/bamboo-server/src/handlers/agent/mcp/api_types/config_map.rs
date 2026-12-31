@@ -1,6 +1,8 @@
 use super::response::{HeaderConfigApi, McpServerConfigApi, TransportConfigApi};
 
-pub(super) fn to_api_config(server: &bamboo_mcp::McpServerConfig) -> McpServerConfigApi {
+pub(in crate::handlers::agent::mcp) fn to_api_config(
+    server: &bamboo_mcp::McpServerConfig,
+) -> McpServerConfigApi {
     let transport = match &server.transport {
         bamboo_mcp::TransportConfig::Stdio(stdio) => {
             // Never return plaintext; only return keys so users can see which env vars exist.

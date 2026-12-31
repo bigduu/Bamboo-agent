@@ -12,11 +12,11 @@ pub fn skill_response_byte_budget(
     current_max_tool_output_tokens: Option<u32>,
 ) -> Result<usize, ToolError> {
     let tokens = current_max_tool_output_tokens.ok_or_else(|| {
-        ToolError::Execution("Skill response requires a known current tool-output cap".into())
+        ToolError::execution("Skill response requires a known current tool-output cap")
     })?;
     if response_bytes == 0 {
-        return Err(ToolError::Execution(
-            "Skill response envelope has no usable byte budget".into(),
+        return Err(ToolError::execution(
+            "Skill response envelope has no usable byte budget",
         ));
     }
     let bytes = response_bytes.min(super::MAX_SKILLS_LIST_BYTES);

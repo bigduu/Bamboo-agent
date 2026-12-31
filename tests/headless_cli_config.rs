@@ -349,6 +349,73 @@ fn anthropic_counted_stream(
 }
 
 #[tokio::test]
+async fn headless_result_distinguishes_truncated_text_and_counts_only_this_prompts_tools() {
+    for flag in ["--json", "--stream-json"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        let file = dir.path().join("example.txt");
+        std::fs::write(&file, "tool result from the first round").unwrap();
+        let endpoint = format!("{}/v1/", server.uri());
+        let text = "I will call the tool now.";
+        let call = json!({"tool_calls":[{
+            "index":0, "id":"read-once", "type":"function",
+            "function":{"name":"Read","arguments":json!({"file_path":file}).to_string()}
+        }]});
+        for (delta, reason) in [
+            (call, "tool_calls"),
+            (json!({"content":text}), "length"),
+            (json!({"content":text}), "stop"),
+        ] {
+            let chunk = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+            let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}]});
+            Mock::given(path("/v1/chat/completions"))
+                .and(method("POST"))
+                .respond_with(stream(format!(
+                    "data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n"
+                )))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let launch = || {
+            let mut command = bamboo(dir.path());
+            gateway_environment(&mut command, "openai", &endpoint);
+            command.args(["--provider", "openai", "--timeout", "20", flag]);
+            command
+        };
+        let (cut, _) = machine_result(&run(launch().args(["-p", "Read the fixture"])).await, flag);
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|r| String::from_utf8_lossy(&r.body)
+                    .contains("tool result from the first round"))
+        );
+        assert_eq!(cut["status"], "finished");
+        assert_eq!(cut["result"], text);
+        assert_eq!(cut["finish_reason"], "length");
+        assert_eq!(cut["truncated"], true);
+        assert_eq!(cut["tool_call_count"], 1);
+        assert_eq!(cut["pending_tool_calls"], 0);
+        assert_eq!(cut["final_round_tool_call_count"], 0);
+
+        let id = cut["session_id"].as_str().unwrap();
+        let (done, _) = machine_result(
+            &run(launch().args(["-s", id, "-p", "Answer again"])).await,
+            flag,
+        );
+        assert_eq!(done["status"], "finished");
+        assert_eq!(done["result"], text);
+        assert_eq!(done["finish_reason"], "stop");
+        assert_eq!(done["truncated"], false);
+        assert_eq!(done["tool_call_count"], 0);
+        assert_eq!(done["pending_tool_calls"], 0);
+        assert_eq!(done["final_round_tool_call_count"], 0);
+    }
+}
+
+#[tokio::test]
 async fn headless_resume_checkpoints_each_activated_turn_once_through_the_root_inbox() {
     let dir = tempfile::tempdir().unwrap();
     let server = MockServer::start().await;
@@ -389,8 +456,8 @@ async fn headless_resume_checkpoints_each_activated_turn_once_through_the_root_i
     ];
     let first = single_json_result(&run(launch().args(["-p", prompts[0], "--json"])).await);
     let id = first["session_id"].as_str().unwrap();
-    let store = bamboo_storage::SessionStoreV2::new(data).await.unwrap();
-    let before = store.load_session(id).await.unwrap().unwrap();
+    let store = bamboo_storage::SessionStoreV2::for_test(data).await;
+    let before = store.expect_session(id).await;
     assert!(store.root_actor_input_required(&before).await.unwrap());
     // Invalid flags must leave no queued work or settings for the next process.
     for flag in ["--skill-mode", "--reasoning-effort"] {
@@ -415,7 +482,7 @@ async fn headless_resume_checkpoints_each_activated_turn_once_through_the_root_i
             .unwrap()
             .contains(&format!("invalid {flag}")));
     }
-    let unchanged = store.load_session(id).await.unwrap().unwrap();
+    let unchanged = store.expect_session(id).await;
     assert_eq!(unchanged.model_ref, before.model_ref);
     assert_eq!(
         unchanged
@@ -469,7 +536,7 @@ async fn headless_resume_checkpoints_each_activated_turn_once_through_the_root_i
         }
         assert_eq!(history.matches(ANSWER).count(), index);
     }
-    let saved = store.load_session(id).await.unwrap().unwrap();
+    let saved = store.expect_session(id).await;
     assert_eq!(saved.model, alternate);
     assert_eq!(
         saved
@@ -583,6 +650,10 @@ async fn check_headless_result_usage(output_flag: &str) {
     assert_eq!(result["result"], ANSWER);
     assert!(result["error"].is_null());
     assert_eq!(result["usage"], terminal_usage(312, 46));
+    assert_eq!(result["finish_reason"], "end_turn");
+    assert_eq!(result["truncated"], false);
+    assert_eq!(result["tool_call_count"], 1);
+    assert_eq!(result["pending_tool_calls"], 0);
 
     // A saved legacy session can have usage from a previous turn without an
     // Actor activation. Its counters must not carry into the next execution.
@@ -597,9 +668,8 @@ async fn check_headless_result_usage(output_flag: &str) {
     previous.round.total_prompt_tokens = 312;
     previous.round.total_completion_tokens = 46;
     session.agent_runtime_state = Some(previous);
-    bamboo_storage::SessionStoreV2::new(data)
+    bamboo_storage::SessionStoreV2::for_test(data)
         .await
-        .unwrap()
         .save_session(&session)
         .await
         .unwrap();
@@ -631,6 +701,9 @@ async fn check_headless_result_usage(output_flag: &str) {
     }
     assert_eq!(result["session_id"], session_id);
     assert_eq!(result["status"], "error");
+    assert_eq!(result["finish_reason"], "max_tokens");
+    assert_eq!(result["truncated"], true);
+    assert_eq!(result["tool_call_count"], 0);
     assert!(result["error"]
         .as_str()
         .unwrap()
@@ -674,6 +747,15 @@ async fn headless_machine_startup_errors_emit_one_result_without_a_session() {
             assert!(result["result"].is_null());
             assert!(result["error"].as_str().unwrap().contains(error_text));
             assert_eq!(result["usage"], terminal_usage(0, 0));
+            for field in [
+                "finish_reason",
+                "truncated",
+                "tool_call_count",
+                "pending_tool_calls",
+                "final_round_tool_call_count",
+            ] {
+                assert_eq!(result.get(field), Some(&Value::Null));
+            }
             assert!(String::from_utf8_lossy(&output.stderr).contains(error_text));
         }
     }
@@ -1159,3 +1241,6 @@ async fn init_keeps_all_accounts_in_a_legacy_hybrid_config() {
 
 #[path = "headless_cli_config/acp.rs"]
 mod acp;
+
+#[path = "headless_cli_config/startup.rs"]
+mod startup;

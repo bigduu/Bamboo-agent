@@ -42,13 +42,7 @@ impl Scenario {
         let runtime = Authority::from_verified_host(binding, Principal::Runtime);
         let mut operations = Vec::new();
         for name in ["target", "sibling"] {
-            operations.push(Operation::Create {
-                temp_id: name.into(),
-                kind: TicketKind::Work,
-                parent: None,
-                contract: contract(name),
-                depends_on: Default::default(),
-            });
+            operations.push(Operation::create_work(name.into(), contract(name)));
             operations.push(Operation::Ready {
                 work_id: name.into(),
             });

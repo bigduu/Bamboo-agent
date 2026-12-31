@@ -97,15 +97,13 @@ impl Tool for ReadSkillResourceTool {
         })?;
         let skill_id = parsed.skill_id.trim();
         if skill_id.is_empty() {
-            return Err(ToolError::InvalidArguments(
-                "skill_id must be a non-empty string".to_string(),
+            return Err(ToolError::invalid_arguments(
+                "skill_id must be a non-empty string",
             ));
         }
 
         let session_id = ctx.session_id().ok_or_else(|| {
-            ToolError::Execution(
-                "read_skill_resource requires a session_id in tool context".to_string(),
-            )
+            ToolError::execution("read_skill_resource requires a session_id in tool context")
         })?;
         let store = self.access.skill_store(ctx.session_id()).await?;
         if !validate_runtime_activation(&self.access, store.as_ref(), session_id, skill_id).await? {
@@ -120,10 +118,7 @@ impl Tool for ReadSkillResourceTool {
         let resource_path = normalize_relative_resource_path(&parsed.resource_path)
             .map_err(ToolError::InvalidArguments)?;
         if resource_path == Path::new("SKILL.md") {
-            return Err(ToolError::InvalidArguments(
-                "Use load_skill for SKILL.md instructions; read_skill_resource is for auxiliary files"
-                    .to_string(),
-            ));
+            return Err(ToolError::invalid_arguments("Use load_skill for SKILL.md instructions; read_skill_resource is for auxiliary files"));
         }
 
         let (bytes, payload_descriptor) = store
@@ -196,11 +191,8 @@ impl Tool for ReadSkillResourceTool {
             }),
         };
 
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result: result.to_string(),
-            display_preference: Some("Collapsible".to_string()),
-            images: Vec::new(),
-        }))
+        Ok(ToolOutcome::Completed(
+            ToolResult::text(true, result.to_string()).with_display_preference("Collapsible"),
+        ))
     }
 }

@@ -31,7 +31,7 @@ impl DispatchFence {
             || !config.features.ticket_dispatch
             || disabled_for_goals(&config.disabled_tool_references(), Mode::Manage)
         {
-            return Err(TicketError::ScopeDenied("Project dispatch disabled".into()));
+            return Err(TicketError::denied("Project dispatch disabled"));
         }
         if !self.valid() {
             return Err(TicketError::RevisionConflict);
@@ -96,10 +96,7 @@ impl TicketApplication {
         if manager.check_execution_compatibility().is_err()
             || !manager.is_project_manager_session()
             || disabled_for_goals(&disabled, mode)
-            || manager
-                .agent_runtime_state
-                .as_ref()
-                .is_some_and(|state| state.plan_mode.is_some())
+            || manager.has_plan_overlay()
         {
             return Err(Error::Forbidden);
         }
@@ -223,6 +220,7 @@ impl TicketApplication {
         project: &ProjectManifest,
         identity: &Identity,
         mode: Mode,
+        monitor_only: bool,
     ) -> Result<Session, Reason> {
         let host = self.project_work_host().map_err(|_| Reason::Source)?;
         let manager = self
@@ -243,11 +241,18 @@ impl TicketApplication {
                 .await
                 .map_err(|_| Reason::Permission)?
                 != identity.supervisor
-            || self
-                .project_activity(&project.id)
-                .await
-                .map_err(|_| Reason::Source)?
-                .paused
+        {
+            return Err(Reason::Permission);
+        }
+        if monitor_only {
+            if !self.can_monitor_cold_project(&project.id, &manager).await {
+                return Err(Reason::Owner);
+            }
+        } else if self
+            .project_activity(&project.id)
+            .await
+            .map_err(|_| Reason::Source)?
+            .paused
             || !self.project_admission.manager_allowed(&manager)
         {
             return Err(Reason::Permission);

@@ -162,7 +162,7 @@ mod tests {
         async fn new(pending: bool) -> Self {
             let home = tempfile::tempdir().unwrap();
             let mut session = Session::new("task-condition", "fixture");
-            let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+            let store = SessionStoreV2::shared_for_test(home.path()).await;
             store.save_session(&session).await.unwrap();
             let task_read = Arc::new(TaskRead {
                 pending,
@@ -192,12 +192,7 @@ mod tests {
         }
 
         async fn durable_loop(&self) -> LoopState {
-            let durable = self
-                .store
-                .load_session(&self.session.id)
-                .await
-                .unwrap()
-                .unwrap();
+            let durable = self.store.expect_session(&self.session.id).await;
             read_loop_state(&durable).unwrap().unwrap()
         }
     }

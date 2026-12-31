@@ -19,13 +19,11 @@ enum Command {
 impl Command {
     fn parse(args: Value, plan: bool) -> Result<Self, ToolError> {
         let command: Self = serde_json::from_value(args).map_err(|_| {
-            ToolError::InvalidArguments(
-                "Use list alone or propose with a goal and one source. Only ticket requires ticket_id.".into(),
-            )
+            ToolError::invalid_arguments("Use list alone or propose with a goal and one source. Only ticket requires ticket_id.")
         })?;
         if plan && matches!(command, Self::Propose { .. }) {
-            return Err(ToolError::Execution(
-                "Plan mode only permits listing personal follow-ups".into(),
+            return Err(ToolError::execution(
+                "Plan mode only permits listing personal follow-ups",
             ));
         }
         Ok(command)
@@ -82,7 +80,7 @@ impl Tool for PersonalFollowupTool {
         let host = self
             .0
             .upgrade()
-            .ok_or_else(|| ToolError::Execution("Personal follow-ups are unavailable".into()))?;
+            .ok_or_else(|| ToolError::execution("Personal follow-ups are unavailable"))?;
         let caller = current_supervisor(host.storage.as_ref(), &ctx).await?;
         let result = match Command::parse(args, ctx.plan_read_only)? {
             Command::List {} => host.list(&caller).await,
@@ -91,7 +89,7 @@ impl Tool for PersonalFollowupTool {
                 host.propose(&caller, goal, source, key).await
             }
         }
-        .map_err(|err| ToolError::Execution(err.to_string()))?;
+        .map_err(ToolError::execution)?;
         current_supervisor(host.storage.as_ref(), &ctx).await?;
         Ok(ToolOutcome::Completed(ToolResult::text(
             true,
@@ -104,7 +102,7 @@ impl Tool for PersonalFollowupTool {
 mod tests {
     use super::*;
     use bamboo_agent_core::tools::{
-        with_executing_session_caller, ExecutingSupervisorObservation, FunctionCall, ToolCall,
+        with_executing_session_caller, ExecutingSupervisorObservation, ToolCall,
         ToolExecutionContext, ToolExecutor,
     };
     use bamboo_domain::{Session, SessionCallerReference};
@@ -117,14 +115,7 @@ mod tests {
         plan: bool,
         generation: Option<&str>,
     ) -> Result<Value, ToolError> {
-        let call = ToolCall {
-            id: "same-provider-id".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "personal_followup".into(),
-                arguments: args.to_string(),
-            },
-        };
+        let call = ToolCall::function("same-provider-id", "personal_followup", args.to_string());
         let ctx = ToolExecutionContext {
             session_id: Some(&session.id),
             executing_supervisor: ExecutingSupervisorObservation::capture_from_executing_session(
@@ -177,7 +168,7 @@ mod tests {
         .await
         .unwrap()
         .session_id;
-        let session = state.storage.load_session(&id).await.unwrap().unwrap();
+        let session = state.storage.expect_session(&id).await;
         let tools = state.tools_for(crate::tools::ToolSurface::Root);
         let tools = tools.as_ref();
         let list = json!({"action":"list"});

@@ -103,39 +103,34 @@ impl TicketTool {
     async fn call(&self, args: Value, ctx: &ToolCtx) -> Result<Value> {
         let caller = ctx
             .session_id()
-            .ok_or_else(|| Error::ScopeDenied("executing Supervisor context missing".into()))?;
+            .ok_or_else(|| Error::denied("executing Supervisor context missing"))?;
         let reference = ctx
             .executing_supervisor_for(caller)
-            .ok_or_else(|| {
-                Error::ScopeDenied("original executing Supervisor lifetime missing".into())
-            })?
+            .ok_or_else(|| Error::denied("original executing Supervisor lifetime missing"))?
             .supervisor_reference();
         if self.mutating() && ctx.plan_read_only {
-            return Err(Error::ScopeDenied("Plan mode is read-only".into()));
+            return Err(Error::denied("Plan mode is read-only"));
         }
         let principal = Principal::Supervisor {
             session_id: caller.into(),
         };
-        let app = self.app.upgrade().ok_or_else(|| {
-            Error::AuthorityUnavailable("Ticket application is no longer available".into())
-        })?;
+        let app = self
+            .app
+            .upgrade()
+            .ok_or_else(|| Error::unavailable("Ticket application is no longer available"))?;
         let (service, authority) = app.authority(principal.clone()).await?;
         let binding = service.published_binding()?;
         if binding.scope_id != format!("supervisor/{}", reference.incarnation_id)
             || binding.supervisor_session_id != reference.session_id
         {
-            return Err(Error::ScopeDenied(
-                "executing Supervisor lifetime changed".into(),
-            ));
+            return Err(Error::denied("executing Supervisor lifetime changed"));
         }
         match self.name {
             "work_overview" => {
                 let request: OverviewRequest = decode(args)?;
                 if let Some(world) = request.world {
                     if request.message_id.is_some() {
-                        return Err(Error::InvalidTransition(
-                            "choose a world view or a message_id".into(),
-                        ));
+                        return Err(Error::invalid("choose a world view or a message_id"));
                     }
                     return Ok(serde_json::to_value(bamboo_orchestration::world::read(
                         &service, &authority, &world,
@@ -173,9 +168,10 @@ impl TicketTool {
             }
             "work_review" => {
                 let request: Review = decode(args)?;
-                let original = ctx.executing_caller_for(caller).cloned().ok_or_else(|| {
-                    Error::ScopeDenied("original Work Review caller missing".into())
-                })?;
+                let original = ctx
+                    .executing_caller_for(caller)
+                    .cloned()
+                    .ok_or_else(|| Error::denied("original Work Review caller missing"))?;
                 app.review_work(
                     reference,
                     original,
@@ -195,9 +191,7 @@ impl TicketTool {
                     .and_then(|args| args.remove("follow_progress"))
                 {
                     if !value.is_boolean() {
-                        return Err(Error::InvalidTransition(
-                            "follow_progress must be boolean".into(),
-                        ));
+                        return Err(Error::invalid("follow_progress must be boolean"));
                     }
                 }
                 if self.name == "work_update" && args.get("message_id").is_some() {
@@ -221,8 +215,8 @@ impl TicketTool {
                         | Operation::UpdateContract { contract, .. }
                         if !contract.user_acceptance_required)
                 }) {
-                    return Err(Error::ScopeDenied(
-                        "model contracts must require explicit User acceptance".into(),
+                    return Err(Error::denied(
+                        "model contracts must require explicit User acceptance",
                     ));
                 }
                 if self.name == "work_update"
@@ -242,7 +236,7 @@ impl TicketTool {
                         )
                     })
                 {
-                    return Err(Error::ScopeDenied("model update cannot publish Host ingress, Worker results or User decisions".into()));
+                    return Err(Error::denied("model update cannot publish Host ingress, Worker results or User decisions"));
                 }
                 let command = Command {
                     operation_id: request.operation_id,
@@ -266,7 +260,7 @@ impl TicketTool {
                     )
                 }
             }
-            _ => Err(Error::InvalidTransition("unknown Ticket tool".into())),
+            _ => Err(Error::invalid("unknown Ticket tool")),
         }
     }
 }

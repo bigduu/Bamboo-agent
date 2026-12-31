@@ -24,8 +24,8 @@ struct ReadProbe {
 #[async_trait::async_trait]
 impl ToolExecutor for ReadProbe {
     async fn execute(&self, call: &ToolCall) -> Result<ToolResult, ToolError> {
-        let store = SessionStoreV2::new(self.home.clone()).await.unwrap();
-        let disk = store.load_session("checkpoint").await.unwrap().unwrap();
+        let store = SessionStoreV2::for_test(self.home.clone()).await;
+        let disk = store.expect_session("checkpoint").await;
         self.before_execution.lock().unwrap().push(disk);
         self.calls.lock().unwrap().push(call.id.clone());
         Ok(ToolResult::text(true, "fixture result"))
@@ -117,7 +117,7 @@ fn assert_summary_retains_retry_context(session: &Session) {
 #[tokio::test]
 async fn responses_replays_the_clean_checkpoint_after_an_irrecoverable_call() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(dir.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(dir.path()).await;
     let tools = Arc::new(ReadProbe {
         home: dir.path().into(),
         calls: Mutex::default(),
@@ -164,13 +164,10 @@ async fn responses_replays_the_clean_checkpoint_after_an_irrecoverable_call() {
     .await
     .unwrap());
     assert!(tools.calls.lock().unwrap().is_empty());
-    let cold = SessionStoreV2::new(dir.path().into())
+    let cold = SessionStoreV2::for_test(dir.path())
         .await
-        .unwrap()
-        .load_session("checkpoint")
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session("checkpoint")
+        .await;
     assert_checkpoint(&cold, true, &[]);
     assert_summary_retains_retry_context(&cold);
     assert!(!cold.metadata.contains_key("responses.previous_response_id"));
@@ -238,7 +235,7 @@ async fn normal_tool_checkpoint_preserves_failure_and_executes_only_usable_sibli
         ("max_tokens", vec![("broken", "{")], vec![], false),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(dir.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(dir.path()).await;
         let tools = Arc::new(ReadProbe {
             home: dir.path().into(),
             calls: Mutex::default(),
@@ -323,13 +320,10 @@ async fn normal_tool_checkpoint_preserves_failure_and_executes_only_usable_sibli
         } else {
             assert!(result.unwrap(), "{case}");
         }
-        let cold = SessionStoreV2::new(dir.path().into())
+        let cold = SessionStoreV2::for_test(dir.path())
             .await
-            .unwrap()
-            .load_session("checkpoint")
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session("checkpoint")
+            .await;
         assert_checkpoint(&cold, rejected, &valid);
         if case == "mixed_long" {
             let call = cold

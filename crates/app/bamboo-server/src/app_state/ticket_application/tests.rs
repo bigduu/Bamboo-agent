@@ -27,7 +27,7 @@ fn contract() -> Contract {
 #[tokio::test]
 async fn planned_update_preserves_eligibility_after_semantic_planning_and_rejection() {
     let root = tempfile::tempdir().unwrap();
-    let storage = Arc::new(SessionStoreV2::new(root.path().join("host")).await.unwrap());
+    let storage = SessionStoreV2::shared_for_test(root.path().join("host")).await;
     let config = config(true);
     config.write().await.features.ticket_dispatch = true;
     let app = TicketApplication::open(root.path(), storage, config).await;
@@ -98,7 +98,7 @@ async fn planned_update_preserves_eligibility_after_semantic_planning_and_reject
 #[tokio::test]
 async fn planned_update_rejects_preexisting_ticket_assignment_without_stop_proof() {
     let root = tempfile::tempdir().unwrap();
-    let storage = Arc::new(SessionStoreV2::new(root.path().join("host")).await.unwrap());
+    let storage = SessionStoreV2::shared_for_test(root.path().join("host")).await;
     let config = config(true);
     config.write().await.features.ticket_dispatch = true;
     let app = TicketApplication::open(root.path(), storage, config).await;
@@ -113,13 +113,7 @@ async fn planned_update_rejects_preexisting_ticket_assignment_without_stop_proof
             &authority,
             "update-proof-create",
             vec![
-                Operation::Create {
-                    temp_id: "work".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract(),
-                    depends_on: BTreeSet::new(),
-                },
+                Operation::create_work("work".into(), contract()),
                 Operation::Ready {
                     work_id: "work".into(),
                 },
@@ -150,7 +144,7 @@ async fn planned_update_rejects_preexisting_ticket_assignment_without_stop_proof
 #[tokio::test]
 async fn planned_update_seals_actual_ticket_admission_on_commit() {
     let root = tempfile::tempdir().unwrap();
-    let storage = Arc::new(SessionStoreV2::new(root.path().join("host")).await.unwrap());
+    let storage = SessionStoreV2::shared_for_test(root.path().join("host")).await;
     let config = config(true);
     config.write().await.features.ticket_dispatch = true;
     let app = TicketApplication::open(root.path(), storage, config).await;
@@ -162,13 +156,7 @@ async fn planned_update_seals_actual_ticket_admission_on_commit() {
         .prepare_command(
             &authority,
             "update-proof-gate",
-            vec![Operation::Create {
-                temp_id: "work".into(),
-                kind: TicketKind::Work,
-                parent: None,
-                contract: contract(),
-                depends_on: BTreeSet::new(),
-            }],
+            vec![Operation::create_work("work".into(), contract())],
         )
         .unwrap();
     app.update(principal.clone(), &command).await.unwrap();
@@ -252,7 +240,7 @@ fn prepared_git_workspace(root: &Path) -> ExecutionWorkspace {
 #[tokio::test]
 async fn parallel_work_limit_fences_batch_start_and_preserves_exact_replay() {
     let root = tempfile::tempdir().unwrap();
-    let storage = Arc::new(SessionStoreV2::new(root.path().join("host")).await.unwrap());
+    let storage = SessionStoreV2::shared_for_test(root.path().join("host")).await;
     let config = config(true);
     config.write().await.features.work_execution.max_parallel = std::num::NonZeroU32::new(1);
     let app = TicketApplication::open(root.path(), storage, config).await;
@@ -268,13 +256,7 @@ async fn parallel_work_limit_fences_batch_start_and_preserves_exact_replay() {
                 .into_iter()
                 .flat_map(|id| {
                     [
-                        Operation::Create {
-                            temp_id: id.into(),
-                            kind: TicketKind::Work,
-                            parent: None,
-                            contract: contract(),
-                            depends_on: BTreeSet::new(),
-                        },
+                        Operation::create_work(id.into(), contract()),
                         Operation::Ready { work_id: id.into() },
                     ]
                 })
@@ -354,7 +336,7 @@ async fn settings_write_refuses_dispatch_before_publication_and_allows_exact_ret
     use actix_web::{http::StatusCode, ResponseError};
 
     let root = tempfile::tempdir().unwrap();
-    let storage = Arc::new(SessionStoreV2::new(root.path().join("host")).await.unwrap());
+    let storage = SessionStoreV2::shared_for_test(root.path().join("host")).await;
     let config = config(true);
     let app = TicketApplication::open(root.path(), storage, config.clone()).await;
     let principal = Principal::User {
@@ -366,13 +348,7 @@ async fn settings_write_refuses_dispatch_before_publication_and_allows_exact_ret
             &authority,
             "settings-lock-create",
             vec![
-                Operation::Create {
-                    temp_id: "work".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract(),
-                    depends_on: BTreeSet::new(),
-                },
+                Operation::create_work("work".into(), contract()),
                 Operation::Ready {
                     work_id: "work".into(),
                 },
@@ -426,7 +402,7 @@ async fn settings_write_refuses_dispatch_before_publication_and_allows_exact_ret
 #[tokio::test]
 async fn ticket_start_preflight_rejects_git_identity_before_publication_and_preserves_replay() {
     let root = tempfile::tempdir().unwrap();
-    let storage = Arc::new(SessionStoreV2::new(root.path().join("host")).await.unwrap());
+    let storage = SessionStoreV2::shared_for_test(root.path().join("host")).await;
     let app = TicketApplication::open(root.path(), storage, config(true)).await;
     let principal = Principal::User {
         user_id: "host-owner".into(),
@@ -437,13 +413,7 @@ async fn ticket_start_preflight_rejects_git_identity_before_publication_and_pres
             &authority,
             "git-create",
             vec![
-                Operation::Create {
-                    temp_id: "work".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract(),
-                    depends_on: BTreeSet::new(),
-                },
+                Operation::create_work("work".into(), contract()),
                 Operation::Ready {
                     work_id: "work".into(),
                 },
@@ -531,7 +501,7 @@ async fn ticket_start_preflight_rejects_git_identity_before_publication_and_pres
 #[tokio::test]
 async fn ticket_start_preflight_semantic_failure_does_not_freeze_proposal() {
     let root = tempfile::tempdir().unwrap();
-    let storage = Arc::new(SessionStoreV2::new(root.path().join("host")).await.unwrap());
+    let storage = SessionStoreV2::shared_for_test(root.path().join("host")).await;
     let app = TicketApplication::open(root.path(), storage, config(true)).await;
     let principal = Principal::User {
         user_id: "host-owner".into(),
@@ -542,13 +512,7 @@ async fn ticket_start_preflight_semantic_failure_does_not_freeze_proposal() {
             &authority,
             "semantic-git-create",
             vec![
-                Operation::Create {
-                    temp_id: "work".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract(),
-                    depends_on: BTreeSet::new(),
-                },
+                Operation::create_work("work".into(), contract()),
                 Operation::Ready {
                     work_id: "work".into(),
                 },
@@ -636,7 +600,7 @@ async fn ticket_start_preflight_semantic_failure_does_not_freeze_proposal() {
 async fn ticket_start_preflight_rejects_nonlocal_worker_before_typed_or_semantic_publication() {
     for placement in ["remote", "schedulable", "ordinary-other-role"] {
         let root = tempfile::tempdir().unwrap();
-        let storage = Arc::new(SessionStoreV2::new(root.path().join("host")).await.unwrap());
+        let storage = SessionStoreV2::shared_for_test(root.path().join("host")).await;
         let config = config(true);
         {
             let mut config = config.write().await;
@@ -673,23 +637,11 @@ async fn ticket_start_preflight_rejects_nonlocal_worker_before_typed_or_semantic
                 &authority,
                 "placement-create",
                 vec![
-                    Operation::Create {
-                        temp_id: "typed".into(),
-                        kind: TicketKind::Work,
-                        parent: None,
-                        contract: contract(),
-                        depends_on: BTreeSet::new(),
-                    },
+                    Operation::create_work("typed".into(), contract()),
                     Operation::Ready {
                         work_id: "typed".into(),
                     },
-                    Operation::Create {
-                        temp_id: "semantic".into(),
-                        kind: TicketKind::Work,
-                        parent: None,
-                        contract: contract(),
-                        depends_on: BTreeSet::new(),
-                    },
+                    Operation::create_work("semantic".into(), contract()),
                     Operation::Ready {
                         work_id: "semantic".into(),
                     },
@@ -774,11 +726,7 @@ async fn ticket_start_preflight_rejects_nonlocal_worker_before_typed_or_semantic
 #[tokio::test]
 async fn non_dispatch_update_rejects_start_without_claiming_or_publishing() {
     let root = tempfile::tempdir().unwrap();
-    let storage = Arc::new(
-        SessionStoreV2::new(root.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let storage = SessionStoreV2::shared_for_test(root.path()).await;
     let app = TicketApplication::open(root.path(), storage, config(true)).await;
     let principal = Principal::User {
         user_id: "host-owner".into(),
@@ -789,13 +737,7 @@ async fn non_dispatch_update_rejects_start_without_claiming_or_publishing() {
             &authority,
             "update-create",
             vec![
-                Operation::Create {
-                    temp_id: "work".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract(),
-                    depends_on: BTreeSet::new(),
-                },
+                Operation::create_work("work".into(), contract()),
                 Operation::Ready {
                     work_id: "work".into(),
                 },
@@ -1017,9 +959,7 @@ async fn missing_child_fixture(
     BTreeMap<String, String>,
 ) {
     let root = tempfile::tempdir().unwrap();
-    let state = crate::AppState::new(root.path().to_path_buf())
-        .await
-        .unwrap();
+    let state = crate::AppState::for_test(root.path()).await;
     *state.config.write().await = config(true).read().await.clone();
     state.config.write().await.features.ticket_dispatch = enqueue_failure;
     let app =
@@ -1044,23 +984,11 @@ async fn missing_child_fixture(
             &authority,
             "create-cancel-fixture",
             vec![
-                Operation::Create {
-                    temp_id: "one".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract(),
-                    depends_on: BTreeSet::new(),
-                },
+                Operation::create_work("one".into(), contract()),
                 Operation::Ready {
                     work_id: "one".into(),
                 },
-                Operation::Create {
-                    temp_id: "two".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract(),
-                    depends_on: BTreeSet::new(),
-                },
+                Operation::create_work("two".into(), contract()),
                 Operation::Ready {
                     work_id: "two".into(),
                 },
@@ -1220,7 +1148,7 @@ async fn ticket_review_admitted_missing_child_preserves_quarantine() {
 #[tokio::test]
 async fn ticket_application_flags_preserve_records_and_never_double_write_old_tasks() {
     let root = tempfile::tempdir().unwrap();
-    let storage = Arc::new(SessionStoreV2::new(root.path().join("host")).await.unwrap());
+    let storage = SessionStoreV2::shared_for_test(root.path().join("host")).await;
     let config = config(true);
     let app = TicketApplication::open(root.path(), storage.clone(), config.clone()).await;
     assert_eq!(app.status().await["available"], true);
@@ -1232,21 +1160,13 @@ async fn ticket_application_flags_preserve_records_and_never_double_write_old_ta
         .prepare_command(
             &authority,
             "create",
-            vec![Operation::Create {
-                temp_id: "work".into(),
-                kind: TicketKind::Work,
-                parent: None,
-                contract: contract(),
-                depends_on: BTreeSet::new(),
-            }],
+            vec![Operation::create_work("work".into(), contract())],
         )
         .unwrap();
     let receipt = app.update(user.clone(), &command).await.unwrap();
     let canonical = storage
-        .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     assert!(
         !canonical.root_orchestration_only_enabled(),
         "optional Work initialization must not change thinking mode"
@@ -1276,7 +1196,7 @@ async fn ticket_application_flags_preserve_records_and_never_double_write_old_ta
 #[tokio::test]
 async fn ticket_application_default_off_does_not_bootstrap_or_attach_existing_supervisor() {
     let root = tempfile::tempdir().unwrap();
-    let storage = Arc::new(SessionStoreV2::new(root.path().join("host")).await.unwrap());
+    let storage = SessionStoreV2::shared_for_test(root.path().join("host")).await;
     let app = TicketApplication::open(root.path(), storage.clone(), config(false)).await;
     assert!(app.service().is_err());
     assert!(storage
@@ -1291,10 +1211,8 @@ async fn ticket_application_default_off_does_not_bootstrap_or_attach_existing_su
     let app = TicketApplication::open(root.path(), storage.clone(), config(true)).await;
     assert!(app.service().is_err());
     let canonical = storage
-        .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     assert!(!canonical.root_orchestration_only_enabled());
     assert!(!root.path().join("tickets").exists());
 }
@@ -1302,7 +1220,7 @@ async fn ticket_application_default_off_does_not_bootstrap_or_attach_existing_su
 #[tokio::test]
 async fn ticket_application_store_init_failure_preserves_ordinary_supervisor_authority() {
     let root = tempfile::tempdir().unwrap();
-    let storage = Arc::new(SessionStoreV2::new(root.path().join("host")).await.unwrap());
+    let storage = SessionStoreV2::shared_for_test(root.path().join("host")).await;
     // A file where the Ticket directory must be makes actual FileStore
     // initialization fail without depending on platform-specific permissions.
     std::fs::write(root.path().join("tickets"), b"not a directory").unwrap();
@@ -1310,10 +1228,8 @@ async fn ticket_application_store_init_failure_preserves_ordinary_supervisor_aut
     assert!(app.service().is_err());
     assert_eq!(app.status().await["available"], false);
     let canonical = storage
-        .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     assert!(!canonical.root_orchestration_only_enabled());
     assert!(canonical.model_orchestration_only_enabled());
     assert!(canonical.allows_model_tool_execution("SubAgent"));
@@ -1327,10 +1243,8 @@ async fn ticket_application_store_init_failure_preserves_ordinary_supervisor_aut
     let reopened = TicketApplication::open(root.path(), storage.clone(), config(true)).await;
     assert!(reopened.service().is_err());
     let recovered = storage
-        .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     assert!(!recovered.root_orchestration_only_enabled());
     assert!(recovered.model_orchestration_only_enabled());
     assert!(recovered.allows_model_tool_execution("SubAgent"));
@@ -1350,14 +1264,12 @@ async fn ticket_application_store_init_failure_preserves_ordinary_supervisor_aut
 #[tokio::test]
 async fn ticket_application_mode_changes_preserve_business_binding_and_incarnation_still_fences() {
     let root = tempfile::tempdir().unwrap();
-    let storage = Arc::new(SessionStoreV2::new(root.path().join("host")).await.unwrap());
+    let storage = SessionStoreV2::shared_for_test(root.path().join("host")).await;
     let app = TicketApplication::open(root.path(), storage.clone(), config(true)).await;
     assert!(app.service().is_ok());
     let mut canonical = storage
-        .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     let initial = app.service().unwrap().published().unwrap().1.binding;
     for ultra in [true, false, true, false] {
         canonical.set_root_orchestration_only(ultra).unwrap();
@@ -1379,7 +1291,7 @@ async fn ticket_application_mode_changes_preserve_business_binding_and_incarnati
 #[tokio::test]
 async fn ticket_application_rejects_unverified_json_legacy_sources() {
     let root = tempfile::tempdir().unwrap();
-    let storage = Arc::new(SessionStoreV2::new(root.path().join("host")).await.unwrap());
+    let storage = SessionStoreV2::shared_for_test(root.path().join("host")).await;
     let app = TicketApplication::open(root.path(), storage, config(true)).await;
     let user = Principal::User {
         user_id: "host-owner".into(),
@@ -1448,7 +1360,7 @@ async fn committed_decision_wake_failure_retries_exact_receipt_and_one_inbox_mes
     for failure in ["missing-messenger", "inbox-storage", "activation"] {
         for approval in [false, true] {
             let root = tempfile::tempdir().unwrap();
-            let storage = Arc::new(SessionStoreV2::new(root.path().join("host")).await.unwrap());
+            let storage = SessionStoreV2::shared_for_test(root.path().join("host")).await;
             let app = TicketApplication::open(root.path(), storage.clone(), config(true)).await;
             let principal = Principal::User {
                 user_id: "host-owner".into(),
@@ -1464,13 +1376,7 @@ async fn committed_decision_wake_failure_retries_exact_receipt_and_one_inbox_mes
                 .prepare_command(
                     &supervisor,
                     "wake-work",
-                    vec![Operation::Create {
-                        temp_id: "work".into(),
-                        kind: TicketKind::Work,
-                        parent: None,
-                        contract: contract(),
-                        depends_on: Default::default(),
-                    }],
+                    vec![Operation::create_work("work".into(), contract())],
                 )
                 .unwrap();
             let work = service.execute(&supervisor, &create).unwrap().ids["work"].clone();
@@ -1620,11 +1526,7 @@ impl NativeResultFixture {
 
     async fn with_dispatch_policy(max_rounds: Option<u32>, highest_reasoning: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let storage = Arc::new(
-            SessionStoreV2::new(root.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let storage = SessionStoreV2::shared_for_test(root.path()).await;
         let app = TicketApplication::open(root.path(), storage.clone(), config(true)).await;
         let (child, work_id, assignment_id) = Self::add_finished_child(
             &app,
@@ -1666,13 +1568,7 @@ impl NativeResultFixture {
                 &authority,
                 operation_id,
                 vec![
-                    Operation::Create {
-                        temp_id: "work".into(),
-                        kind: TicketKind::Work,
-                        parent: None,
-                        contract: contract(),
-                        depends_on: BTreeSet::new(),
-                    },
+                    Operation::create_work("work".into(), contract()),
                     Operation::Ready {
                         work_id: "work".into(),
                     },
@@ -1697,10 +1593,8 @@ impl NativeResultFixture {
         dispatch.max_rounds = max_rounds;
         dispatch.highest_reasoning = highest_reasoning;
         let supervisor = storage
-            .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+            .await;
         let mut child = Session::new_child_of(
             ticket_runtime::ticket_child_id(&assignment.dispatch_key),
             &supervisor,
@@ -1867,7 +1761,7 @@ async fn native_result_recovery_publishes_a_child_with_frozen_ultra_policy_once(
             &snapshot.submissions.values().next().unwrap().runtime,
             receipt
         );
-        let saved = f.storage.load_session(&f.child.id).await.unwrap().unwrap();
+        let saved = f.storage.expect_session(&f.child.id).await;
         assert_eq!(
             ticket_runtime::read_dispatch(&saved).unwrap().as_ref(),
             Some(&original)
@@ -1931,12 +1825,7 @@ async fn native_result_reports_changed_identity_once_across_host_restarts() {
     }
 
     async fn set_birth(fixture: &NativeResultFixture, value: Option<&str>) {
-        let mut child = fixture
-            .storage
-            .load_session(&fixture.child.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut child = fixture.storage.expect_session(&fixture.child.id).await;
         if let Some(value) = value {
             child.metadata.insert(BIRTH.into(), value.into());
         } else {
@@ -2192,10 +2081,8 @@ async fn native_result_recovery_rejects_incomplete_or_wrong_canonical_evidence()
             "revoked-supervisor" => {
                 let supervisor = f
                     .storage
-                    .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                    .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+                    .await;
                 assert!(f.storage.delete_session(&supervisor.id).await.unwrap());
                 let replacement = f
                     .storage
@@ -2342,16 +2229,14 @@ async fn native_result_recovery_never_submits_missing_or_nonfinal_output() {
 #[tokio::test]
 async fn ticket_scope_status_distinguishes_empty_uninitialized_and_disabled() {
     let root = tempfile::tempdir().unwrap();
-    let storage = Arc::new(SessionStoreV2::new(root.path().join("host")).await.unwrap());
+    let storage = SessionStoreV2::shared_for_test(root.path().join("host")).await;
     storage
         .get_or_create_default_supervisor("model")
         .await
         .unwrap();
     let mut supervisor = storage
-        .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     supervisor.set_root_orchestration_only(true).unwrap();
     storage.save_session(&supervisor).await.unwrap();
     let scope_root = root
@@ -2390,16 +2275,12 @@ async fn uninitialized_work_fixture() -> (
     bamboo_domain::Session,
 ) {
     let root = tempfile::tempdir().unwrap();
-    let storage = Arc::new(SessionStoreV2::new(root.path().join("host")).await.unwrap());
+    let storage = SessionStoreV2::shared_for_test(root.path().join("host")).await;
     storage
         .get_or_create_default_supervisor("model")
         .await
         .unwrap();
-    let mut supervisor = storage
-        .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut supervisor = storage.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
     supervisor.add_message(bamboo_domain::Message::user("existing Supervisor history"));
     supervisor.set_root_orchestration_only(true).unwrap();
     storage.save_session(&supervisor).await.unwrap();
@@ -2511,7 +2392,7 @@ async fn ticket_scope_initialization_refuses_gates_stale_identity_and_non_owner_
                     .get_or_create_default_supervisor("new-model")
                     .await
                     .unwrap();
-                supervisor = storage.load_session(&supervisor.id).await.unwrap().unwrap();
+                supervisor = storage.expect_session(&supervisor.id).await;
                 supervisor.set_root_orchestration_only(true).unwrap();
                 storage.save_session(&supervisor).await.unwrap();
                 (409, "scope_binding_mismatch")
@@ -2621,17 +2502,13 @@ async fn ticket_scope_status_preserves_business_binding_across_mode_changes_and_
 async fn ticket_scope_status_distinguishes_forged_identity_and_io_authority_failure() {
     for corrupted in [false, true] {
         let root = tempfile::tempdir().unwrap();
-        let storage = Arc::new(SessionStoreV2::new(root.path().join("host")).await.unwrap());
+        let storage = SessionStoreV2::shared_for_test(root.path().join("host")).await;
         let payload = if corrupted {
             let receipt = storage
                 .get_or_create_default_supervisor("model")
                 .await
                 .unwrap();
-            let mut session = storage
-                .load_session(&receipt.session_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let mut session = storage.expect_session(&receipt.session_id).await;
             session.set_root_orchestration_only(true).unwrap();
             storage.save_session(&session).await.unwrap();
             let payload = scope_payload(&session);
@@ -2738,8 +2615,9 @@ async fn ticket_scope_initialization_publishes_runtime_service_once_after_author
 mod owned_cancel_shutdown {
     use super::*;
     use async_trait::async_trait;
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolSchema};
+    use bamboo_agent_core::tools::{ToolCall, ToolSchema};
     use bamboo_domain::{Message, WorkspaceBinding};
+    use bamboo_infrastructure::test_support::await_within;
     use bamboo_llm::{LLMChunk, LLMError, LLMProvider, LLMStream, ProviderRegistry};
     use futures::FutureExt;
     use std::{
@@ -2876,17 +2754,14 @@ mod owned_cancel_shutdown {
     }
 
     fn task_chunk() -> LLMChunk {
-        LLMChunk::ToolCalls(vec![ToolCall {
-            id: TASK.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Task".into(),
-                arguments: json!({"tasks":[{
-                    "id":"before-cancel", "content":"One canonical plan write", "status":"completed"
-                }]})
-                .to_string(),
-            },
-        }])
+        LLMChunk::ToolCalls(vec![ToolCall::function(
+            TASK,
+            "Task",
+            json!({"tasks":[{
+                "id":"before-cancel", "content":"One canonical plan write", "status":"completed"
+            }]})
+            .to_string(),
+        )])
     }
 
     async fn start(
@@ -2904,11 +2779,7 @@ mod owned_cancel_shutdown {
             .bind_workspace(
                 &project.id,
                 project.revision,
-                WorkspaceBinding {
-                    path: workspace.repo.clone(),
-                    label: None,
-                    git_common_dir: None,
-                },
+                WorkspaceBinding::path_only(workspace.repo.clone()),
             )
             .unwrap();
         let create = service
@@ -2916,13 +2787,7 @@ mod owned_cancel_shutdown {
                 owner,
                 "owned-cancel-create",
                 vec![
-                    Operation::Create {
-                        temp_id: "work".into(),
-                        kind: TicketKind::Work,
-                        parent: None,
-                        contract: contract(),
-                        depends_on: BTreeSet::new(),
-                    },
+                    Operation::create_work("work".into(), contract()),
                     Operation::AssociateProject {
                         ticket_id: "work".into(),
                         project_id: project.id.clone(),
@@ -3020,15 +2885,9 @@ mod owned_cancel_shutdown {
                 .join("tickets")
                 .join(binding.scope_id.strip_prefix("supervisor/").unwrap());
             let (work, assignment) = start(state, service, &owner, &workspace).await;
-            let first = tokio::time::timeout(WAIT, requests.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let first = await_within(WAIT, requests.recv()).await.unwrap();
             first.reply.send(task_chunk()).unwrap();
-            let held = tokio::time::timeout(WAIT, requests.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let held = await_within(WAIT, requests.recv()).await.unwrap();
             assert!(held
                 .messages
                 .iter()
@@ -3056,37 +2915,23 @@ mod owned_cancel_shutdown {
                 .update(owner.principal().clone(), &cancel)
                 .await
                 .unwrap();
-            f.task = Some(
-                tokio::time::timeout(WAIT, &mut f.registered)
-                    .await
-                    .unwrap()
-                    .unwrap(),
-            );
-            tokio::time::timeout(WAIT, &mut f.entered)
-                .await
-                .unwrap()
-                .unwrap();
+            f.task = Some(await_within(WAIT, &mut f.registered).await.unwrap());
+            await_within(WAIT, &mut f.entered).await.unwrap();
             assert!(service.published().unwrap().1.assignments[&assignment].process_stopped);
             assert!(held.reply.send(task_chunk()).is_err());
             assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
 
             let mut shutdown = Box::pin(state.shutdown());
-            early_return = tokio::time::timeout(WAIT, async {
+            early_return = await_within(WAIT, async {
                 tokio::select! {
                     biased;
                     _ = &mut shutdown => true,
                     draining = &mut f.draining => { draining.unwrap(); false }
                 }
             })
-            .await
-            .unwrap();
+            .await;
             drop(shutdown);
-            let child = state
-                .storage
-                .load_session(&runtime.session_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let child = state.storage.expect_session(&runtime.session_id).await;
             assert_eq!(child.metadata["runtime.local_task.state"], "stopped");
             assert!(matches!(
                 child.last_run_status().as_deref(),
@@ -3117,19 +2962,19 @@ mod owned_cancel_shutdown {
                 let (draining, mut observed) = oneshot::channel();
                 state.tickets.cancellation_probe.lock().draining = Some(draining);
                 let mut resumed = Box::pin(state.shutdown());
-                tokio::time::timeout(WAIT, async {
+                await_within(WAIT, async {
                     tokio::select! {
                         biased;
                         _ = &mut resumed => panic!("second shutdown returned before the owned tail"),
                         draining = &mut observed => draining.unwrap(),
                     }
-                }).await.unwrap();
+                }).await;
                 assert!(futures::poll!(&mut resumed).is_pending());
                 if let Some(release) = f.release.take() {
                     let _ = release.send(());
                 }
                 f.task.take().unwrap().await.unwrap();
-                tokio::time::timeout(WAIT, resumed).await.unwrap();
+                await_within(WAIT, resumed).await;
                 Some(service.clone())
             };
             drop(f.service.take());
@@ -3178,10 +3023,8 @@ mod owned_cancel_shutdown {
                 .as_ref()
                 .unwrap()
                 .storage
-                .load_session(&runtime.session_id)
-                .await
-                .unwrap()
-                .unwrap();
+                .expect_session(&runtime.session_id)
+                .await;
             assert_eq!(
                 saved_child.metadata["ticket.runtime.owned_stop.v1"],
                 child.metadata["ticket.runtime.owned_stop.v1"]
@@ -3224,13 +3067,7 @@ mod owned_cancel_shutdown {
                     &owner,
                     "closed-create",
                     vec![
-                        Operation::Create {
-                            temp_id: "work".into(),
-                            kind: TicketKind::Work,
-                            parent: None,
-                            contract: contract(),
-                            depends_on: BTreeSet::new(),
-                        },
+                        Operation::create_work("work".into(), contract()),
                         Operation::Ready {
                             work_id: "work".into(),
                         },

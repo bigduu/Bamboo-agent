@@ -1,4 +1,5 @@
-use actix_web::{web, HttpResponse, Responder};
+use crate::error::json_error;
+use actix_web::{http::StatusCode, web, HttpResponse, Responder};
 
 use crate::app_state::{AppState, McpEditor};
 
@@ -85,8 +86,9 @@ pub async fn refresh_tools(state: web::Data<AppState>, path: web::Path<String>) 
                 "tool_count": tool_count
             }))
         }
-        Err(e) => HttpResponse::InternalServerError().json(serde_json::json!({
-            "error": crate::error::error_value(format!("Failed to refresh tools: {}", e))
-        })),
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to refresh tools: {}", e),
+        ),
     }
 }

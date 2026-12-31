@@ -25,6 +25,19 @@ const BLOCKED_DEVICE_PATHS: &[&str] = &[
     "/dev/fd/2",
 ];
 
+/// Path-free failure text shared with the offline tool-error classifier.
+pub const MISSING_PATH_MESSAGE: &str = "read_path_missing: Path not found. Do not guess or retry unchanged. Use existing evidence if sufficient. For a required check, confirm the exact authorized path first or report the gap.";
+
+// Only classify errors opening the requested target. A disappearing directory
+// entry does not imply that the directory itself is missing.
+fn target_error(operation: &str, error: std::io::Error) -> ToolError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        ToolError::Execution(MISSING_PATH_MESSAGE.into())
+    } else {
+        ToolError::Execution(format!("Failed to read {operation}: {error}"))
+    }
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[schemars(deny_unknown_fields)]
 struct ReadArgs {
@@ -183,8 +196,8 @@ impl Tool for ReadTool {
 
         let path = Path::new(parsed.file_path.trim());
         if !path.is_absolute() {
-            return Err(ToolError::InvalidArguments(
-                "file_path must be an absolute path".to_string(),
+            return Err(ToolError::invalid_arguments(
+                "file_path must be an absolute path",
             ));
         }
         if Self::is_blocked_device_path(path) {
@@ -196,12 +209,12 @@ impl Tool for ReadTool {
 
         let metadata = tokio::fs::metadata(path)
             .await
-            .map_err(|e| ToolError::Execution(format!("Failed to read path: {}", e)))?;
+            .map_err(|e| target_error("path", e))?;
 
         if metadata.is_dir() {
             let mut dir = tokio::fs::read_dir(path)
                 .await
-                .map_err(|e| ToolError::Execution(format!("Failed to read directory: {}", e)))?;
+                .map_err(|e| target_error("directory", e))?;
             let mut entries = Vec::new();
             while let Some(entry) = dir
                 .next_entry()
@@ -223,12 +236,9 @@ impl Tool for ReadTool {
 
             let rendered =
                 render_directory_entries(&entries, parsed.offset.unwrap_or(0), parsed.limit);
-            return Ok(ToolOutcome::Completed(ToolResult {
-                success: true,
-                result: rendered,
-                display_preference: Some("Collapsible".to_string()),
-                images: Vec::new(),
-            }));
+            return Ok(ToolOutcome::Completed(
+                ToolResult::text(true, rendered).with_display_preference("Collapsible"),
+            ));
         }
 
         if metadata.len() > MAX_TRACKED_FILE_SIZE {
@@ -243,7 +253,7 @@ impl Tool for ReadTool {
 
         let stable = read_tracker::stable_read(parsed.file_path.trim())
             .await
-            .map_err(|e| ToolError::Execution(format!("Failed to read stable file: {}", e)))?;
+            .map_err(|e| target_error("stable file", e))?;
 
         if stable.bytes().len() as u64 > MAX_TRACKED_FILE_SIZE {
             return Err(ToolError::Execution(format!(
@@ -265,24 +275,15 @@ impl Tool for ReadTool {
 
 fn render_read(parsed: &ReadArgs, bytes: &[u8]) -> ToolResult {
     if bytes.contains(&0) {
-        return ToolResult {
-            success: true,
-            result: "[Binary file omitted]".to_string(),
-            display_preference: Some("Collapsible".to_string()),
-            images: Vec::new(),
-        };
+        return ToolResult::text(true, "[Binary file omitted]")
+            .with_display_preference("Collapsible");
     }
 
     let content = String::from_utf8_lossy(bytes);
     let rendered =
         render_file_with_line_numbers(&content, parsed.offset.unwrap_or(0), parsed.limit);
 
-    ToolResult {
-        success: true,
-        result: rendered,
-        display_preference: Some("Collapsible".to_string()),
-        images: Vec::new(),
-    }
+    ToolResult::text(true, rendered).with_display_preference("Collapsible")
 }
 
 #[cfg(test)]
@@ -290,6 +291,60 @@ mod tests {
     use super::*;
     use crate::tools::WriteTool;
     use serde_json::json;
+
+    #[test]
+    fn only_missing_targets_get_path_recovery() {
+        use std::io::{Error, ErrorKind};
+        for operation in ["path", "stable file", "directory"] {
+            let error = target_error(operation, Error::new(ErrorKind::NotFound, "private"));
+            assert!(
+                matches!(error, ToolError::Execution(message) if message == MISSING_PATH_MESSAGE)
+            );
+            let denied = Error::new(ErrorKind::PermissionDenied, "not found");
+            let error = target_error(operation, denied);
+            assert!(
+                matches!(error, ToolError::Execution(message) if message == format!("Failed to read {operation}: not found"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_read_requires_new_evidence_without_probing_a_similar_file() {
+        use bamboo_agent_core::{ToolCall, ToolExecutionContext, ToolExecutor};
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("private_124.txt");
+        let existing = dir.path().join("private_123.txt");
+        tokio::fs::write(&existing, "sibling contents")
+            .await
+            .unwrap();
+        let executor = crate::BuiltinToolExecutor::new();
+        let session = "missing-read";
+        for name in ["Read", "default::Read", "read_file"] {
+            let call = ToolCall {
+                id: name.into(),
+                tool_type: "function".into(),
+                function: bamboo_domain::FunctionCall {
+                    name: name.into(),
+                    arguments: json!({"file_path":missing}).to_string(),
+                },
+            };
+            let ctx = ToolExecutionContext {
+                session_id: Some(session),
+                ..ToolExecutionContext::none(&call.id)
+            };
+            let error = executor.execute_with_context(&call, ctx).await.unwrap_err();
+            let ToolError::Execution(message) = error else {
+                panic!("expected a failed Read, got {error}");
+            };
+            assert!(message.starts_with("read_path_missing:"), "{message}");
+            assert!(message.contains("exact") && message.contains("guess"));
+            assert!(!message.contains("private_") && !message.contains("sibling"));
+        }
+        assert!(!missing.exists());
+        for path in [&missing, &existing] {
+            assert!(!read_tracker::has_read(session, path.to_str().unwrap()).await);
+        }
+    }
 
     #[test]
     fn read_args_preserve_optional_defaults_and_unknown_fields() {
@@ -331,18 +386,8 @@ mod tests {
             .unwrap();
         let file_path = file.path().to_string_lossy().to_string();
         let make_ctx = || ToolCtx {
-            executing_caller: None,
-            executing_supervisor: None,
             session_id: Some(std::sync::Arc::from("session_binary_read")),
-            tool_call_id: std::sync::Arc::from("call_1"),
-            event_tx: None,
-            available_tool_schemas: std::sync::Arc::from(Vec::new()),
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            async_completion_sink: None,
-            bash_completion_sink: None,
+            ..ToolCtx::none("call_1")
         };
 
         let read_tool = ReadTool::new();

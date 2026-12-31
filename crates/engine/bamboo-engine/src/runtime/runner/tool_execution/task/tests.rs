@@ -10,7 +10,7 @@ use super::maybe_handle_taskwrite;
 use crate::runtime::config::AgentLoopConfig;
 use crate::runtime::task_context::TaskLoopContext;
 use bamboo_agent_core::storage::Storage;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolResult};
+use bamboo_agent_core::tools::{ToolCall, ToolResult};
 use bamboo_agent_core::{AgentEvent, Message, Session};
 use bamboo_domain::{AgentRuntimeState, RuntimeSessionPersistence, TaskItemStatus};
 
@@ -214,32 +214,168 @@ impl RuntimeSessionPersistence for SaveOnlyPersistence {
 
 fn task_call_and_result() -> (ToolCall, ToolResult) {
     (
-        ToolCall {
-            id: "task-call-1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "Task".to_string(),
-                arguments: serde_json::json!({
-                    "tasks": [{
-                        "content": "Refactor module",
-                        "status": "in_progress",
-                        "activeForm": "Refactoring module"
-                    }]
-                })
-                .to_string(),
-            },
-        },
-        ToolResult {
-            success: true,
-            result: "ok".to_string(),
-            display_preference: None,
-            images: Vec::new(),
-        },
+        ToolCall::function(
+            "task-call-1",
+            "Task",
+            serde_json::json!({
+                "tasks": [{
+                    "content": "Refactor module",
+                    "status": "in_progress",
+                    "activeForm": "Refactoring module"
+                }]
+            })
+            .to_string(),
+        ),
+        ToolResult::text(true, "ok"),
     )
 }
 
 fn task_list_value(session: &Session) -> serde_json::Value {
     serde_json::to_value(&session.task_list).expect("serialize task list")
+}
+
+async fn check_task_replacement_history(blocked: bool) {
+    use bamboo_agent_core::{Tool, ToolCtx, ToolOutcome};
+    use bamboo_domain::{TaskBlocker, TaskBlockerKind, TaskEvidence, TaskGraph};
+    use bamboo_storage::SessionStoreV2;
+    use bamboo_tools::TaskTool;
+    use serde_json::json;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = SessionStoreV2::shared_for_test(directory.path()).await;
+    let id = "task-replacement";
+    let mut session = Session::new(id, "model");
+    let mut writes = Vec::new();
+    let mut replacement = if blocked {
+        let mut plan = TaskTool::task_list_from_args(
+            &json!({"tasks":[{"id":"a","content":"Read palette","status":"blocked"}]}),
+            id,
+        )
+        .unwrap();
+        plan.items[0].add_blocker(TaskBlocker {
+            kind: TaskBlockerKind::ToolFailure,
+            summary: "Read failed".into(),
+            ..Default::default()
+        });
+        plan.items[0].push_evidence(TaskEvidence {
+            summary: "Missing palette".into(),
+            ..Default::default()
+        });
+        session.set_task_list(plan);
+        session.set_task_list_version_meta("1");
+        json!({"tasks":[{"content":"Sketch blue","status":"pending"}]})
+    } else {
+        writes.push(json!({"tasks":[
+            {"id":"a","content":"Draw a circle","status":"completed"},
+            {"id":"b","content":"Draw a square","status":"pending"}
+        ]}));
+        writes.push(json!({"updates":[{"id":"a","status":"completed","evidence":"Circle drawn"}]}));
+        json!({"tasks":[
+            {"content":"Draw a triangle","status":"in_progress"},
+            {"content":"Draw a circle","status":"completed"}
+        ]})
+    };
+    let ambiguous = writes.len();
+    writes.push(replacement.clone());
+    replacement["tasks"][0]["id"] = json!("fresh");
+    writes.push(replacement);
+    store.save_session(&session).await.unwrap();
+    let repository = Arc::new(crate::SessionRepository::new(
+        Default::default(),
+        store.clone(),
+        Arc::new(bamboo_storage::LockedSessionStore::new(store)),
+    ));
+    let mut session = repository.load(id).await.unwrap();
+    let config = AgentLoopConfig {
+        persistence: Some(repository),
+        ..Default::default()
+    };
+    let mut context = TaskLoopContext::from_session(&session);
+    let (tx, mut rx) = mpsc::channel(4);
+    for (index, args) in writes.into_iter().enumerate() {
+        let before = task_list_value(&session);
+        let version = session.task_list_version_meta();
+        let (mut call, _) = task_call_and_result();
+        call.function.arguments = args.to_string();
+        let ToolOutcome::Completed(validated) = TaskTool::new()
+            .invoke(args, ToolCtx::none(call.id.as_str()))
+            .await
+            .unwrap()
+        else {
+            panic!("expected a validated Task write")
+        };
+        let result = maybe_handle_taskwrite(
+            &call,
+            &validated,
+            &mut session,
+            id,
+            &tx,
+            &config,
+            &mut context,
+        )
+        .await
+        .unwrap_or(validated);
+        let cold = SessionStoreV2::for_test(directory.path()).await;
+        let saved = cold.load_session(id).await.unwrap().unwrap();
+        assert_eq!(task_list_value(&saved), task_list_value(&session));
+        assert_eq!(
+            saved.task_list_version_meta(),
+            session.task_list_version_meta()
+        );
+        if index == ambiguous {
+            assert!(
+                !result.success,
+                "unexpected replacement: {}",
+                task_list_value(&saved)
+            );
+            assert!(result.result.contains("id"), "{}", result.result);
+            assert!(rx.try_recv().is_err());
+            assert_eq!(task_list_value(&saved), before);
+            assert_eq!(saved.task_list_version_meta(), version);
+            continue;
+        }
+        assert!(result.success, "{}", result.result);
+        let AgentEvent::TaskListUpdated { task_list, version } = rx.try_recv().unwrap() else {
+            panic!("expected a saved plan")
+        };
+        assert_eq!(
+            version.map(|v| v.to_string()),
+            saved.task_list_version_meta()
+        );
+        assert_eq!(json!(task_list), task_list_value(&saved));
+        if index > ambiguous {
+            let fresh = &task_list.items[0];
+            assert_eq!(fresh.id, "fresh");
+            assert!(fresh.evidence.is_empty() && fresh.blockers.is_empty());
+            assert_eq!(fresh.notes, fresh.description);
+            assert_eq!(fresh.transitions.len(), usize::from(!blocked));
+            if blocked {
+                assert!(
+                    TaskGraph::new(&task_list.items)
+                        .state("fresh")
+                        .unwrap()
+                        .ready
+                );
+                assert_eq!(fresh.effective_active_form(), None);
+            } else {
+                assert_eq!(fresh.effective_active_form(), Some("Draw a triangle"));
+                let circle = &task_list.items[1];
+                assert_eq!(circle.id, "a");
+                assert_eq!(circle.evidence.last().unwrap().summary, "Circle drawn");
+                assert_eq!(json!(circle), before["items"][0]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixed_task_replacement_cannot_move_retained_evidence() {
+    check_task_replacement_history(false).await;
+}
+
+#[tokio::test]
+async fn unrelated_task_replacement_cannot_inherit_a_blocker() {
+    check_task_replacement_history(true).await;
 }
 
 #[tokio::test]
@@ -251,11 +387,7 @@ async fn task_status_updates_publish_the_executing_sessions_plan() {
 
     for from_child in [false, true] {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(directory.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(directory.path()).await;
         let (root_id, child_id) = ("task-progress-root", "task-progress-child");
         let mut root = Session::new(root_id, "model");
         root.add_message(Message::user("Make a three-step plan"));
@@ -413,7 +545,7 @@ async fn task_status_updates_publish_the_executing_sessions_plan() {
         assert!(rx.try_recv().is_err());
         let committed_version = committed_version.to_string();
         for snapshot in [
-            store.load_session(&session_id).await.unwrap().unwrap(),
+            store.expect_session(&session_id).await,
             repository.load(&session_id).await.unwrap(),
         ] {
             assert_eq!(snapshot.messages.len(), 1);
@@ -425,7 +557,7 @@ async fn task_status_updates_publish_the_executing_sessions_plan() {
         }
         if from_child {
             let original = serde_json::to_value(&original).unwrap();
-            let durable = store.load_session(root_id).await.unwrap().unwrap();
+            let durable = store.expect_session(root_id).await;
             let cached = repository.load(root_id).await.unwrap();
             assert_eq!(durable.messages.len(), 1);
             assert_eq!(durable.task_list_version_meta().as_deref(), Some("3"));
@@ -443,11 +575,7 @@ async fn task_status_updates_keep_a_concurrent_change_after_the_session_rebases(
 
     let directory = tempfile::tempdir().unwrap();
     let data = directory.path().to_path_buf();
-    let store = Arc::new(
-        bamboo_storage::SessionStoreV2::new(data.clone())
-            .await
-            .unwrap(),
-    );
+    let store = bamboo_storage::SessionStoreV2::shared_for_test(data.clone()).await;
     let mut session = Session::new("task-progress-rebase-root", "model");
     session.set_task_list(
         TaskTool::task_list_from_args(
@@ -464,7 +592,7 @@ async fn task_status_updates_keep_a_concurrent_change_after_the_session_rebases(
     let mut tracker = TaskLoopContext::from_session(&session);
     tracker.as_mut().unwrap().version = 20;
 
-    let second_store = bamboo_storage::SessionStoreV2::new(data).await.unwrap();
+    let second_store = bamboo_storage::SessionStoreV2::for_test(data).await;
     let mut winner = session.clone();
     winner.set_task_list_version_meta("4");
     let item = &mut winner.task_list.as_mut().unwrap().items[1];
@@ -544,7 +672,7 @@ async fn task_status_updates_keep_a_concurrent_change_after_the_session_rebases(
     assert_eq!(version, Some(21));
     assert_eq!(serde_json::to_value(&task_list.items[1]).unwrap(), expected);
     assert!(tracker.as_ref().unwrap().matches_task_plan(&session));
-    let saved = store.load_session(&session_id).await.unwrap().unwrap();
+    let saved = store.expect_session(&session_id).await;
     assert_eq!(
         task_list_value(&saved),
         serde_json::to_value(task_list).unwrap()
@@ -766,18 +894,16 @@ async fn child_taskwrite_publishes_the_rebased_local_snapshot() {
     let root_id = "rebased-task-root";
     let child_id = "rebased-task-child";
     let now = chrono::Utc::now();
-    let authoritative_task_list = bamboo_domain::TaskList {
-        session_id: child_id.to_string(),
-        title: "Evaluator authority".to_string(),
-        items: vec![bamboo_domain::TaskItem {
-            id: "evaluated-task".to_string(),
-            description: "Evaluator-owned task".to_string(),
-            status: TaskItemStatus::Completed,
-            ..bamboo_domain::TaskItem::default()
-        }],
-        created_at: now,
-        updated_at: now,
-    };
+    let authoritative_task_list = bamboo_domain::TaskList::at(
+        child_id.to_string(),
+        "Evaluator authority".to_string(),
+        vec![bamboo_domain::TaskItem::new(
+            "evaluated-task".to_string(),
+            "Evaluator-owned task".to_string(),
+            TaskItemStatus::Completed,
+        )],
+        now,
+    );
     let persistence = Arc::new(RebasingTaskPersistence::new(
         authoritative_task_list.clone(),
     ));
@@ -855,11 +981,7 @@ async fn child_taskwrite_publishes_the_rebased_local_snapshot() {
 #[tokio::test]
 async fn child_taskwrite_custom_fallback_full_load_and_save_preserve_message_histories() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let store = Arc::new(
-        bamboo_storage::SessionStoreV2::new(directory.path().to_path_buf())
-            .await
-            .expect("SessionStoreV2"),
-    );
+    let store = bamboo_storage::SessionStoreV2::shared_for_test(directory.path()).await;
     let mut root = Session::new("fallback-root", "model");
     root.add_message(Message::user("root history must survive"));
     store.save_session(&root).await.expect("seed root");
@@ -973,11 +1095,7 @@ async fn child_taskwrite_default_atomic_port_preserves_custom_full_session_state
 #[tokio::test]
 async fn child_task_control_planes_reload_without_rewriting_history_or_unrelated_root_state() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let store = Arc::new(
-        bamboo_storage::SessionStoreV2::new(directory.path().to_path_buf())
-            .await
-            .expect("SessionStoreV2"),
-    );
+    let store = bamboo_storage::SessionStoreV2::shared_for_test(directory.path()).await;
     let mut durable_root = Session::new("reload-root", "model");
     durable_root.add_message(Message::user("durable root transcript"));
     durable_root.agent_runtime_state = Some(AgentRuntimeState::new("latest-root-run"));
@@ -1133,20 +1251,8 @@ async fn child_task_control_planes_reload_without_rewriting_history_or_unrelated
 
 #[tokio::test]
 async fn maybe_handle_taskwrite_ignores_non_task_calls() {
-    let tool_call = ToolCall {
-        id: "read-call-1".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "Read".to_string(),
-            arguments: "{}".to_string(),
-        },
-    };
-    let result = ToolResult {
-        success: true,
-        result: "ok".to_string(),
-        display_preference: None,
-        images: Vec::new(),
-    };
+    let tool_call = ToolCall::function("read-call-1", "Read", "{}");
+    let result = ToolResult::text(true, "ok");
 
     let mut session = Session::new("session-1", "model");
     let mut task_context: Option<TaskLoopContext> = None;
@@ -1248,7 +1354,8 @@ async fn check_replan_method_write(method_field: &str) {
     let mut session = Session::new("replan", "test");
     let mut plan=TaskTool::task_list_from_args(&json!({"tasks":[
         {"id":"deliver","content":"Export all rows","completionCriteria":["Owner confirms"],"status":"pending"},
-        {"id":"second","content":"Check counts","status":"pending"}
+        {"id":"second","content":"Check counts","status":"pending"},
+        {"id":"live","content":"private outcome","status":"in_progress"}
     ]}), &session.id).unwrap();
     plan.items[0].push_evidence(TaskEvidence {
         summary: "earlier sample".into(),
@@ -1265,11 +1372,7 @@ async fn check_replan_method_write(method_field: &str) {
     let lease = targets::pending(&session);
     assert_eq!(lease.len(), 1);
     let directory = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        bamboo_storage::SessionStoreV2::new(directory.path().into())
-            .await
-            .unwrap(),
-    );
+    let store = bamboo_storage::SessionStoreV2::shared_for_test(directory.path()).await;
     store.save_session(&session).await.unwrap();
     let repository = Arc::new(crate::SessionRepository::new(
         Default::default(),
@@ -1288,6 +1391,42 @@ async fn check_replan_method_write(method_field: &str) {
         {"id":"deliver",(method_field):"Stream smaller batches","priority":"high","dependsOn":["preflight"]},
         {"id":"preflight","content":"Check available space","parentId":"second"}
     ]}});
+    // A rejected batch must not consume the revision needed by its valid subset.
+    let mut mixed = edit.clone();
+    mixed["replan"]["changes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"live",(method_field):"private method"}));
+    call.function.arguments = mixed.to_string();
+    let before = json!(session.task_list);
+    let rejected = maybe_handle_taskwrite(
+        &call,
+        &result,
+        &mut session,
+        "replan",
+        &tx,
+        &config,
+        &mut tracker,
+    )
+    .await
+    .unwrap();
+    assert!(!rejected.success);
+    for fragment in [
+        "replan.changes[2]",
+        "step 'live'",
+        "in_progress",
+        "omit this change",
+    ] {
+        assert!(rejected.result.contains(fragment), "{}", rejected.result);
+    }
+    assert!(!rejected.result.contains("private"));
+    assert!(rx.try_recv().is_err());
+    let unchanged = store.expect_session("replan").await;
+    for current in [&session, &unchanged] {
+        assert_eq!(current.task_list_version_meta().as_deref(), Some("5"));
+        assert_eq!(json!(current.task_list), before);
+        assert_eq!(targets::pending(current), lease);
+    }
     for (i,args) in [edit.clone(),edit,json!({"tasks":[{"content":"rewrite","status":"completed"}]}),
         json!({"replan":{"expected_version":6,"reason":"weaken","changes":[{"id":"deliver","completionCriteria":[]}]}})].into_iter().enumerate() {
         call.function.arguments=args.to_string();
@@ -1306,7 +1445,7 @@ async fn check_replan_method_write(method_field: &str) {
         })
     ));
     assert!(rx.try_recv().is_err());
-    let saved = store.load_session("replan").await.unwrap().unwrap();
+    let saved = store.expect_session("replan").await;
     assert_eq!(targets::pending(&saved), lease);
     let list = saved.task_list.unwrap();
     let item = &list.items[0];
@@ -1314,5 +1453,10 @@ async fn check_replan_method_write(method_field: &str) {
     assert_eq!(item.active_form.as_deref(), Some("Stream smaller batches"));
     assert_eq!(item.completion_criteria, ["Owner confirms"]);
     assert_eq!(item.evidence[0].summary, "earlier sample");
-    assert_eq!(list.items[2].parent_id.as_deref(), Some("second"));
+    let added = list
+        .items
+        .iter()
+        .find(|item| item.id == "preflight")
+        .unwrap();
+    assert_eq!(added.parent_id.as_deref(), Some("second"));
 }

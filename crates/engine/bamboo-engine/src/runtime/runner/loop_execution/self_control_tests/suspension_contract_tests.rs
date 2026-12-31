@@ -65,12 +65,7 @@ impl LLMProvider for SuspensionProvider {
         assert!(tools
             .iter()
             .any(|schema| schema.function.name == "loop_control"));
-        let durable = self
-            .storage
-            .load_session(SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = self.storage.expect_session(SESSION_ID).await;
         let state = read_loop_state(&durable).unwrap();
         let chunk = match (self.script, round) {
             (SuspensionScript::StartThenInspect, 1) => {
@@ -217,12 +212,7 @@ impl LLMProvider for OrdinaryUserProvider {
             0,
             "one ordinary user request needs only one answer"
         );
-        let durable = self
-            .storage
-            .load_session(SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = self.storage.expect_session(SESSION_ID).await;
         assert!(read_loop_state(&durable).unwrap().is_none());
         assert!(messages.iter().any(|message| {
             message.role == Role::User
@@ -244,12 +234,7 @@ async fn verify_public_genuine_user_continues(
 ) {
     fixture.registration.take().unwrap().abandon().await;
     assert!(public.router.current_run_id(SESSION_ID).await.is_none());
-    public.session = public
-        .storage
-        .load_session(SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    public.session = public.storage.expect_session(SESSION_ID).await;
     assert!(read_loop_state(&public.session).unwrap().is_none());
     // A real, canonical external User is persisted before execution. No loop
     // metadata, counters, pending markers or suspension decision is cleared.
@@ -297,12 +282,7 @@ async fn verify_public_genuine_user_continues(
     }
     assert_eq!(completes, 1);
     assert!(read_loop_state(&public.session).unwrap().is_none());
-    let durable = public
-        .storage
-        .load_session(SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = public.storage.expect_session(SESSION_ID).await;
     assert!(read_loop_state(&durable).unwrap().is_none());
     assert!(durable
         .messages
@@ -348,12 +328,7 @@ async fn reject_start_before_unknown_hook_reserves_generation(call_id: &'static 
         1,
         "do not disable the original hook"
     );
-    let durable = fixture
-        .storage
-        .load_session(SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = fixture.storage.expect_session(SESSION_ID).await;
     let pair = suspension_pair(&durable.messages, "start");
     assert_eq!(
         pair.tool_success,
@@ -460,12 +435,7 @@ async fn host_opt_in_without_start_preserves_ordinary_native_suspension() {
     assert_eq!(hook.calls.load(Ordering::SeqCst), 1);
     assert!(!events.iter().any(|event| matches!(event,
         AgentEvent::ToolStart { tool_call_id, .. } if tool_call_id == "start")));
-    let durable = fixture
-        .storage
-        .load_session(SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = fixture.storage.expect_session(SESSION_ID).await;
     for session in [&fixture.session, &durable] {
         assert!(read_loop_state(session).unwrap().is_none());
         assert!(admitted_objectives(&session.messages).is_empty());

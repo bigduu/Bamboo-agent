@@ -104,14 +104,11 @@ async fn shared_range_summary_trigger_includes_the_complete_provider_request() {
             / u64::from(counter.count_text(&first));
         unit.repeat(repeats as usize + 1)
     };
-    let schemas = [ToolSchema {
-        schema_type: "function".into(),
-        function: FunctionSchema {
-            name: "provider-footprint".into(),
-            description: repeated("mandatory tool argument detail ", 10_000),
-            parameters: serde_json::json!({"type":"object","properties":{}}),
-        },
-    }];
+    let schemas = [ToolSchema::function(
+        "provider-footprint",
+        repeated("mandatory tool argument detail ", 10_000),
+        serde_json::json!({"type":"object","properties":{}}),
+    )];
     for strategy in [
         ContextManagementStrategy::Summary,
         ContextManagementStrategy::MessageSummary,
@@ -316,14 +313,11 @@ async fn shared_range_rejects_fixed_tool_schema_cost_before_summary_and_archive(
     let (provider, calls) = prompt_capture_llm();
     let mut config = bounded_compression_config(Arc::clone(&provider));
     config.context_management.strategy = ContextManagementStrategy::MessageSummary;
-    let schema = ToolSchema {
-        schema_type: "function".into(),
-        function: FunctionSchema {
-            name: "mandatory-large-schema".into(),
-            description: "mandatory provider schema detail ".repeat(4_000),
-            parameters: serde_json::json!({"type":"object","properties":{}}),
-        },
-    };
+    let schema = ToolSchema::function(
+        "mandatory-large-schema",
+        "mandatory provider schema detail ".repeat(4_000),
+        serde_json::json!({"type":"object","properties":{}}),
+    );
     let (tx, mut rx) = mpsc::channel(16);
     assert!(!maybe_apply_host_context_compression(
         &mut session,
@@ -365,14 +359,7 @@ async fn shared_range_summary_does_not_stop_after_cache_only_reaches_below_trigg
         ("recent-two", "latest result".into()),
     ] {
         let mut assistant = Message::assistant("", None);
-        assistant.tool_calls = Some(vec![ToolCall {
-            id: call.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Bash".into(),
-                arguments: "{}".into(),
-            },
-        }]);
+        assistant.tool_calls = Some(vec![ToolCall::function(call, "Bash", "{}")]);
         session.add_message(assistant);
         session.add_message(Message::tool_result(call, output));
         if call == "old" {
@@ -1164,14 +1151,11 @@ async fn pre_turn_fixed_schema_exceeding_the_input_limit_ends_the_fit_check() {
         config.context_management.strategy = strategy;
         let registry = crate::runtime::context_compaction::ContextCompactions::default();
         config.context_compactions = Some(registry.clone());
-        let schema = ToolSchema {
-            schema_type: "function".into(),
-            function: FunctionSchema {
-                name: "mandatory-oversized-schema".into(),
-                description: " required".repeat(40_000),
-                parameters: serde_json::json!({"type":"object","properties":{}}),
-            },
-        };
+        let schema = ToolSchema::function(
+            "mandatory-oversized-schema",
+            " required".repeat(40_000),
+            serde_json::json!({"type":"object","properties":{}}),
+        );
         let before = archive_state(&session);
         let result = prepare_round_context(
             &mut session,

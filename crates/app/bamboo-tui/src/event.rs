@@ -17,7 +17,7 @@ use crate::app::{
 
 /// Result of a background API call, delivered back to the event loop so the call
 /// never blocks the UI thread. `Err` carries a display string.
-type Loaded<T> = Result<T, String>;
+pub(crate) type Loaded<T> = Result<T, String>;
 
 /// Successful completion of one of the three distinct input protocols. Keeping
 /// this typed prevents display labels such as "Approve" from driving control

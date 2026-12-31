@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::runtime::config::AgentLoopConfig;
 use crate::runtime::planned_update::{StreamInterruption, StreamUpdateControl};
+use crate::runtime::runner::session_setup::capabilities;
 use crate::runtime::runner::session_setup::prompt_envelope::{
     build_active_workflow_context_block, build_agent_hook_context_block, build_child_tool_guidance,
     build_conversation_summary_context_block, build_external_memory_context_block,
@@ -80,6 +81,30 @@ pub(in crate::runtime::runner) struct LlmStreamFrame<'a> {
     pub budget: &'a TokenBudget,
     pub observation_progress_hint: Option<&'a str>,
     pub prompt_memory_exposure: Option<PromptMemoryExposureFrame<'a>>,
+}
+
+#[cfg(test)]
+impl<'a> LlmStreamFrame<'a> {
+    pub(in crate::runtime::runner) fn test(
+        event_tx: &'a mpsc::Sender<AgentEvent>,
+        cancel_token: &'a CancellationToken,
+        session_id: &'a str,
+        budget: &'a TokenBudget,
+    ) -> Self {
+        Self {
+            event_tx,
+            cancel_token,
+            session_id,
+            budget,
+            model: "test-model",
+            provider_name: None,
+            provider_type: None,
+            reasoning_effort: None,
+            output_limit_recovery: None,
+            observation_progress_hint: None,
+            prompt_memory_exposure: None,
+        }
+    }
 }
 
 pub(super) const SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY: &str =
@@ -509,9 +534,7 @@ pub(crate) fn discard_latest_interrupted_assistant_output(
             return None;
         }
         (message
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("runtime_kind"))
+            .metadata_value("runtime_kind")
             .and_then(serde_json::Value::as_str)
             == Some(INTERRUPTED_ASSISTANT_OUTPUT_KIND))
         .then(|| message.id.clone())
@@ -528,8 +551,7 @@ fn session_previous_response_id(session: &Session) -> Option<&str> {
         .metadata
         .get(SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY)
         .map(String::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .and_then(bamboo_domain::trim_nonempty)
 }
 
 fn provider_supports_previous_response_id(provider_type: Option<&str>) -> bool {
@@ -2915,23 +2937,86 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     session: &mut Session,
     config: &AgentLoopConfig,
     llm: &Arc<dyn LLMProvider>,
-    mut prepared_context: PreparedContext,
-    mut evidence: Option<super::context_preparation::EvidenceCandidate>,
+    prepared_context: PreparedContext,
+    evidence: Option<super::context_preparation::EvidenceCandidate>,
     tool_schemas: &[ToolSchema],
     frame: &LlmStreamFrame<'_>,
     round: &RoundPreparation,
 ) -> Result<(StreamExecutionOutput, RequestRetryLog), AgentError> {
+    let started = std::time::Instant::now();
+    let mut prepared = super::context_preparation::PreparedRoundContext {
+        prepared_context,
+        evidence,
+        budget: frame.budget.clone(),
+    };
+    for attempt in 0..=1 {
+        if let Some(output) = Box::pin(execute_prepared_stream(
+            session,
+            config,
+            llm,
+            prepared,
+            tool_schemas,
+            frame,
+            round,
+            started,
+            attempt,
+        ))
+        .await?
+        {
+            return Ok(output);
+        }
+        // The first attempt left the confirmed Read in the session. Drop its
+        // private stream and any speculative reads before fitting the answer.
+        if attempt != 0 {
+            break;
+        }
+        prepared = Box::pin(
+            super::context_preparation::prepare_round_context_with_summary_deadline(
+                session,
+                config,
+                frame.model,
+                frame.session_id,
+                tool_schemas,
+                llm,
+                Some((frame.event_tx, frame.cancel_token)),
+                round,
+            ),
+        )
+        .await?;
+    }
+    Err(AgentError::LLMNonRetryable(
+        "Read context did not stabilize after refitting".into(),
+    ))
+}
+
+/// None requests a single new fit after an overlapping observation checkpoint.
+/// Count that checkpoint against the same budget as pre-dispatch re-preparation.
+#[allow(clippy::too_many_arguments)]
+async fn execute_prepared_stream(
+    session: &mut Session,
+    config: &AgentLoopConfig,
+    llm: &Arc<dyn LLMProvider>,
+    prepared: super::context_preparation::PreparedRoundContext,
+    tool_schemas: &[ToolSchema],
+    frame: &LlmStreamFrame<'_>,
+    round: &RoundPreparation,
+    llm_started_at: std::time::Instant,
+    mut checkpoint_reprepares: usize,
+) -> Result<Option<(StreamExecutionOutput, RequestRetryLog)>, AgentError> {
+    let super::context_preparation::PreparedRoundContext {
+        mut prepared_context,
+        mut evidence,
+        mut budget,
+    } = prepared;
     // Bind frame fields as locals so the rest of the function body stays unchanged.
     let event_tx = frame.event_tx;
     let cancel_token = frame.cancel_token;
-    let mut budget = frame.budget.clone();
     let model = frame.model;
     let provider_name = frame.provider_name;
     let provider_type = frame.provider_type;
     let reasoning_effort = frame.reasoning_effort;
     let session_id = frame.session_id;
 
-    let llm_started_at = std::time::Instant::now();
     let base_tool_schemas = tool_schemas;
     let mut refit_pass = 0;
     let disconnect = frame
@@ -2971,20 +3056,22 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let pending_observation = frame
         .output_limit_recovery
         .and_then(|policy| policy.pending_observation);
-    let mut checkpoint_reprepares = 0usize;
     let mut observation_progress_hint = frame.observation_progress_hint;
     let child_batch_wait = frame
         .output_limit_recovery
         .is_some_and(|p| p.child_batch_wait);
-    let mut consider_team = !standalone_discovery
+    let mut consider_advice = !standalone_discovery
         && !tools_disabled
         && task_split.is_none()
         && !resuming
         && !buffer_acceptance
-        && observation_progress_hint.is_none()
-        && (config.team_recheck.is_some()
-            || child_batch_wait
-            || session.root_orchestration_prompt_enabled());
+        && observation_progress_hint.is_none();
+    // Only try the optional contact definition on a fresh, fully visible
+    // request. Losing it to budget must leave normal discovery available.
+    let mut try_peer_schema = evidence.is_none();
+    let consider_team = config.team_recheck.is_some()
+        || child_batch_wait
+        || session.root_orchestration_prompt_enabled();
     // Keep recovery advice out of durable history. The first request may
     // have spent a substantial part of its budget on private inference.
     // Avoid asking the model to reconstruct any lost private reasoning.
@@ -3046,7 +3133,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             Cow::Owned(schemas) => Some(schemas),
         };
         let wire_schemas = projected.as_deref().unwrap_or(tool_schemas);
-        let projected = if standalone_discovery {
+        let mut projected = if standalone_discovery {
             Some(discovery_correction_schemas(wire_schemas)?.to_vec())
         } else {
             projected
@@ -3073,8 +3160,41 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         let request_context = evidence
             .as_ref()
             .map_or(&prepared_context, |item| &item.context);
-        let team_hint = if consider_team && recovery.is_none() {
-            use crate::runtime::runner::session_setup::capabilities;
+        let may_reply = consider_advice
+            && recovery.is_none()
+            && matches!(selection, RequestToolSelection::Automatic);
+        let peer_reply =
+            if may_reply && try_peer_schema && evidence.is_none() && previous_response_id.is_none()
+            {
+                projected.as_mut().and_then(|wire| {
+                    capabilities::PeerReplyOffer::project(
+                        session,
+                        config,
+                        request_context.messages.last(),
+                        tool_schemas,
+                        wire,
+                        loading_mode,
+                    )
+                })
+            } else {
+                None
+            };
+        let wire_schemas = projected.as_deref().unwrap_or(tool_schemas);
+        let peer_hint = if may_reply {
+            capabilities::peer_reply_advisory(
+                session,
+                config,
+                request_context.messages.last(),
+                tool_schemas,
+                wire_schemas,
+                loading_mode,
+            )
+        } else {
+            None
+        };
+        let team_hint = if peer_hint.is_some() {
+            peer_hint
+        } else if consider_advice && consider_team && recovery.is_none() {
             capabilities::team_advisory(session, config, tool_schemas, wire_schemas, loading_mode)
                 .or_else(|| {
                     if child_batch_wait {
@@ -3150,6 +3270,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             .await
         {
             Ok(footprint) => footprint,
+            Err(_) if peer_reply.is_some() => {
+                try_peer_schema = false;
+                continue;
+            }
             Err(error) => {
                 if evidence.take().is_some() {
                     continue;
@@ -3162,11 +3286,15 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         let mut final_usage = measure_request_usage(session, &prepared_envelope, &tool_footprint);
         if round.fit_at_dispatch {
             // Optional scheduling advice must give way before history refitting.
-            if team_hint.is_some()
+            if (team_hint.is_some() || peer_reply.is_some())
                 && (final_usage.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES
                     || final_usage.input_tokens > budget.max_request_input_tokens())
             {
-                consider_team = false;
+                if peer_reply.is_some() {
+                    try_peer_schema = false;
+                } else {
+                    consider_advice = false;
+                }
                 continue;
             }
             if final_usage.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES {
@@ -3219,16 +3347,11 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             request_input_limit =
                 request_input_limit.min(u64::from(prepared_context.token_usage.budget_limit));
         }
-        let retry_exceeds_run_budget = frame
-            .output_limit_recovery
-            .filter(|policy| policy.retry.is_some() || resuming)
-            .and_then(|policy| Some((policy.remaining_run_tokens?, policy.previous_prompt_tokens)))
-            .is_some_and(|(remaining, previous_input)| {
-                u64::from(final_usage.input_tokens)
-                    .max(previous_input)
-                    .saturating_add(output_limit.map_or(u64::MAX, u64::from))
-                    > remaining
-            });
+        let retry_exceeds_run_budget = output_plan.retry_exceeds_run_budget(
+            frame.output_limit_recovery,
+            resuming,
+            final_usage.input_tokens,
+        );
         let cannot_fit = u64::from(final_usage.input_tokens) > request_input_limit
             || window_limit == Some(0)
             || output_limit == Some(0);
@@ -3248,8 +3371,12 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             || final_usage.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES
             || retry_exceeds_run_budget
         {
+            if peer_reply.is_some() {
+                try_peer_schema = false;
+                continue;
+            }
             if team_hint.is_some() {
-                consider_team = false;
+                consider_advice = false;
                 continue;
             }
             // Roll back the speculative envelope and try the intact baseline
@@ -3343,7 +3470,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     // An append then uses the same bounded reprepare as any
                     // other pre-dispatch checkpoint, without replaying Read.
                     let fit = if paired_read {
-                        CheckpointFit::TeamObservation
+                        CheckpointFit::PairedObservation
                     } else if reusable_fit {
                         CheckpointFit::Reusable
                     } else {
@@ -3443,6 +3570,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 mode: loading_mode,
                 catalog: effective_schemas.into_owned(),
                 fallback_discovery,
+                peer_reply,
                 selection,
             },
             projected,
@@ -3785,8 +3913,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     // are frozen. Only the independently authorized launch can run in parallel.
     let immediate = desktop
         .filter(|_| observation_checkpoint.is_none() && previous_response_id.is_none())
-        .and_then(|d| {
-            super::super::desktop::Launch::immediate(session, tool_schemas).map(|l| (d, l))
+        .and_then(|executor| {
+            let launch = super::super::desktop::Launch::immediate(session, tool_schemas)?;
+            Some((executor, launch))
         });
     let mut started_launch = None;
     let read_plan = frame
@@ -3797,6 +3926,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             super::super::streamed_reads::StreamReads::new(config, session, plan.tools, plan.policy)
         });
     let mut reads = read_plan.map(Box::new);
+    let mut refit_after_read = false;
     let bootstrap = Box::pin(async {
         let bootstrap = observation.scope(bamboo_llm::retry::with_upstream_retry(
             config.upstream_retry,
@@ -3874,7 +4004,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         if let Some(writer) = observation_checkpoint {
             let confirmed = async {
                 let change = draft
-                    .checkpoint(writer, CheckpointFit::Reusable)
+                    .checkpoint(writer, CheckpointFit::PairedObservation)
                     .await
                     .map_err(|error| {
                         AgentError::LLMNonRetryable(format!(
@@ -3882,6 +4012,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                         ))
                     })?;
                 if change != RequestChange::Unchanged {
+                    // Never release a speculative stream after either change.
+                    // Only a confirmed, identical transcript can be refitted.
+                    refit_after_read = change == RequestChange::Refit;
                     return Err(AgentError::LLMNonRetryable(
                         "observation checkpoint adopted a different request source; response discarded".into()
                     ));
@@ -3953,7 +4086,11 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         })
         .await;
     let session = &mut *draft.session;
-    let stream = bootstrap_result?.and_then(|result| {
+    let bootstrap_result = bootstrap_result?;
+    if refit_after_read {
+        return Ok(None);
+    }
+    let stream = bootstrap_result.and_then(|result| {
         result.map_err(|error| {
             if matches!(error, bamboo_llm::provider::LLMError::RequestFailed(_)) {
                 if let Some(diagnostic) = http_retry_observer
@@ -4337,7 +4474,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                         partial.input_tokens,
                         partial.output_tokens,
                         u64::from(final_usage.input_tokens),
-                        super::token_estimation::estimate_completion_tokens(&partial.content, &[]),
+                        crate::runtime::token_estimation::estimate_completion_tokens(
+                            &partial.content,
+                            &[],
+                        ),
                     );
                     timeout.record_interrupted_attempt_tokens(
                         usage.prompt_tokens,
@@ -4690,10 +4830,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let prompt_tokens = if response_rejected || recovery.is_some() {
         u64::from(final_usage.input_tokens)
     } else {
-        super::token_estimation::estimate_prompt_tokens(&prepared_context.messages)
+        crate::runtime::token_estimation::estimate_prompt_tokens(&prepared_context.messages)
     };
 
-    Ok((
+    Ok(Some((
         (
             stream_output,
             llm_duration,
@@ -4702,7 +4842,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             tool_dispatch,
         ),
         retry_log,
-    ))
+    )))
 }
 
 #[cfg(test)]

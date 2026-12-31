@@ -62,12 +62,9 @@ impl LockedSessionStore {
             return Ok(());
         };
         let rejected = |reason: String| {
-            std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                bamboo_domain::SessionAuthorityConflict(format!(
-                    "Child Actor runtime read rejected: {reason}"
-                )),
-            )
+            bamboo_domain::SessionAuthorityConflict::would_block(format!(
+                "Child Actor runtime read rejected: {reason}"
+            ))
         };
         if session_id != owner.fence.actor_id {
             return Err(rejected(
@@ -102,11 +99,8 @@ impl LockedSessionStore {
                 || session.spawn_depth != owner.spawn_depth
                 || session.project_id_meta() != owner.project_id
         }) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                bamboo_domain::SessionAuthorityConflict(
-                    "Child Actor runtime readback birth or lineage changed".into(),
-                ),
+            return Err(bamboo_domain::SessionAuthorityConflict::would_block(
+                "Child Actor runtime readback birth or lineage changed",
             ));
         }
         // A directory precheck alone does not cover the subsequent ordinary
@@ -149,11 +143,8 @@ impl LockedSessionStore {
                     || (owner.parent_session_id == owner.root_session_id
                         && root.created_at != owner.parent_created_at)
             }) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    bamboo_domain::SessionAuthorityConflict(
-                        "Child shared Task Root control-plane identity changed".into(),
-                    ),
+                return Err(bamboo_domain::SessionAuthorityConflict::would_block(
+                    "Child shared Task Root control-plane identity changed",
                 ));
             }
             // This also validates every recorded ancestor birth, including a

@@ -81,20 +81,17 @@ fn shell_schemas() -> Vec<ToolSchema> {
 
 fn shell_schemas_with_wait() -> Vec<ToolSchema> {
     let mut schemas = shell_schemas();
-    schemas.push(ToolSchema {
-        schema_type: "function".into(),
-        function: bamboo_agent_core::tools::FunctionSchema {
-            name: "SubAgent".into(),
-            description: "Wait for a child.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "intent": {"type": "string", "enum": ["chat", "inspect", "wait"]},
-                    "target": {"type": "string"}
-                }
-            }),
-        },
-    });
+    schemas.push(ToolSchema::function(
+        "SubAgent",
+        "Wait for a child.",
+        json!({
+            "type": "object",
+            "properties": {
+                "intent": {"type": "string", "enum": ["chat", "inspect", "wait"]},
+                "target": {"type": "string"}
+            }
+        }),
+    ));
     schemas
 }
 
@@ -122,14 +119,11 @@ fn shell_history(owner: &str, args: &Value, result: &Value) -> Session {
     ));
     session.add_message(Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "start-exec".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "exec_command".into(),
-                arguments: args.to_string(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "start-exec",
+            "exec_command",
+            args.to_string(),
+        )]),
     ));
     session.add_message(Message::tool_result("start-exec", result.to_string()));
     session
@@ -179,15 +173,11 @@ impl LLMProvider for PullFromContextProvider {
         self.requests.lock().unwrap().push(messages.to_vec());
         tokio::fs::write(&self.gate, b"release").await.unwrap();
         Ok(Box::pin(stream::iter(vec![
-            Ok::<_, LLMError>(LLMChunk::ToolCalls(vec![ToolCall {
-                id: "explicit-final-poll".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "write_stdin".into(),
-                    arguments: json!({"session_id":ids[0],"chars":"","yield_time_ms":30_000})
-                        .to_string(),
-                },
-            }])),
+            Ok::<_, LLMError>(LLMChunk::ToolCalls(vec![ToolCall::function(
+                "explicit-final-poll",
+                "write_stdin",
+                json!({"session_id":ids[0],"chars":"","yield_time_ms":30_000}).to_string(),
+            )])),
             Ok(LLMChunk::Done),
         ])))
     }
@@ -234,23 +224,16 @@ async fn dispatch_and_pull_from_context(
         &llm,
         &prepared.prepared_context,
         schemas,
-        &LlmStreamFrame {
-            event_tx: &tx,
-            cancel_token: &CancellationToken::new(),
-            session_id: &owner,
-            model: "test-model",
-            provider_name: None,
-            provider_type: None,
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &TokenBudget::new(
+        &LlmStreamFrame::test(
+            &tx,
+            &CancellationToken::new(),
+            &owner,
+            &TokenBudget::new(
                 projected.input_tokens.saturating_sub(block_tokens) + 128,
                 128,
                 Default::default(),
             ),
-            observation_progress_hint: None,
-            prompt_memory_exposure: None,
-        },
+        ),
     )
     .await
     .err()
@@ -267,19 +250,12 @@ async fn dispatch_and_pull_from_context(
         &llm,
         &prepared.prepared_context,
         schemas,
-        &LlmStreamFrame {
-            event_tx: &tx,
-            cancel_token: &CancellationToken::new(),
-            session_id: &owner,
-            model: "test-model",
-            provider_name: None,
-            provider_type: None,
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &TokenBudget::new(projected.input_tokens + 128, 128, Default::default()),
-            observation_progress_hint: None,
-            prompt_memory_exposure: None,
-        },
+        &LlmStreamFrame::test(
+            &tx,
+            &CancellationToken::new(),
+            &owner,
+            &TokenBudget::new(projected.input_tokens + 128, 128, Default::default()),
+        ),
     )
     .await
     .unwrap();
@@ -342,19 +318,12 @@ async fn dispatch_and_pull_from_context(
         &after_llm,
         &after.prepared_context,
         schemas,
-        &LlmStreamFrame {
-            event_tx: &tx,
-            cancel_token: &CancellationToken::new(),
-            session_id: &owner,
-            model: "test-model",
-            provider_name: None,
-            provider_type: None,
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &TokenBudget::new(projected.input_tokens + 128, 128, Default::default()),
-            observation_progress_hint: None,
-            prompt_memory_exposure: None,
-        },
+        &LlmStreamFrame::test(
+            &tx,
+            &CancellationToken::new(),
+            &owner,
+            &TokenBudget::new(projected.input_tokens + 128, 128, Default::default()),
+        ),
     )
     .await
     .unwrap();
@@ -548,19 +517,7 @@ async fn first_provider_request_after_exec_yields_routes_both_handle_types_to_wr
         &llm,
         &prepared.prepared_context,
         &schemas,
-        &LlmStreamFrame {
-            event_tx: &tx,
-            cancel_token: &CancellationToken::new(),
-            session_id: owner,
-            model: "test-model",
-            provider_name: None,
-            provider_type: None,
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &budget,
-            observation_progress_hint: None,
-            prompt_memory_exposure: None,
-        },
+        &LlmStreamFrame::test(&tx, &CancellationToken::new(), owner, &budget),
     )
     .await
     .unwrap();
@@ -712,13 +669,12 @@ async fn exec_snapshot_retains_unread_terminal_and_respects_owner_and_exact_cata
         .content
         .contains(&handle));
     tokio::fs::write(&gate, b"release").await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    bamboo_infrastructure::test_support::within_secs(5, async {
         while shell.status() == "running" {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     let completed = shell_snapshot(&session, &with_wait, &config).unwrap();
     assert!(completed.content.contains(&handle));
     assert!(completed.content.contains("Use write_stdin"));

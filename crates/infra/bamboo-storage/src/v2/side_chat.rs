@@ -75,12 +75,7 @@ impl SessionStoreV2 {
             Ok(meta) if meta.is_file() && meta.len() <= SIDE_CHAT_MAX_RECORD_BYTES as u64 => {
                 Some(serde_json::from_slice(&fs::read(&path).await?)?)
             }
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Invalid side chat record",
-                ))
-            }
+            Ok(_) => return Err(crate::invalid_data("Invalid side chat record")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
@@ -88,10 +83,7 @@ impl SessionStoreV2 {
         if let Some(record) = write {
             let bytes = serde_json::to_vec(&record)?;
             if bytes.len() > SIDE_CHAT_MAX_RECORD_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Side chat record is too large",
-                ));
+                return Err(crate::invalid_data("Side chat record is too large"));
             }
             Self::default_writer_job(&guards, move || {
                 durable_atomic_write_blocking(&path, &bytes, |_| Ok(()))

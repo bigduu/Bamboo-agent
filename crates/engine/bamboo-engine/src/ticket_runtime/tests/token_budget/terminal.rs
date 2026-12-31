@@ -1,5 +1,6 @@
 //! Real canonical accounting at the terminal seen by the production consumers.
 use super::*;
+use bamboo_infrastructure::test_support::{await_within, within_secs};
 use std::time::Duration;
 
 #[tokio::test]
@@ -242,10 +243,7 @@ async fn token_budget_post_done_pending_has_a_finite_deadline() {
             stream.next().await.unwrap().unwrap(),
             LLMChunk::ProviderUsage { .. }
         ));
-        let terminal = tokio::time::timeout(Duration::from_secs(3), stream.next())
-            .await
-            .unwrap()
-            .unwrap();
+        let terminal = within_secs(3, stream.next()).await.unwrap();
         assert!(terminal.unwrap_err().to_string().contains("after Done"));
         assert!(stream.next().await.is_none());
         assert_eq!(ledger(&f).total_charged, 140);
@@ -285,7 +283,7 @@ async fn token_budget_unconfigured_stream_keeps_semantic_done_without_waiting_fo
         .chat_stream(&[], &[], Some(40), "fixture-model")
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_millis(100), async {
+    await_within(Duration::from_millis(100), async {
         while let Some(chunk) = stream.next().await {
             if matches!(chunk.unwrap(), LLMChunk::Done) {
                 return;
@@ -293,7 +291,6 @@ async fn token_budget_unconfigured_stream_keeps_semantic_done_without_waiting_fo
         }
         panic!("semantic terminal missing");
     })
-    .await
-    .unwrap();
+    .await;
     assert!(f.service.published().unwrap().1.execution_budget.is_none());
 }

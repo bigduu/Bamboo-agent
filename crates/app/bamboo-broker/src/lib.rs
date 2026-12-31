@@ -59,13 +59,13 @@ pub use crate::mcp::{
     McpProxyExecutor, McpReply, McpRequest, ProxiedResult, RoleToolAllowlist,
 };
 pub use crate::mux::MultiplexedClient;
-pub use crate::peer_auth::{PeerPolicy, MAX_PEER_POLICY_BYTES};
+pub use crate::peer_auth::{PairedWorkers, PeerPolicy, MAX_PEER_POLICY_BYTES};
 pub use crate::proto::{BrokerFrame, ClientFrame};
 pub use crate::serve::{
     serve_executor, serve_executor_full, serve_executor_full_with_lifecycle,
     serve_executor_with_lifecycle, serve_executor_with_shutdown, serve_loop,
     serve_loop_with_idle_timeout, serve_mailbox, serve_mailbox_full, serve_mailbox_with_shutdown,
-    serve_with, Handled, ServeExitReason,
+    serve_with, serve_with_admission, Handled, PairedAdmission, ServeExitReason,
 };
 pub use crate::server::{BrokerLimits, BrokerServer};
 pub use bamboo_subagent::AgentRef;

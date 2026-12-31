@@ -36,11 +36,9 @@ pub(crate) async fn get_local_install_target(
     } else {
         "unsupported"
     };
-    let skills_dir = path.to_str().ok_or_else(|| {
-        AppError::InternalError(anyhow::anyhow!(
-            "Skill install directory is not valid UTF-8"
-        ))
-    })?;
+    let skills_dir = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("Skill install directory is not valid UTF-8"))?;
     Ok(HttpResponse::Ok()
         .insert_header((header::CACHE_CONTROL, "no-store"))
         .json(LocalInstallTarget {

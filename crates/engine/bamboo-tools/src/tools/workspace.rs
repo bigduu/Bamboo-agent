@@ -76,9 +76,7 @@ impl Tool for WorkspaceTool {
             // ── SET mode ──────────────────────────────────────────────
             Some(path) => {
                 let session_id = ctx.session_id().ok_or_else(|| {
-                    ToolError::Execution(
-                        "Workspace(set) requires a session_id in tool context".to_string(),
-                    )
+                    ToolError::execution("Workspace(set) requires a session_id in tool context")
                 })?;
 
                 let base = workspace_state::workspace_or_process_cwd(Some(session_id));
@@ -90,20 +88,22 @@ impl Tool for WorkspaceTool {
                 };
 
                 if !path_obj.exists() {
-                    return Ok(ToolOutcome::Completed(ToolResult {
-                        success: false,
-                        result: format!("Path does not exist: {}", path_obj.display()),
-                        display_preference: Some("error".to_string()),
-                        images: Vec::new(),
-                    }));
+                    return Ok(ToolOutcome::Completed(
+                        ToolResult::text(
+                            false,
+                            format!("Path does not exist: {}", path_obj.display()),
+                        )
+                        .with_display_preference("error"),
+                    ));
                 }
                 if !path_obj.is_dir() {
-                    return Ok(ToolOutcome::Completed(ToolResult {
-                        success: false,
-                        result: format!("Path is not a directory: {}", path_obj.display()),
-                        display_preference: Some("error".to_string()),
-                        images: Vec::new(),
-                    }));
+                    return Ok(ToolOutcome::Completed(
+                        ToolResult::text(
+                            false,
+                            format!("Path is not a directory: {}", path_obj.display()),
+                        )
+                        .with_display_preference("error"),
+                    ));
                 }
 
                 let absolute_path = path_obj.canonicalize().map_err(|e| {
@@ -126,40 +126,34 @@ impl Tool for WorkspaceTool {
                         json!(bamboo_config::paths::path_to_display_string(&absolute_path));
                 }
 
-                Ok(ToolOutcome::Completed(ToolResult {
-                    success: true,
-                    result: payload.to_string(),
-                    display_preference: Some("json".to_string()),
-                    images: Vec::new(),
-                }))
+                Ok(ToolOutcome::Completed(
+                    ToolResult::text(true, payload.to_string()).with_display_preference("json"),
+                ))
             }
 
             // ── GET mode ──────────────────────────────────────────────
             None => {
                 if let Some(session_id) = ctx.session_id() {
                     if let Some(workspace) = workspace_state::get_workspace(session_id) {
-                        return Ok(ToolOutcome::Completed(ToolResult {
-                            success: true,
-                            result: bamboo_config::paths::path_to_display_string(&workspace),
-                            display_preference: None,
-                            images: Vec::new(),
-                        }));
+                        return Ok(ToolOutcome::Completed(ToolResult::text(
+                            true,
+                            bamboo_config::paths::path_to_display_string(&workspace),
+                        )));
                     }
                 }
 
                 match std::env::current_dir() {
-                    Ok(dir) => Ok(ToolOutcome::Completed(ToolResult {
-                        success: true,
-                        result: bamboo_config::paths::path_to_display_string(&dir),
-                        display_preference: None,
-                        images: Vec::new(),
-                    })),
-                    Err(error) => Ok(ToolOutcome::Completed(ToolResult {
-                        success: false,
-                        result: format!("Failed to get current directory: {error}"),
-                        display_preference: Some("error".to_string()),
-                        images: Vec::new(),
-                    })),
+                    Ok(dir) => Ok(ToolOutcome::Completed(ToolResult::text(
+                        true,
+                        bamboo_config::paths::path_to_display_string(&dir),
+                    ))),
+                    Err(error) => Ok(ToolOutcome::Completed(
+                        ToolResult::text(
+                            false,
+                            format!("Failed to get current directory: {error}"),
+                        )
+                        .with_display_preference("error"),
+                    )),
                 }
             }
         }
@@ -197,18 +191,8 @@ mod tests {
             .invoke(
                 json!({}),
                 ToolCtx {
-                    executing_caller: None,
-                    executing_supervisor: None,
                     session_id: Some(std::sync::Arc::from(session.as_str())),
-                    tool_call_id: std::sync::Arc::from("call_1"),
-                    event_tx: None,
-                    available_tool_schemas: std::sync::Arc::from(Vec::new()),
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    async_completion_sink: None,
-                    bash_completion_sink: None,
+                    ..ToolCtx::none("call_1")
                 },
             )
             .await
@@ -235,18 +219,8 @@ mod tests {
             .invoke(
                 json!({"path": workspace.to_string_lossy()}),
                 ToolCtx {
-                    executing_caller: None,
-                    executing_supervisor: None,
                     session_id: Some(std::sync::Arc::from(session.as_str())),
-                    tool_call_id: std::sync::Arc::from("call_1"),
-                    event_tx: None,
-                    available_tool_schemas: std::sync::Arc::from(Vec::new()),
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    async_completion_sink: None,
-                    bash_completion_sink: None,
+                    ..ToolCtx::none("call_1")
                 },
             )
             .await
@@ -261,18 +235,8 @@ mod tests {
             .invoke(
                 json!({}),
                 ToolCtx {
-                    executing_caller: None,
-                    executing_supervisor: None,
                     session_id: Some(std::sync::Arc::from(session.as_str())),
-                    tool_call_id: std::sync::Arc::from("call_2"),
-                    event_tx: None,
-                    available_tool_schemas: std::sync::Arc::from(Vec::new()),
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    async_completion_sink: None,
-                    bash_completion_sink: None,
+                    ..ToolCtx::none("call_2")
                 },
             )
             .await
@@ -295,18 +259,8 @@ mod tests {
             .invoke(
                 json!({"path": "/tmp/bamboo-no-such-workspace-xyz-99999"}),
                 ToolCtx {
-                    executing_caller: None,
-                    executing_supervisor: None,
                     session_id: Some(std::sync::Arc::from("session_1")),
-                    tool_call_id: std::sync::Arc::from("call_1"),
-                    event_tx: None,
-                    available_tool_schemas: std::sync::Arc::from(Vec::new()),
-                    bypass_permissions: false,
-                    auto_approve_permissions: false,
-                    plan_read_only: false,
-                    can_async_resume: false,
-                    async_completion_sink: None,
-                    bash_completion_sink: None,
+                    ..ToolCtx::none("call_1")
                 },
             )
             .await

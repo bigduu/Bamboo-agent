@@ -7,7 +7,7 @@ pub(in crate::runtime::runner) struct WorkspaceUpdate {
     pub binding_status: WorkspaceBindingStatus,
 }
 
-pub(super) fn extract_workspace_path_from_tool_result(
+pub(in crate::runtime::runner) fn extract_workspace_path_from_tool_result(
     tool_call: &ToolCall,
     result: &ToolResult,
 ) -> Option<WorkspaceUpdate> {
@@ -26,9 +26,7 @@ pub(super) fn extract_workspace_path_from_tool_result(
     let path = payload
         .get("workspace")
         .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)?;
+        .and_then(bamboo_domain::trim_nonempty_owned)?;
     let binding_status = match payload
         .get("binding_status")
         .and_then(|value| value.as_str())

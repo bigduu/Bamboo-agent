@@ -1,5 +1,5 @@
 use super::*;
-use bamboo_domain::{FunctionCall, Storage, ToolCall};
+use bamboo_domain::{Storage, ToolCall};
 
 fn fixture() -> Session {
     let mut session = Session::new("indexed-pages", "model");
@@ -10,14 +10,7 @@ fn fixture() -> Session {
     }
     session.add_message(Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "batch".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Read".into(),
-                arguments: "{}".into(),
-            },
-        }]),
+        Some(vec![ToolCall::function("batch", "Read", "{}")]),
     ));
     session.add_message(Message::system("inside tool group"));
     let mut hidden = Message::user("private".repeat(50_000));

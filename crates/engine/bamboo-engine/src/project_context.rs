@@ -1537,11 +1537,9 @@ mod tests {
             name: "Prompt Project".to_string(),
             project_path: Some(workspace.clone()),
             home: directory.path().join("projects/project-prompt-refresh"),
-            workspace_bindings: vec![WorkspaceBinding {
-                path: workspace.to_string_lossy().into_owned(),
-                label: None,
-                git_common_dir: None,
-            }],
+            workspace_bindings: vec![WorkspaceBinding::path_only(
+                workspace.to_string_lossy().into_owned(),
+            )],
             resources: bamboo_domain::ProjectResourceSummary {
                 project_id: project_id.clone(),
                 resource_revision: 1,
@@ -1606,11 +1604,9 @@ mod tests {
             name: "Project A".to_string(),
             project_path: Some(workspace.clone()),
             home: directory.path().join("projects/project-a"),
-            workspace_bindings: vec![WorkspaceBinding {
-                path: workspace.to_string_lossy().into_owned(),
-                label: None,
-                git_common_dir: None,
-            }],
+            workspace_bindings: vec![WorkspaceBinding::path_only(
+                workspace.to_string_lossy().into_owned(),
+            )],
             resources: bamboo_domain::ProjectResourceSummary {
                 project_id: project_id.clone(),
                 resource_revision: 1,

@@ -7,10 +7,63 @@ use bamboo_memory::memory_store::{
     DurableMemoryStatus, DurableMemoryType, MemoryScope, TemporalGranularity,
 };
 
-use super::args::{FilterTypeSet, QueryFilters};
+use super::args::{FilterTypeSet, MemoryArgs, QueryFilters};
 use super::{MemoryTool, MAX_MEMORY_QUERY_CHARS, MAX_QUERY_ALIASES};
 
 impl MemoryTool {
+    pub(super) fn parse_arguments(
+        args: serde_json::Value,
+        plan_read_only: bool,
+    ) -> Result<MemoryArgs, ToolError> {
+        if args.get("section_id").is_some() {
+            return Err(ToolError::invalid_arguments("section_id comes from Bamboo's server-side assignment. Select the scope with scope=section."));
+        }
+        if plan_read_only
+            && !args
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|action| {
+                    matches!(
+                        action,
+                        "session_read"
+                            | "session_append"
+                            | "session_replace"
+                            | "session_clear"
+                            | "session_list_topics"
+                    )
+                })
+        {
+            return Err(ToolError::execution(
+                "Plan Mode permits only Session note operations through memory",
+            ));
+        }
+        if let Some(action @ ("reflect" | "lessons")) = args["action"].as_str() {
+            let fields: &[&str] = if action == "reflect" {
+                &["action", "scope", "kind", "title", "content", "triggers"]
+            } else {
+                &["action", "scope", "query"]
+            };
+            if args
+                .as_object()
+                .is_some_and(|obj| obj.keys().any(|key| !fields.contains(&key.as_str())))
+            {
+                return Err(ToolError::invalid_arguments("Unexpected learning argument; only the host may provide evidence or identities"));
+            }
+        }
+        serde_json::from_value(args)
+            .map_err(|error| ToolError::InvalidArguments(format!("Invalid memory args: {error}")))
+    }
+
+    pub(super) fn durable_scope(
+        scope: Option<&str>,
+        session_error: &'static str,
+    ) -> Result<MemoryScope, ToolError> {
+        match Self::parse_scope(scope)? {
+            MemoryScope::Session => Err(ToolError::InvalidArguments(session_error.into())),
+            scope => Ok(scope),
+        }
+    }
+
     // Keep the native query contract in sync with Jiandu MCP.
     pub(super) fn query_with_aliases(
         query: Option<String>,
@@ -21,9 +74,7 @@ impl MemoryTool {
         }
         let mut query = query
             .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| {
-                ToolError::InvalidArguments("aliases require a nonblank query".into())
-            })?;
+            .ok_or_else(|| ToolError::invalid_arguments("aliases require a nonblank query"))?;
         if aliases.len() > MAX_QUERY_ALIASES {
             return Err(ToolError::InvalidArguments(format!(
                 "at most {MAX_QUERY_ALIASES} aliases are allowed"
@@ -33,9 +84,7 @@ impl MemoryTool {
         for alias in aliases {
             let alias = alias.trim();
             if alias.is_empty() {
-                return Err(ToolError::InvalidArguments(
-                    "aliases must be nonblank".into(),
-                ));
+                return Err(ToolError::invalid_arguments("aliases must be nonblank"));
             }
             length += 1 + alias.chars().count();
             if length > MAX_MEMORY_QUERY_CHARS {
@@ -72,7 +121,7 @@ impl MemoryTool {
     pub(super) fn parse_granularity(
         granularity: Option<&str>,
     ) -> Result<Option<TemporalGranularity>, ToolError> {
-        let Some(value) = granularity.map(str::trim).filter(|value| !value.is_empty()) else {
+        let Some(value) = granularity.and_then(bamboo_domain::trim_nonempty) else {
             return Ok(None);
         };
         TemporalGranularity::parse(value).map(Some).ok_or_else(|| {
@@ -160,7 +209,7 @@ impl MemoryTool {
     }
 
     pub(super) fn parse_merge_mode(value: Option<&str>) -> Result<Option<String>, ToolError> {
-        let Some(mode) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        let Some(mode) = value.and_then(bamboo_domain::trim_nonempty) else {
             return Ok(None);
         };
         let normalized = mode.to_ascii_lowercase();

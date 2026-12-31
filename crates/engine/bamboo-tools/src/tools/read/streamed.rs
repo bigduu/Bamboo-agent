@@ -150,14 +150,11 @@ mod tests {
     use bamboo_agent_core::{Session, ToolExecutor};
 
     fn call(path: &Path) -> ToolCall {
-        ToolCall {
-            id: "private".into(),
-            tool_type: "function".into(),
-            function: bamboo_domain::FunctionCall {
-                name: "Read".into(),
-                arguments: serde_json::json!({"file_path":path}).to_string(),
-            },
-        }
+        ToolCall::function(
+            "private",
+            "Read",
+            serde_json::json!({"file_path":path}).to_string(),
+        )
     }
 
     async fn stage(

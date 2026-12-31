@@ -1,7 +1,7 @@
 use super::super::{build_responses_body, supports_openai_explicit_prompt_cache};
 use crate::cache::PromptCachePlan;
 use crate::provider::ResponsesRequestOptions;
-use bamboo_domain::{FunctionCall, Message, ToolCall};
+use bamboo_domain::{Message, ToolCall};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -44,14 +44,11 @@ fn last_moment_scan_masks_tool_call_arguments_in_a_real_responses_body() {
         Message::user("look up hunter2 please"),
         Message::assistant(
             "calling",
-            Some(vec![ToolCall {
-                id: "call_1".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "search".to_string(),
-                    arguments: r#"{"q":"hunter2"}"#.to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "call_1",
+                "search",
+                r#"{"q":"hunter2"}"#,
+            )]),
         ),
     ];
     let mut body = build_responses_body("gpt-5.4", &messages, &[], None, None, None, None, None);

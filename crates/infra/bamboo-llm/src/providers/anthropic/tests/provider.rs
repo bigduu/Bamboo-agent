@@ -1,7 +1,7 @@
 use super::super::{transport::remove_legacy_thinking_budget, usage::max_tokens_summary};
 use super::*;
+use bamboo_domain::ToolSchema;
 use bamboo_domain::DEFAULT_REASONING_EFFORT;
-use bamboo_domain::{FunctionSchema, ToolSchema};
 use serde_json::json;
 use std::sync::atomic::AtomicU64;
 use wiremock::matchers::{method, path};
@@ -311,14 +311,11 @@ impl Respond for ThinkingToolChoiceResponder {
 }
 
 fn load_skill_tool() -> ToolSchema {
-    ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: "load_skill".to_string(),
-            description: "Load one skill".to_string(),
-            parameters: serde_json::json!({"type": "object"}),
-        },
-    }
+    ToolSchema::function(
+        "load_skill",
+        "Load one skill",
+        serde_json::json!({"type": "object"}),
+    )
 }
 
 #[tokio::test]
@@ -366,14 +363,11 @@ async fn direct_and_bodhi_anthropic_requests_accept_composed_tool_schemas() {
             "required": ["units"]
         }]
     });
-    let tools = [ToolSchema {
-        schema_type: "function".into(),
-        function: FunctionSchema {
-            name: "mcp__example__get_weather".into(),
-            description: "Read the weather by location or zip code.".into(),
-            parameters: parameters.clone(),
-        },
-    }];
+    let tools = [ToolSchema::function(
+        "mcp__example__get_weather",
+        "Read the weather by location or zip code.",
+        parameters.clone(),
+    )];
     let messages = [Message::user("Check the weather")];
     let direct = AnthropicProvider::new("test-key").with_base_url(server.uri());
     let proxy = crate::providers::bodhi::BodhiProvider::new("test-key")
@@ -477,14 +471,7 @@ async fn any_tool_choice_retains_native_messages_tool_search() {
 async fn provider_selected_mode_controls_deferred_catalog_shape() {
     let provider = AnthropicProvider::new("test-key");
     let tools = vec![
-        ToolSchema {
-            schema_type: "function".to_string(),
-            function: FunctionSchema {
-                name: "Read".to_string(),
-                description: String::new(),
-                parameters: json!({"type":"object"}),
-            },
-        },
+        ToolSchema::function("Read", String::new(), json!({"type":"object"})),
         load_skill_tool(),
     ];
     let render = |mode| {
@@ -532,14 +519,11 @@ fn unsigned_tool_loop_messages() -> Vec<Message> {
         Message::user("run a tool"),
         Message::assistant_with_reasoning(
             "",
-            Some(vec![bamboo_domain::ToolCall {
-                id: "call_1".to_string(),
-                tool_type: "function".to_string(),
-                function: bamboo_domain::FunctionCall {
-                    name: "search".to_string(),
-                    arguments: r#"{"q":"test"}"#.to_string(),
-                },
-            }]),
+            Some(vec![bamboo_domain::ToolCall::function(
+                "call_1",
+                "search",
+                r#"{"q":"test"}"#,
+            )]),
             Some("Foreign unsigned reasoning.".to_string()),
         ),
         Message::tool_result("call_1", r#"{"ok":true}"#),

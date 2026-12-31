@@ -484,9 +484,9 @@ mod tests {
                 .build()
                 .unwrap()
                 .block_on(async move {
-                    let store = SessionStoreV2::new(home.clone()).await.unwrap();
+                    let store = SessionStoreV2::for_test(home.clone()).await;
                     watch_is_pending.await.unwrap();
-                    let peer = SessionStoreV2::new(home).await.unwrap();
+                    let peer = SessionStoreV2::for_test(home).await;
                     store.refresh_session_list_snapshot().await.unwrap();
                     peer.refresh_session_list_snapshot().await.unwrap();
                     drop(store);

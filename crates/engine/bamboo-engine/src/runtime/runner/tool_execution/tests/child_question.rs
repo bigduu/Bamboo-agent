@@ -38,14 +38,7 @@ impl ToolExecutor for ChildTools {
     fn list_tools(&self) -> Vec<ToolSchema> {
         ["Read", "SubAgent", "legacy_question"]
             .into_iter()
-            .map(|name| ToolSchema {
-                schema_type: "function".into(),
-                function: FunctionSchema {
-                    name: name.into(),
-                    description: "Child handoff".into(),
-                    parameters: json!({"type":"object"}),
-                },
-            })
+            .map(|name| ToolSchema::function(name, "Child handoff", json!({"type":"object"})))
             .collect()
     }
 }
@@ -59,22 +52,20 @@ enum Batch {
 
 async fn check_child_question(batch: Batch) {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let parent = Session::new("handoff-root", "model");
     store.save_session(&parent).await.unwrap();
     let mut child = Session::new_child_of("handoff-child", &parent, "model", "worker");
     store.save_session(&child).await.unwrap();
     let now = Utc::now();
     let activation = store
-        .claim_activation(&ActorActivationClaim {
-            actor_id: child.id.clone(),
-            run_id: "handoff-run".into(),
-            lease_owner: "fixture".into(),
-            lease_expires_at: now + chrono::TimeDelta::minutes(1),
-            inbox_generation: 0,
-            placement_ref: None,
+        .claim_activation(&ActorActivationClaim::local_for(
+            child.id.clone(),
+            "handoff-run".into(),
+            "fixture".into(),
             now,
-        })
+            chrono::TimeDelta::minutes(1),
+        ))
         .await
         .unwrap();
     let owner = ChildActorRuntimeWrite::from_session(activation.fence(), &child).unwrap();
@@ -154,7 +145,7 @@ async fn check_child_question(batch: Batch) {
         1,
         "{published:?}"
     );
-    let saved = store.load_session(&id).await.unwrap().unwrap();
+    let saved = store.expect_session(&id).await;
     if matches!(batch, Batch::HumanPause) {
         assert_eq!(
             saved.pending_question.as_ref().unwrap().source,
@@ -213,7 +204,7 @@ async fn check_child_question(batch: Batch) {
         .unwrap()
         .metadata = Some(json!({"success":true}));
     assert!(writer.save_runtime_session(&mut forged).await.is_err());
-    let current = store.load_session(&id).await.unwrap().unwrap();
+    let current = store.expect_session(&id).await;
     assert_eq!(
         ParentQuestion::for_pending(&parent, &current),
         Some(question)

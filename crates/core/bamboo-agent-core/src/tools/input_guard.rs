@@ -42,7 +42,7 @@ pub fn check_raw_tool_input(execution_name: &str, raw: &str) -> Result<(), ToolE
 /// constrain values supplied by callers through ToolExecutionContext.
 pub fn check_parsed_tool_input(execution_name: &str, args: &Value) -> Result<(), ToolError> {
     let size = serde_json::to_vec(args)
-        .map_err(|_| ToolError::InvalidArguments("Could not measure tool arguments".into()))?
+        .map_err(|_| ToolError::invalid_arguments("Could not measure tool arguments"))?
         .len();
     check_size(execution_name, size, input_limit(execution_name, args))
 }

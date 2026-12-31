@@ -42,6 +42,26 @@ pub struct CreateSessionInput {
     pub permission_mode: Option<bamboo_domain::SessionPermissionMode>,
 }
 
+impl CreateSessionInput {
+    /// Start with the requested identity and no per-session overrides.
+    pub fn new(id: String) -> Self {
+        Self {
+            id,
+            project_id: None,
+            category: None,
+            title: None,
+            title_generated: None,
+            system_prompt: None,
+            model: None,
+            model_ref: None,
+            reasoning_effort: None,
+            gold_config_json: None,
+            workspace_path: None,
+            permission_mode: None,
+        }
+    }
+}
+
 /// Configuration defaults for session creation.
 ///
 /// Captured from server `Config` as plain values so the crate stays
@@ -158,10 +178,7 @@ pub fn resolve_reasoning_effort(
 
 /// Trim whitespace and return `None` for empty strings.
 pub fn trimmed_non_empty(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
+    value.and_then(bamboo_domain::trim_nonempty_owned)
 }
 
 #[cfg(test)]
@@ -218,18 +235,12 @@ mod tests {
     #[test]
     fn build_new_session_applies_title_and_system_prompt() {
         let input = CreateSessionInput {
-            id: "session-1".to_string(),
-            project_id: None,
             category: Some("Planning".into()),
             title: Some("  Sprint Session  ".to_string()),
-            title_generated: None,
             system_prompt: Some("  You are helpful  ".to_string()),
             model: Some("gpt-5".to_string()),
-            model_ref: None,
             reasoning_effort: Some(ReasoningEffort::High),
-            gold_config_json: None,
-            workspace_path: None,
-            permission_mode: None,
+            ..CreateSessionInput::new("session-1".to_string())
         };
         let session = build_new_session(&input, &default_config());
 
@@ -253,18 +264,10 @@ mod tests {
     #[test]
     fn build_new_session_keeps_explicit_placeholder_title_pending() {
         let input = CreateSessionInput {
-            id: "session-placeholder".to_string(),
-            project_id: None,
-            category: None,
             title: Some("Any UI Placeholder".to_string()),
             title_generated: Some(false),
-            system_prompt: None,
             model: Some("gpt-5".to_string()),
-            model_ref: None,
-            reasoning_effort: None,
-            gold_config_json: None,
-            workspace_path: None,
-            permission_mode: None,
+            ..CreateSessionInput::new("session-placeholder".to_string())
         };
 
         let session = build_new_session(&input, &default_config());
@@ -275,18 +278,8 @@ mod tests {
     #[test]
     fn build_new_session_uses_global_default_when_no_explicit_prompt() {
         let input = CreateSessionInput {
-            id: "session-2".to_string(),
-            project_id: None,
-            category: None,
-            title: None,
-            title_generated: None,
-            system_prompt: None,
             model: Some("gpt-5".to_string()),
-            model_ref: None,
-            reasoning_effort: None,
-            gold_config_json: None,
-            workspace_path: None,
-            permission_mode: None,
+            ..CreateSessionInput::new("session-2".to_string())
         };
         let session = build_new_session(&input, &default_config());
 
@@ -308,18 +301,8 @@ mod tests {
             ..default_config()
         };
         let input = CreateSessionInput {
-            id: "session-3".to_string(),
-            project_id: None,
-            category: None,
-            title: None,
-            title_generated: None,
-            system_prompt: None,
             model: Some("gpt-5".to_string()),
-            model_ref: None,
-            reasoning_effort: None,
-            gold_config_json: None,
-            workspace_path: None,
-            permission_mode: None,
+            ..CreateSessionInput::new("session-3".to_string())
         };
         let session = build_new_session(&input, &config);
 
@@ -335,18 +318,9 @@ mod tests {
     #[test]
     fn build_new_session_with_explicit_prompt_generates_snapshot() {
         let input = CreateSessionInput {
-            id: "session-4".to_string(),
-            project_id: None,
-            category: None,
-            title: None,
-            title_generated: None,
             system_prompt: Some("Custom prompt".to_string()),
             model: Some("gpt-5".to_string()),
-            model_ref: None,
-            reasoning_effort: None,
-            gold_config_json: None,
-            workspace_path: None,
-            permission_mode: None,
+            ..CreateSessionInput::new("session-4".to_string())
         };
         let session = build_new_session(&input, &default_config());
 
@@ -359,21 +333,12 @@ mod tests {
     #[test]
     fn build_new_session_with_model_ref_persists_bare_model_and_provider_metadata() {
         let input = CreateSessionInput {
-            id: "session-5".to_string(),
-            project_id: None,
-            category: None,
-            title: None,
-            title_generated: None,
-            system_prompt: None,
             model: Some("ignored-compat-model".to_string()),
             model_ref: Some(
                 ProviderModelRef::new("anthropic", "claude-3-7-sonnet")
                     .with_reasoning_effort(ReasoningEffort::High),
             ),
-            reasoning_effort: None,
-            gold_config_json: None,
-            workspace_path: None,
-            permission_mode: None,
+            ..CreateSessionInput::new("session-5".to_string())
         };
         let session = build_new_session(&input, &default_config());
 
@@ -397,18 +362,9 @@ mod tests {
     #[test]
     fn build_new_session_with_workspace_path_sets_workspace_metadata() {
         let input = CreateSessionInput {
-            id: "session-6".to_string(),
-            project_id: None,
-            category: None,
-            title: None,
-            title_generated: None,
-            system_prompt: None,
             model: Some("gpt-5".to_string()),
-            model_ref: None,
-            reasoning_effort: None,
-            gold_config_json: None,
             workspace_path: Some("  /tmp/my-workspace  ".to_string()),
-            permission_mode: None,
+            ..CreateSessionInput::new("session-6".to_string())
         };
         let session = build_new_session(&input, &default_config());
 
@@ -421,18 +377,8 @@ mod tests {
     #[test]
     fn build_new_session_without_workspace_path_leaves_metadata_unset() {
         let input = CreateSessionInput {
-            id: "session-7".to_string(),
-            project_id: None,
-            category: None,
-            title: None,
-            title_generated: None,
-            system_prompt: None,
             model: Some("gpt-5".to_string()),
-            model_ref: None,
-            reasoning_effort: None,
-            gold_config_json: None,
-            workspace_path: None,
-            permission_mode: None,
+            ..CreateSessionInput::new("session-7".to_string())
         };
         let session = build_new_session(&input, &default_config());
 
@@ -442,18 +388,9 @@ mod tests {
     #[test]
     fn build_new_session_stamps_permission_mode_with_legacy_mirror() {
         let input = CreateSessionInput {
-            id: "session-permission".to_string(),
-            project_id: None,
-            category: None,
-            title: None,
-            title_generated: None,
-            system_prompt: None,
             model: Some("gpt-5".to_string()),
-            model_ref: None,
-            reasoning_effort: None,
-            gold_config_json: None,
-            workspace_path: None,
             permission_mode: Some(bamboo_domain::SessionPermissionMode::Auto),
+            ..CreateSessionInput::new("session-permission".to_string())
         };
         let session = build_new_session(&input, &default_config());
         let runtime = session.agent_runtime_state.as_ref().expect("runtime state");
@@ -468,18 +405,8 @@ mod tests {
         // persisted sessions stay byte-compatible with the pre-field format.
         let unset = build_new_session(
             &CreateSessionInput {
-                id: "session-permission-unset".to_string(),
-                project_id: None,
-                category: None,
-                title: None,
-                title_generated: None,
-                system_prompt: None,
                 model: Some("gpt-5".to_string()),
-                model_ref: None,
-                reasoning_effort: None,
-                gold_config_json: None,
-                workspace_path: None,
-                permission_mode: None,
+                ..CreateSessionInput::new("session-permission-unset".to_string())
             },
             &default_config(),
         );

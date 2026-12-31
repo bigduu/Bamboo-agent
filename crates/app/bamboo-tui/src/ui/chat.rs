@@ -51,7 +51,7 @@ fn push_file_change_detail(
     if start > 0 {
         lines.push(Line::from(Span::styled(
             format!("   ↑ {start} earlier diff rows"),
-            Style::default().fg(colors::subtle()),
+            colors::subtle(),
         )));
     }
     lines.extend(
@@ -71,7 +71,7 @@ fn push_file_change_detail(
                     app.key_hint(ActionContext::ConversationBlock, ActionId::Activate)
                 )
             },
-            Style::default().fg(colors::subtle()),
+            colors::subtle(),
         )));
     }
     if focused {
@@ -95,7 +95,7 @@ fn push_file_change_detail(
                     app.key_hint(ActionContext::ConversationBlock, ActionId::CopyValue),
                 )
             },
-            Style::default().fg(colors::subtle()),
+            colors::subtle(),
         )));
     }
     true
@@ -131,14 +131,14 @@ fn push_tool_detail(
             for aline in &argument_lines {
                 lines.push(Line::from(Span::styled(
                     format!("   args: {aline}"),
-                    Style::default().fg(colors::subtle()),
+                    colors::subtle(),
                 )));
             }
             let extra = argument_count.saturating_sub(3);
             if extra > 0 {
                 lines.push(Line::from(Span::styled(
                     format!("   … {extra} more argument lines"),
-                    Style::default().fg(colors::subtle()),
+                    colors::subtle(),
                 )));
             }
         } else {
@@ -149,7 +149,7 @@ fn push_tool_detail(
             let ellipsis = if argument_count > 1 { "…" } else { "" };
             lines.push(Line::from(Span::styled(
                 format!("   args: {preview}{ellipsis}"),
-                Style::default().fg(colors::subtle()),
+                colors::subtle(),
             )));
         }
     }
@@ -182,13 +182,13 @@ fn push_tool_detail(
         if start > 0 {
             lines.push(Line::from(Span::styled(
                 format!("   ↑ {start} earlier lines"),
-                Style::default().fg(colors::subtle()),
+                colors::subtle(),
             )));
         }
         for rline in &output_lines {
             lines.push(Line::from(Span::styled(
                 format!("   {rline}"),
-                Style::default().fg(colors::inactive()),
+                colors::inactive(),
             )));
         }
         let hidden_after = output_count.saturating_sub(start + limit);
@@ -202,7 +202,7 @@ fn push_tool_detail(
                         app.key_hint(ActionContext::ConversationBlock, ActionId::Activate)
                     )
                 },
-                Style::default().fg(colors::subtle()),
+                colors::subtle(),
             )));
         }
     }
@@ -223,7 +223,7 @@ fn push_tool_detail(
                 } else {
                     format!("          {line}")
                 },
-                Style::default().fg(colors::tool_error()),
+                colors::tool_error(),
             )));
         }
         let extra = error_count.saturating_sub(3);
@@ -233,7 +233,7 @@ fn push_tool_detail(
                     "   … {extra} more error lines · {} copies exact text",
                     app.key_hint(ActionContext::ConversationBlock, ActionId::CopyValue)
                 ),
-                Style::default().fg(colors::tool_error()),
+                colors::tool_error(),
             )));
         }
     }
@@ -254,7 +254,7 @@ fn push_tool_detail(
                     app.key_hint(ActionContext::ConversationBlock, ActionId::CopyValue),
                 )
             },
-            Style::default().fg(colors::subtle()),
+            colors::subtle(),
         )));
     }
 }
@@ -545,7 +545,7 @@ fn build_conversation_lines(app: &App, width: u16, workspace: bool) -> RenderedC
                         if focused { "▸" } else { "──" },
                         if streaming { " · streaming" } else { "" }
                     ),
-                    Style::default().fg(colors::thinking()),
+                    colors::thinking(),
                 )));
                 if state.expanded {
                     let start = state
@@ -561,20 +561,20 @@ fn build_conversation_lines(app: &App, width: u16, workspace: bool) -> RenderedC
                     if start > 0 {
                         lines.push(Line::from(Span::styled(
                             format!(" ↑ {start} earlier lines"),
-                            Style::default().fg(colors::subtle()),
+                            colors::subtle(),
                         )));
                     }
                     for line in &detail {
                         lines.push(Line::from(Span::styled(
                             format!(" {line}"),
-                            Style::default().fg(colors::subtle()),
+                            colors::subtle(),
                         )));
                     }
                     let remaining = count.saturating_sub(start + CONVERSATION_DETAIL_VIEWPORT);
                     if remaining > 0 {
                         lines.push(Line::from(Span::styled(
                             format!(" ↓ {remaining} later lines"),
-                            Style::default().fg(colors::subtle()),
+                            colors::subtle(),
                         )));
                     }
                 } else {
@@ -583,7 +583,7 @@ fn build_conversation_lines(app: &App, width: u16, workspace: bool) -> RenderedC
                             " {count} reasoning lines hidden — focus then {} to show",
                             app.key_hint(ActionContext::ConversationBlock, ActionId::Activate)
                         ),
-                        Style::default().fg(colors::subtle()),
+                        colors::subtle(),
                     )));
                 }
                 if focused {
@@ -609,7 +609,7 @@ fn build_conversation_lines(app: &App, width: u16, workspace: bool) -> RenderedC
                                 app.key_hint(ActionContext::ConversationBlock, ActionId::CopyValue),
                             )
                         },
-                        Style::default().fg(colors::subtle()),
+                        colors::subtle(),
                     )));
                 }
             }
@@ -655,7 +655,7 @@ fn build_conversation_lines(app: &App, width: u16, workspace: bool) -> RenderedC
                             ),
                             style,
                         ),
-                        Span::styled(OPEN_CHAT, Style::default().fg(colors::thinking())),
+                        Span::styled(OPEN_CHAT, colors::thinking()),
                     ]));
                 } else {
                     lines.push(Line::styled(
@@ -670,7 +670,7 @@ fn build_conversation_lines(app: &App, width: u16, workspace: bool) -> RenderedC
                     if let Some(error) = &child.error {
                         lines.push(Line::from(Span::styled(
                             format!("   Error: {error}"),
-                            Style::default().fg(colors::tool_error()),
+                            colors::tool_error(),
                         )));
                     }
                 }
@@ -682,7 +682,7 @@ fn build_conversation_lines(app: &App, width: u16, workspace: bool) -> RenderedC
                             app.key_hint(ActionContext::ConversationBlock, ActionId::ToggleDetails),
                             app.key_hint(ActionContext::ConversationBlock, ActionId::CopyValue),
                         ),
-                        Style::default().fg(colors::subtle()),
+                        colors::subtle(),
                     )));
                 }
             }
@@ -715,7 +715,7 @@ fn build_conversation_lines(app: &App, width: u16, workspace: bool) -> RenderedC
                         " {} ? {kind} · {status}: {question}",
                         if focused { "▸" } else { " " }
                     ),
-                    Style::default().fg(colors::warning()),
+                    colors::warning(),
                 )));
             }
             ConversationBlockKind::TerminalStatus(status) => {
@@ -748,18 +748,18 @@ fn build_conversation_lines(app: &App, width: u16, workspace: bool) -> RenderedC
             let sessions = app.primary_key_hint(ActionContext::Global, ActionId::OpenSessionPicker);
             lines.push(Line::styled(
                 format!(" Type a message, or use {sessions} to open recent sessions."),
-                Style::default().fg(colors::inactive()),
+                colors::inactive(),
             ));
         } else {
             lines.extend([
                 Line::styled(
                     "  No messages yet. Type a message below to start.",
-                    Style::default().fg(colors::inactive()),
+                    colors::inactive(),
                 ),
                 Line::raw(""),
                 Line::styled(
                     "  Tip: Use --model <name> to set the model.",
-                    Style::default().fg(colors::subtle()),
+                    colors::subtle(),
                 ),
             ]);
         }
@@ -1552,9 +1552,7 @@ mod tests {
 
     #[test]
     fn testbackend_keeps_unsupported_and_wide_mermaid_source_readable() {
-        let unsupported = assistant_transcript(concat!(
-            "```mermaid\nflowchart TD\nA[Start] --> B[Finish]\nA --> C[Other]\n```\n\nAfter the diagram."
-        ));
+        let unsupported = assistant_transcript("```mermaid\nflowchart TD\nA[Start] --> B[Finish]\nA --> C[Other]\n```\n\nAfter the diagram.");
         let wide = assistant_transcript(&format!(
             "```mermaid\nflowchart TD\nA[{}] --> B[Finish]\n```\n\nAfter the diagram.",
             "W".repeat(40)

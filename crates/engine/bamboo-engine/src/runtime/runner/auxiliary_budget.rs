@@ -93,12 +93,11 @@ pub(crate) async fn acquire(
 mod tests {
     use super::acquire;
     use bamboo_agent_core::{
-        FunctionCall, GoldCheckpoint, GoldConfidence, GoldDecision, Message, PendingQuestion,
+        GoldCheckpoint, GoldConfidence, GoldDecision, Message, PendingQuestion,
         PendingQuestionSource, Session, ToolCall, ToolSchema,
     };
     use bamboo_domain::{TaskItem, TaskItemStatus, TaskList};
     use bamboo_llm::{LLMChunk, LLMError, LLMProvider, LLMRequestOptions, LLMStream};
-    use chrono::Utc;
     use futures::stream;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -162,14 +161,11 @@ mod tests {
                     r#"{"decision":"continue","confidence":"high","reasoning":"continue"}"#,
                 ),
             };
-            ToolCall {
-                id: format!("{purpose}-call"),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: name.to_string(),
-                    arguments: arguments.to_string(),
-                },
-            }
+            ToolCall::function(
+                format!("{purpose}-call"),
+                name.to_string(),
+                arguments.to_string(),
+            )
         }
     }
 
@@ -219,18 +215,15 @@ mod tests {
 
     fn task_session_and_context() -> (Session, crate::runtime::task_context::TaskLoopContext) {
         let mut session = Session::new("task-session", "shared-fast-model");
-        session.set_task_list(TaskList {
-            session_id: session.id.clone(),
-            title: "Tasks".to_string(),
-            items: vec![TaskItem {
-                id: "task-1".to_string(),
-                description: "Finish the work".to_string(),
-                status: TaskItemStatus::InProgress,
-                ..TaskItem::default()
-            }],
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        });
+        session.set_task_list(TaskList::for_test(
+            session.id.clone(),
+            "Tasks".to_string(),
+            vec![TaskItem::new(
+                "task-1".to_string(),
+                "Finish the work".to_string(),
+                TaskItemStatus::InProgress,
+            )],
+        ));
         session.set_task_list_version_meta("1");
         let context = crate::runtime::task_context::TaskLoopContext::from_session(&session)
             .expect("task context");

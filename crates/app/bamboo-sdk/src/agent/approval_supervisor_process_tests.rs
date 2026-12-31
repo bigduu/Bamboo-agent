@@ -18,7 +18,7 @@ impl Drop for StageProcess {
 
 async fn fixture_at(home: &Path) -> Fixture {
     let directory = tempfile::tempdir_in(home).unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.to_path_buf()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.to_path_buf()).await;
     let persistence = Arc::new(LockedSessionStore::new(store.clone()));
     let repo = SessionRepository::new(SessionCache::default(), store.clone(), persistence.clone());
     Fixture {
@@ -236,11 +236,7 @@ async fn supervisor_approval_survives_four_processes_and_a_durable_repark() {
         assert_eq!(proof["pid"], pid);
         assert_eq!(proof["stage"], stage);
         println!("verified process stage {stage}: {proof}");
-        let store = Arc::new(
-            SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let reference: bamboo_domain::SupervisorReference =
             serde_json::from_value(proof["reference"].clone()).unwrap();
         let durable = store

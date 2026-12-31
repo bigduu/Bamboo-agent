@@ -24,12 +24,13 @@ impl Local {
             if !meta.file_type().is_file() || meta.len() > MAX_BYTES as u64 {
                 return Err(Error::Unavailable);
             }
-            let book: Portfolio =
+            let mut book: Portfolio =
                 serde_json::from_slice(&fs::read(path)?).map_err(|_| Error::Unavailable)?;
             if book.projects.len() > MAX_PROJECTS || book.reports.len() > MAX_REPORTS {
                 return Err(Error::Unavailable);
             }
-            for entry in book.projects.values() {
+            for entry in book.projects.values_mut() {
+                entry.interrupt_check();
                 entry
                     .goal
                     .target
@@ -51,7 +52,8 @@ pub(super) type Guard = OwnedMutexGuard<Option<Local>>;
 
 pub(in crate::app_state::ticket_application) struct Service {
     path: PathBuf,
-    state: Arc<Mutex<Option<Local>>>,
+    pub(super) state: Arc<Mutex<Option<Local>>>,
+    pub(super) inspected: OnceLock<()>,
     pub(super) instance: Uuid,
     pub(super) wake: Arc<Notify>,
     pub(super) host: OnceLock<CancellationToken>,
@@ -62,6 +64,7 @@ impl Service {
         Self {
             path: root.join("orchestration").join("project-goals-v1.json"),
             state: Arc::default(),
+            inspected: OnceLock::new(),
             instance: Uuid::new_v4(),
             wake: Arc::default(),
             host: OnceLock::new(),

@@ -56,8 +56,6 @@ pub(super) struct SuccessPathContext<'a> {
     pub tool_duration: std::time::Duration,
 }
 
-pub(super) async fn handle_successful_tool_result(ctx: SuccessPathContext<'_>) -> bool {
-    success_path::handle_successful_tool_result(ctx).await
-}
+pub(super) use success_path::handle_successful_tool_result;
 
 pub(super) use error_path::handle_tool_execution_error;

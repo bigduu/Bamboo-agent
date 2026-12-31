@@ -251,14 +251,7 @@ async fn send_only_cross_root_works_for_root_child_and_supervisor_without_inspec
                 session_id: caller.id.clone()
             }));
     }
-    assert!(f
-        .store
-        .load_session(&target.id)
-        .await
-        .unwrap()
-        .unwrap()
-        .messages
-        .is_empty());
+    assert!(f.store.expect_session(&target.id).await.messages.is_empty());
 }
 
 #[tokio::test]
@@ -534,7 +527,7 @@ async fn host_trigger_failure_preserves_receipt_and_acked_retry_does_not_reactiv
         .unwrap();
     assert_eq!(retry.delivery, receipt);
     let claim = f.inbox.claim(&target.id, 1).await.unwrap().remove(0);
-    let mut saved = f.store.load_session(&target.id).await.unwrap().unwrap();
+    let mut saved = f.store.expect_session(&target.id).await;
     saved.add_message(claim.envelope.to_provider_message().unwrap());
     saved
         .session_inbox_admission_mut()
@@ -676,4 +669,78 @@ async fn host_supervisor_queue_and_trigger_share_one_operation_address_without_l
     assert_ne!(first["message_id"], other["message_id"]);
     assert_eq!(f.activation.requests.lock().await.len(), 1);
     assert_eq!(f.inbox.inspect(&target.id).await.unwrap().generation, 2);
+}
+
+#[tokio::test]
+async fn peer_only_manager_cannot_fall_back_to_the_legacy_tree_or_host_send() {
+    let f = Fixture::new().await;
+    let mut manager = Session::new("manager", "model");
+    manager.set_project_id_meta("local");
+    manager.metadata.insert(
+        bamboo_domain::PROJECT_MANAGER_SESSION_HINT.into(),
+        manager.id.clone(),
+    );
+    f.store.save_session(&manager).await.unwrap();
+    let tool = f.tool();
+    let ctx = || Fixture::ctx(&manager);
+    let local = json!({"action":"list_targets","scope":"current_user"});
+    assert!(tool.invoke(local.clone(), ctx()).await.is_ok());
+    install(
+        &f,
+        &manager,
+        vec![],
+        &f.root,
+        &[HostSessionRight::SendPeer],
+        1,
+    )
+    .await;
+    for revoked in [false, true] {
+        if revoked {
+            f.store
+                .revoke_host_session_scope(&manager.id, 1)
+                .await
+                .unwrap();
+        }
+        for input in [
+            local.clone(),
+            json!({"action":"list_targets"}),
+            send(&f.root.id, "blocked", Some("queue_only")),
+        ] {
+            assert!(tool.invoke(input, ctx()).await.is_err());
+        }
+    }
+    assert_eq!(f.inbox.inspect(&f.root.id).await.unwrap().generation, 0);
+}
+
+#[tokio::test]
+async fn installed_and_revoked_host_cannot_borrow_local_peer_directory_or_delivery() {
+    let f = Fixture::new().await;
+    let peer = f.new_root("outside-grant").await;
+    let mut args = send(&peer.id, "no-scope-fallback", Some("queue_only"));
+    args["scope"] = json!("current_user");
+    args["peer_ref"] = json!(bamboo_domain::SessionPeerEntry::reference(&peer).unwrap());
+    install(
+        &f,
+        &f.root,
+        vec![],
+        &f.sender,
+        &[HostSessionRight::SendPeer],
+        1,
+    )
+    .await;
+    for revoked in [false, true] {
+        if revoked {
+            f.store
+                .revoke_host_session_scope(&f.root.id, 1)
+                .await
+                .unwrap();
+        }
+        for input in [
+            json!({"action":"list_targets","scope":"current_user"}),
+            args.clone(),
+        ] {
+            assert!(f.tool().invoke(input, Fixture::ctx(&f.root)).await.is_err());
+        }
+    }
+    assert_eq!(f.inbox.inspect(&peer.id).await.unwrap().generation, 0);
 }

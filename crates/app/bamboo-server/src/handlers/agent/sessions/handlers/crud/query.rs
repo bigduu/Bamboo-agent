@@ -8,7 +8,7 @@ use bamboo_storage::SessionIndexEntry;
 use crate::app_state::AppState;
 use crate::error::AppError;
 use crate::handlers::agent::{
-    local_chat,
+    local_chat, running_session_ids,
     sessions::{session_not_found, PROJECT_CATEGORY_LIST_FEATURE},
 };
 
@@ -16,7 +16,7 @@ use super::super::super::types::{
     GetSessionResponse, ListSessionsQuery, ListSessionsResponse, SessionActiveWorkflow,
     SessionSummary,
 };
-use super::running::{is_session_running, running_session_ids};
+use super::running::is_session_running;
 
 fn reconcile_local_status(
     state: &AppState,
@@ -177,12 +177,10 @@ pub async fn list_sessions(
         .map(bamboo_domain::ProjectId::as_str);
     let filter_by_category = query.category.is_some() || query.uncategorized;
     if filter_by_category && project_id.is_none() {
-        return Err(AppError::BadRequest("Category filters require project_id".into()).into());
+        return Err(AppError::bad_request("Category filters require project_id").into());
     }
     if query.category.is_some() && query.uncategorized {
-        return Err(
-            AppError::BadRequest("Choose either category or uncategorized=true".into()).into(),
-        );
+        return Err(AppError::bad_request("Choose either category or uncategorized=true").into());
     }
     let category = query
         .category
@@ -339,10 +337,7 @@ pub async fn get_session(
                         %error,
                         "failed to load authoritative session detail"
                     );
-                    if error
-                        .get_ref()
-                        .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>())
-                    {
+                    if bamboo_domain::SessionAuthorityConflict::is_cause_of(&error) {
                         return Ok(HttpResponse::Conflict().json(serde_json::json!({
                             "error": {
                                 "type": "api_error",
@@ -358,6 +353,8 @@ pub async fn get_session(
                     ));
                 }
             };
+            // The pin and its ETag must describe the same durable read.
+            summary.pinned = durable_session.pinned;
             summary.category = durable_session.category().map(str::to_owned);
             // Pair this optional receipt with its exact canonical error; keep
             // the existing index presentation for legacy failures without one.
@@ -420,43 +417,26 @@ pub async fn get_session(
                         .ok()
                 })
                 .unwrap_or_default();
-            // Conflicting execution state remains opaque on read. History and
-            // the compatibility report stay available without interpreting a
-            // retained Workflow payload under this runtime's older contract.
-            summary.active_workflow = if !durable_session
-                .execution_compatibility()
-                .execution_allowed
-            {
-                None
-            } else {
-                match durable_session
-                    .metadata
-                    .get(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY)
-                {
-                    Some(raw) => match serde_json::from_str::<bamboo_skills::ActiveWorkflow>(raw) {
-                        Ok(active) => {
-                            let entry = selected_catalog.iter().find(|entry| {
-                                entry.id == active.id
-                                    && entry.source == active.source
-                                    && entry.revision == active.revision
-                            });
-                            Some(SessionActiveWorkflow::from_active(active, entry))
-                        }
-                        Err(error) => {
-                            tracing::error!(
-                                %session_id,
-                                %error,
-                                "active Workflow metadata is malformed in authoritative session detail"
-                            );
-                            return Ok(crate::error::json_error(
-                                actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-                                "Failed to load active Workflow state",
-                            ));
-                        }
-                    },
-                    None => None,
-                }
-            };
+            summary.active_workflow =
+                match bamboo_engine::session_app::metadata::active_workflow_for_detail(
+                    &durable_session,
+                ) {
+                    Ok(active) => active.map(|active| {
+                        let entry = selected_catalog.iter().find(|entry| {
+                            entry.id == active.id
+                                && entry.source == active.source
+                                && entry.revision == active.revision
+                        });
+                        SessionActiveWorkflow::from_active(active, entry)
+                    }),
+                    Err(_) => {
+                        tracing::error!(%session_id, "active Workflow metadata is malformed in authoritative session detail");
+                        return Ok(crate::error::json_error(
+                            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            "Failed to load active Workflow state",
+                        ));
+                    }
+                };
             // Surface the session ETag (`metadata_version`) so clients can send
             // it back as `If-Match` on metadata writes (optimistic concurrency).
             let etag = durable_session.metadata_version;
@@ -567,7 +547,8 @@ mod clamp_tests {
 
 #[cfg(test)]
 mod pagination_http_tests {
-    use actix_web::{test, web, App};
+    use crate::test_http::TestApp as _;
+    use actix_web::{test, web};
     use bamboo_domain::{ProjectId, SESSION_CATEGORY_METADATA_KEY};
     use chrono::{Duration, Utc};
     use serde_json::Value;
@@ -581,11 +562,7 @@ mod pagination_http_tests {
     async fn app_state_with_sessions(n: usize) -> web::Data<AppState> {
         let temp_dir = tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        let state = web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(temp_dir.path()).await;
         for i in 0..n {
             let mut session = Session::new(format!("sess-{i:03}"), "model");
             state.save_and_cache_session(&mut session).await;
@@ -600,21 +577,10 @@ mod pagination_http_tests {
     #[actix_web::test]
     async fn list_sessions_default_and_max_are_enforced() {
         let state = app_state_with_sessions(3).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         // No params → the effective page size is the server default, not unbounded.
-        let resp: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions")
-                .to_request(),
-        )
-        .await;
+        let resp: Value = app.get_json("/api/v1/sessions").await;
         assert_eq!(resp["limit"], DEFAULT_SESSIONS_PAGE as u64);
         assert_eq!(resp["total"], 3);
         assert_eq!(resp["sessions"].as_array().unwrap().len(), 3);
@@ -622,13 +588,7 @@ mod pagination_http_tests {
         assert!(resp.get("next_offset").is_none() || resp["next_offset"].is_null());
 
         // A `limit` above the hard cap is clamped down to the max.
-        let capped: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions?limit=10000000")
-                .to_request(),
-        )
-        .await;
+        let capped: Value = app.get_json("/api/v1/sessions?limit=10000000").await;
         assert_eq!(capped["limit"], MAX_SESSIONS_PAGE as u64);
     }
 
@@ -637,21 +597,10 @@ mod pagination_http_tests {
     #[actix_web::test]
     async fn list_sessions_pages_with_limit_and_offset() {
         let state = app_state_with_sessions(3).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
         // First page of 2 of 3 → a next page starts at offset 2.
-        let page1: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions?limit=2")
-                .to_request(),
-        )
-        .await;
+        let page1: Value = app.get_json("/api/v1/sessions?limit=2").await;
         assert_eq!(page1["total"], 3);
         assert_eq!(page1["limit"], 2);
         assert_eq!(page1["offset"], 0);
@@ -659,13 +608,7 @@ mod pagination_http_tests {
         assert_eq!(page1["next_offset"], 2);
 
         // Second page picks up the remaining 1 and reports no further page.
-        let page2: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions?limit=2&offset=2")
-                .to_request(),
-        )
-        .await;
+        let page2: Value = app.get_json("/api/v1/sessions?limit=2&offset=2").await;
         assert_eq!(page2["offset"], 2);
         assert_eq!(page2["sessions"].as_array().unwrap().len(), 1);
         assert!(page2.get("next_offset").is_none() || page2["next_offset"].is_null());
@@ -678,11 +621,7 @@ mod pagination_http_tests {
     async fn list_sessions_filters_roots_and_lazy_tree_children_before_pagination() {
         let temp_dir = tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        let state = web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(temp_dir.path()).await;
 
         for id in ["root-a", "root-b", "root-c"] {
             let mut root = Session::new(id, "model");
@@ -697,20 +636,9 @@ mod pagination_http_tests {
             Session::new_child_of("grandchild-a", &child_a, "model", "Grandchild A");
         state.save_and_cache_session(&mut grandchild_a).await;
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let root_page: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions?kind=root&limit=2")
-                .to_request(),
-        )
-        .await;
+        let root_page: Value = app.get_json("/api/v1/sessions?kind=root&limit=2").await;
         assert_eq!(root_page["total"], 3);
         assert_eq!(root_page["sessions"].as_array().unwrap().len(), 2);
         assert_eq!(root_page["next_offset"], 2);
@@ -720,13 +648,7 @@ mod pagination_http_tests {
             .iter()
             .all(|session| session["kind"] == "root"));
 
-        let all_roots: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions?kind=root&limit=10")
-                .to_request(),
-        )
-        .await;
+        let all_roots: Value = app.get_json("/api/v1/sessions?kind=root&limit=10").await;
         let roots = all_roots["sessions"].as_array().unwrap();
         let root_a = roots
             .iter()
@@ -744,13 +666,9 @@ mod pagination_http_tests {
         assert_eq!(root_b["subagent_count"], 1);
         assert_eq!(root_c["subagent_count"], 0);
 
-        let first_child_page: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions?kind=child&root_session_id=root-a&limit=1")
-                .to_request(),
-        )
-        .await;
+        let first_child_page: Value = app
+            .get_json("/api/v1/sessions?kind=child&root_session_id=root-a&limit=1")
+            .await;
         assert_eq!(first_child_page["total"], 2);
         assert_eq!(first_child_page["sessions"].as_array().unwrap().len(), 1);
         assert_eq!(first_child_page["next_offset"], 1);
@@ -758,13 +676,9 @@ mod pagination_http_tests {
         assert_eq!(first_child_page["sessions"][0]["kind"], "child");
         assert_eq!(first_child_page["sessions"][0]["subagent_count"], 0);
 
-        let second_child_page: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions?kind=child&root_session_id=root-a&limit=1&offset=1")
-                .to_request(),
-        )
-        .await;
+        let second_child_page: Value = app
+            .get_json("/api/v1/sessions?kind=child&root_session_id=root-a&limit=1&offset=1")
+            .await;
         assert_eq!(second_child_page["sessions"].as_array().unwrap().len(), 1);
         assert!(
             second_child_page.get("next_offset").is_none()
@@ -782,13 +696,7 @@ mod pagination_http_tests {
         for (id, running_children, descendants) in
             [("root-a", 0, 2), ("child-a", 1, 0), ("root-b", 1, 1)]
         {
-            let detail: Value = test::call_and_read_body_json(
-                &app,
-                test::TestRequest::get()
-                    .uri(&format!("/api/v1/sessions/{id}"))
-                    .to_request(),
-            )
-            .await;
+            let detail: Value = app.get_json(&format!("/api/v1/sessions/{id}")).await;
             assert_eq!(detail["session"]["running_child_count"], running_children);
             assert_eq!(detail["session"]["subagent_count"], descendants);
         }
@@ -858,7 +766,7 @@ mod pagination_http_tests {
             .await
             .insert("matching-child".into(), runner);
 
-        let app = test::init_service(App::new().app_data(state).configure(configure_routes)).await;
+        let app = crate::test_http::app(state, configure_routes).await;
         for (filters, total, offset, next, expected) in [
             ("kind=root", 4, 0, Some(1), "different-label"),
             ("category=__new__&kind=root", 2, 0, Some(1), "newer-match"),
@@ -880,15 +788,11 @@ mod pagination_http_tests {
                 "matching-child",
             ),
         ] {
-            let page: Value = test::call_and_read_body_json(
-                &app,
-                test::TestRequest::get()
-                    .uri(&format!(
-                        "/api/v1/sessions?project_id={left}&limit=1&{filters}"
-                    ))
-                    .to_request(),
-            )
-            .await;
+            let page: Value = app
+                .get_json(&format!(
+                    "/api/v1/sessions?project_id={left}&limit=1&{filters}"
+                ))
+                .await;
             assert_eq!(page["total"], total, "{filters}");
             assert_eq!(page["offset"], offset, "{filters}");
             assert_eq!(page["next_offset"].as_u64(), next, "{filters}");
@@ -910,7 +814,7 @@ mod pagination_http_tests {
     #[actix_web::test]
     async fn list_sessions_project_category_rejects_invalid_filters() {
         let state = app_state_with_sessions(0).await;
-        let app = test::init_service(App::new().app_data(state).configure(configure_routes)).await;
+        let app = crate::test_http::app(state, configure_routes).await;
         for filters in [
             "category=Support",
             "uncategorized=true",
@@ -919,13 +823,7 @@ mod pagination_http_tests {
             "project_id=left&category=Support%0A",
             "project_id=bad%20id",
         ] {
-            let response = test::call_service(
-                &app,
-                test::TestRequest::get()
-                    .uri(&format!("/api/v1/sessions?{filters}"))
-                    .to_request(),
-            )
-            .await;
+            let response = app.get(&format!("/api/v1/sessions?{filters}")).await;
             assert_eq!(
                 response.status(),
                 actix_web::http::StatusCode::BAD_REQUEST,
@@ -941,20 +839,9 @@ mod pagination_http_tests {
     #[actix_web::test]
     async fn get_session_not_found_uses_canonical_error_envelope() {
         let state = app_state_with_sessions(0).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let resp = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions/does-not-exist")
-                .to_request(),
-        )
-        .await;
+        let resp = app.get("/api/v1/sessions/does-not-exist").await;
         assert_eq!(resp.status(), actix_web::http::StatusCode::NOT_FOUND);
 
         let body: Value = test::read_body_json(resp).await;
@@ -967,11 +854,7 @@ mod pagination_http_tests {
     async fn session_detail_reports_unavailable_root_authority_instead_of_cached_mode() {
         let temp_dir = tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        let state = web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(temp_dir.path()).await;
         let mut root = Session::new("root-proof-unavailable", "model");
         root.set_root_orchestration_only(true).unwrap();
         state.storage.save_session(&root).await.unwrap();
@@ -982,19 +865,8 @@ mod pagination_http_tests {
             .join("root-tool-authority.json");
         tokio::fs::write(&proof, b"{").await.unwrap();
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions/root-proof-unavailable")
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
+        let response = app.get("/api/v1/sessions/root-proof-unavailable").await;
         assert_eq!(response.status(), actix_web::http::StatusCode::CONFLICT);
         let body: Value = test::read_body_json(response).await;
         assert_eq!(body["error"]["code"], "session_authority_unavailable");
@@ -1004,11 +876,7 @@ mod pagination_http_tests {
     async fn session_detail_restores_public_active_workflow_but_list_stays_lightweight() {
         let temp_dir = tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        let state = web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(temp_dir.path()).await;
         let mut session = Session::new("workflow-session", "model");
         session.metadata.insert(
             bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY.to_string(),
@@ -1054,29 +922,12 @@ mod pagination_http_tests {
             .to_string(),
         );
         state.save_and_cache_session(&mut session).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-        let list: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions")
-                .to_request(),
-        )
-        .await;
+        let list: Value = app.get_json("/api/v1/sessions").await;
         assert!(list["sessions"][0].get("active_workflow").is_none());
 
-        let detail: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions/workflow-session")
-                .to_request(),
-        )
-        .await;
+        let detail: Value = app.get_json("/api/v1/sessions/workflow-session").await;
         assert_eq!(detail["session"]["active_workflow"]["id"], "review");
         assert_eq!(
             detail["session"]["active_workflow"]["name"],
@@ -1099,11 +950,7 @@ mod pagination_http_tests {
     async fn session_detail_fails_closed_when_durable_load_fails() {
         let temp_dir = tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        let state = web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(temp_dir.path()).await;
         let mut session = Session::new("broken-session-detail", "model");
         state.save_and_cache_session(&mut session).await;
         let entry = state
@@ -1119,19 +966,8 @@ mod pagination_http_tests {
             .await
             .expect("inject unreadable session path");
 
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions/broken-session-detail")
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
+        let response = app.get("/api/v1/sessions/broken-session-detail").await;
         assert_eq!(
             response.status(),
             actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
@@ -1151,26 +987,16 @@ mod pagination_http_tests {
     async fn session_detail_fails_closed_for_malformed_active_workflow_metadata() {
         let temp_dir = tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-        let state = web::Data::new(
-            AppState::new(temp_dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(temp_dir.path()).await;
         let mut session = Session::new("malformed-active-workflow", "model");
         session.metadata.insert(
             bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY.to_string(),
             r#"{"id":"private-id","args":{"api_key":"must-not-echo"}"#.to_string(),
         );
         state.save_and_cache_session(&mut session).await;
-        let app = test::init_service(App::new().app_data(state).configure(configure_routes)).await;
+        let app = crate::test_http::app(state, configure_routes).await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/sessions/malformed-active-workflow")
-                .to_request(),
-        )
-        .await;
+        let response = app.get("/api/v1/sessions/malformed-active-workflow").await;
         assert_eq!(
             response.status(),
             actix_web::http::StatusCode::INTERNAL_SERVER_ERROR

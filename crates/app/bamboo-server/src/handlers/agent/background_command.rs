@@ -230,9 +230,7 @@ pub(crate) async fn handler(
     };
 
     let invocation = notice
-        .metadata
-        .as_ref()
-        .and_then(|meta| meta.get(BACKGROUND_COMMAND_INVOCATION_KEY))
+        .metadata_value(BACKGROUND_COMMAND_INVOCATION_KEY)
         .and_then(|value| {
             serde_json::from_value::<BackgroundCommandInvocation>(value.clone()).ok()
         });

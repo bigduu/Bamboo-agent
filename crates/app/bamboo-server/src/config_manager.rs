@@ -138,9 +138,7 @@ pub fn sync_provider_api_keys_encrypted_for_patch(
 pub fn assert_json_object(value: Value) -> Result<Map<String, Value>, AppError> {
     match value {
         Value::Object(map) => Ok(map),
-        _ => Err(AppError::BadRequest(
-            "config.json must be a JSON object".to_string(),
-        )),
+        _ => Err(AppError::bad_request("config.json must be a JSON object")),
     }
 }
 
@@ -149,13 +147,13 @@ pub fn assert_json_object(value: Value) -> Result<Map<String, Value>, AppError> 
 pub fn root_config_patch(value: Value) -> Result<Map<String, Value>, AppError> {
     let patch_obj = assert_json_object(value)?;
     if patch_obj.contains_key("keyword_masking") {
-        return Err(AppError::BadRequest(
-            "Use the owner-only masking or model-policy endpoint".into(),
+        return Err(AppError::bad_request(
+            "Use the owner-only masking or model-policy endpoint",
         ));
     }
     if patch_obj.contains_key("env_vars") {
-        return Err(AppError::BadRequest(
-            "env_vars must be changed through the dedicated revisioned env-vars API".to_string(),
+        return Err(AppError::bad_request(
+            "env_vars must be changed through the dedicated revisioned env-vars API",
         ));
     }
     Ok(patch_obj)
@@ -191,10 +189,7 @@ pub fn remove_unchanged_core_proxy_echo(
 }
 
 fn core_proxy_patch_error() -> AppError {
-    AppError::BadRequest(
-        "proxy configuration must be changed through the dedicated revisioned Core and proxy-auth APIs"
-            .to_string(),
-    )
+    AppError::bad_request("proxy configuration must be changed through the dedicated revisioned Core and proxy-auth APIs")
 }
 
 pub fn build_merged_config(
@@ -224,8 +219,8 @@ pub fn build_merged_config(
             })
         })
     {
-        return Err(AppError::BadRequest(
-            "Magpie management is server-owned; use the local Magpie settings contract".to_owned(),
+        return Err(AppError::bad_request(
+            "Magpie management is server-owned; use the local Magpie settings contract",
         ));
     }
     let publisher_policy = patch_obj.get("plugin_trust").cloned();
@@ -241,7 +236,7 @@ pub fn build_merged_config(
 
     let mut merged = current
         .to_compatibility_value()
-        .map_err(|e| AppError::InternalError(anyhow::anyhow!("Failed to serialize config: {e}")))?;
+        .map_err(|e| anyhow::anyhow!("Failed to serialize config: {e}"))?;
 
     deep_merge_json(&mut merged, Value::Object(patch_obj));
     if let Some(policy) = publisher_policy {
@@ -253,8 +248,8 @@ pub fn build_merged_config(
     if new_config.providers().extra.contains_key("copilot")
         && !current.providers().extra.contains_key("copilot")
     {
-        return Err(AppError::BadRequest(
-            "GitHub Copilot provider is no longer supported".to_string(),
+        return Err(AppError::bad_request(
+            "GitHub Copilot provider is no longer supported",
         ));
     }
     for (id, instance) in &new_config.provider_instances {
@@ -285,8 +280,8 @@ pub fn build_merged_config(
         .as_deref()
         .unwrap_or(&new_config.provider);
     if new_config.is_retired_provider_alias(saved_default) {
-        return Err(AppError::BadRequest(
-            "The default provider instance was retired; select a configured provider".to_string(),
+        return Err(AppError::bad_request(
+            "The default provider instance was retired; select a configured provider",
         ));
     }
     // An explicit `api_key: ""` clear must drop the round-tripped ciphertext

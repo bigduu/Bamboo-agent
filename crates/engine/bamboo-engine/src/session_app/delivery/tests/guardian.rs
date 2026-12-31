@@ -21,17 +21,16 @@ fn rejected_session(root: &Path) -> Session {
     session.set_workspace_path_meta(root.to_string_lossy().into_owned());
     session.add_message(Message::user("archivable history\n".repeat(65_536)));
     session.set_last_run_status("completed");
-    session.set_task_list(TaskList {
-        session_id: session.id.clone(),
-        created_at: now,
-        updated_at: now,
-        title: "Delivery".into(),
-        items: vec![TaskItem {
+    session.set_task_list(TaskList::at(
+        session.id.clone(),
+        "Delivery".into(),
+        vec![TaskItem {
             id: "ship".into(),
             description: "Open PR".into(),
             ..Default::default()
         }],
-    });
+        now,
+    ));
     let mut review = ensure_guardian_state(&session);
     review.record_spawn("private-reviewer");
     review.record_verdict(GuardianVerdict::rejected(vec!["private finding".into()]), 2);
@@ -49,7 +48,7 @@ fn rejected_session(root: &Path) -> Session {
 
 async fn archive_and_reopen(session: &Session) -> Session {
     let dir = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(dir.path().into()).await.unwrap();
+    let store = SessionStoreV2::for_test(dir.path()).await;
     store.save_session(session).await.unwrap();
     let outcome = store
         .maintain_session_archive(
@@ -64,7 +63,7 @@ async fn archive_and_reopen(session: &Session) -> Session {
         "{outcome:?}"
     );
     drop(store);
-    let reopened = SessionStoreV2::new(dir.path().into()).await.unwrap();
+    let reopened = SessionStoreV2::for_test(dir.path()).await;
     reopened
         .load_runtime_control_plane(&session.id)
         .await
@@ -211,16 +210,15 @@ async fn guardian_approval_cannot_replace_withdrawn_ticket_acceptance() {
     let mut session = Session::new("ticket", "local");
     assert!(snapshot(&session).await.get("guardian_review_v1").is_none());
     let now = Utc::now();
-    session.set_task_list(TaskList {
-        session_id: session.id.clone(),
-        created_at: now,
-        updated_at: now,
-        title: "Acceptance".into(),
-        items: vec![TaskItem {
+    session.set_task_list(TaskList::at(
+        session.id.clone(),
+        "Acceptance".into(),
+        vec![TaskItem {
             id: "submit".into(),
             ..Default::default()
         }],
-    });
+        now,
+    ));
     session.set_last_run_status("completed");
     let mut state = ensure_guardian_state(&session);
     state.record_spawn("private-child");

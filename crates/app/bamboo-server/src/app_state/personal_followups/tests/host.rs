@@ -154,12 +154,7 @@ impl Drop for Host {
 #[actix_web::test]
 async fn owner_routes_are_private_and_nonowners_cannot_create_any_work() {
     let host = Host::boot(false).await;
-    let app = webtest::init_service(
-        App::new()
-            .app_data(host.state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(host.state.clone(), configure_routes).await;
     let worker = webtest::init_service(
         App::new()
             .app_data(host.state.clone())
@@ -249,10 +244,8 @@ async fn genuine_host_wakes_for_authorized_update_without_starting_chat_or_tools
     let session = host
         .state
         .storage
-        .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     assert!(session.messages.is_empty());
     assert!(!session.has_pending_question());
     assert!(
@@ -338,10 +331,8 @@ async fn disabled_source_blocks_new_requests_but_owner_can_pause_and_remove() {
     let mut session = host
         .state
         .storage
-        .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+        .await;
     for name in [
         "personal_ledger",
         "ledger",

@@ -14,7 +14,7 @@ async fn root_terminal_unactivated_legacy_host_is_unknown_after_actual_main_faul
         DurableWritePhase::AfterReplace,
     ] {
         let home = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
         let mut root = Session::new("unactivated-root", "model");
         root.session_version = None;
         root.agent_runtime_state = Some(AgentRuntimeState::new("legacy-run-A"));
@@ -28,8 +28,8 @@ async fn root_terminal_unactivated_legacy_host_is_unknown_after_actual_main_faul
         *store.default_write_hook.lock().unwrap() = None;
         store.flush_search_index().await;
         drop(store);
-        let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
-        let observed = reopened.load_session(&root.id).await.unwrap().unwrap();
+        let reopened = SessionStoreV2::for_test(home.path()).await;
+        let observed = reopened.expect_session(&root.id).await;
         let path = home.path().join("sessions/unactivated-root/runtime.json");
         let before = fs::read(&path).await.unwrap();
         assert!(reopened
@@ -58,7 +58,7 @@ struct Fixture {
 impl Fixture {
     async fn new(supervised: bool, seconds: i64) -> Self {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let mut root = Session::new("root-terminal-fixture", "model");
         root.set_project_id_meta("synthetic-project");
         root.session_version = None; // compatible legacy requires no migration
@@ -86,11 +86,7 @@ impl Fixture {
                 .await
                 .unwrap())
                 .into();
-            let source = store
-                .load_session(&supervisor.session_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let source = store.expect_session(&supervisor.session_id).await;
             let target = store
                 .inspect_supervisor_current_user_target(&supervisor, &root.id)
                 .await
@@ -176,7 +172,7 @@ impl Fixture {
                 .await
                 .unwrap();
         }
-        root = store.load_session(&root.id).await.unwrap().unwrap();
+        root = store.expect_session(&root.id).await;
         Self {
             home,
             store,
@@ -193,11 +189,7 @@ impl Fixture {
             .join(name)
     }
     async fn current(&self) -> Session {
-        self.store
-            .load_session(&self.root.id)
-            .await
-            .unwrap()
-            .unwrap()
+        self.store.expect_session(&self.root.id).await
     }
     async fn reconcile(&self, cutoff: DateTime<Utc>) -> io::Result<Option<Session>> {
         self.store
@@ -210,15 +202,13 @@ impl Fixture {
         let a = self
             .store
             .claim_root_activation_observed(
-                &ActorActivationClaim {
-                    actor_id: current.id.clone(),
-                    run_id: run.into(),
-                    lease_owner: run.into(),
-                    lease_expires_at: now + chrono::Duration::minutes(5),
-                    inbox_generation: 0,
-                    placement_ref: None,
+                &ActorActivationClaim::local_for(
+                    current.id.clone(),
+                    run.into(),
+                    run.into(),
                     now,
-                },
+                    chrono::Duration::minutes(5),
+                ),
                 &current,
             )
             .await
@@ -238,7 +228,7 @@ async fn assert_title_preserves_observation(store: &SessionStoreV2, mut session:
     session.metadata_version += 1;
     session.updated_at = Utc::now();
     store.save_manual_title(&session).await.unwrap();
-    let saved = store.load_session(&session.id).await.unwrap().unwrap();
+    let saved = store.expect_session(&session.id).await;
     assert_eq!(saved.metadata.get(ROOT_OBSERVATION), before.as_ref());
 }
 fn assert_typed(s: &Session, status: &str, typed: AgentStatusState) {
@@ -311,12 +301,8 @@ async fn root_terminal_owned_finish_matrix_and_duplicate_reopen_preserve_main() 
             );
             assert_eq!(f.store.inspect_actor(&f.root.id).await.unwrap(), authority);
             assert_eq!(calls.load(Ordering::SeqCst), 2);
-            let reopened = SessionStoreV2::new(f.home.path().into()).await.unwrap();
-            assert_typed(
-                &reopened.load_session(&f.root.id).await.unwrap().unwrap(),
-                status,
-                typed,
-            );
+            let reopened = SessionStoreV2::for_test(f.home.path()).await;
+            assert_typed(&reopened.expect_session(&f.root.id).await, status, typed);
             assert_eq!(fs::read(f.path("session.json")).await.unwrap(), main);
             assert!(!f.current().await.metadata[ROOT_OBSERVATION].contains("private-owner-A"));
         }
@@ -370,8 +356,8 @@ async fn root_terminal_full_save_real_faults_use_only_confirmed_main_outcome() {
                     AgentStatusState::Failed
                 },
             );
-            let reopened = SessionStoreV2::new(f.home.path().into()).await.unwrap();
-            let expected = reopened.load_session(&f.root.id).await.unwrap().unwrap();
+            let reopened = SessionStoreV2::for_test(f.home.path()).await;
+            let expected = reopened.expect_session(&f.root.id).await;
             reopened
                 .reconcile_session_runtime(
                     &expected,
@@ -929,14 +915,14 @@ async fn planned_update_pre_startup_retry_preserves_original_runtime_observation
     assert!(SessionStoreV2::root_runtime_matches_activation(&parked, predecessor).unwrap());
     let runtime_path = f.path("runtime.json");
     let runtime_before = fs::read(&runtime_path).await.unwrap();
-    let claim = |run_id: &str, now| ActorActivationClaim {
-        actor_id: parked.id.clone(),
-        run_id: run_id.into(),
-        lease_owner: bamboo_domain::new_root_planned_update_lease_owner(predecessor),
-        lease_expires_at: now + chrono::Duration::seconds(60),
-        inbox_generation: 0,
-        placement_ref: None,
-        now,
+    let claim = |run_id: &str, now| {
+        ActorActivationClaim::local_for(
+            parked.id.clone(),
+            run_id.into(),
+            bamboo_domain::new_root_planned_update_lease_owner(predecessor),
+            now,
+            chrono::Duration::seconds(60),
+        )
     };
     let mut unrelated = claim("unrelated", now);
     unrelated.lease_owner = "unrelated-owner".into();
@@ -1397,15 +1383,13 @@ async fn root_terminal_main_corrects_same_fence_diagnostic_without_unretiring_or
             let now = Utc::now();
             assert!(f
                 .store
-                .claim_activation(&ActorActivationClaim {
-                    actor_id: f.root.id.clone(),
-                    run_id: "forbidden".into(),
-                    lease_owner: "forbidden".into(),
-                    lease_expires_at: now + chrono::Duration::minutes(1),
-                    inbox_generation: 0,
-                    placement_ref: None,
-                    now
-                })
+                .claim_activation(&ActorActivationClaim::local_for(
+                    f.root.id.clone(),
+                    "forbidden".into(),
+                    "forbidden".into(),
+                    now,
+                    chrono::Duration::minutes(1)
+                ))
                 .await
                 .is_err());
         } else {
@@ -1617,9 +1601,9 @@ async fn root_terminal_uncertain_actor_and_runtime_writes_require_real_confirmat
             );
         }
         assert_typed(&f.current().await, "error", AgentStatusState::Failed);
-        let reopened = SessionStoreV2::new(f.home.path().into()).await.unwrap();
+        let reopened = SessionStoreV2::for_test(f.home.path()).await;
         assert_typed(
-            &reopened.load_session(&f.root.id).await.unwrap().unwrap(),
+            &reopened.expect_session(&f.root.id).await,
             "error",
             AgentStatusState::Failed,
         );

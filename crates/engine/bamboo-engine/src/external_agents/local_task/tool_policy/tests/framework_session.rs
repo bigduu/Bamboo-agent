@@ -251,12 +251,26 @@ async fn framework_ports_preserve_readonly_strict_profile_ticket_and_disabled_bo
         let mut strict = f.child.clone();
         strict.metadata.insert(key.into(), "fixture".into());
         let tools = local(&f, &strict, host.clone(), &[], &[]);
-        assert!(tools.list_tools().is_empty());
+        assert!(crate::session_app::peer_messages_only(&strict));
+        assert_eq!(tools.list_tools().len(), 1);
+        assert_eq!(tools.list_tools()[0].function.name, "session_message");
         for kind in Kind::ALL {
-            assert!(invoke(&tools, &strict, &call(kind.execution_name()))
-                .await
-                .is_err());
+            assert_eq!(
+                invoke(&tools, &strict, &call(kind.execution_name()))
+                    .await
+                    .is_ok(),
+                kind == Kind::Message
+            );
         }
+        let disabled = local(&f, &strict, host.clone(), &[], &["session_message".into()]);
+        assert!(!disabled.owns_exact_tool("session_message"));
+        assert!(invoke(&disabled, &strict, &call("session_message"))
+            .await
+            .is_err());
+        strict.agent_runtime_state.get_or_insert_default().read_only = true;
+        assert!(local(&f, &strict, host.clone(), &[], &[])
+            .list_tools()
+            .is_empty());
     }
     let disabled = local(&f, &f.child, host.clone(), &[], &["spawnSession".into()]);
     assert!(!disabled.owns_exact_tool("spawn_session"));
@@ -265,7 +279,7 @@ async fn framework_ports_preserve_readonly_strict_profile_ticket_and_disabled_bo
     assert!(invoke(&live, &f.child, &call("session_history"))
         .await
         .is_err());
-    assert_eq!(host.gates(), 2);
+    assert_eq!(host.gates(), 4);
 }
 
 #[tokio::test]

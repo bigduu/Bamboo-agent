@@ -1498,21 +1498,8 @@ mod tests {
 
     fn connect_platform(platform_type: &str, token: &str) -> crate::ConnectPlatformConfig {
         crate::ConnectPlatformConfig {
-            id: None,
-            project_id: None,
-            platform_type: platform_type.to_string(),
             token: Some(token.to_string()),
-            token_encrypted: None,
-            token_credential_ref: None,
-            token_configured: false,
-            app_id: None,
-            app_secret: None,
-            app_secret_encrypted: None,
-            app_secret_credential_ref: None,
-            app_secret_configured: false,
-            domain: None,
-            allow_from: Vec::new(),
-            admin_from: Vec::new(),
+            ..crate::ConnectPlatformConfig::for_test(platform_type.to_string())
         }
     }
 
@@ -1912,21 +1899,10 @@ mod tests {
 
     fn feishu_platform(app_secret: &str) -> crate::ConnectPlatformConfig {
         crate::ConnectPlatformConfig {
-            id: None,
-            project_id: None,
-            platform_type: "feishu".to_string(),
-            token: None,
-            token_encrypted: None,
-            token_credential_ref: None,
-            token_configured: false,
             app_id: Some("cli_x".to_string()),
             app_secret: Some(app_secret.to_string()),
-            app_secret_encrypted: None,
-            app_secret_credential_ref: None,
-            app_secret_configured: false,
             domain: Some("lark".to_string()),
-            allow_from: Vec::new(),
-            admin_from: Vec::new(),
+            ..crate::ConnectPlatformConfig::for_test("feishu".to_string())
         }
     }
 

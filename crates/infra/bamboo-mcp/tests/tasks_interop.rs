@@ -1,4 +1,4 @@
-use bamboo_agent_core::{FunctionCall, ToolCall, ToolExecutor};
+use bamboo_agent_core::{ToolCall, ToolExecutor};
 use bamboo_mcp::{McpConfig, McpServerManager, McpToolExecutor};
 use rmcp::model::*;
 use rmcp::service::RequestContext;
@@ -229,14 +229,11 @@ impl TestServer {
             .find(|alias| alias.original_name == name)
             .unwrap()
             .alias;
-        let call = ToolCall {
-            id: format!("call-{mode}"),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: alias,
-                arguments: json!({"mode":mode}).to_string(),
-            },
-        };
+        let call = ToolCall::function(
+            format!("call-{mode}"),
+            alias,
+            json!({"mode":mode}).to_string(),
+        );
         let executor = McpToolExecutor::from_manager(self.manager.clone());
         tokio::spawn(async move { executor.execute(&call).await })
     }

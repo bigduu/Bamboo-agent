@@ -37,18 +37,8 @@ impl Storage for TestStorage {
 
 fn test_context(session_id: &str) -> ToolCtx {
     ToolExecutionContext {
-        executing_supervisor: None,
         session_id: Some(session_id),
-        root_session_id: None,
-        tool_call_id: "tool-call-1",
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
+        ..ToolExecutionContext::none("tool-call-1")
     }
     .to_tool_ctx()
 }
@@ -997,6 +987,41 @@ fn memory_schema_teaches_the_llm_native_recall_and_authority_contract() {
         .as_str()
         .expect("project authority description")
         .contains("cannot grant access or switch projects"));
+}
+
+#[tokio::test]
+async fn memory_dispatch_keeps_action_specific_validation_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = build_memory_tool(dir.path());
+    for (args, reason) in [
+        (
+            json!({"action":"write","scope":"project","type":"bad","title":"t","content":"c"}),
+            "Project memory requires an assigned Project",
+        ),
+        (
+            json!({"action":"find_duplicates","scope":"project","type":"bad","title":"t"}),
+            "invalid type 'bad'",
+        ),
+        // An ID still uses the legacy locator even when a stale scope was sent.
+        (
+            json!({"action":"purge","id":"example","scope":"obsolete","project_key":"p"}),
+            "project_key requires",
+        ),
+        (
+            json!({"action":"purge","id":" ","scope":"obsolete","project_key":"p"}),
+            "invalid scope 'obsolete'",
+        ),
+        (
+            json!({"action":"purge","id":"example","scope":" SECTION "}),
+            SECTION_UNAVAILABLE,
+        ),
+    ] {
+        let result = tool.invoke(args, test_context("unassigned")).await;
+        assert!(
+            matches!(result, Err(ToolError::InvalidArguments(ref error)) if error.starts_with(reason)),
+            "expected {reason}"
+        );
+    }
 }
 
 #[tokio::test]

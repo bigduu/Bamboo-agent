@@ -237,10 +237,11 @@ fn check_sensitive_path_arguments(command_name: &str, args: &[String]) -> Vec<Ba
         for arg in args {
             if let Some(path) = as_path(arg) {
                 if is_sensitive_fs_path(&path) {
-                    warnings.push(BashWarning {
-                        kind: BashWarningKind::SensitivePathArgument,
-                        detail: format!("`{name}` touches sensitive path argument: {path}"),
-                    });
+                    warnings.push(
+                        BashWarningKind::SensitivePathArgument.with_detail(format!(
+                            "`{name}` touches sensitive path argument: {path}"
+                        )),
+                    );
                 }
             }
         }
@@ -266,10 +267,10 @@ fn check_sensitive_path_arguments(command_name: &str, args: &[String]) -> Vec<Ba
                     continue;
                 }
                 if is_system_root_path(arg) {
-                    warnings.push(BashWarning {
-                        kind: BashWarningKind::SensitivePathArgument,
-                        detail: format!("recursive `{name}` on system path: {arg}"),
-                    });
+                    warnings.push(
+                        BashWarningKind::SensitivePathArgument
+                            .with_detail(format!("recursive `{name}` on system path: {arg}")),
+                    );
                 }
             }
         }
@@ -425,6 +426,15 @@ pub enum BashWarningKind {
     HeredocExpansion,
 }
 
+impl BashWarningKind {
+    fn with_detail(self, detail: impl Into<String>) -> BashWarning {
+        BashWarning {
+            kind: self,
+            detail: detail.into(),
+        }
+    }
+}
+
 impl BashSecurityAnalysis {
     pub fn is_dangerous(&self) -> bool {
         !matches!(self.verdict, BashVerdict::Safe)
@@ -463,10 +473,7 @@ pub fn analyze_command(command: &str) -> BashSecurityAnalysis {
         let mut parser = match parser().lock() {
             Ok(p) => p,
             Err(_) => {
-                warnings.push(BashWarning {
-                    kind: BashWarningKind::ParseFailed,
-                    detail: "parser lock poisoned".to_string(),
-                });
+                warnings.push(BashWarningKind::ParseFailed.with_detail("parser lock poisoned"));
                 return BashSecurityAnalysis {
                     command_name: None,
                     arguments: vec![],
@@ -481,10 +488,8 @@ pub fn analyze_command(command: &str) -> BashSecurityAnalysis {
     };
 
     let Some(tree) = tree else {
-        warnings.push(BashWarning {
-            kind: BashWarningKind::ParseFailed,
-            detail: "tree-sitter failed to parse command".to_string(),
-        });
+        warnings
+            .push(BashWarningKind::ParseFailed.with_detail("tree-sitter failed to parse command"));
         return BashSecurityAnalysis {
             command_name: extract_command_name_fallback(command),
             arguments: vec![],
@@ -500,13 +505,10 @@ pub fn analyze_command(command: &str) -> BashSecurityAnalysis {
     walk_node_with_budget(&root, command, &mut warnings, &mut node_count);
 
     if node_count > MAX_NODE_COUNT {
-        warnings.push(BashWarning {
-            kind: BashWarningKind::AnalysisBudgetExceeded,
-            detail: format!(
-                "AST node count {} exceeded budget {}",
-                node_count, MAX_NODE_COUNT
-            ),
-        });
+        warnings.push(BashWarningKind::AnalysisBudgetExceeded.with_detail(format!(
+            "AST node count {} exceeded budget {}",
+            node_count, MAX_NODE_COUNT
+        )));
         let elapsed = start_time.elapsed().as_millis() as u64;
         return BashSecurityAnalysis {
             command_name: None,
@@ -530,19 +532,19 @@ pub fn analyze_command(command: &str) -> BashSecurityAnalysis {
         }
 
         if ZSH_DANGEROUS_BUILTINS.iter().any(|b| *b == name_lower) {
-            warnings.push(BashWarning {
-                kind: BashWarningKind::ZshDangerous,
-                detail: format!("command '{}' is a dangerous zsh builtin", name),
-            });
+            warnings.push(
+                BashWarningKind::ZshDangerous
+                    .with_detail(format!("command '{}' is a dangerous zsh builtin", name)),
+            );
         }
     }
 
     // Phase 6: Timeout check before Phase 2 validators
     if start_time.elapsed() > timeout {
-        warnings.push(BashWarning {
-            kind: BashWarningKind::AnalysisBudgetExceeded,
-            detail: "analysis timeout before Phase 2 validators".to_string(),
-        });
+        warnings.push(
+            BashWarningKind::AnalysisBudgetExceeded
+                .with_detail("analysis timeout before Phase 2 validators"),
+        );
         let elapsed = start_time.elapsed().as_millis() as u64;
         return BashSecurityAnalysis {
             command_name: cmd_name,
@@ -560,10 +562,10 @@ pub fn analyze_command(command: &str) -> BashSecurityAnalysis {
     warnings.extend(check_suspicious_arguments(&tree, command));
 
     if start_time.elapsed() > timeout {
-        warnings.push(BashWarning {
-            kind: BashWarningKind::AnalysisBudgetExceeded,
-            detail: "analysis timeout after argument checks".to_string(),
-        });
+        warnings.push(
+            BashWarningKind::AnalysisBudgetExceeded
+                .with_detail("analysis timeout after argument checks"),
+        );
         let elapsed = start_time.elapsed().as_millis() as u64;
         return BashSecurityAnalysis {
             command_name: cmd_name.clone(),
@@ -607,10 +609,9 @@ fn pre_parse_checks(command: &str) -> Option<BashWarning> {
         .bytes()
         .any(|b| matches!(b, 0x00..=0x08 | 0x0B..=0x0C | 0x0E..=0x1F | 0x7F));
     if has_control {
-        return Some(BashWarning {
-            kind: BashWarningKind::ParseFailed,
-            detail: "command contains control characters".to_string(),
-        });
+        return Some(
+            BashWarningKind::ParseFailed.with_detail("command contains control characters"),
+        );
     }
 
     None
@@ -701,10 +702,10 @@ fn walk_node_with_budget(
     // statically resolved. Flag it BEFORE the leaf-skip below, otherwise the
     // warning is never emitted and the auto-approve gate can't fail closed. #392.
     if kind == "ansi_c_string" {
-        warnings.push(BashWarning {
-            kind: BashWarningKind::AnsiCString,
-            detail: format!("ansi-c string: {}", truncate(&node_text(node, source), 40)),
-        });
+        warnings.push(BashWarningKind::AnsiCString.with_detail(format!(
+            "ansi-c string: {}",
+            truncate(&node_text(node, source), 40)
+        )));
         return;
     }
 
@@ -767,33 +768,21 @@ fn walk_node_with_budget(
         // Tracked but not outright blocked
         "command_substitution" => {
             let text = node_text(node, source);
-            warnings.push(BashWarning {
-                kind: BashWarningKind::CommandSubstitution,
-                detail: format!("command substitution: {}", truncate(&text, 60)),
-            });
+            warnings.push(BashWarningKind::CommandSubstitution.with_detail(format!("command substitution: {}", truncate(&text, 60))));
         }
 
         "expansion" => {
             let text = node_text(node, source);
-            warnings.push(BashWarning {
-                kind: BashWarningKind::ParameterExpansion,
-                detail: format!("parameter expansion: {}", truncate(&text, 60)),
-            });
+            warnings.push(BashWarningKind::ParameterExpansion.with_detail(format!("parameter expansion: {}", truncate(&text, 60))));
         }
 
         "process_substitution" => {
             let text = node_text(node, source);
-            warnings.push(BashWarning {
-                kind: BashWarningKind::ProcessSubstitution,
-                detail: format!("process substitution: {}", truncate(&text, 60)),
-            });
+            warnings.push(BashWarningKind::ProcessSubstitution.with_detail(format!("process substitution: {}", truncate(&text, 60))));
         }
 
         "subshell" => {
-            warnings.push(BashWarning {
-                kind: BashWarningKind::ComplexConstruct,
-                detail: "subshell ( ... )".to_string(),
-            });
+            warnings.push(BashWarningKind::ComplexConstruct.with_detail("subshell ( ... )"));
             for i in 0..node.child_count() {
                 if let Some(child) = node.child(i) {
                     walk_node_with_budget(&child, source, warnings, node_count);
@@ -802,10 +791,7 @@ fn walk_node_with_budget(
         }
 
         "compound_statement" => {
-            warnings.push(BashWarning {
-                kind: BashWarningKind::ComplexConstruct,
-                detail: "compound statement { ... }".to_string(),
-            });
+            warnings.push(BashWarningKind::ComplexConstruct.with_detail("compound statement { ... }"));
             for i in 0..node.child_count() {
                 if let Some(child) = node.child(i) {
                     walk_node_with_budget(&child, source, warnings, node_count);
@@ -814,10 +800,7 @@ fn walk_node_with_budget(
         }
 
         "function_definition" => {
-            warnings.push(BashWarning {
-                kind: BashWarningKind::ComplexConstruct,
-                detail: "function definition".to_string(),
-            });
+            warnings.push(BashWarningKind::ComplexConstruct.with_detail("function definition"));
             for i in 0..node.child_count() {
                 if let Some(child) = node.child(i) {
                     walk_node_with_budget(&child, source, warnings, node_count);
@@ -828,10 +811,7 @@ fn walk_node_with_budget(
         // Control flow
         "if_statement" | "for_statement" | "while_statement" | "until_statement"
         | "case_statement" => {
-            warnings.push(BashWarning {
-                kind: BashWarningKind::ControlFlow,
-                detail: format!("control flow: {}", kind),
-            });
+            warnings.push(BashWarningKind::ControlFlow.with_detail(format!("control flow: {}", kind)));
             for i in 0..node.child_count() {
                 if let Some(child) = node.child(i) {
                     walk_node_with_budget(&child, source, warnings, node_count);
@@ -840,18 +820,12 @@ fn walk_node_with_budget(
         }
 
         "heredoc_redirect" | "herestring_redirect" => {
-            warnings.push(BashWarning {
-                kind: BashWarningKind::Heredoc,
-                detail: kind.to_string(),
-            });
+            warnings.push(BashWarningKind::Heredoc.with_detail(kind));
         }
 
         "brace_expression" => {
             let text = node_text(node, source);
-            warnings.push(BashWarning {
-                kind: BashWarningKind::BraceExpansion,
-                detail: format!("brace expansion: {}", truncate(&text, 40)),
-            });
+            warnings.push(BashWarningKind::BraceExpansion.with_detail(format!("brace expansion: {}", truncate(&text, 40))));
         }
 
         // Known safe leaf/structural nodes — no action needed
@@ -871,10 +845,7 @@ fn walk_node_with_budget(
         _ => {
             // Skip punctuation and anonymous nodes (prefixed with '.')
             if !kind.starts_with('.') && !kind.starts_with('\n') {
-                warnings.push(BashWarning {
-                    kind: BashWarningKind::UnknownNodeType(kind.to_string()),
-                    detail: format!("unknown AST node type: {}", kind),
-                });
+                warnings.push(BashWarningKind::UnknownNodeType(kind.to_string()).with_detail(format!("unknown AST node type: {}", kind)));
             }
         }
     }
@@ -1145,10 +1116,8 @@ fn eval_like_builtin_warning(name: &str, name_lower: &str, args: &[String]) -> O
         // ARGS…`) to CMD itself — so only the lookup (`-v`/`-V`) or bare
         // no-op form ever reaches here, and neither executes anything.
         "command" => None,
-        "trap" => trap_handler_danger(args, 0).map(|reason| BashWarning {
-            kind: BashWarningKind::EvalLikeBuiltin,
-            detail: reason,
-        }),
+        "trap" => trap_handler_danger(args, 0)
+            .map(|reason| BashWarningKind::EvalLikeBuiltin.with_detail(reason)),
         // Read-only/introspection forms of otherwise-listed builtins. Every
         // exemption below is gated so that NO flag with an execute (or
         // cache-poison) side effect can ride inside it — see the #584 review
@@ -1191,13 +1160,12 @@ fn eval_like_builtin_warning(name: &str, name_lower: &str, args: &[String]) -> O
         // review. Detected cluster-aware so `-abC`/`-Ccmd`/`-F _fn` are all
         // caught.
         "compgen" if !short_flags_contain(args, 'C') && !short_flags_contain(args, 'F') => None,
-        _ if EVAL_LIKE_BUILTINS.contains(&name_lower) => Some(BashWarning {
-            kind: BashWarningKind::EvalLikeBuiltin,
-            detail: format!(
+        _ if EVAL_LIKE_BUILTINS.contains(&name_lower) => {
+            Some(BashWarningKind::EvalLikeBuiltin.with_detail(format!(
                 "command '{}' is an eval-like builtin that can execute arbitrary code",
                 name
-            ),
-        }),
+            )))
+        }
         _ => None,
     }
 }
@@ -2076,10 +2044,7 @@ fn check_redirects_node(node: &tree_sitter::Node, source: &str, warnings: &mut V
                 } else {
                     format!("redirect to sensitive path: {}", path)
                 };
-                warnings.push(BashWarning {
-                    kind: BashWarningKind::RedirectToSensitivePath,
-                    detail,
-                });
+                warnings.push(BashWarningKind::RedirectToSensitivePath.with_detail(detail));
             }
         }
     }
@@ -2122,13 +2087,12 @@ fn check_variable_command_node(node: &tree_sitter::Node, warnings: &mut Vec<Bash
                                 kind,
                                 "simple_expansion" | "expansion" | "command_substitution"
                             ) {
-                                warnings.push(BashWarning {
-                                    kind: BashWarningKind::VariableAsCommand,
-                                    detail: format!(
+                                warnings.push(BashWarningKind::VariableAsCommand.with_detail(
+                                    format!(
                                         "command name is a variable/command expansion: {}",
                                         kind
                                     ),
-                                });
+                                ));
                             }
                         }
                     }
@@ -2184,15 +2148,12 @@ fn check_suspicious_arguments_node(
             if CODE_EXECUTION_COMMANDS.contains(&name_lower) {
                 for (i, arg) in args.iter().enumerate() {
                     if (arg == "--eval" || arg == "-e" || arg == "-c") && i + 1 < args.len() {
-                        warnings.push(BashWarning {
-                            kind: BashWarningKind::SuspiciousArguments,
-                            detail: format!(
-                                "{} {} '{}' may execute arbitrary code",
-                                name,
-                                arg,
-                                args[i + 1]
-                            ),
-                        });
+                        warnings.push(BashWarningKind::SuspiciousArguments.with_detail(format!(
+                            "{} {} '{}' may execute arbitrary code",
+                            name,
+                            arg,
+                            args[i + 1]
+                        )));
                     }
                 }
             }
@@ -2201,10 +2162,11 @@ fn check_suspicious_arguments_node(
             if SHELL_COMMANDS.contains(&name_lower) {
                 for (i, arg) in args.iter().enumerate() {
                     if arg == "-c" && i + 1 < args.len() {
-                        warnings.push(BashWarning {
-                            kind: BashWarningKind::SuspiciousArguments,
-                            detail: format!("{} -c '{}' executes shell code", name, args[i + 1]),
-                        });
+                        warnings.push(BashWarningKind::SuspiciousArguments.with_detail(format!(
+                            "{} -c '{}' executes shell code",
+                            name,
+                            args[i + 1]
+                        )));
                     }
                 }
             }
@@ -2213,10 +2175,10 @@ fn check_suspicious_arguments_node(
             if EXEC_COMMANDS.contains(&name_lower) {
                 for arg in &args {
                     if arg == "-exec" || arg == "-execdir" {
-                        warnings.push(BashWarning {
-                            kind: BashWarningKind::SuspiciousArguments,
-                            detail: format!("{} with -exec may execute arbitrary commands", name),
-                        });
+                        warnings.push(BashWarningKind::SuspiciousArguments.with_detail(format!(
+                            "{} with -exec may execute arbitrary commands",
+                            name
+                        )));
                     }
                 }
             }
@@ -2233,10 +2195,10 @@ fn check_suspicious_arguments_node(
 fn check_network_commands(command_name: &str) -> Vec<BashWarning> {
     let mut warnings = Vec::new();
     if NETWORK_COMMANDS.contains(&command_name) {
-        warnings.push(BashWarning {
-            kind: BashWarningKind::NetworkCommand,
-            detail: format!("network command: {}", command_name),
-        });
+        warnings.push(
+            BashWarningKind::NetworkCommand
+                .with_detail(format!("network command: {}", command_name)),
+        );
     }
     warnings
 }
@@ -2244,10 +2206,10 @@ fn check_network_commands(command_name: &str) -> Vec<BashWarning> {
 fn check_privilege_escalation(command_name: &str) -> Vec<BashWarning> {
     let mut warnings = Vec::new();
     if PRIVILEGE_ESCALATION_COMMANDS.contains(&command_name) {
-        warnings.push(BashWarning {
-            kind: BashWarningKind::PrivilegeEscalation,
-            detail: format!("privilege escalation: {}", command_name),
-        });
+        warnings.push(
+            BashWarningKind::PrivilegeEscalation
+                .with_detail(format!("privilege escalation: {}", command_name)),
+        );
     }
     warnings
 }
@@ -2263,10 +2225,10 @@ fn check_permission_modification(command_name: &str, args: &[String]) -> Vec<Bas
                 .any(|p| arg_lower.starts_with(*p))
         });
         if has_sensitive_target {
-            warnings.push(BashWarning {
-                kind: BashWarningKind::PermissionModification,
-                detail: format!("{} modifying permissions on sensitive path", command_name),
-            });
+            warnings.push(BashWarningKind::PermissionModification.with_detail(format!(
+                "{} modifying permissions on sensitive path",
+                command_name
+            )));
         }
     }
     warnings
@@ -2287,15 +2249,15 @@ fn check_heredoc_expansions_node(
     if node.kind() == "heredoc_body" {
         let body_text = node_text(node, source);
         if body_text.contains("$(") || body_text.contains("`${") || body_text.contains("$`{") {
-            warnings.push(BashWarning {
-                kind: BashWarningKind::HeredocExpansion,
-                detail: "heredoc contains command substitution".to_string(),
-            });
+            warnings.push(
+                BashWarningKind::HeredocExpansion
+                    .with_detail("heredoc contains command substitution"),
+            );
         } else if body_text.contains("${") || body_text.contains("$") {
-            warnings.push(BashWarning {
-                kind: BashWarningKind::HeredocExpansion,
-                detail: "heredoc contains variable expansion".to_string(),
-            });
+            warnings.push(
+                BashWarningKind::HeredocExpansion
+                    .with_detail("heredoc contains variable expansion"),
+            );
         }
     }
 

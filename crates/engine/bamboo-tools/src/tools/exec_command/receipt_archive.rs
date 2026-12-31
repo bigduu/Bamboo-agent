@@ -186,7 +186,7 @@ impl Archive {
 }
 
 pub(super) fn missing() -> ToolError {
-    ToolError::InvalidArguments("Receipt unavailable. Use the original output_log.session_id and command_id in the same invocation.".into())
+    ToolError::invalid_arguments("Receipt unavailable. Use the original output_log.session_id and command_id in the same invocation.")
 }
 
 #[cfg(test)]

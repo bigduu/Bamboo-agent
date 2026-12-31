@@ -57,9 +57,7 @@ pub fn parse_memory_session_action(action: &str) -> Result<SessionMemoryAction, 
         "session_replace" => Ok(SessionMemoryAction::Replace),
         "session_clear" => Ok(SessionMemoryAction::Clear),
         "session_list_topics" => Ok(SessionMemoryAction::ListTopics),
-        _ => Err(ToolError::InvalidArguments(
-            "action must be one of: session_read, session_append, session_replace, session_clear, session_list_topics. Rewrite the memory call with valid JSON.".to_string(),
-        )),
+        _ => Err(ToolError::invalid_arguments("action must be one of: session_read, session_append, session_replace, session_clear, session_list_topics. Rewrite the memory call with valid JSON.")),
     }
 }
 
@@ -73,8 +71,7 @@ pub async fn execute_session_memory_action(
     names: SessionMemoryActionNames,
 ) -> Result<ToolResult, ToolError> {
     let topic = topic
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .and_then(bamboo_domain::trim_nonempty)
         .unwrap_or(DEFAULT_SESSION_TOPIC);
     let session_guard = session_memory_lock(session_id);
     let _guard = session_guard.lock().await;
@@ -94,9 +91,9 @@ pub async fn execute_session_memory_action(
             let body = content.unwrap_or_default();
             let length_chars = count_chars(&body);
             let (snippet, truncated) = truncate_chars(&body, max_chars);
-            Ok(ToolResult {
-                success: true,
-                result: json!({
+            Ok(ToolResult::text(
+                true,
+                json!({
                     "action": names.read,
                     "session_id": session_id,
                     "topic": topic,
@@ -107,9 +104,8 @@ pub async fn execute_session_memory_action(
                     "max_chars": max_chars,
                 })
                 .to_string(),
-                display_preference: Some("json".to_string()),
-                images: Vec::new(),
-            })
+            )
+            .with_display_preference("json"))
         }
         SessionMemoryAction::Clear => {
             let deleted = memory.delete_session_topic(session_id, topic).await.map_err(|error| {
@@ -118,18 +114,17 @@ pub async fn execute_session_memory_action(
                     names.tool_name, names.clear, topic,
                 ))
             })?;
-            Ok(ToolResult {
-                success: true,
-                result: json!({
+            Ok(ToolResult::text(
+                true,
+                json!({
                     "action": names.clear,
                     "session_id": session_id,
                     "topic": topic,
                     "deleted": deleted,
                 })
                 .to_string(),
-                display_preference: Some("json".to_string()),
-                images: Vec::new(),
-            })
+            )
+            .with_display_preference("json"))
         }
         SessionMemoryAction::ListTopics => {
             let topics = memory.list_session_topics(session_id).await.map_err(|error| {
@@ -138,23 +133,20 @@ pub async fn execute_session_memory_action(
                     names.tool_name, names.list_topics,
                 ))
             })?;
-            Ok(ToolResult {
-                success: true,
-                result: json!({
+            Ok(ToolResult::text(
+                true,
+                json!({
                     "action": names.list_topics,
                     "session_id": session_id,
                     "topics": topics,
                     "count": topics.len(),
                 })
                 .to_string(),
-                display_preference: Some("json".to_string()),
-                images: Vec::new(),
-            })
+            )
+            .with_display_preference("json"))
         }
         SessionMemoryAction::Replace | SessionMemoryAction::Append => {
-            let content = content
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
+            let content = content.and_then(bamboo_domain::trim_nonempty)
                 .ok_or_else(|| {
                     ToolError::InvalidArguments(format!(
                         "content is required for action={}|{}. Rewrite the {} call with valid JSON and include non-empty content.",
@@ -181,9 +173,9 @@ pub async fn execute_session_memory_action(
                         ))
                     })?;
 
-                Ok(ToolResult {
-                    success: true,
-                    result: json!({
+                Ok(ToolResult::text(
+                    true,
+                    json!({
                         "action": names.replace,
                         "session_id": session_id,
                         "topic": topic,
@@ -192,9 +184,8 @@ pub async fn execute_session_memory_action(
                         "max_chars": MAX_SESSION_NOTE_CHARS,
                     })
                     .to_string(),
-                    display_preference: Some("json".to_string()),
-                    images: Vec::new(),
-                })
+                )
+                .with_display_preference("json"))
             } else {
                 let existing = memory.read_session_topic(session_id, topic).await.map_err(|error| {
                     ToolError::Execution(format!(
@@ -233,9 +224,9 @@ pub async fn execute_session_memory_action(
                         ))
                     })?;
 
-                Ok(ToolResult {
-                    success: true,
-                    result: json!({
+                Ok(ToolResult::text(
+                    true,
+                    json!({
                         "action": names.append,
                         "session_id": session_id,
                         "topic": topic,
@@ -244,9 +235,8 @@ pub async fn execute_session_memory_action(
                         "max_chars": MAX_SESSION_NOTE_CHARS,
                     })
                     .to_string(),
-                    display_preference: Some("json".to_string()),
-                    images: Vec::new(),
-                })
+                )
+                .with_display_preference("json"))
             }
         }
     }

@@ -225,9 +225,7 @@ fn parse_legacy_markdown_adapter(
         let description = metadata
             .get("description")
             .and_then(serde_yaml::Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
+            .and_then(bamboo_domain::trim_nonempty_owned);
         match description {
             Some(description) => (description, body.trim().to_string(), false),
             None => (
@@ -288,10 +286,7 @@ pub fn prepare_legacy_markdown_workflow(
         .and_then(|metadata| metadata.get("legacy_manual_only"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(true);
-    if let Some(description) = description_override
-        .map(str::trim)
-        .filter(|description| !description.is_empty())
-    {
+    if let Some(description) = description_override.and_then(bamboo_domain::trim_nonempty) {
         validate_legacy_description(description)?;
         skill.description = description.to_string();
         manual_only = false;

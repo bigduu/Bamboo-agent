@@ -125,15 +125,7 @@ mod tests {
 
     #[test]
     fn test_build_complexity_prompt() {
-        use bamboo_domain::session::tool_types::FunctionCall;
-        let tc = ToolCall {
-            id: "1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "Read".to_string(),
-                arguments: "{}".to_string(),
-            },
-        };
+        let tc = ToolCall::function("1", "Read", "{}");
         let prompt = build_complexity_prompt(&[tc], 3);
         assert!(prompt.contains("Read"));
         assert!(prompt.contains("3"));

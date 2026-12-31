@@ -97,16 +97,11 @@ pub(super) async fn reconcile(
         if wait.timeout_at.is_none_or(|deadline| deadline > requested) {
             return Err("The active child wait cannot guarantee this earlier deadline. No timer was added. Inspect the child or use SubAgent wait with target and without until to keep its original timeout.");
         }
-        return Ok(Some(ToolResult {
-            success: true,
-            result: serde_json::json!({
+        return Ok(Some(ToolResult::text(true, serde_json::json!({
                 "status":"waiting","runtime_control":"waiting_for_children",
                 "child_session_ids":wait.child_session_ids,"timeout_at":wait.timeout_at,
                 "note":"Reused the active child wait with its original timeout. No separate condition timer was started."
-            }).to_string(),
-            display_preference: Some("runtime_control:waiting_for_children".into()),
-            images: vec![],
-        }));
+            }).to_string()).with_display_preference("runtime_control:waiting_for_children")));
     }
     if durable.has_runtime_wait() {
         return Err(CONFLICT);
@@ -131,7 +126,7 @@ mod tests {
     use super::*;
     use bamboo_agent_core::{
         storage::Storage,
-        tools::{FunctionCall, ToolCall, ToolExecutionSessionFlags, ToolExecutor},
+        tools::{ToolCall, ToolExecutionSessionFlags, ToolExecutor},
         AgentEvent,
     };
     use chrono::{TimeDelta, Utc};
@@ -150,11 +145,8 @@ mod tests {
     #[tokio::test]
     async fn unrelated_suspensions_and_replaced_roots_keep_the_runner_wait() {
         let home = tempfile::tempdir().unwrap();
-        let store: Arc<dyn Storage> = Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.path().into())
-                .await
-                .unwrap(),
-        );
+        let store: Arc<dyn Storage> =
+            bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
         let config = AgentLoopConfig {
             storage: Some(store.clone()),
             ..Default::default()
@@ -204,11 +196,8 @@ mod tests {
             (Some("unrelated"), Some(20), false, false),
         ] {
             let home = tempfile::tempdir().unwrap();
-            let store: Arc<dyn Storage> = Arc::new(
-                bamboo_storage::SessionStoreV2::new(home.path().into())
-                    .await
-                    .unwrap(),
-            );
+            let store: Arc<dyn Storage> =
+                bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
             let config = AgentLoopConfig {
                 storage: Some(store.clone()),
                 persistence: Some(Arc::new(bamboo_storage::LockedSessionStore::new(
@@ -241,26 +230,12 @@ mod tests {
             let input = serde_json::json!({"intent":"wait","until":{
                 "conditions":[{"kind":"child_completed","target":"first"}],"deadline_ms":40000
             }});
-            let call = ToolCall {
-                id: "wait".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "SubAgent".into(),
-                    arguments: input.to_string(),
-                },
-            };
+            let call = ToolCall::function("wait", "SubAgent", input.to_string());
             let mut result = ToolResult::text(true, r#"{"status":"waiting"}"#);
             result.display_preference = Some(bamboo_orchestration::conditions::DISPLAY.into());
             let outcome = ToolExecutionOutcome {
-                output_cap: None,
                 portable_tool: Some(PortableToolExecution::with_input_fixture("SubAgent", input)),
-                permission_replay_origin: None,
-                result: Ok(result),
-                needs_human: None,
-                post_tool_hook_eligible: true,
-                managed_running_violation: false,
-                rejected_before_dispatch: false,
-                tool_duration: std::time::Duration::ZERO,
+                ..ToolExecutionOutcome::with_post_hook(Ok(result))
             };
             let mut round = RoundExecutionState {
                 single_tool_call: true,
@@ -306,7 +281,7 @@ mod tests {
             if target.is_none() {
                 assert!(state.waiting_for_children.is_none());
             }
-            let saved = store.load_session("root").await.unwrap().unwrap();
+            let saved = store.expect_session("root").await;
             assert_eq!(saved.agent_runtime_state, durable.agent_runtime_state);
         }
     }

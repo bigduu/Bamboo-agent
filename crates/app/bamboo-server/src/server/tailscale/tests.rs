@@ -71,7 +71,7 @@ async fn password_cookie_managed_ingress_stays_secure_with_contradictory_scheme_
     let (listener, access) = TailscaleAccess::bind(home.path()).await.unwrap();
     access.publish(Some(share()));
     let port = listener.local_addr().unwrap().port();
-    let state = web::Data::new(AppState::new(home.path().to_owned()).await.unwrap());
+    let state = AppState::test_data(home.path()).await;
     state.config.write().await.access_control = Some(bamboo_config::AccessControlConfig {
         password_enabled: true,
         password_hash: Some(

@@ -45,6 +45,15 @@ pub const PROJECT_CONTEXT_PREFIX: &str = "Project ID: ";
 pub const ENV_CONTEXT_START_MARKER: &str = "<!-- BAMBOO_ENV_CONTEXT_START -->";
 pub const ENV_CONTEXT_END_MARKER: &str = "<!-- BAMBOO_ENV_CONTEXT_END -->";
 
+pub(crate) const SKILL_CONTEXT_START_MARKER: &str = "<!-- BAMBOO_SKILL_CONTEXT_START -->";
+pub(crate) const SKILL_CONTEXT_END_MARKER: &str = "<!-- BAMBOO_SKILL_CONTEXT_END -->";
+pub(crate) const TOOL_GUIDE_START_MARKER: &str = "<!-- BAMBOO_TOOL_GUIDE_START -->";
+pub(crate) const TOOL_GUIDE_END_MARKER: &str = "<!-- BAMBOO_TOOL_GUIDE_END -->";
+pub(crate) const EXTERNAL_MEMORY_START_MARKER: &str = "<!-- BAMBOO_EXTERNAL_MEMORY_START -->";
+pub(crate) const EXTERNAL_MEMORY_END_MARKER: &str = "<!-- BAMBOO_EXTERNAL_MEMORY_END -->";
+pub(crate) const TASK_LIST_START_MARKER: &str = "<!-- BAMBOO_TASK_LIST_START -->";
+pub(crate) const TASK_LIST_END_MARKER: &str = "<!-- BAMBOO_TASK_LIST_END -->";
+
 /// Guidance for workspace-based interactions
 pub fn workspace_prompt_guidance() -> String {
     let config_path = paths::path_to_display_string(&paths::config_json_path());
@@ -157,9 +166,7 @@ pub(crate) fn legacy_unwrapped_workspace_context_bounds(prompt: &str) -> Option<
         }
 
         let metadata_is_generated = prompt[metadata_start..guidance_start]
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
+            .lines().filter_map(bamboo_domain::trim_nonempty)
             .all(|line| {
                 matches!(
                     line,
@@ -298,17 +305,26 @@ fn prompt_safe_scalar(value: &str) -> String {
         .to_string()
 }
 
-fn replace_prompt_block(
+enum IncompleteBlock {
+    Preserve,
+    Truncate,
+}
+
+// Snapshots and prompt cleanup retain an unmatched tail. Replacing a workspace
+// or project block must discard it so stale context cannot reach the next turn.
+fn strip_prompt_blocks(
     prompt: &str,
     start_marker: &str,
     end_marker: &str,
-    replacement: Option<&str>,
+    incomplete: IncompleteBlock,
 ) -> String {
     let mut current = prompt.to_string();
     while let Some(start) = current.find(start_marker) {
         let content_start = start + start_marker.len();
         let Some(relative_end) = current[content_start..].find(end_marker) else {
-            current.truncate(start);
+            if matches!(incomplete, IncompleteBlock::Truncate) {
+                current.truncate(start);
+            }
             break;
         };
         let end = content_start + relative_end + end_marker.len();
@@ -321,8 +337,23 @@ fn replace_prompt_block(
             (false, false) => format!("{before}\n\n{after}"),
         };
     }
+    current
+}
 
-    if let Some(replacement) = replacement.map(str::trim).filter(|value| !value.is_empty()) {
+pub(crate) fn strip_wrapped_sections(prompt: &str, start_marker: &str, end_marker: &str) -> String {
+    strip_prompt_blocks(prompt, start_marker, end_marker, IncompleteBlock::Preserve)
+}
+
+fn replace_prompt_block(
+    prompt: &str,
+    start_marker: &str,
+    end_marker: &str,
+    replacement: Option<&str>,
+) -> String {
+    let mut current =
+        strip_prompt_blocks(prompt, start_marker, end_marker, IncompleteBlock::Truncate);
+
+    if let Some(replacement) = replacement.and_then(bamboo_domain::trim_nonempty) {
         if !current.trim().is_empty() {
             current = current.trim().to_string();
             current.push_str("\n\n");
@@ -353,7 +384,7 @@ pub fn assemble_system_prompt_with_project(
     _workspace_path: Option<&str>,
 ) -> String {
     let mut prompt = base.trim().to_string();
-    if let Some(extra) = enhance.map(str::trim).filter(|v| !v.is_empty()) {
+    if let Some(extra) = enhance.and_then(bamboo_domain::trim_nonempty) {
         if !prompt.is_empty() {
             prompt.push_str("\n\n");
         }
@@ -375,6 +406,23 @@ mod project_context_tests {
     };
 
     use super::*;
+
+    #[test]
+    fn incomplete_prompt_blocks_are_preserved_on_read_and_truncated_on_replacement() {
+        let prompt = "第一段 <x>old</x> \n <x>stale";
+        assert_eq!(
+            strip_wrapped_sections(prompt, "<x>", "</x>"),
+            "第一段\n\n<x>stale"
+        );
+        assert_eq!(
+            replace_prompt_block(prompt, "<x>", "</x>", None),
+            "第一段\n\n"
+        );
+        assert_eq!(
+            replace_prompt_block(prompt, "<x>", "</x>", Some("new")),
+            "第一段\n\nnew"
+        );
+    }
 
     fn project_context(workspace: &str) -> ResolvedProjectContext {
         let project_id = ProjectId::parse("01JPROJECT00000000000000000").expect("project id");

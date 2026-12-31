@@ -109,6 +109,24 @@ pub struct WorkflowActivationDiagnostic {
     pub recoverable: bool,
 }
 
+impl WorkflowActivationErrorCode {
+    pub fn recoverable(self, message: impl Into<String>) -> WorkflowActivationDiagnostic {
+        WorkflowActivationDiagnostic {
+            code: self,
+            message: message.into(),
+            recoverable: true,
+        }
+    }
+
+    fn unrecoverable(self, message: impl Into<String>) -> WorkflowActivationDiagnostic {
+        WorkflowActivationDiagnostic {
+            code: self,
+            message: message.into(),
+            recoverable: false,
+        }
+    }
+}
+
 /// Session-persisted immutable activation payload used as the last-known-good
 /// source when the live catalog revision is stale/missing or after restart.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -191,79 +209,54 @@ pub fn persist_explicit_workflow_candidate(
     activation: &crate::SkillActivationSelection,
     snapshot: &SkillActivationSnapshot,
 ) -> Result<(), WorkflowActivationDiagnostic> {
-    let diagnostic = |code, message: &str, recoverable| WorkflowActivationDiagnostic {
-        code,
-        message: message.to_string(),
-        recoverable,
+    use WorkflowActivationErrorCode::{
+        InvalidSelection, ManualOnly, RevisionMismatch, RevisionMissing, SnapshotTooLarge,
+        SnapshotUnavailable, SourceMismatch,
     };
     let entry = match activation.catalog_entries.as_slice() {
         [entry] if entry.id == selection.id => entry,
         _ => {
-            return Err(diagnostic(
-                WorkflowActivationErrorCode::RevisionMissing,
-                "selected workflow is unavailable or disabled",
-                true,
-            ));
+            return Err(RevisionMissing.recoverable("selected workflow is unavailable or disabled"));
         }
     };
     if entry.status != crate::WorkflowStatus::Valid {
-        return Err(diagnostic(
-            WorkflowActivationErrorCode::RevisionMissing,
-            "selected workflow is invalid",
-            true,
-        ));
+        return Err(RevisionMissing.recoverable("selected workflow is invalid"));
     }
     if entry.source != selection.source {
-        return Err(diagnostic(
-            WorkflowActivationErrorCode::SourceMismatch,
-            "selected workflow source changed; refresh the catalog",
-            true,
-        ));
+        return Err(
+            SourceMismatch.recoverable("selected workflow source changed; refresh the catalog")
+        );
     }
     if entry.revision != selection.revision {
-        return Err(diagnostic(
-            WorkflowActivationErrorCode::RevisionMismatch,
-            "selected workflow revision changed; refresh the catalog",
-            true,
-        ));
+        return Err(
+            RevisionMismatch.recoverable("selected workflow revision changed; refresh the catalog")
+        );
     }
     if entry.kind != WorkflowKind::Instruction {
-        return Err(diagnostic(
-            WorkflowActivationErrorCode::InvalidSelection,
+        return Err(InvalidSelection.unrecoverable(
             "orchestration workflows must be started through the Workflow Run API",
-            false,
         ));
     }
     if entry.invocation_policy["explicit"].as_bool() != Some(true) {
-        return Err(diagnostic(
-            WorkflowActivationErrorCode::ManualOnly,
-            "selected workflow does not allow explicit activation",
-            false,
-        ));
+        return Err(
+            ManualOnly.unrecoverable("selected workflow does not allow explicit activation")
+        );
     }
     if let Err(error) = bamboo_domain::validate_schema(&entry.argument_schema, &selection.args) {
-        return Err(diagnostic(
-            WorkflowActivationErrorCode::InvalidSelection,
-            &format!("workflow arguments do not match the catalog schema: {error}"),
-            true,
-        ));
+        return Err(InvalidSelection.recoverable(format!(
+            "workflow arguments do not match the catalog schema: {error}"
+        )));
     }
     let Some(snapshot_entry) = snapshot.skills.get(&selection.id) else {
-        return Err(diagnostic(
-            WorkflowActivationErrorCode::SnapshotUnavailable,
-            "pinned workflow snapshot is missing the selected definition",
-            true,
-        ));
+        return Err(SnapshotUnavailable
+            .recoverable("pinned workflow snapshot is missing the selected definition"));
     };
     if snapshot.skills.len() != 1
         || snapshot_entry.revision != selection.revision
         || snapshot_entry.catalog_entry != *entry
     {
-        return Err(diagnostic(
-            WorkflowActivationErrorCode::RevisionMismatch,
-            "pinned workflow snapshot does not match the selected catalog identity",
-            true,
-        ));
+        return Err(RevisionMismatch
+            .recoverable("pinned workflow snapshot does not match the selected catalog identity"));
     }
 
     use crate::runtime_metadata::{
@@ -273,50 +266,33 @@ pub fn persist_explicit_workflow_candidate(
         SKILL_RUNTIME_SELECTED_SKILL_REVISIONS_KEY, SKILL_RUNTIME_SELECTION_COUNT_KEY,
         SKILL_RUNTIME_SELECTION_SOURCE_KEY, SKILL_RUNTIME_SELECTION_TRACE_KEY,
     };
-    let snapshot_json = serde_json::to_string(snapshot).map_err(|_| {
-        diagnostic(
-            WorkflowActivationErrorCode::SnapshotUnavailable,
-            "pinned workflow snapshot could not be serialized",
-            true,
-        )
-    })?;
-    if snapshot_json.len() > MAX_DURABLE_WORKFLOW_ACTIVATION_BYTES {
-        return Err(diagnostic(
-            WorkflowActivationErrorCode::SnapshotTooLarge,
-            "selected workflow snapshot exceeds the durable session limit",
-            true,
-        ));
+    fn encode<T: Serialize + ?Sized>(
+        value: &T,
+        field: &str,
+    ) -> Result<String, WorkflowActivationDiagnostic> {
+        serde_json::to_string(value).map_err(|_| {
+            SnapshotUnavailable.recoverable(format!("{field} could not be serialized"))
+        })
     }
-    let catalog_json = serde_json::to_string(&activation.catalog_entries).map_err(|_| {
-        diagnostic(
-            WorkflowActivationErrorCode::SnapshotUnavailable,
-            "selected workflow catalog identity could not be serialized",
-            true,
-        )
-    })?;
-    let selected_ids = vec![selection.id.clone()];
-    let selected_ids_json = serde_json::to_string(&selected_ids).map_err(|_| {
-        diagnostic(
-            WorkflowActivationErrorCode::SnapshotUnavailable,
-            "selected workflow id could not be serialized",
-            true,
-        )
-    })?;
-    let revisions_json =
-        serde_json::to_string(&activation.descriptor.skill_revisions).map_err(|_| {
-            diagnostic(
-                WorkflowActivationErrorCode::SnapshotUnavailable,
-                "selected workflow revision map could not be serialized",
-                true,
-            )
-        })?;
-    let diagnostic_json = serde_json::to_string(&activation.catalog_diagnostic).map_err(|_| {
-        diagnostic(
-            WorkflowActivationErrorCode::SnapshotUnavailable,
-            "selected workflow catalog diagnostic could not be serialized",
-            true,
-        )
-    })?;
+    let snapshot_json = encode(snapshot, "pinned workflow snapshot")?;
+    if snapshot_json.len() > MAX_DURABLE_WORKFLOW_ACTIVATION_BYTES {
+        return Err(SnapshotTooLarge
+            .recoverable("selected workflow snapshot exceeds the durable session limit"));
+    }
+    let catalog_json = encode(
+        &activation.catalog_entries,
+        "selected workflow catalog identity",
+    )?;
+    let selected_ids = std::slice::from_ref(&selection.id);
+    let selected_ids_json = encode(selected_ids, "selected workflow id")?;
+    let revisions_json = encode(
+        &activation.descriptor.skill_revisions,
+        "selected workflow revision map",
+    )?;
+    let diagnostic_json = encode(
+        &activation.catalog_diagnostic,
+        "selected workflow catalog diagnostic",
+    )?;
     let trace_json = serde_json::json!({
         "source": "explicit",
         "selected_skill_ids": selected_ids,
@@ -371,28 +347,25 @@ pub fn record_loaded_workflow_activation(
     skill_id: &str,
     context_fingerprint: String,
 ) -> Result<ActiveWorkflow, WorkflowActivationDiagnostic> {
+    use WorkflowActivationErrorCode::{
+        InvalidSelection, ManualOnly, ProviderOutputInvalid, RevisionMismatch, SnapshotTooLarge,
+        SnapshotUnavailable,
+    };
     let catalog = metadata
         .get(crate::runtime_metadata::SKILL_RUNTIME_SELECTED_CATALOG_KEY)
         .and_then(|raw| serde_json::from_str::<Vec<crate::WorkflowCatalogEntry>>(raw).ok())
-        .ok_or_else(|| WorkflowActivationDiagnostic {
-            code: WorkflowActivationErrorCode::SnapshotUnavailable,
-            message: "pinned workflow catalog metadata is unavailable".to_string(),
-            recoverable: true,
+        .ok_or_else(|| {
+            SnapshotUnavailable.recoverable("pinned workflow catalog metadata is unavailable")
         })?;
     let entry = catalog
         .into_iter()
         .find(|entry| entry.id == skill_id)
-        .ok_or_else(|| WorkflowActivationDiagnostic {
-            code: WorkflowActivationErrorCode::InvalidSelection,
-            message: "loaded workflow is not in the pinned catalog selection".to_string(),
-            recoverable: false,
+        .ok_or_else(|| {
+            InvalidSelection.unrecoverable("loaded workflow is not in the pinned catalog selection")
         })?;
     if entry.kind != WorkflowKind::Instruction {
-        return Err(WorkflowActivationDiagnostic {
-            code: WorkflowActivationErrorCode::InvalidSelection,
-            message: "orchestration workflows cannot activate as instructions".to_string(),
-            recoverable: false,
-        });
+        return Err(InvalidSelection
+            .unrecoverable("orchestration workflows cannot activate as instructions"));
     }
     let selection_source = metadata
         .get(crate::runtime_metadata::SKILL_RUNTIME_SELECTION_SOURCE_KEY)
@@ -409,11 +382,9 @@ pub fn record_loaded_workflow_activation(
         "automatic"
     };
     if entry.invocation_policy[policy_key].as_bool() != Some(true) {
-        return Err(WorkflowActivationDiagnostic {
-            code: WorkflowActivationErrorCode::ManualOnly,
-            message: format!("workflow invocation policy denies {policy_key} activation"),
-            recoverable: false,
-        });
+        return Err(ManualOnly.unrecoverable(format!(
+            "workflow invocation policy denies {policy_key} activation"
+        )));
     }
     let typed = metadata
         .get(WORKFLOW_SELECTION_METADATA_KEY)
@@ -423,58 +394,34 @@ pub fn record_loaded_workflow_activation(
             || selection.source != entry.source
             || selection.revision != entry.revision
         {
-            return Err(WorkflowActivationDiagnostic {
-                code: WorkflowActivationErrorCode::RevisionMismatch,
-                message: "typed selection does not match the pinned workflow".to_string(),
-                recoverable: false,
-            });
+            return Err(RevisionMismatch
+                .unrecoverable("typed selection does not match the pinned workflow"));
         }
     }
     let mut snapshot = metadata
         .get(crate::runtime_metadata::SKILL_RUNTIME_PINNED_SNAPSHOT_KEY)
         .and_then(|raw| serde_json::from_str::<SkillActivationSnapshot>(raw).ok())
-        .ok_or_else(|| WorkflowActivationDiagnostic {
-            code: WorkflowActivationErrorCode::SnapshotUnavailable,
-            message: "pinned workflow snapshot is unavailable".to_string(),
-            recoverable: true,
+        .ok_or_else(|| {
+            SnapshotUnavailable.recoverable("pinned workflow snapshot is unavailable")
         })?;
-    let snapshot_entry =
-        snapshot
-            .skills
-            .get(skill_id)
-            .ok_or_else(|| WorkflowActivationDiagnostic {
-                code: WorkflowActivationErrorCode::SnapshotUnavailable,
-                message: "loaded workflow is absent from its pinned snapshot".to_string(),
-                recoverable: true,
-            })?;
+    let snapshot_entry = snapshot.skills.get(skill_id).ok_or_else(|| {
+        SnapshotUnavailable.recoverable("loaded workflow is absent from its pinned snapshot")
+    })?;
     if snapshot_entry.revision != entry.revision || snapshot_entry.catalog_entry != entry {
-        return Err(WorkflowActivationDiagnostic {
-            code: WorkflowActivationErrorCode::RevisionMismatch,
-            message: "pinned workflow snapshot does not match catalog metadata".to_string(),
-            recoverable: false,
-        });
+        return Err(RevisionMismatch
+            .unrecoverable("pinned workflow snapshot does not match catalog metadata"));
     }
     snapshot.skills.retain(|id, _| id == skill_id);
-    let snapshot_json =
-        serde_json::to_string(&snapshot).map_err(|_| WorkflowActivationDiagnostic {
-            code: WorkflowActivationErrorCode::SnapshotTooLarge,
-            message: "active workflow snapshot could not be serialized".to_string(),
-            recoverable: true,
-        })?;
+    let snapshot_json = serde_json::to_string(&snapshot).map_err(|_| {
+        SnapshotTooLarge.recoverable("active workflow snapshot could not be serialized")
+    })?;
     if snapshot_json.len() > MAX_DURABLE_WORKFLOW_ACTIVATION_BYTES {
-        return Err(WorkflowActivationDiagnostic {
-            code: WorkflowActivationErrorCode::SnapshotTooLarge,
-            message: "active workflow snapshot exceeds the durable session limit".to_string(),
-            recoverable: true,
-        });
+        return Err(SnapshotTooLarge
+            .recoverable("active workflow snapshot exceeds the durable session limit"));
     }
     let dynamic_context = match metadata.get(WORKFLOW_LAST_DYNAMIC_CONTEXT_METADATA_KEY) {
         Some(raw) => serde_json::from_str::<Vec<DynamicContextBlock>>(raw).map_err(|_| {
-            WorkflowActivationDiagnostic {
-                code: WorkflowActivationErrorCode::ProviderOutputInvalid,
-                message: "dynamic workflow context metadata is invalid".to_string(),
-                recoverable: true,
-            }
+            ProviderOutputInvalid.recoverable("dynamic workflow context metadata is invalid")
         })?,
         None => Vec::new(),
     };
@@ -500,23 +447,16 @@ pub fn record_loaded_workflow_activation(
     // Serialize the complete publication first. A serialization failure must
     // leave the caller's prior durable activation untouched rather than
     // exposing a mixture of old and new metadata.
-    let active_json = serde_json::to_string(&active).map_err(|_| WorkflowActivationDiagnostic {
-        code: WorkflowActivationErrorCode::ProviderOutputInvalid,
-        message: "active workflow metadata could not be serialized".to_string(),
-        recoverable: true,
+    let active_json = serde_json::to_string(&active).map_err(|_| {
+        ProviderOutputInvalid.recoverable("active workflow metadata could not be serialized")
     })?;
-    let durable_json =
-        serde_json::to_string(&durable).map_err(|_| WorkflowActivationDiagnostic {
-            code: WorkflowActivationErrorCode::SnapshotTooLarge,
-            message: "durable workflow snapshot could not be serialized".to_string(),
-            recoverable: true,
-        })?;
+    let durable_json = serde_json::to_string(&durable).map_err(|_| {
+        SnapshotTooLarge.recoverable("durable workflow snapshot could not be serialized")
+    })?;
     if durable_json.len() > MAX_DURABLE_WORKFLOW_ACTIVATION_BYTES {
-        return Err(WorkflowActivationDiagnostic {
-            code: WorkflowActivationErrorCode::SnapshotTooLarge,
-            message: "durable workflow activation exceeds the session limit".to_string(),
-            recoverable: true,
-        });
+        return Err(
+            SnapshotTooLarge.recoverable("durable workflow activation exceeds the session limit")
+        );
     }
     let event_json = serde_json::json!({
         "type": "workflow.activated",

@@ -21,10 +21,7 @@ pub(in crate::handlers::agent::metrics) struct ChatTimelineFilter {
 pub(in crate::handlers::agent::metrics) fn normalize_model_filter(
     model: Option<&str>,
 ) -> Option<String> {
-    model
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
+    model.and_then(bamboo_domain::trim_nonempty_owned)
 }
 
 pub(in crate::handlers::agent::metrics) fn build_summary_filter(
@@ -62,11 +59,8 @@ pub(super) fn build_forward_filter(
     query: &ForwardMetricsQuery,
 ) -> bamboo_metrics::ForwardMetricsFilter {
     bamboo_metrics::ForwardMetricsFilter {
-        start_date: query.start_date,
-        end_date: query.end_date,
         endpoint: query.endpoint.clone(),
-        model: normalize_model_filter(query.model.as_deref()),
-        limit: normalize_limit(query.limit),
+        ..build_forward_grouped_filter(query)
     }
 }
 

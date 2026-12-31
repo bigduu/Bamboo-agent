@@ -1,5 +1,5 @@
 use super::fixtures::*;
-use bamboo_domain::{FunctionCall, Message, ToolCall};
+use bamboo_domain::{Message, ToolCall};
 use serde_json::{json, Value};
 
 #[test]
@@ -193,14 +193,7 @@ fn native_thinking_replay_preserves_effort_and_signature_fences() {
     session.add_message(Message::user("search"));
     let assistant = Message::assistant(
         "normalized",
-        Some(vec![ToolCall {
-            id: "tool_1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "get_weather".to_string(),
-                arguments: "{}".to_string(),
-            },
-        }]),
+        Some(vec![ToolCall::function("tool_1", "get_weather", "{}")]),
     );
     let anchor = assistant.id.clone();
     session.add_message(assistant);
@@ -262,14 +255,7 @@ fn interior_native_thinking_cannot_change_effort_or_bypass_replay_fences() {
         session.add_message(prior);
         let mut assistant = Message::assistant(
             "normalized",
-            Some(vec![ToolCall {
-                id: "tool_1".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "get_weather".to_string(),
-                    arguments: "{}".to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function("tool_1", "get_weather", "{}")]),
         );
         assistant.reasoning = Some("normalized private".to_string());
         assistant.reasoning_signature = Some("normalized signed".to_string());
@@ -330,14 +316,7 @@ fn native_replay_cannot_remove_normalized_signed_thinking() {
     session.add_message(Message::user("search"));
     let mut assistant = Message::assistant(
         "normalized",
-        Some(vec![ToolCall {
-            id: "tool_1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "get_weather".to_string(),
-                arguments: "{}".to_string(),
-            },
-        }]),
+        Some(vec![ToolCall::function("tool_1", "get_weather", "{}")]),
     );
     assistant.reasoning = Some("normalized private".to_string());
     assistant.reasoning_signature = Some("normalized signed".to_string());

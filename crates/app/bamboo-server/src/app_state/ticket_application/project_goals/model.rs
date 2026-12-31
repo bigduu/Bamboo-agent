@@ -10,6 +10,11 @@ Keep a concise plan of up to six steps. Status is todo, doing or done. Describe 
 the objective and acceptance. Count only verified evidence. Don't infer the contents of a ticket, read
 a file, claim an action was taken, provide links, quote secrets or ask for credentials.
 Choose one action:
+plan when can_plan=true and the empty board needs concrete deliverables. Include a proposed_plan array
+of 1 to 6 items ordered prerequisites first. Each item has title (100 chars), objective (400 chars),
+acceptance (one verifiable criterion, 400 chars) and depends_on (distinct ONE-BASED earlier item numbers,
+[] for independent work). Use distinct titles. This proposal requires owner review. Never claim creation.
+Omit proposed_plan for other actions.
 wait silently for normal execution or dependencies, or progress for a significant change.
 blocked with a separate nonempty blocker for a precise owner decision, broken dependency, stalled work,
 missing evidence or required approval. Never approve, reject, accept, change scope or override a pause.
@@ -30,6 +35,7 @@ pub(super) enum Action {
     Review,
     Complete,
     Advance,
+    Plan,
 }
 
 #[derive(Debug, Deserialize)]
@@ -42,6 +48,7 @@ pub(super) struct Decision {
     pub steps: Vec<Step>,
     pub next_minutes: u32,
     pub next_reason: String,
+    pub proposed_plan: Option<Vec<plan::Item>>,
     pub work_id: Option<String>,
     pub record_revision: Option<u64>,
 }
@@ -56,6 +63,10 @@ impl Decision {
             || d.steps.iter().any(|step| !safe(&step.text, 160))
             || d.blocker.is_some() != (d.action == Action::Blocked)
             || d.blocker.as_ref().is_some_and(|text| !safe(text, 400))
+            || match &d.proposed_plan {
+                Some(items) => d.action != Action::Plan || !plan::valid(items),
+                None => d.action == Action::Plan,
+            }
             || match d.action {
                 Action::Advance => {
                     d.work_id
@@ -77,6 +88,13 @@ impl Decision {
         facts: &evidence::Observation,
     ) -> Result<(), Reason> {
         match self.action {
+            Action::Plan
+                if mode != Mode::Manage
+                    || facts.data["scope"] != "project"
+                    || facts.data["board"] != "empty" =>
+            {
+                Err(Reason::Permission)
+            }
             Action::Advance
                 if mode != Mode::Manage
                     || !facts.candidates.iter().any(|(id, rev)| {
@@ -100,10 +118,11 @@ pub(super) async fn decide(
 ) -> Result<Decision, Reason> {
     let goal = &entry.goal;
     let context = json!({
-        "now":Utc::now(), "language":goal.language, "mode":goal.mode,
+        "now":Utc::now(), "language":goal.language, "mode":entry.check_mode(),
         "objective":goal.target.objective, "acceptance":goal.target.acceptance,
         "previous_progress":goal.progress, "steps":goal.steps, "previous_reason":goal.next_reason,
         "unchanged_since":(entry.marker.as_ref()==Some(&facts.marker)).then_some(entry.unchanged_since),
+        "can_plan":entry.check_mode()==Mode::Manage && goal.target.ticket_ids.is_empty() && goal.planned_tickets.is_empty() && facts.data["board"]=="empty",
         "evidence":facts.data,
     });
     let raw = proactive::answer(

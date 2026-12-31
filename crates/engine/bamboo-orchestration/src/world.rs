@@ -124,7 +124,7 @@ pub fn project(
 ) -> Result<ReadEnvelope<WorldView>> {
     let hash = content_hash(&canonical_bytes(&("world_v1", request.view, &request.id))?);
     if !(1..=MAX_ROWS).contains(&request.limit) {
-        return Err(Error::InvalidTransition("world limit must be 1..32".into()));
+        return Err(Error::invalid("world limit must be 1..32"));
     }
     if request.fixed_commit.as_deref().is_some_and(|c| c != commit)
         || request
@@ -289,14 +289,14 @@ impl<'a> Index<'a> {
                 .values()
                 .filter(|t| t.parent.is_none())
                 .collect()),
-            (View::Global, _) | (_, None) => Err(Error::InvalidTransition(
-                "only objective and focus require a Ticket id".into(),
+            (View::Global, _) | (_, None) => Err(Error::invalid(
+                "only objective and focus require a Ticket id",
             )),
             (view, Some(id)) => {
                 let root = snapshot
                     .tickets
                     .get(id)
-                    .ok_or_else(|| Error::InvalidTransition("Ticket not found".into()))?;
+                    .ok_or_else(|| Error::invalid("Ticket not found"))?;
                 let mut rows = vec![root];
                 if matches!(view, View::Objective) {
                     self.expand(&mut rows);

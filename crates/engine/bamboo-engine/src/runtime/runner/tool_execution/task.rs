@@ -26,9 +26,7 @@ pub(super) async fn maybe_apply_ticket_task(
     }
     let outcome = async {
         let plan = config.ticket_worker_plan.as_ref().ok_or_else(|| {
-            bamboo_tickets::Error::ScopeDenied(
-                "Ticket Worker requires a trusted LocalPlan permit".into(),
-            )
+            bamboo_tickets::Error::denied("Ticket Worker requires a trusted LocalPlan permit")
         })?;
         let args = serde_json::from_str(&tool_call.function.arguments)?;
         plan.apply_task(session, &tool_call.id, &args).await
@@ -66,26 +64,7 @@ pub(super) async fn track_task_progress(
     progress::track_task_progress(task_context, event_tx, session, tool_call, result, round).await;
 }
 
-pub(super) async fn maybe_handle_taskwrite(
-    tool_call: &ToolCall,
-    result: &ToolResult,
-    session: &mut Session,
-    session_id: &str,
-    event_tx: &mpsc::Sender<AgentEvent>,
-    config: &AgentLoopConfig,
-    task_context: &mut Option<TaskLoopContext>,
-) -> Option<ToolResult> {
-    taskwrite::maybe_handle_taskwrite(
-        tool_call,
-        result,
-        session,
-        session_id,
-        event_tx,
-        config,
-        task_context,
-    )
-    .await
-}
+pub(in crate::runtime::runner) use taskwrite::maybe_handle_taskwrite;
 
 #[cfg(test)]
 mod tests;

@@ -68,15 +68,15 @@ pub fn select(
         .tickets
         .get(work_id)
         .filter(|w| w.kind == TicketKind::Work)
-        .ok_or_else(|| Error::InvalidTransition("expected an existing Work".into()))?;
+        .ok_or_else(|| Error::invalid("expected an existing Work"))?;
     if work.state != WorkState::Ready
         || work.active_assignment.is_some()
         || !snapshot.objective_open(work)
         || work.blocked.is_some()
         || work.current_submission.is_some()
     {
-        return Err(Error::ResourceBlocked(
-            "Inspect the current Work and assignment before starting".into(),
+        return Err(Error::blocked(
+            "Inspect the current Work and assignment before starting",
         ));
     }
     let route = match_tools(work, has_workspace, needs)?;
@@ -86,8 +86,8 @@ pub fn select(
         .filter(|b| b.limits.is_some())
     {
         if !snapshot.project.links.contains_key(work_id) {
-            return Err(Error::ScopeDenied(
-                "Token limits require an attributable Work Project".into(),
+            return Err(Error::denied(
+                "Token limits require an attributable Work Project",
             ));
         }
         let floor = needs.map_or(1, |n| u64::from(n.minimum_tokens.get()));
@@ -104,7 +104,7 @@ fn match_tools(work: &Ticket, has_workspace: bool, needs: Option<&Requirements>)
     let tools = &work.contract.allowed_tools;
     bamboo_tickets::validate_native_tool_ceiling(tools.iter().map(String::as_str))?;
     if !file_scope_matches(work) {
-        return Err(Error::ScopeDenied("Required inputs need Read and Managed Write needs explicit required_new_files on this Ticket".into()));
+        return Err(Error::denied("Required inputs need Read and Managed Write needs explicit required_new_files on this Ticket"));
     }
     let mut reads = work
         .draft_brief
@@ -113,32 +113,32 @@ fn match_tools(work: &Ticket, has_workspace: bool, needs: Option<&Requirements>)
     let artifact = work.expected_artifact_sha256.is_some() || !work.required_new_files.is_empty();
     if let Some(needs) = needs {
         if needs.execute.is_empty() || needs.verify.is_empty() {
-            return Err(Error::InvalidTransition(
-                "Specify both execution and verification requirements".into(),
+            return Err(Error::invalid(
+                "Specify both execution and verification requirements",
             ));
         }
         if needs.execute.contains(&Execution::EditExisting)
             || needs.execute.contains(&Execution::RunCommand)
         {
-            return Err(Error::ScopeDenied("Ticket execution cannot edit existing files or run commands. Replan with a separately authorized Session, preserving Ticket ownership.".into()));
+            return Err(Error::ScopeDenied("Standard Ticket execution cannot edit existing files or run commands. Ask the owner to authorize a coding Run on the exact Project checkout.".into()));
         }
         if needs.execute.contains(&Execution::CreateFiles) && !tools.contains("Write") {
-            return Err(Error::ScopeDenied(
-                "Creation requires owner-declared new files and Write".into(),
+            return Err(Error::denied(
+                "Creation requires owner-declared new files and Write",
             ));
         }
         if needs.verify.contains(&Verification::RunTests) {
-            return Err(Error::ScopeDenied("Ticket verification cannot run tests. Arrange a separately authorized check of the exact revision before accepting.".into()));
+            return Err(Error::ScopeDenied("Standard Ticket verification cannot run tests. Ask the owner to authorize a coding Run and check the exact revision before accepting.".into()));
         }
         if needs.verify.contains(&Verification::Artifact) && !artifact {
-            return Err(Error::ScopeDenied(
-                "Artifact verification requires a declared file or expected digest".into(),
+            return Err(Error::denied(
+                "Artifact verification requires a declared file or expected digest",
             ));
         }
         reads |= needs.verify.contains(&Verification::ReadSources);
         if (reads || needs.execute.contains(&Execution::ReadFiles)) && !tools.contains("Read") {
-            return Err(Error::ScopeDenied(
-                "Reading sources requires Read in the current Ticket contract".into(),
+            return Err(Error::denied(
+                "Reading sources requires Read in the current Ticket contract",
             ));
         }
     }
@@ -147,8 +147,8 @@ fn match_tools(work: &Ticket, has_workspace: bool, needs: Option<&Requirements>)
     } else if tools.len() == 1 {
         Executor::TaskChild
     } else {
-        return Err(Error::ScopeDenied(
-            "Prepare an explicit isolated worktree for file tools".into(),
+        return Err(Error::denied(
+            "Prepare an explicit isolated worktree for file tools",
         ));
     };
     Ok(Route {

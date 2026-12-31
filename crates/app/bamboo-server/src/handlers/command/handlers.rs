@@ -59,12 +59,11 @@ async fn session_resource_context(
     legacy_workspace_path: Option<&str>,
 ) -> Result<SessionResourceContext, AppError> {
     if legacy_workspace_path.is_some_and(|value| !value.trim().is_empty()) {
-        return Err(AppError::BadRequest(
-            "workspace_path is deprecated; provide session_id so workspace access is session-bound"
-                .to_string(),
+        return Err(AppError::bad_request(
+            "workspace_path is deprecated; provide session_id so workspace access is session-bound",
         ));
     }
-    let Some(session_id) = session_id.map(str::trim).filter(|value| !value.is_empty()) else {
+    let Some(session_id) = session_id.and_then(bamboo_domain::trim_nonempty) else {
         return Ok(SessionResourceContext {
             workspace: None,
             project_id: None,
@@ -75,45 +74,15 @@ async fn session_resource_context(
         .load_session(session_id)
         .await
         .ok_or_else(|| AppError::NotFound(format!("Session '{session_id}'")))?;
-    let project_id =
-        match bamboo_engine::project_context::ProjectContextResolver::session_project_identity(
-            &session,
-        ) {
-            bamboo_engine::project_context::SessionProjectIdentity::Assigned(project_id) => {
-                Some(project_id)
-            }
-            bamboo_engine::project_context::SessionProjectIdentity::Unassigned => None,
-            bamboo_engine::project_context::SessionProjectIdentity::Invalid { raw, message } => {
-                return Err(AppError::BadRequest(format!(
-                    "Session carries an invalid Project identity '{raw}': {message}"
-                )));
-            }
-        };
-    let persisted_workspace = (session
-        .metadata
-        .get(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
-        .map(String::as_str)
-        != Some(bamboo_engine::project_context::WorkspaceSource::ProjectDefault.as_str()))
-    .then(|| session.workspace_path_meta())
-    .flatten();
+    let project_id = crate::project_context::resource_project_id(&session)?;
+    let persisted_workspace = crate::project_context::session_workspace_override(&session);
     let workspace = crate::project_context::validate_workspace_assignment_with_resolver(
         &app_state.project_store,
         project_id.as_ref(),
         persisted_workspace.as_deref(),
         &app_state.workspace_resolver,
     )
-    .map_err(|error| match error {
-        crate::project_context::ProjectWorkspaceValidationError::Invalid { .. }
-        | crate::project_context::ProjectWorkspaceValidationError::Store(
-            bamboo_projects::ProjectStoreError::AmbiguousWorkspace(_),
-        )
-        | crate::project_context::ProjectWorkspaceValidationError::Conflict { .. } => {
-            AppError::BadRequest(error.to_string())
-        }
-        crate::project_context::ProjectWorkspaceValidationError::Store(error) => {
-            AppError::InternalError(anyhow::anyhow!(error))
-        }
-    })?;
+    .map_err(crate::project_context::ProjectWorkspaceValidationError::into_resource_error)?;
     let project_home = if let Some(project_id) = project_id.as_ref() {
         app_state.project_store.get(project_id).map_err(|error| {
             AppError::BadRequest(format!("Assigned Project is unavailable: {error}"))
@@ -230,7 +199,7 @@ pub async fn get_command(
         }
         "workflow" => {
             if !is_safe_workflow_name(&id) {
-                return Err(AppError::BadRequest("Invalid workflow name".to_string()));
+                return Err(AppError::bad_request("Invalid workflow name"));
             }
 
             let store = scoped_skill_store(app_state.get_ref(), &context).await?;

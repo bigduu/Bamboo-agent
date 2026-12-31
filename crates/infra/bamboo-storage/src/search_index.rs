@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use tokio::task;
 
-use bamboo_domain::{Role, Session, SessionKind};
+use bamboo_domain::{Session, SessionKind};
 
 mod append;
 mod delta;
@@ -1480,7 +1480,7 @@ fn build_message_fts_query(query: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_domain::{ConversationSummary, FunctionCall, Message, ToolCall};
+    use bamboo_domain::{ConversationSummary, Message, Role, ToolCall};
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -1522,14 +1522,11 @@ mod tests {
             let result_message_id = format!("history-result-message-{index}");
             let mut call_message = Message::assistant(
                 "",
-                Some(vec![ToolCall {
-                    id: call_id.clone(),
-                    tool_type: "function".to_string(),
-                    function: FunctionCall {
-                        name: tool_name.to_string(),
-                        arguments: json!({"action":action}).to_string(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(
+                    call_id.clone(),
+                    tool_name.to_string(),
+                    json!({"action":action}).to_string(),
+                )]),
             );
             call_message.id = call_message_id.clone();
             let mut result_message = Message::tool_result(&call_id, "generated result");
@@ -1543,14 +1540,11 @@ mod tests {
         let ordinary_call_id = "root-read-messages";
         let mut ordinary_call = Message::assistant(
             "ordinary root viewer call",
-            Some(vec![ToolCall {
-                id: ordinary_call_id.to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "session_history".to_string(),
-                    arguments: json!({"action":"read_messages","session_id":"target"}).to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                ordinary_call_id.to_string(),
+                "session_history",
+                json!({"action":"read_messages","session_id":"target"}).to_string(),
+            )]),
         );
         ordinary_call.id = "ordinary-call-message".to_string();
         let mut ordinary_result = Message::tool_result(ordinary_call_id, "ordinary result");
@@ -2079,9 +2073,7 @@ mod tests {
     #[tokio::test]
     async fn current_search_schema_allows_store_reopen_while_writer_is_active() {
         let temp = TempDir::new().unwrap();
-        let first = crate::SessionStoreV2::new(temp.path().to_path_buf())
-            .await
-            .unwrap();
+        let first = crate::SessionStoreV2::for_test(temp.path()).await;
         let session = sample_session();
         first.search_index().upsert_session(&session).await.unwrap();
         let mut writer = open_db(&temp.path().join("session_search.db")).unwrap();

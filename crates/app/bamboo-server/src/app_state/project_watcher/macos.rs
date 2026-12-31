@@ -451,6 +451,7 @@ mod tests {
     use super::*;
     use crate::app_state::project_watcher::ProjectResourceWatcher;
     use bamboo_engine::events::AccountEventSink;
+    use bamboo_infrastructure::test_support::{await_within, within_secs};
     use bamboo_projects::ProjectStore;
     use std::sync::Arc;
 
@@ -487,13 +488,12 @@ mod tests {
         )
         .unwrap();
         let mut native = entered.recv_timeout(DEADLINE).unwrap();
-        tokio::time::timeout(DEADLINE, async {
+        await_within(DEADLINE, async {
             while !native.handoff.lock().unwrap().live {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
 
         std::fs::write(&settings, "updated").unwrap();
         tokio::time::timeout(Duration::from_secs(3), updates.recv())
@@ -513,10 +513,7 @@ mod tests {
 
         std::fs::write(&settings, "another edit").unwrap();
         native.handle_event(echo());
-        tokio::time::timeout(Duration::from_secs(3), updates.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        within_secs(3, updates.recv()).await.unwrap();
         assert!(tokio::time::timeout(INTERVAL * 2, updates.recv())
             .await
             .is_err());
@@ -555,10 +552,7 @@ mod tests {
         entered.recv_timeout(DEADLINE).unwrap();
         // Entire namespace removed before the first fallback scan.
         std::fs::remove_file(settings).unwrap();
-        tokio::time::timeout(DEADLINE, updates.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        await_within(DEADLINE, updates.recv()).await.unwrap();
         assert_eq!(
             store.get(&project.id).unwrap().resource_revision,
             project.resource_revision + 1
@@ -566,10 +560,7 @@ mod tests {
         let commands = home.join("commands");
         std::fs::create_dir_all(&commands).unwrap();
         std::fs::write(commands.join("example.md"), "one").unwrap();
-        tokio::time::timeout(DEADLINE, updates.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        await_within(DEADLINE, updates.recv()).await.unwrap();
         assert_eq!(
             store.get(&project.id).unwrap().resource_revision,
             project.resource_revision + 2

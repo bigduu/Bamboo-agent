@@ -65,13 +65,10 @@ impl SupervisorAuthorityProof {
 }
 
 fn conflict(message: impl Into<String>) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::WouldBlock,
-        SessionAuthorityConflict(format!(
-            "Supervisor authority changed or unavailable: {}",
-            message.into()
-        )),
-    )
+    SessionAuthorityConflict::would_block(format!(
+        "Supervisor authority changed or unavailable: {}",
+        message.into()
+    ))
 }
 
 impl SessionStoreV2 {
@@ -214,14 +211,10 @@ impl SessionStoreV2 {
         &self,
         directory: &Path,
         incoming: &Session,
-        prepared: bool,
         guards: &Arc<DefaultWriterGuards>,
     ) -> io::Result<()> {
-        if prepared {
-            self.write_default_supervisor_proof(directory, incoming, ProofState::Committed, guards)
-                .await?;
-        }
-        Ok(())
+        self.write_default_supervisor_proof(directory, incoming, ProofState::Committed, guards)
+            .await
     }
 
     pub(super) async fn prepare_supervisor_management_proof(

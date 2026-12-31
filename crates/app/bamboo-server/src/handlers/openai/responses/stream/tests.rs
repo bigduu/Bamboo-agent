@@ -1,12 +1,12 @@
 use serde_json::Value;
 
 use super::super::output::{build_completed_response, build_output_items};
-use super::errors::map_provider_error;
 use super::events::{
     completed_event, created_event, done_sse_bytes, event_to_sse_bytes, failed_sse_bytes,
     output_text_delta_event,
 };
 use crate::error::AppError;
+use crate::handlers::openai::forward::map_provider_error;
 
 fn decode_sse_event(bytes: bytes::Bytes) -> (String, Value) {
     let payload = std::str::from_utf8(&bytes).expect("sse bytes should be utf8");

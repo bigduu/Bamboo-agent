@@ -36,6 +36,48 @@ fn workspace(path: &str, plan: &ConditionWait) -> Option<std::path::PathBuf> {
     Some(dir)
 }
 
+/// Require a descendant in the assigned linked checkout and verify origin
+/// against the owner selection before any authenticated forge request.
+pub(crate) async fn correction_head(
+    checkout: &bamboo_tickets::ExecutionWorkspace,
+    plan: &ConditionWait,
+) -> Option<String> {
+    let path = checkout.worktree.clone();
+    let mut bound = plan.clone();
+    let head = tokio::task::spawn_blocking(move || {
+        let output = git::command_by(
+            Path::new(&path),
+            &["rev-parse", "--verify", "HEAD"],
+            Instant::now() + Duration::from_secs(3),
+        )
+        .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let head = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+        bound.head = Some(head.clone());
+        bamboo_orchestration::conditions::validate(&bound).ok()?;
+        workspace(&path, &bound)?;
+        Some(head)
+    })
+    .await
+    .ok()??;
+    bamboo_engine::ticket_worker_plan::files::verify_continuation_workspace(checkout.clone())
+        .await
+        .ok()?;
+    Some(head)
+}
+
+fn current_review(node: &Value, plan: &ConditionWait, state: &str) -> bool {
+    node["latestReviews"]["nodes"]
+        .as_array()
+        .is_some_and(|reviews| {
+            reviews.iter().any(|review| {
+                review["state"] == state && review["commit"]["oid"].as_str() == plan.head.as_deref()
+            })
+        })
+}
+
 fn verdict(plan: &ConditionWait, kind: Kind, node: &Value) -> Obs {
     if !node.is_object() {
         return Obs::Unavailable;
@@ -66,18 +108,7 @@ fn verdict(plan: &ConditionWait, kind: Kind, node: &Value) -> Obs {
         Kind::ReviewPassed => match node["reviewDecision"].as_str() {
             // The repository decision can survive a later push. An old
             // approval cannot be reused as evidence for the requested head.
-            Some("APPROVED")
-                if node["latestReviews"]["nodes"]
-                    .as_array()
-                    .is_some_and(|reviews| {
-                        reviews.iter().any(|review| {
-                            review["state"] == "APPROVED"
-                                && review["commit"]["oid"].as_str() == plan.head.as_deref()
-                        })
-                    }) =>
-            {
-                Obs::Satisfied
-            }
+            Some("APPROVED") if current_review(node, plan, "APPROVED") => Obs::Satisfied,
             Some("CHANGES_REQUESTED") => Obs::Failed,
             _ => Obs::Pending,
         },
@@ -150,85 +181,17 @@ pub(crate) async fn observe(
         gitlab::observe(plan, values, evidence).await;
         return;
     }
-    let Some((owner, repo)) = plan.repository.as_deref().and_then(|r| r.split_once('/')) else {
-        return;
-    };
-    let Ok(Some(token)) = tokio::task::spawn_blocking(forge::credential_token).await else {
-        return;
-    };
-    let mut query =
-        String::from("query($owner:String!, $repo:String!){repository(owner:$owner,name:$repo){");
-    let mut pr = false;
-    for (i, c) in plan
-        .conditions
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.kind.forge())
-    {
-        let Ok(number) = c.target.parse::<i32>() else {
-            return;
-        };
-        if c.kind == Kind::IssueClosed {
-            query.push_str(&format!("i{i}:issue(number:{number}){{closed closedAt}} "));
-        } else if !pr {
-            query.push_str(&format!("pr:pullRequest(number:{number})"));
-            query.push_str("{state createdAt headRefOid baseRefName merged mergedAt mergeCommit{oid} reviewDecision latestReviews(first:50){nodes{state commit{oid}}} commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}} ");
-            pr = true;
-        }
-    }
-    query.push_str("}}");
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    else {
-        return;
-    };
-    let result = client
-        .post("https://api.github.com/graphql")
-        .bearer_auth(token)
-        .header("User-Agent", "bamboo-delivery")
-        .json(&json!({"query":query,"variables":{"owner":owner,"repo":repo}}))
-        .send()
-        .await;
-    let Ok(mut response) = result else {
-        for (c, v) in plan.conditions.iter().zip(values) {
-            if c.kind.forge() {
-                *v = Obs::Pending;
+    let reply = match github(plan).await {
+        Ok(reply) => reply,
+        Err(status) => {
+            for (condition, value) in plan.conditions.iter().zip(values) {
+                if condition.kind.forge() {
+                    *value = status;
+                }
             }
-        }
-        return;
-    };
-    if response.status().is_server_error()
-        || response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-    {
-        for (c, v) in plan
-            .conditions
-            .iter()
-            .zip(values)
-            .filter(|(c, _)| c.kind.forge())
-        {
-            let _ = c;
-            *v = Obs::Pending
-        }
-        return;
-    }
-    if !response.status().is_success() {
-        return;
-    }
-    let mut bytes = Vec::new();
-    while let Ok(Some(chunk)) = response.chunk().await {
-        if bytes.len() + chunk.len() > 64 * 1024 {
             return;
         }
-        bytes.extend_from_slice(&chunk);
-    }
-    let Ok(reply) = serde_json::from_slice::<Value>(&bytes) else {
-        return;
     };
-    if reply.get("errors").is_some() {
-        return;
-    }
     let repo = &reply["data"]["repository"];
     for (i, c) in plan
         .conditions
@@ -255,6 +218,131 @@ pub(crate) async fn observe(
         }
         evidence.insert(i, item);
     }
+}
+
+/// Read a single GitHub snapshot. The same bounded query feeds waits and
+/// coding handoffs. Neither path requests arbitrary review or check text.
+async fn github(plan: &ConditionWait) -> Result<Value, Obs> {
+    let Some((owner, repo)) = plan.repository.as_deref().and_then(|r| r.split_once('/')) else {
+        return Err(Obs::Unavailable);
+    };
+    let Ok(Some(token)) = tokio::task::spawn_blocking(forge::credential_token).await else {
+        return Err(Obs::Unavailable);
+    };
+    let mut query = String::from(
+        "query($owner:String!, $repo:String!){repository(owner:$owner,name:$repo){nameWithOwner ",
+    );
+    let mut pr = false;
+    for (i, c) in plan
+        .conditions
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.kind.forge())
+    {
+        let Ok(number) = c.target.parse::<i32>() else {
+            return Err(Obs::Unavailable);
+        };
+        if c.kind == Kind::IssueClosed {
+            query.push_str(&format!("i{i}:issue(number:{number}){{closed closedAt}} "));
+        } else if !pr {
+            query.push_str(&format!("pr:pullRequest(number:{number})"));
+            query.push_str("{number state isDraft headRefName headRepository{nameWithOwner} createdAt headRefOid baseRefName merged mergedAt mergeCommit{oid} reviewDecision latestReviews(first:50){nodes{state commit{oid}}} commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}} ");
+            pr = true;
+        }
+    }
+    query.push_str("}}");
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return Err(Obs::Unavailable);
+    };
+    let result = client
+        .post("https://api.github.com/graphql")
+        .bearer_auth(token)
+        .header("User-Agent", "bamboo-delivery")
+        .json(&json!({"query":query,"variables":{"owner":owner,"repo":repo}}))
+        .send()
+        .await;
+    let mut response = result.map_err(|_| Obs::Pending)?;
+    if response.status().is_server_error()
+        || response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        return Err(Obs::Pending);
+    }
+    if !response.status().is_success() {
+        return Err(Obs::Unavailable);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| Obs::Unavailable)? {
+        if bytes.len() + chunk.len() > 64 * 1024 {
+            return Err(Obs::Unavailable);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let Ok(reply) = serde_json::from_slice::<Value>(&bytes) else {
+        return Err(Obs::Unavailable);
+    };
+    if reply.get("errors").is_some() {
+        return Err(Obs::Unavailable);
+    }
+    Ok(reply)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChangeChecks {
+    pub ci: Obs,
+    pub review: Obs,
+    pub approval_required: bool,
+}
+
+/// A correction can only follow the original branch of an open, non-draft
+/// PR. A carried-over request for changes is no more current than an old vote.
+pub(crate) fn change_checks(
+    plan: &ConditionWait,
+    branch: &str,
+    reply: &Value,
+) -> Result<ChangeChecks, Obs> {
+    let repo = &reply["data"]["repository"];
+    let node = &repo["pr"];
+    let same_repo = |value: &Value| {
+        value
+            .as_str()
+            .zip(plan.repository.as_deref())
+            .is_some_and(|(actual, expected)| actual.eq_ignore_ascii_case(expected))
+    };
+    if !node.is_object() || node["state"] != "OPEN" || node["isDraft"] != false {
+        return Err(Obs::Unavailable);
+    }
+    if !same_repo(&repo["nameWithOwner"])
+        || !same_repo(&node["headRepository"]["nameWithOwner"])
+        || node["number"].as_u64().map(|v| v.to_string()).as_ref()
+            != plan.conditions.first().map(|c| &c.target)
+        || node["headRefName"] != branch
+    {
+        return Err(Obs::RevisionChanged);
+    }
+    let ci = verdict(plan, Kind::CiPassed, node);
+    if ci == Obs::RevisionChanged {
+        return Err(ci);
+    }
+    let mut review = verdict(plan, Kind::ReviewPassed, node);
+    if review == Obs::Failed && !current_review(node, plan, "CHANGES_REQUESTED") {
+        review = Obs::Pending;
+    }
+    Ok(ChangeChecks {
+        ci,
+        review,
+        approval_required: review == Obs::Pending && !node["reviewDecision"].is_null(),
+    })
+}
+
+pub(crate) async fn observe_change(
+    plan: &ConditionWait,
+    branch: &str,
+) -> Result<ChangeChecks, Obs> {
+    change_checks(plan, branch, &github(plan).await?)
 }
 
 #[cfg(test)]

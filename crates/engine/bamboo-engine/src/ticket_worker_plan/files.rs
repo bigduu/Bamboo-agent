@@ -44,13 +44,11 @@ async fn verify_git_workspace(
                 .args(args)
                 .output()?;
             if !output.status.success() {
-                return Err(Error::ScopeDenied(
-                    "Git workspace identity cannot be verified".into(),
-                ));
+                return Err(Error::denied("Git workspace identity cannot be verified"));
             }
             String::from_utf8(output.stdout)
                 .map(|s| s.trim().to_owned())
-                .map_err(|_| Error::ScopeDenied("Git workspace identity is not UTF-8".into()))
+                .map_err(|_| Error::denied("Git workspace identity is not UTF-8"))
         }
         fn common_dir(path: &str) -> Result<std::path::PathBuf> {
             Ok(Path::new(&git(
@@ -71,8 +69,8 @@ async fn verify_git_workspace(
                 != root
             || git(&workspace.worktree, &["symbolic-ref", "--short", "HEAD"])? != workspace.branch
         {
-            return Err(Error::ScopeDenied(
-                "Assignment must use its exact isolated repo/base/branch/worktree".into(),
+            return Err(Error::denied(
+                "Assignment must use its exact isolated repo/base/branch/worktree",
             ));
         }
         let common = common_dir(&workspace.worktree)?;
@@ -86,8 +84,8 @@ async fn verify_git_workspace(
         if git_dir.parent() != Some(common.join("worktrees").as_path())
             || common != common_dir(&workspace.repo)?
         {
-            return Err(Error::ScopeDenied(
-                "Assignment must use its exact isolated repo/base/branch/worktree".into(),
+            return Err(Error::denied(
+                "Assignment must use its exact isolated repo/base/branch/worktree",
             ));
         }
         let base = workspace.base_commit.as_str();
@@ -103,14 +101,14 @@ async fn verify_git_workspace(
             git(&workspace.worktree, &["rev-parse", "HEAD"])? == base
         };
         if !base_matches {
-            return Err(Error::ScopeDenied(
-                "Assignment must use its exact isolated repo/base/branch/worktree".into(),
+            return Err(Error::denied(
+                "Assignment must use its exact isolated repo/base/branch/worktree",
             ));
         }
         Ok(())
     })
     .await
-    .map_err(|_| Error::AuthorityUnavailable("workspace preflight stopped".into()))?
+    .map_err(|_| Error::unavailable("workspace preflight stopped"))?
 }
 
 #[derive(Clone, Deserialize)]
@@ -179,9 +177,7 @@ fn operation(request: &FileRequest, read_mode: ReadMode) -> Result<FileOperation
                 expected_sha256: request.expected_sha256.clone(),
             })
         }
-        _ => Err(Error::ScopeDenied(
-            "unsupported Ticket file operation".into(),
-        )),
+        _ => Err(Error::denied("unsupported Ticket file operation")),
     }
 }
 
@@ -194,9 +190,7 @@ pub fn apply_host_file_request(
     ceiling: &[String],
 ) -> Result<FileReply> {
     if caller.kind != SessionKind::Child {
-        return Err(Error::ScopeDenied(
-            "remote Work files require a Child".into(),
-        ));
+        return Err(Error::denied("remote Work files require a Child"));
     }
     apply_file_request(
         service,
@@ -222,27 +216,25 @@ fn apply_file_request(
         .as_object()
         .filter(|o| o.len() == 1)
         .and_then(|o| o.get(TICKET_FILE_ACTION))
-        .ok_or_else(|| Error::ScopeDenied("invalid file callback".into()))?;
+        .ok_or_else(|| Error::denied("invalid file callback"))?;
     let request: FileRequest = serde_json::from_value(body.clone())?;
     if !ceiling.contains(&request.tool) {
-        return Err(Error::ScopeDenied(
-            "file tool outside immutable native ceiling".into(),
-        ));
+        return Err(Error::denied("file tool outside immutable native ceiling"));
     }
     let assignment = caller
         .metadata
         .get(TICKET_LOCAL_PLAN_KEY)
-        .ok_or_else(|| Error::ScopeDenied("Child has no Ticket capability".into()))?;
+        .ok_or_else(|| Error::denied("Child has no Ticket capability"))?;
     let plan = TicketWorkerPlan::from_receipt_identity(Arc::new(service.clone()), assignment)?;
     if !plan.matches_dispatch_session(caller) || run_id != plan.run_id {
-        return Err(Error::ScopeDenied("file callback Run changed".into()));
+        return Err(Error::denied("file callback Run changed"));
     }
     let op = operation(&request, read_mode)?;
     if request.tool == "Write" {
         let args: WriteArgs = serde_json::from_value(request.arguments)?;
         if let Some(source) = args.proposal {
             if !ceiling.iter().any(|tool| tool == "Read") {
-                return Err(Error::ScopeDenied("Patch source requires Read".into()));
+                return Err(Error::denied("Patch source requires Read"));
             }
             return service.workspace_patch(&plan.authority, call_id, &op, &source);
         }
@@ -275,15 +267,15 @@ impl FileEndpoint {
             return Ok(None);
         };
         let resources = bamboo_tools::LocalTaskResources::current().ok_or_else(|| {
-            ToolError::Execution("local Ticket files require an owned execution scope".into())
+            ToolError::execution("local Ticket files require an owned execution scope")
         })?;
         let identity = resources.identity();
         if identity.session_id != child.id
             || identity.run_id != *run_id
             || identity.child_birth != child.created_at
         {
-            return Err(ToolError::Execution(
-                "local Ticket resource identity changed".into(),
+            return Err(ToolError::execution(
+                "local Ticket resource identity changed",
             ));
         }
         Ok(Some(resources))
@@ -300,8 +292,7 @@ impl FileEndpoint {
                     .subagent_call(arguments, call_id)
                     .await
                     .map_err(ToolError::Execution)?;
-                serde_json::from_value(result)
-                    .map_err(|error| ToolError::Execution(error.to_string()))
+                serde_json::from_value(result).map_err(ToolError::execution)
             }
             Self::Local {
                 service,
@@ -344,12 +335,10 @@ async fn run_owned_file_request(
             tokio::task::spawn_blocking(operation)
                 .await
                 .map_err(|error| ToolError::Execution(format!("Ticket file task failed: {error}")))?
-                .map_err(|error| ToolError::Execution(error.to_string()))
+                .map_err(ToolError::execution)
         })
-        .map_err(|error| ToolError::Execution(error.to_string()))?;
-    receiver
-        .await
-        .map_err(|error| ToolError::Execution(error.to_string()))?
+        .map_err(ToolError::execution)?;
+    receiver.await.map_err(ToolError::execution)?
 }
 
 const FILE_RETRY_WINDOW: usize = 32;
@@ -393,18 +382,18 @@ impl FileCallState {
     ) -> std::result::Result<FileRequest, ToolError> {
         if let Some(original) = self.retained.get(id).or_else(|| self.read_requests.get(id)) {
             if original.tool != request.tool || original.arguments != request.arguments {
-                return Err(ToolError::Execution("idempotency_conflict".into()));
+                return Err(ToolError::execution("idempotency_conflict"));
             }
             request = original.clone();
         } else if request.tool == "Write" {
             let args: WriteArgs = serde_json::from_value(request.arguments.clone())
-                .map_err(|e| ToolError::InvalidArguments(e.to_string()))?;
+                .map_err(ToolError::invalid_arguments)?;
             // Only a new proposal needs a cached Read. A retained Write
             // retries its exact callback, even after the Read cache rotates.
             if let Some(source) = args.proposal {
                 if self.hashes.get(&source.file_path) != Some(&source.sha256) {
-                    return Err(ToolError::InvalidArguments(
-                        "Read the exact patch source and use its current SHA-256 first".into(),
+                    return Err(ToolError::invalid_arguments(
+                        "Read the exact patch source and use its current SHA-256 first",
                     ));
                 }
             }
@@ -417,7 +406,7 @@ impl FileCallState {
             // Never evict immutable Write inputs or reinterpret their retries
             // after another Read changes the remembered source hash.
             if self.retained.len() >= FILE_RETRY_WINDOW {
-                return Err(ToolError::Execution("file call budget exceeded".into()));
+                return Err(ToolError::execution("file call budget exceeded"));
             }
             self.retained.insert(id.into(), request.clone());
         }
@@ -433,6 +422,12 @@ pub struct RemoteFileExecutor {
     state: Mutex<FileCallState>,
 }
 impl RemoteFileExecutor {
+    // Route Session operations through the same checked port even when the
+    // Assignment has an additional permit for native coding operations.
+    fn is_session_operation(call: &ToolCall) -> bool {
+        matches!(call.function.name.as_str(), "Task" | "session_message")
+    }
+
     pub fn new(
         inner: Arc<dyn ToolExecutor>,
         host: HostBridge,
@@ -448,8 +443,22 @@ impl RemoteFileExecutor {
             state: Mutex::new(FileCallState::default()),
         })
     }
+    // Messaging is a separate capability of the live local Child, never part
+    // of the Ticket file ceiling and never forwarded over the remote bridge.
+    fn permits(&self, name: &str) -> bool {
+        self.tools.contains(name)
+            || (name == "session_message"
+                && matches!(self.endpoint, FileEndpoint::Local { .. })
+                && self
+                    .inner
+                    .framework_session_tool_for_exact(name)
+                    .is_some_and(|proof| {
+                        proof.kind() == bamboo_agent_core::tools::FrameworkSessionToolKind::Message
+                            && proof.is_current()
+                    }))
+    }
     fn permitted(&self, call: &ToolCall) -> std::result::Result<(), ToolError> {
-        if self.tools.contains(&call.function.name) {
+        if self.permits(&call.function.name) {
             Ok(())
         } else {
             Err(ToolError::NotFound(call.function.name.clone()))
@@ -459,8 +468,8 @@ impl RemoteFileExecutor {
 #[async_trait::async_trait]
 impl ToolExecutor for RemoteFileExecutor {
     async fn execute(&self, _: &ToolCall) -> std::result::Result<ToolResult, ToolError> {
-        Err(ToolError::Execution(
-            "Ticket file execution needs a bound Run context".into(),
+        Err(ToolError::execution(
+            "Ticket file execution needs a bound Run context",
         ))
     }
     async fn execute_with_context_outcome(
@@ -470,14 +479,14 @@ impl ToolExecutor for RemoteFileExecutor {
     ) -> std::result::Result<ToolOutcome, ToolError> {
         self.permitted(call)?;
         if ctx.session_id != Some(self.session_id.as_str()) || ctx.tool_call_id != call.id {
-            return Err(ToolError::Execution("Ticket file context changed".into()));
+            return Err(ToolError::execution("Ticket file context changed"));
         }
         self.endpoint.local_resources()?;
-        if call.function.name == "Task" {
+        if Self::is_session_operation(call) {
             return self.inner.execute_with_context_outcome(call, ctx).await;
         }
-        let args: Value = serde_json::from_str(&call.function.arguments)
-            .map_err(|e| ToolError::InvalidArguments(e.to_string()))?;
+        let args: Value =
+            serde_json::from_str(&call.function.arguments).map_err(ToolError::invalid_arguments)?;
         if let Some(outcome) = self
             .inner
             .check_permissions_for_resolved(call, &call.function.name, &args, &ctx)
@@ -488,7 +497,7 @@ impl ToolExecutor for RemoteFileExecutor {
         let path = args
             .get("file_path")
             .and_then(Value::as_str)
-            .ok_or_else(|| ToolError::InvalidArguments("file_path missing".into()))?;
+            .ok_or_else(|| ToolError::invalid_arguments("file_path missing"))?;
         let hash = if call.function.name == "Write" {
             self.state
                 .lock()
@@ -505,7 +514,7 @@ impl ToolExecutor for RemoteFileExecutor {
             expected_sha256: hash.clone(),
         };
         let read_mode = self.endpoint.read_mode();
-        operation(&request, read_mode).map_err(|e| ToolError::InvalidArguments(e.to_string()))?;
+        operation(&request, read_mode).map_err(ToolError::invalid_arguments)?;
         let request = self
             .state
             .lock()
@@ -527,13 +536,10 @@ impl ToolExecutor for RemoteFileExecutor {
             .expect("file retry state")
             .hashes
             .insert(path.into(), reply.sha256.clone());
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result: serde_json::to_string(&reply)
-                .map_err(|e| ToolError::Execution(e.to_string()))?,
-            display_preference: None,
-            images: Vec::new(),
-        }))
+        Ok(ToolOutcome::Completed(ToolResult::text(
+            true,
+            serde_json::to_string(&reply).map_err(ToolError::execution)?,
+        )))
     }
     async fn execute_with_context(
         &self,
@@ -554,7 +560,7 @@ impl ToolExecutor for RemoteFileExecutor {
     }
     fn list_tools(&self) -> Vec<ToolSchema> {
         let mut schemas = self.inner.list_tools();
-        schemas.retain(|s| self.tools.contains(&s.function.name));
+        schemas.retain(|s| self.permits(&s.function.name));
         for schema in &mut schemas {
             match schema.function.name.as_str() {
                 "Read" => {
@@ -589,9 +595,123 @@ impl ToolExecutor for RemoteFileExecutor {
 /// with the remote route; only its authority transport differs.
 pub struct LocalFileExecutor {
     executor: RemoteFileExecutor,
+    coding: Option<(Arc<TicketWorkerPlan>, bamboo_tickets::ExecutionWorkspace)>,
 }
 
 impl LocalFileExecutor {
+    /// Only a Host-owned managed Run may attach its live Assignment permit.
+    /// The shared native contract decoder remains closed to these tools.
+    pub(crate) fn enable_coding(
+        &mut self,
+        plan: Arc<TicketWorkerPlan>,
+        workspace: bamboo_tickets::ExecutionWorkspace,
+    ) -> Result<()> {
+        for name in bamboo_tickets::MANAGED_CODING_TOOLS
+            .into_iter()
+            .chain(["Read"])
+        {
+            plan.service.authorize_tool(&plan.authority, name)?;
+            if !self.is_builtin(name) {
+                return Err(Error::ScopeDenied(format!(
+                    "Missing native coding tool {name}"
+                )));
+            }
+        }
+        self.executor
+            .tools
+            .extend(bamboo_tickets::MANAGED_CODING_TOOLS.map(str::to_owned));
+        self.coding = Some((plan, workspace));
+        Ok(())
+    }
+
+    fn is_builtin(&self, name: &str) -> bool {
+        self.executor
+            .inner
+            .exact_tool_owner(name)
+            .is_some_and(|owner| owner.local_tool_is_native_builtin(name))
+    }
+
+    async fn execute_coding(
+        &self,
+        call: &ToolCall,
+        ctx: ToolExecutionContext<'_>,
+    ) -> std::result::Result<ToolOutcome, ToolError> {
+        let name = call.function.name.as_str();
+        self.executor.permitted(call)?;
+        let Some((plan, workspace)) = &self.coding else {
+            return Err(ToolError::NotFound(name.into()));
+        };
+        if ctx.session_id != Some(self.executor.session_id.as_str())
+            || ctx.tool_call_id != call.id
+            || ctx.plan_read_only
+            || !self.is_builtin(name)
+        {
+            return Err(ToolError::Execution(
+                "Coding tool owner or Run changed".into(),
+            ));
+        }
+        self.executor.endpoint.local_resources()?;
+        let denied = |e: Error| ToolError::Execution(e.to_string());
+        plan.service
+            .authorize_tool(&plan.authority, name)
+            .map_err(denied)?;
+        verify_continuation_workspace(workspace.clone())
+            .await
+            .map_err(denied)?;
+        let mut args: Value = serde_json::from_str(&call.function.arguments)
+            .map_err(|e| ToolError::InvalidArguments(e.to_string()))?;
+        let mut bound = call.clone();
+        if matches!(name, "Edit" | "Read") {
+            let relative = args
+                .get("file_path")
+                .and_then(Value::as_str)
+                .and_then(|path| {
+                    std::path::Path::new(path)
+                        .strip_prefix(&workspace.worktree)
+                        .ok()
+                })
+                .and_then(|p| p.to_str())
+                .ok_or_else(|| {
+                    ToolError::InvalidArguments(
+                        "Use an existing file in the assigned checkout".into(),
+                    )
+                })?;
+            plan.service
+                .verify_work_input(workspace, relative)
+                .map_err(denied)?;
+        } else if name == "exec_command" {
+            let object = args
+                .as_object_mut()
+                .ok_or_else(|| ToolError::InvalidArguments("Expected command arguments".into()))?;
+            if object
+                .get("workdir")
+                .is_some_and(|v| !v.is_null() && v.as_str() != Some(&workspace.worktree))
+                || object.get("service") == Some(&Value::Bool(true))
+            {
+                return Err(ToolError::InvalidArguments(
+                    "Use the assigned working directory and a Run-owned command".into(),
+                ));
+            }
+            object.insert("workdir".into(), json!(workspace.worktree));
+            bound.function.arguments = args.to_string();
+        }
+        // Delegate through the normal permission/approval path. Only the
+        // command's initial working directory is pinned; a shell is not a sandbox.
+        plan.service
+            .authorize_tool(&plan.authority, name)
+            .map_err(denied)?;
+        self.executor
+            .inner
+            .execute_with_context_outcome(
+                &bound,
+                ToolExecutionContext {
+                    pre_parsed_args: None,
+                    ..ctx
+                },
+            )
+            .await
+    }
+
     pub fn new(
         inner: Arc<dyn ToolExecutor>,
         service: Arc<TicketService>,
@@ -603,15 +723,16 @@ impl LocalFileExecutor {
         let assignment = canonical_child_snapshot
             .metadata
             .get(TICKET_LOCAL_PLAN_KEY)
-            .ok_or_else(|| Error::ScopeDenied("local Work file plan missing".into()))?;
+            .ok_or_else(|| Error::denied("local Work file plan missing"))?;
         let plan = TicketWorkerPlan::from_receipt_identity(service.clone(), assignment)?;
         plan.require_session_identity(&canonical_child_snapshot)?;
         if plan.run_id != run_id {
-            return Err(Error::ScopeDenied(
-                "local file executor requires its exact Work Run".into(),
+            return Err(Error::denied(
+                "local file executor requires its exact Work Run",
             ));
         }
         Ok(Self {
+            coding: None,
             executor: RemoteFileExecutor {
                 session_id: canonical_child_snapshot.id.clone(),
                 inner,
@@ -638,6 +759,9 @@ impl ToolExecutor for LocalFileExecutor {
         call: &ToolCall,
         ctx: ToolExecutionContext<'_>,
     ) -> std::result::Result<ToolOutcome, ToolError> {
+        if self.coding.is_some() && !RemoteFileExecutor::is_session_operation(call) {
+            return self.execute_coding(call, ctx).await;
+        }
         self.executor.execute_with_context_outcome(call, ctx).await
     }
     async fn execute_with_context(
@@ -645,7 +769,9 @@ impl ToolExecutor for LocalFileExecutor {
         call: &ToolCall,
         ctx: ToolExecutionContext<'_>,
     ) -> std::result::Result<ToolResult, ToolError> {
-        self.executor.execute_with_context(call, ctx).await
+        self.execute_with_context_outcome(call, ctx)
+            .await
+            .map(ToolOutcome::into_tool_result)
     }
     async fn check_permissions_for(
         &self,
@@ -655,10 +781,21 @@ impl ToolExecutor for LocalFileExecutor {
         self.executor.check_permissions_for(call, ctx).await
     }
     fn list_tools(&self) -> Vec<ToolSchema> {
+        if self.coding.is_some() {
+            // Edit consumes the native Read snapshot. Expose that matching Read
+            // schema on coding Runs, leaving the paged Ticket protocol unchanged.
+            return self
+                .executor
+                .inner
+                .list_tools()
+                .into_iter()
+                .filter(|s| self.owns_exact_tool(&s.function.name))
+                .collect();
+        }
         self.executor.list_tools()
     }
     fn owns_exact_tool(&self, name: &str) -> bool {
-        self.executor.tools.contains(name) && self.executor.inner.owns_exact_tool(name)
+        self.executor.permits(name) && self.executor.inner.owns_exact_tool(name)
     }
     fn exact_tool_owner(&self, name: &str) -> Option<&dyn ToolExecutor> {
         if !self.owns_exact_tool(name) {
@@ -674,7 +811,7 @@ impl ToolExecutor for LocalFileExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_agent_core::tools::FunctionCall;
+
     #[test]
     fn retained_proposal_retries_after_read_eviction_without_admitting_changed_writes() {
         let mut state = FileCallState::default();
@@ -748,14 +885,11 @@ mod tests {
             &["Task".into(), "Read".into(), "Write".into()],
         )
         .unwrap();
-        let call = ToolCall {
-            id: "write".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Write".into(),
-                arguments: json!({"file_path":"/fixture/code","content":"new"}).to_string(),
-            },
-        };
+        let call = ToolCall::function(
+            "write",
+            "Write",
+            json!({"file_path":"/fixture/code","content":"new"}).to_string(),
+        );
         let mut ctx = ToolExecutionContext::none(&call.id);
         ctx.session_id = Some("child");
         assert!(executor
@@ -926,14 +1060,7 @@ mod tests {
     }
 
     fn file_call(id: &str, tool: &str, args: Value) -> ToolCall {
-        ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: tool.into(),
-                arguments: args.to_string(),
-            },
-        }
+        ToolCall::function(id, tool, args.to_string())
     }
 
     #[cfg(unix)]
@@ -1406,6 +1533,55 @@ mod tests {
         finish_tx.send(()).unwrap();
         drain.await.unwrap().unwrap();
         assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn only_local_ticket_workers_retain_the_proven_child_message_port() {
+        use crate::session_app::approval_replay::framework_fixture::FixtureTools;
+        let (_dir, service, child, _workspace) = local_file_fixture();
+        let tools = ["Task".into(), "Read".into(), "Write".into()];
+        let inner = FixtureTools::new(&["session_message", "session_history", "spawn_session"]);
+        let local =
+            LocalFileExecutor::new(inner.clone(), service, child.clone(), "run".into(), &tools)
+                .unwrap();
+        let (bridge, _requests) = HostBridge::channel();
+        let remote =
+            RemoteFileExecutor::new(inner.clone(), bridge, child.id.clone(), &tools).unwrap();
+        assert_eq!(local.list_tools().len(), 1);
+        assert_eq!(local.list_tools()[0].function.name, "session_message");
+        assert!(local
+            .framework_session_tool_for_exact("session_message")
+            .is_some());
+        assert!(!local.owns_exact_tool("session_history"));
+        assert!(!local.owns_exact_tool("spawn_session"));
+        assert!(remote.list_tools().is_empty());
+
+        let resources = bamboo_tools::LocalTaskResources::new(&child.id, "run", child.created_at);
+        let call = file_call("peers", "session_message", json!({"action":"list_targets"}));
+        let mut ctx = ToolExecutionContext::none(&call.id);
+        ctx.session_id = Some(&child.id);
+        assert!(remote
+            .execute_with_context_outcome(&call, ctx)
+            .await
+            .is_err());
+        assert!(local
+            .execute_with_context_outcome(&call, ctx)
+            .await
+            .is_err());
+        resources
+            .scope(local.execute_with_context_outcome(&call, ctx))
+            .await
+            .unwrap();
+        inner
+            .proofs_enabled
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(local.list_tools().is_empty());
+        assert!(resources
+            .scope(local.execute_with_context_outcome(&call, ctx))
+            .await
+            .is_err());
+        assert_eq!(inner.invocations(), ["session_message"]);
+        resources.close_and_drain().await.unwrap();
     }
 
     #[test]

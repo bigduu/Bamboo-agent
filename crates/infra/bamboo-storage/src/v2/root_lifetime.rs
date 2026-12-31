@@ -51,14 +51,13 @@ struct RootBirth {
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.into())
+    crate::invalid_data(message.into())
 }
 
 fn conflict(error: impl std::fmt::Display) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::WouldBlock,
-        SessionAuthorityConflict(format!("Root lifetime is revoked or unavailable: {error}")),
-    )
+    SessionAuthorityConflict::would_block(format!(
+        "Root lifetime is revoked or unavailable: {error}"
+    ))
 }
 
 async fn real_directory(path: &Path) -> io::Result<bool> {

@@ -37,12 +37,7 @@ impl Tool for EchoTool {
         _args: serde_json::Value,
         _ctx: ToolCtx,
     ) -> Result<ToolOutcome, ToolError> {
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result: "echo".to_string(),
-            display_preference: None,
-            images: Vec::new(),
-        }))
+        Ok(ToolOutcome::Completed(ToolResult::text(true, "echo")))
     }
 }
 

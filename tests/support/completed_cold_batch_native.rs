@@ -19,7 +19,7 @@ async fn cold_batch_provider(
     let body = body.into_inner();
     let (delta, finish) = if body["model"] == "cold-batch-child" {
         let index = probe.child_calls.fetch_add(1, Ordering::SeqCst);
-        let store = std::sync::Arc::new(SessionStoreV2::new(probe.data.clone()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(probe.data.clone()).await;
         let known_child = probe.child_id.lock().unwrap().clone();
         let expected_run = if let Some(id) = &known_child {
             Some(
@@ -55,11 +55,7 @@ async fn cold_batch_provider(
             .clone();
         let identity = run.logical_session.as_ref().unwrap();
         *probe.child_id.lock().unwrap() = Some(identity.session_id.clone());
-        let child = store
-            .load_session(&identity.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let child = store.expect_session(&identity.session_id).await;
         let actor = store.inspect_actor(&child.id).await.unwrap();
         let activation = actor.activation.as_ref().unwrap();
         assert_eq!(activation.status, ActorActivationStatus::Running);
@@ -185,8 +181,8 @@ async fn cold_batch_wait_settled(
                 "fixture Host exited: {}",
                 fixture_host_log_tail(&probe.data)
             );
-            let store = SessionStoreV2::new(probe.data.clone()).await.unwrap();
-            let parent = store.load_session("plain-root").await.unwrap().unwrap();
+            let store = SessionStoreV2::for_test(probe.data.clone()).await;
+            let parent = store.expect_session("plain-root").await;
             let call_id = format!("cold-batch-phase-{phase}");
             let tool = parent.messages.iter().find(|message| {
                 message.role == bamboo_domain::Role::Tool
@@ -211,7 +207,7 @@ async fn cold_batch_wait_settled(
                     probe.child_id.lock().unwrap().clone()
                 };
                 if let Some(id) = id {
-                    let child = store.load_session(&id).await.unwrap().unwrap();
+                    let child = store.expect_session(&id).await;
                     let actor = store.inspect_actor(&id).await.unwrap();
                     // A baseline refusal is returned immediately as a real
                     // failed child run, rather than hidden by a fixed sleep.
@@ -352,8 +348,8 @@ async fn actual_completed_owned_child_cold_batch_requires_every_host_ack() {
             "cold-batch-stage {}",
             json!({"stage":"initial_completed","count":count,"ack_fault":fail_ack,"attempt":old_actor.actor.current_attempt,"provider_calls":probe.child_calls.load(Ordering::SeqCst)})
         );
-        let store = std::sync::Arc::new(SessionStoreV2::new(data.clone()).await.unwrap());
-        let parent = store.load_session("plain-root").await.unwrap().unwrap();
+        let store = SessionStoreV2::shared_for_test(data.clone()).await;
+        let parent = store.expect_session("plain-root").await;
         let source = ActorSession::from_session(&parent).unwrap();
         let target = ActorSession::from_session(&before).unwrap();
         let inbox = bamboo_storage::FileSessionInbox::new(store.clone(), Default::default());

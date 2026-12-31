@@ -1,17 +1,5 @@
-use crate::error::AppError;
-
-pub(super) fn map_provider_error(error: impl std::fmt::Display) -> AppError {
-    let err_msg = error.to_string();
-    if err_msg.contains("proxy") || err_msg.contains("407") {
-        AppError::ProxyAuthRequired
-    } else {
-        AppError::InternalError(anyhow::anyhow!("LLM error: {}", err_msg))
-    }
-}
-
-#[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::{error::AppError, handlers::openai::forward::map_provider_error};
     use actix_web::http::StatusCode;
     use actix_web::ResponseError;
 

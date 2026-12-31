@@ -5,7 +5,7 @@
 use super::*;
 use crate::app_state::AgentStatus;
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{FunctionCall, Tool, ToolCall, ToolCtx, ToolSchema};
+use bamboo_agent_core::tools::{Tool, ToolCall, ToolCtx, ToolSchema};
 use bamboo_domain::{
     ActorAncestorObservation, ActorDirectoryPort, HostScopeSessionObservation, HostSessionRight,
     HostSessionScopeBinding, HostSessionTargetScope, Message, ProviderModelRef, Session,
@@ -15,6 +15,7 @@ use bamboo_domain::{
 use bamboo_engine::execution::{ChildCompletion, ChildCompletionHandler, ChildCompletionSource};
 use bamboo_engine::session_app::child_session::{create_child_action, CreateChildInput};
 use bamboo_engine::session_app::supervisor::SupervisorSessionService;
+use bamboo_infrastructure::test_support::await_within;
 use bamboo_llm::{Config, LLMChunk, LLMError, LLMProvider, LLMStream, ProviderRegistry};
 use bamboo_server_tools::SessionInspectorTool;
 use serde_json::{json, Value};
@@ -44,14 +45,7 @@ const PRIVATE: &str = "PRIVATE_ROOT_TRANSCRIPT_MUST_NOT_BE_EXPORTED";
 const WAIT: Duration = Duration::from_secs(40);
 
 fn call(name: &str, id: &str, arguments: Value) -> ToolCall {
-    ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: name.into(),
-            arguments: arguments.to_string(),
-        },
-    }
+    ToolCall::function(id, name, arguments.to_string())
 }
 
 struct Probe {
@@ -257,12 +251,7 @@ impl Fixture {
             SupervisorReference::from(&service.get_or_create_default(PARENT_MODEL).await.unwrap());
         let workspace = home.path().join("supervisor-workspace");
         std::fs::create_dir(&workspace).unwrap();
-        let mut parent = state
-            .storage
-            .load_session(&reference.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut parent = state.storage.expect_session(&reference.session_id).await;
         parent.model_ref = Some(ProviderModelRef::new(PROVIDER, PARENT_MODEL));
         parent.set_provider_name(PROVIDER);
         parent.set_workspace_path_meta(workspace.to_string_lossy());
@@ -303,10 +292,8 @@ impl Fixture {
         let parent = self
             .state
             .storage
-            .load_session(&self.reference.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(&self.reference.session_id)
+            .await;
         let creator = self.state.supervisor_observer_creator();
         let (workspace, source) = creator
             .resolve_child_workspace(&parent, None)
@@ -348,7 +335,7 @@ impl Fixture {
 }
 
 async fn saved(state: &AppState, id: &str) -> Session {
-    state.storage.load_session(id).await.unwrap().unwrap()
+    state.storage.expect_session(id).await
 }
 
 async fn wait_saved(state: &AppState, id: &str, predicate: impl Fn(&Session) -> bool) -> Session {
@@ -466,9 +453,7 @@ async fn native_case(with_work_wait: bool) {
             .await
             .unwrap();
         creator.enqueue_child_run(&parent, &work).await.unwrap();
-        tokio::time::timeout(WAIT, f.probe.work_entered.notified())
-            .await
-            .unwrap();
+        await_within(WAIT, f.probe.work_entered.notified()).await;
         saved(&f.state, parent_id)
             .await
             .agent_runtime_state
@@ -489,9 +474,7 @@ async fn native_case(with_work_wait: bool) {
         )
         .await
         .unwrap();
-    tokio::time::timeout(WAIT, f.probe.entered.notified())
-        .await
-        .unwrap();
+    await_within(WAIT, f.probe.entered.notified()).await;
     // Match normal chat admission: a staged coordinator message alone does
     // not authorize a user input or wake an idle parent. Respect the existing
     // Work wait while retaining the input for its eventual safe consumption.
@@ -884,9 +867,7 @@ async fn active_observer_cancel_drains_its_owner_without_cancelling_work() {
         .await
         .unwrap();
     creator.enqueue_child_run(&parent, &work).await.unwrap();
-    tokio::time::timeout(WAIT, f.probe.work_entered.notified())
-        .await
-        .unwrap();
+    await_within(WAIT, f.probe.work_entered.notified()).await;
     let wait = saved(&f.state, &parent.id)
         .await
         .agent_runtime_state
@@ -903,9 +884,7 @@ async fn active_observer_cancel_drains_its_owner_without_cancelling_work() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(WAIT, f.probe.entered.notified())
-        .await
-        .unwrap();
+    await_within(WAIT, f.probe.entered.notified()).await;
     creator.cancel_child_run_and_wait(OBSERVER).await.unwrap();
     let observer = wait_saved(&f.state, OBSERVER, |child| {
         child.last_run_status().as_deref() == Some("cancelled") && source(child).is_some()
@@ -1157,9 +1136,7 @@ async fn native_observer_cannot_read_files_mutate_send_or_delegate() {
             )
             .await
             .unwrap();
-        tokio::time::timeout(WAIT, f.probe.entered.notified())
-            .await
-            .unwrap();
+        await_within(WAIT, f.probe.entered.notified()).await;
         f.probe.release.notify_one();
         wait_saved(&f.state, OBSERVER, complete).await;
         assert_eq!(std::fs::read_to_string(&path).unwrap(), PRIVATE);

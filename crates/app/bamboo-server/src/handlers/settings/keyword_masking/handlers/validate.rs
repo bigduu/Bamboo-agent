@@ -31,10 +31,7 @@ mod tests {
         .await;
 
         let payload: Vec<KeywordEntry> = vec![];
-        let req = test::TestRequest::post()
-            .uri("/validate")
-            .set_json(&payload)
-            .to_request();
+        let req = crate::test_http::post_json("/validate", &payload);
 
         let resp = test::call_service(&app, req).await;
         assert!(resp.status().is_success());
@@ -56,10 +53,7 @@ mod tests {
             enabled: true,
         }];
 
-        let req = test::TestRequest::post()
-            .uri("/validate")
-            .set_json(&payload)
-            .to_request();
+        let req = crate::test_http::post_json("/validate", &payload);
 
         let resp = test::call_service(&app, req).await;
         assert!(resp.status().is_success());
@@ -81,10 +75,7 @@ mod tests {
             enabled: true,
         }];
 
-        let req = test::TestRequest::post()
-            .uri("/validate")
-            .set_json(&payload)
-            .to_request();
+        let req = crate::test_http::post_json("/validate", &payload);
 
         let resp = test::call_service(&app, req).await;
         assert!(resp.status().is_success());
@@ -114,10 +105,7 @@ mod tests {
             },
         ];
 
-        let req = test::TestRequest::post()
-            .uri("/validate")
-            .set_json(&payload)
-            .to_request();
+        let req = crate::test_http::post_json("/validate", &payload);
 
         let resp = test::call_service(&app, req).await;
         assert!(resp.status().is_success());
@@ -139,10 +127,7 @@ mod tests {
             enabled: true,
         }];
 
-        let req = test::TestRequest::post()
-            .uri("/validate")
-            .set_json(&payload)
-            .to_request();
+        let req = crate::test_http::post_json("/validate", &payload);
 
         let resp = test::call_service(&app, req).await;
         assert!(resp.status().is_success());
@@ -164,10 +149,7 @@ mod tests {
             enabled: false,
         }];
 
-        let req = test::TestRequest::post()
-            .uri("/validate")
-            .set_json(&payload)
-            .to_request();
+        let req = crate::test_http::post_json("/validate", &payload);
 
         let resp = test::call_service(&app, req).await;
         assert!(resp.status().is_success());

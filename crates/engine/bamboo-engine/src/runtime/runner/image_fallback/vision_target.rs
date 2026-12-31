@@ -54,8 +54,7 @@ fn configured_target(
         let model = instance
             .vision_model
             .as_deref()
-            .map(str::trim)
-            .filter(|model| !model.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
             .ok_or_else(configuration_error)?;
         let mut target = ProviderModelRef::new(provider, model);
         target.reasoning_effort = instance.reasoning_effort;

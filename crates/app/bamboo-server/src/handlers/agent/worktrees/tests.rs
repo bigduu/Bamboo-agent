@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_http::TestApp as _;
 use actix_web::{test, App};
 use std::fs;
 use std::process::Command;
@@ -26,7 +27,7 @@ async fn inventory_diagnostics_keep_the_success_contract_separate_from_http_erro
     let base = temp.path().canonicalize().unwrap();
     let repo = base.join("not-yet-a-repository");
     fs::create_dir(&repo).unwrap();
-    let state = web::Data::new(AppState::new(base.join("data")).await.unwrap());
+    let state = AppState::test_data(base.join("data")).await;
     let project = state
         .project_store
         .create_with_project_path("Inventory", None, repo.to_str().unwrap(), vec![])
@@ -39,7 +40,7 @@ async fn inventory_diagnostics_keep_the_success_contract_separate_from_http_erro
     )
     .await;
 
-    let response = test::call_service(&app, test::TestRequest::get().uri(&uri).to_request()).await;
+    let response = app.get(&uri).await;
     assert_eq!(response.status(), actix_web::http::StatusCode::OK);
     let body: Value = test::read_body_json(response).await;
     assert_eq!(body["project_id"], project.id.to_string());
@@ -62,7 +63,7 @@ async fn inventory_diagnostics_keep_the_success_contract_separate_from_http_erro
             "initial",
         ],
     );
-    let response = test::call_service(&app, test::TestRequest::get().uri(&uri).to_request()).await;
+    let response = app.get(&uri).await;
     assert_eq!(response.status(), actix_web::http::StatusCode::OK);
     let body: Value = test::read_body_json(response).await;
     let inventory = &body["repositories"][0];
@@ -80,8 +81,7 @@ async fn inventory_diagnostics_keep_the_success_contract_separate_from_http_erro
     assert!(checkout["sessions"].as_array().unwrap().is_empty());
 
     let missing = format!("/projects/{}/worktrees", uuid::Uuid::new_v4());
-    let response =
-        test::call_service(&app, test::TestRequest::get().uri(&missing).to_request()).await;
+    let response = app.get(&missing).await;
     assert_eq!(response.status(), actix_web::http::StatusCode::NOT_FOUND);
     let body: Value = test::read_body_json(response).await;
     assert_eq!(body["error"]["type"], "api_error");
@@ -100,7 +100,7 @@ async fn validate_root_checks_destinations_without_saving_or_creating() {
     }
     run_git(&repo, &["init", "-b", "main"]);
 
-    let state = web::Data::new(AppState::new(base.join("data")).await.unwrap());
+    let state = AppState::test_data(base.join("data")).await;
     let app = test::init_service(
         App::new()
             .app_data(state.clone())
@@ -108,10 +108,7 @@ async fn validate_root_checks_destinations_without_saving_or_creating() {
     )
     .await;
     let request = |root: &Path| {
-        test::TestRequest::post()
-            .uri("/worktrees/validate-root")
-            .set_json(json!({ "root": root }))
-            .to_request()
+        crate::test_http::post_json("/worktrees/validate-root", json!({ "root": root }))
     };
 
     let response = test::call_service(&app, request(&allowed)).await;
@@ -155,7 +152,7 @@ async fn directory_preferences_native_create_discovery_and_session_association_r
             "initial",
         ],
     );
-    let state = web::Data::new(AppState::new(base.join("data")).await.unwrap());
+    let state = AppState::test_data(base.join("data")).await;
     let project = state
         .project_store
         .create_with_project_path("Test", None, repo.to_str().unwrap(), vec![])
@@ -170,32 +167,23 @@ async fn directory_preferences_native_create_discovery_and_session_association_r
             .route("/projects/{project_id}/worktrees", web::post().to(create)),
     )
     .await;
-    let response = test::call_service(
-        &app,
-        test::TestRequest::put()
-            .uri("/worktrees/preferences")
-            .set_json(json!({"root": global}))
-            .to_request(),
-    )
-    .await;
+    let response = app
+        .put_json("/worktrees/preferences", json!({"root": global}))
+        .await;
     assert!(response.status().is_success());
-    let response = test::call_service(
-        &app,
-        test::TestRequest::put()
-            .uri("/worktrees/preferences")
-            .set_json(json!({"root": override_root, "project_id": project.id}))
-            .to_request(),
-    )
-    .await;
+    let response = app
+        .put_json(
+            "/worktrees/preferences",
+            json!({"root": override_root, "project_id": project.id}),
+        )
+        .await;
     assert!(response.status().is_success());
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri(&uri)
-            .set_json(json!({"repository": repo, "name": "task", "branch": "feature/task"}))
-            .to_request(),
-    )
-    .await;
+    let response = app
+        .post_json(
+            &uri,
+            json!({"repository": repo, "name": "task", "branch": "feature/task"}),
+        )
+        .await;
     assert_eq!(response.status(), actix_web::http::StatusCode::CREATED);
     let body: Value = test::read_body_json(response).await;
     let checkout = override_root.join("task");
@@ -206,7 +194,7 @@ async fn directory_preferences_native_create_discovery_and_session_association_r
     session.set_workspace_path_meta(checkout.to_str().unwrap());
     session.set_last_run_status("running");
     state.storage.save_session(&session).await.unwrap();
-    let response = test::call_service(&app, test::TestRequest::get().uri(&uri).to_request()).await;
+    let response = app.get(&uri).await;
     assert!(response.status().is_success());
     let body: Value = test::read_body_json(response).await;
     assert_eq!(body["default_root"], override_root.to_str().unwrap());
@@ -221,14 +209,12 @@ async fn directory_preferences_native_create_discovery_and_session_association_r
     assert_eq!(entry["project_owned"], false);
     assert_eq!(entry["sessions"][0]["id"], "worktree-session");
     // Clearing a preference does not move or remove any Git checkout.
-    let response = test::call_service(
-        &app,
-        test::TestRequest::put()
-            .uri("/worktrees/preferences")
-            .set_json(json!({"root": null, "project_id": project.id}))
-            .to_request(),
-    )
-    .await;
+    let response = app
+        .put_json(
+            "/worktrees/preferences",
+            json!({"root": null, "project_id": project.id}),
+        )
+        .await;
     assert!(response.status().is_success());
     assert!(checkout.join("uncommitted.txt").exists());
     assert_eq!(
@@ -236,7 +222,7 @@ async fn directory_preferences_native_create_discovery_and_session_association_r
         global.to_str()
     );
     assert!(state.config.read().await.worktrees.project_roots.is_empty());
-    let response = test::call_service(&app, test::TestRequest::get().uri(&uri).to_request()).await;
+    let response = app.get(&uri).await;
     assert!(response.status().is_success());
     let inventory: Value = test::read_body_json(response).await;
     assert_eq!(inventory["default_root"], global.to_str().unwrap());
@@ -268,8 +254,7 @@ async fn directory_preferences_native_create_discovery_and_session_association_r
         let gitdir = [raw.as_os_str().as_bytes(), b"/.git\n"].concat();
         let record = Path::new(metadata.trim()).join("gitdir");
         fs::write(&record, &gitdir).unwrap();
-        let response =
-            test::call_service(&app, test::TestRequest::get().uri(&uri).to_request()).await;
+        let response = app.get(&uri).await;
         assert!(response.status().is_success());
         let body: Value = test::read_body_json(response).await;
         assert!(body["repositories"][0]["error"].is_null());
@@ -319,7 +304,7 @@ async fn rejects_unbound_repository_and_offline_root_without_fallback_or_mutatio
             ],
         );
     }
-    let state = web::Data::new(AppState::new(base.join("data")).await.unwrap());
+    let state = AppState::test_data(base.join("data")).await;
     let project = state
         .project_store
         .create_with_project_path("Test", None, repo.to_str().unwrap(), vec![])
@@ -338,34 +323,20 @@ async fn rejects_unbound_repository_and_offline_root_without_fallback_or_mutatio
         json!({"repository": repo, "root": repo.join(".git"), "name": "metadata", "branch": "metadata"}),
         json!({"repository": repo, "root": repo.join(".git/objects"), "name": "objects", "branch": "objects"}),
     ] {
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&uri)
-                .set_json(body)
-                .to_request(),
-        )
-        .await;
+        let response = app.post_json(&uri, body).await;
         assert_eq!(response.status(), actix_web::http::StatusCode::BAD_REQUEST);
     }
-    let response = test::call_service(
-        &app,
-        test::TestRequest::put()
-            .uri("/worktrees/preferences")
-            .set_json(json!({"root": base.join("offline")}))
-            .to_request(),
-    )
-    .await;
-    assert_eq!(response.status(), actix_web::http::StatusCode::BAD_REQUEST);
-    for metadata in [repo.join(".git"), repo.join(".git/objects")] {
-        let response = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/worktrees/preferences")
-                .set_json(json!({"root": metadata}))
-                .to_request(),
+    let response = app
+        .put_json(
+            "/worktrees/preferences",
+            json!({"root": base.join("offline")}),
         )
         .await;
+    assert_eq!(response.status(), actix_web::http::StatusCode::BAD_REQUEST);
+    for metadata in [repo.join(".git"), repo.join(".git/objects")] {
+        let response = app
+            .put_json("/worktrees/preferences", json!({"root": metadata}))
+            .await;
         assert_eq!(response.status(), actix_web::http::StatusCode::BAD_REQUEST);
     }
     assert!(state.config.read().await.worktrees.is_empty());
@@ -382,13 +353,7 @@ async fn worktree_preferences_json(state: web::Data<AppState>) -> Value {
             .route("/worktrees/preferences", web::get().to(get_preferences)),
     )
     .await;
-    test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get()
-            .uri("/worktrees/preferences")
-            .to_request(),
-    )
-    .await
+    app.get_json("/worktrees/preferences").await
 }
 
 fn fixture_worktree_settings(base: &Path) -> Value {
@@ -406,7 +371,7 @@ async fn typed_core_worktree_update_is_live_and_survives_compatibility_write() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();
     let data = base.join("data");
-    let mut raw = AppState::new(data.clone()).await.unwrap();
+    let mut raw = AppState::for_test(data.clone()).await;
     raw.stop_config_watcher_for_test();
     let state = web::Data::new(raw);
     let expected = fixture_worktree_settings(&base);
@@ -458,7 +423,7 @@ async fn external_core_worktree_reload_publishes_and_clears_live_preferences() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();
     let data = base.join("data");
-    let mut raw = AppState::new(data.clone()).await.unwrap();
+    let mut raw = AppState::for_test(data.clone()).await;
     raw.stop_config_watcher_for_test();
     let state = web::Data::new(raw);
     let path = data.join("core.json");
@@ -592,7 +557,7 @@ async fn large_inventory_returns_partial_rows_before_the_lotus_request_deadline(
         before.difference(&expected).collect::<Vec<_>>(),
     );
 
-    let state = web::Data::new(AppState::new(base.join("data")).await.unwrap());
+    let state = AppState::test_data(base.join("data")).await;
     let project = state
         .project_store
         .create_with_project_path("Inventory", None, repo.to_str().unwrap(), vec![])
@@ -603,9 +568,7 @@ async fn large_inventory_returns_partial_rows_before_the_lotus_request_deadline(
             .route("/projects/{project_id}/worktrees", web::get().to(list)),
     )
     .await;
-    let req = test::TestRequest::get()
-        .uri(&format!("/projects/{}/worktrees", project.id))
-        .to_request();
+    let req = crate::test_http::get(&format!("/projects/{}/worktrees", project.id));
     *git::INVENTORY_TRACE.lock().unwrap() = Some(git::InventoryTrace {
         repo: repo.clone(),
         ..Default::default()
@@ -706,7 +669,7 @@ async fn inventory_scopes_and_deduplicates_session_git_queries_without_losing_sh
     };
     #[cfg(not(unix))]
     let binding = repo.clone();
-    let state = web::Data::new(AppState::new(base.join("data")).await.unwrap());
+    let state = AppState::test_data(base.join("data")).await;
     let project = state
         .project_store
         .create_with_project_path("Requested", None, binding.to_str().unwrap(), vec![])
@@ -789,13 +752,9 @@ async fn inventory_scopes_and_deduplicates_session_git_queries_without_losing_sh
             .route("/projects/{project_id}/worktrees", web::get().to(list)),
     )
     .await;
-    let body: Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get()
-            .uri(&format!("/projects/{}/worktrees", project.id))
-            .to_request(),
-    )
-    .await;
+    let body: Value = app
+        .get_json(&format!("/projects/{}/worktrees", project.id))
+        .await;
     let entries = body["repositories"][0]["worktrees"].as_array().unwrap();
     let entry = entries
         .iter()

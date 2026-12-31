@@ -88,11 +88,7 @@ async fn tool_image_overflow_preserves_newest_image_and_reopens_an_older_referen
 async fn uploaded_and_inline_history_images_remain_durable_and_resolve_without_temp_paths() {
     for inline_history in [false, true] {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
         let mut session = Session::new("reference-session", "text-only");
         store.save_session(&session).await.unwrap();
         let encoded = base64::engine::general_purpose::STANDARD.encode(PNG);
@@ -119,15 +115,8 @@ async fn uploaded_and_inline_history_images_remain_durable_and_resolve_without_t
             .join(&session.id)
             .join("session.json");
         let original_record_bytes = tokio::fs::read(&session_file).await.unwrap();
-        let stored_original = serde_json::to_vec(
-            &store
-                .load_session(&session.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .messages,
-        )
-        .unwrap();
+        let stored_original =
+            serde_json::to_vec(&store.expect_session(&session.id).await.messages).unwrap();
 
         let mut prepared = session.messages.clone();
         project_nonvision_images(&mut prepared, &session.id);
@@ -163,15 +152,7 @@ async fn uploaded_and_inline_history_images_remain_durable_and_resolve_without_t
         assert_eq!(result.images[0].mime_type, "image/png");
         assert_eq!(serde_json::to_vec(&session.messages).unwrap(), original);
         assert_eq!(
-            serde_json::to_vec(
-                &store
-                    .load_session(&session.id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .messages
-            )
-            .unwrap(),
+            serde_json::to_vec(&store.expect_session(&session.id).await.messages).unwrap(),
             stored_original,
         );
         assert_eq!(

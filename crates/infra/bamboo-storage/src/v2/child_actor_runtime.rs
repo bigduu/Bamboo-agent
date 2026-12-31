@@ -10,10 +10,9 @@ use bamboo_domain::{
 };
 
 fn conflict(reason: impl std::fmt::Display) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::WouldBlock,
-        SessionAuthorityConflict(format!("Child Actor runtime authority rejected: {reason}")),
-    )
+    SessionAuthorityConflict::would_block(format!(
+        "Child Actor runtime authority rejected: {reason}"
+    ))
 }
 
 // Only the Token sink can rely on file watches. Durable checks use fresh

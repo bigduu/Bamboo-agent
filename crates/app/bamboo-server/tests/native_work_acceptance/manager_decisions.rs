@@ -2,6 +2,7 @@
 use super::*;
 use bamboo_domain::{ConditionWait, Observation};
 use bamboo_engine::session_app::child_completion_coordinator::HostConditions;
+use bamboo_infrastructure::test_support::await_within;
 
 // Keep the concrete Actix service local to each test, including the
 // TempDir guard for its isolated ledger and Git worktree.
@@ -229,10 +230,7 @@ async fn manager_start_rechecks_blockers_and_the_selected_version() {
         replay["receipt"]["ids"]["assignment"]
     );
     assert_eq!(service.published().unwrap().1.assignments.len(), 1);
-    let turn = tokio::time::timeout(WAIT, worker.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let turn = await_within(WAIT, worker.recv()).await.unwrap();
     assert!(turn
         .messages
         .iter()
@@ -346,10 +344,8 @@ async fn manager_reads_scoped_outcomes_and_live_gates() {
     );
     let outsider = state
         .storage
-        .load_session(opened["session_id"].as_str().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(opened["session_id"].as_str().unwrap())
+        .await;
     let lookup = json!({"action":"inspect","work_id":id,"request_id":choices[0].0});
     project_tool(&state, &outsider, tool, lookup.clone(), false).await;
     let mut foreign_obs = [Observation::Unavailable; 2];
@@ -382,10 +378,7 @@ async fn manager_reads_scoped_outcomes_and_live_gates() {
         &json!({"session_id":manager.id,"message":"Inspect the project board.", "model":native_work::MODEL}),
         StatusCode::ACCEPTED
     );
-    let initial = tokio::time::timeout(WAIT, worker.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let initial = await_within(WAIT, worker.recv()).await.unwrap();
     let intake = discover_project_tool(&mut worker, initial, tool).await;
 
     for action in ["manage", "replan", "start"] {

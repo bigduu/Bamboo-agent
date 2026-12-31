@@ -189,9 +189,7 @@ fn unrelated_databases_and_duplicate_message_ids_are_rejected() {
 async fn v2_captured_tree_import_matches_every_session_and_preserves_source() {
     use bamboo_domain::Storage;
     let home = TempDir::new().unwrap();
-    let v2 = crate::SessionStoreV2::new(home.path().join("v2"))
-        .await
-        .unwrap();
+    let v2 = crate::SessionStoreV2::for_test(home.path().join("v2")).await;
     let mut root = Session::new("tree", "model");
     root.add_message(Message::user("root history"));
     let mut child = Session::new("tree-child", "model");
@@ -202,15 +200,15 @@ async fn v2_captured_tree_import_matches_every_session_and_preserves_source() {
     v2.save_session(&root).await.unwrap();
     v2.save_session(&child).await.unwrap();
     let source = vec![
-        v2.load_session(&child.id).await.unwrap().unwrap(),
-        v2.load_session(&root.id).await.unwrap().unwrap(),
+        v2.expect_session(&child.id).await,
+        v2.expect_session(&root.id).await,
     ];
     let v3 = SessionStoreV3::open(home.path().join("v3.sqlite")).unwrap();
     v3.import_tree_shadow(&source).unwrap();
     for snapshot in &source {
         assert!(v3.verify_shadow(snapshot).unwrap());
         assert_eq!(
-            serde_json::to_value(v2.load_session(&snapshot.id).await.unwrap().unwrap()).unwrap(),
+            serde_json::to_value(v2.expect_session(&snapshot.id).await).unwrap(),
             serde_json::to_value(snapshot).unwrap()
         );
     }

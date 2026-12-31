@@ -1,29 +1,28 @@
+use super::catalog;
 use std::borrow::Cow;
 
 use chrono::Utc;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::app::{App, ScheduleRunCancelState, ScheduleRunsContent};
 use crate::keymap::{ActionContext, ActionId};
-use crate::text::{clip_cells, display_width};
+use crate::text::{clip_cells, display_width, truncate_cells};
 use crate::theme::colors;
-use crate::ui::sessions::{truncate_cells, visible_window};
 
 pub fn render(f: &mut Frame, area: Rect, app: &App) {
     if app.schedules.loading && app.schedules.schedules.is_empty() {
-        let loading =
-            Paragraph::new("Loading schedules...").style(Style::default().fg(colors::inactive()));
+        let loading = Paragraph::new("Loading schedules...").style(colors::inactive());
         f.render_widget(loading, area);
         return;
     }
 
     let catalog_error = app.schedules.error.as_deref().map(|error| {
         Paragraph::new(error)
-            .style(Style::default().fg(colors::error()))
+            .style(colors::error())
             .wrap(Wrap { trim: true })
     });
     if app.schedules.schedules.is_empty() {
@@ -51,43 +50,19 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
     let mut header = if compact {
         Line::from(Span::styled(
             format!(" Schedules · {} configured", app.schedules.schedules.len()),
-            Style::default()
-                .fg(colors::brand())
-                .add_modifier(Modifier::BOLD),
+            crate::theme::bold(colors::brand()),
         ))
     } else {
-        Line::from(vec![
-            Span::styled(
-                " Schedules",
-                Style::default()
-                    .fg(colors::brand())
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("   "),
-            Span::styled(
-                format!(
-                    "[{}] New",
-                    app.key_hint(ActionContext::Schedules, ActionId::NewSchedule)
-                ),
-                Style::default().fg(colors::inactive()),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                format!(
-                    "[{}] Delete",
-                    app.key_hint(ActionContext::Schedules, ActionId::DeleteSelection)
-                ),
-                Style::default().fg(colors::inactive()),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                format!(
-                    "[{}] Run now",
-                    app.key_hint(ActionContext::Schedules, ActionId::RunSchedule)
-                ),
-                Style::default().fg(colors::inactive()),
-            ),
-        ])
+        catalog::action_header(
+            app,
+            ActionContext::Schedules,
+            " Schedules",
+            &[
+                (ActionId::NewSchedule, "New"),
+                (ActionId::DeleteSelection, "Delete"),
+                (ActionId::RunSchedule, "Run now"),
+            ],
+        )
     };
     if !app.schedules.schedules.is_empty() {
         let key = app
@@ -95,10 +70,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
             .primary_hint(ActionContext::Schedules, ActionId::RenameSchedule);
         header.spans.insert(
             1,
-            Span::styled(
-                format!(" · {key} rename"),
-                Style::default().fg(colors::inactive()),
-            ),
+            Span::styled(format!(" · {key} rename"), colors::inactive()),
         );
     }
     let selected = app
@@ -115,10 +87,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
             .primary_hint(ActionContext::Schedules, ActionId::EditSchedulePrompt);
         header.spans.insert(
             1,
-            Span::styled(
-                format!(" · {key} edit prompt"),
-                Style::default().fg(colors::inactive()),
-            ),
+            Span::styled(format!(" · {key} edit prompt"), colors::inactive()),
         );
     }
     f.render_widget(Paragraph::new(header), chunks[0]);
@@ -142,7 +111,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
                 .filter(|text| !text.is_empty())?;
             let width = usize::from(detail_width) * usize::from(detail_limit);
             let mut spans = vec![
-                Span::styled("Cadence  ", Style::default().fg(colors::brand())),
+                Span::styled("Cadence  ", colors::brand()),
                 Span::raw(clip_schedule_text(text, width.saturating_sub(9))),
             ];
             let edit = if schedule.interval_seconds.is_some() {
@@ -166,7 +135,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
                 let remaining = width.saturating_sub(9 + display_width(text));
                 spans.push(Span::styled(
                     clip_schedule_text(&hint, remaining),
-                    Style::default().fg(colors::inactive()),
+                    colors::inactive(),
                 ));
             }
             Some(Paragraph::new(Line::from(spans)).wrap(Wrap { trim: true }))
@@ -182,40 +151,21 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
     };
 
     // Schedule list
-    let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::from(Span::styled(
-        truncate_cells(
+    let list = catalog::list(
+        list_area,
+        catalog::columns(
+            list_area,
             if compact {
                 "  Name · status · schedule"
             } else {
                 "  Name  Schedule  Status  Last run"
             },
-            usize::from(list_area.width),
         ),
-        Style::default().fg(colors::subtle()),
-    )));
-
-    let capacity = usize::from(list_area.height.saturating_sub(1));
-    let visible = visible_window(app.schedules.schedules.len(), selected, capacity);
-    for (i, schedule) in app
-        .schedules
-        .schedules
-        .iter()
-        .enumerate()
-        .take(visible.end)
-        .skip(visible.start)
-    {
-        lines.push(schedule_row_line(schedule, i == selected, list_area.width));
-    }
-
-    if app.schedules.schedules.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  No schedules configured.",
-            Style::default().fg(colors::inactive()),
-        )));
-    }
-
-    let list = Paragraph::new(lines);
+        &app.schedules.schedules,
+        selected,
+        Some("  No schedules configured."),
+        schedule_row_line,
+    );
     f.render_widget(list, list_area);
     let detail_x = body.x.saturating_add(2);
     if let Some(toggle) = toggle {
@@ -251,7 +201,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
         app.key_hint(ActionContext::Schedules, ActionId::DeleteSelection),
         app.key_hint(ActionContext::Schedules, ActionId::RunSchedule),
     );
-    let footer = Paragraph::new(footer_text).style(Style::default().fg(colors::inactive()));
+    let footer = Paragraph::new(footer_text).style(colors::inactive());
     f.render_widget(footer, chunks[3]);
 }
 
@@ -261,16 +211,10 @@ fn toggle_line(
     width: usize,
 ) -> Option<Line<'static>> {
     if app.schedules.toggle_pending_for(&schedule.id) {
-        return Some(Line::styled(
-            "Saving schedule…",
-            Style::default().fg(colors::subtle()),
-        ));
+        return Some(Line::styled("Saving schedule…", colors::subtle()));
     }
     if app.schedules.has_pending_toggle() {
-        return Some(Line::styled(
-            "Saving another schedule…",
-            Style::default().fg(colors::subtle()),
-        ));
+        return Some(Line::styled("Saving another schedule…", colors::subtle()));
     }
 
     let enabled = schedule.enabled?;
@@ -281,17 +225,14 @@ fn toggle_line(
     let key = clip_schedule_text(&key, width.saturating_sub(label.len() + 1));
     let action = format!("{key} {label}");
     let error_width = width.saturating_sub(display_width(&action) + 3);
-    let mut spans = vec![Span::styled(action, Style::default().fg(colors::brand()))];
+    let mut spans = vec![Span::styled(action, colors::brand())];
     if let Some(error) = app
         .schedules
         .toggle_error_for(&schedule.id)
         .filter(|_| error_width > 0)
     {
         let text = clip_schedule_text(error, error_width);
-        spans.push(Span::styled(
-            format!(" · {text}"),
-            Style::default().fg(colors::error()),
-        ));
+        spans.push(Span::styled(format!(" · {text}"), colors::error()));
     }
     Some(Line::from(spans))
 }
@@ -346,9 +287,7 @@ pub(super) fn render_runs(f: &mut Frame, app: &App) {
             "  {}",
             clip_schedule_text(&pane.name, content_width.saturating_sub(2))
         ),
-        Style::default()
-            .fg(colors::brand())
-            .add_modifier(Modifier::BOLD),
+        crate::theme::bold(colors::brand()),
     ))];
     let muted = Style::default().fg(colors::subtle());
     let error_line = |error: &str| {
@@ -357,7 +296,7 @@ pub(super) fn render_runs(f: &mut Frame, app: &App) {
                 "  {}",
                 clip_schedule_text(error, content_width.saturating_sub(2))
             ),
-            Style::default().fg(colors::error()),
+            colors::error(),
         )
     };
     if pane.refreshing && !matches!(&pane.content, ScheduleRunsContent::Loading) {
@@ -393,7 +332,7 @@ pub(super) fn render_runs(f: &mut Frame, app: &App) {
                 ScheduleRunCancelState::Sending => Line::styled("  Sending cancellation…", muted),
                 ScheduleRunCancelState::Requested => Line::styled(
                     "  Cancel requested · refresh for outcome",
-                    Style::default().fg(colors::warning()),
+                    colors::warning(),
                 ),
                 ScheduleRunCancelState::Failed(error) => error_line(error),
             });
@@ -401,7 +340,7 @@ pub(super) fn render_runs(f: &mut Frame, app: &App) {
                 lines.len() + footer.len() + usize::from(cancel_feedback.is_some()),
             );
             let selected = pane.selected.min(runs.len() - 1);
-            let visible = visible_window(runs.len(), selected, capacity);
+            let visible = catalog::visible_window(runs.len(), selected, capacity);
             pane.rows_per_page.set(visible.len().max(1));
             for index in visible {
                 let run = &runs[index];
@@ -412,9 +351,7 @@ pub(super) fn render_runs(f: &mut Frame, app: &App) {
                     run.scheduled_for.format("%Y-%m-%d %H:%M:%S")
                 );
                 let time_style = if is_selected {
-                    Style::default()
-                        .fg(colors::brand())
-                        .add_modifier(Modifier::BOLD)
+                    crate::theme::bold(colors::brand())
                 } else {
                     Style::default().fg(colors::inactive())
                 };
@@ -429,7 +366,7 @@ pub(super) fn render_runs(f: &mut Frame, app: &App) {
                     Span::styled(time, time_style),
                     Span::styled(
                         clip_schedule_text(&run.status, content_width.saturating_sub(23)),
-                        Style::default().fg(status_color),
+                        status_color,
                     ),
                 ]));
                 if is_selected {
@@ -449,12 +386,7 @@ pub(super) fn render_runs(f: &mut Frame, app: &App) {
 
     f.render_widget(Clear, area);
     f.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(colors::brand()))
-                .title(" Recent runs "),
-        ),
+        Paragraph::new(lines).block(crate::theme::bordered(colors::brand()).title(" Recent runs ")),
         area,
     );
 }
@@ -482,9 +414,7 @@ fn schedule_row_line(
     width: u16,
 ) -> Line<'static> {
     let row_style = if selected {
-        Style::default()
-            .fg(colors::brand())
-            .add_modifier(Modifier::BOLD)
+        crate::theme::bold(colors::brand())
     } else {
         Style::default().fg(colors::inactive())
     };

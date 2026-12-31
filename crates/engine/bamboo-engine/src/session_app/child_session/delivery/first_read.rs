@@ -3,8 +3,8 @@
 use super::{
     assignment, dispatch_only, local_member, local_request, team_review, PARTIAL_READ, TEMPLATE,
 };
-use crate::session_app::child_session::helpers::format_child_assignment;
-use bamboo_domain::{FunctionCall, Role, Session, SessionCallerReference, ToolCall};
+use crate::session_app::child_session::opening;
+use bamboo_domain::{Role, Session, SessionCallerReference, ToolCall};
 use regex::Regex;
 use std::{path::Path, sync::LazyLock};
 
@@ -357,14 +357,7 @@ pub(crate) async fn plan(parent: &Session, child: &Session) -> Option<ToolCall> 
     } else if bamboo_domain::ChildContextBinding::from_session(child)
         .ok()?
         .is_some()
-        || (!follow
-            && input.content
-                != format_child_assignment(
-                    &child.title,
-                    child.metadata.get("responsibility")?,
-                    &child.subagent_type()?,
-                    &task,
-                ))
+        || (!follow && input.content != opening::reconstruct(child, &task)?)
     {
         return None;
     }
@@ -394,14 +387,11 @@ pub(crate) async fn plan(parent: &Session, child: &Session) -> Option<ToolCall> 
     {
         return None;
     }
-    Some(ToolCall {
-        id: format!("call_{}", uuid::Uuid::new_v4().simple()),
-        tool_type: "function".to_owned(),
-        function: FunctionCall {
-            name: "Read".to_owned(),
-            arguments: serde_json::json!({"file_path":path.to_str()?}).to_string(),
-        },
-    })
+    Some(ToolCall::function(
+        format!("call_{}", uuid::Uuid::new_v4().simple()),
+        "Read",
+        serde_json::json!({"file_path":path.to_str()?}).to_string(),
+    ))
 }
 
 #[cfg(test)]

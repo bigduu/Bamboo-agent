@@ -307,7 +307,7 @@ mod tests {
 
     async fn seed_request(deadline_from_setup: chrono::Duration, running_child: bool) -> Seed {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let mut parent = Session::new("permission-parent", "model");
         parent.created_at = Utc::now() - chrono::Duration::minutes(8);
         store.save_session(&parent).await.unwrap();
@@ -380,18 +380,8 @@ mod tests {
     #[tokio::test]
     async fn pending_diagnostics_follow_exact_saved_child_birth_and_terminal() {
         let seed = seed_request(chrono::Duration::seconds(-1), false).await;
-        let parent = seed
-            .store
-            .load_session("permission-parent")
-            .await
-            .unwrap()
-            .unwrap();
-        let child = seed
-            .store
-            .load_session("permission-child")
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = seed.store.expect_session("permission-parent").await;
+        let child = seed.store.expect_session("permission-child").await;
         let pending = pending_for_child(&parent, &child).unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].id, seed.request.id);
@@ -401,12 +391,7 @@ mod tests {
         assert!(pending_for_child(&parent, &replacement).unwrap().is_empty());
 
         assert_eq!(reconcile_once(&seed.store, &seed.sessions).await.denied, 1);
-        let resolved = seed
-            .store
-            .load_session("permission-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let resolved = seed.store.expect_session("permission-parent").await;
         assert!(pending_for_child(&resolved, &child).unwrap().is_empty());
     }
 
@@ -417,12 +402,7 @@ mod tests {
             reconcile_once(&future.store, &future.sessions).await.denied,
             0
         );
-        let parent = future
-            .store
-            .load_session("permission-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = future.store.expect_session("permission-parent").await;
         assert_eq!(outcome::state(&parent, &future.request), Ok(State::Pending));
 
         let expired = seed_request(-chrono::Duration::seconds(1), false).await;
@@ -438,12 +418,7 @@ mod tests {
                 .denied,
             0
         );
-        let parent = expired
-            .store
-            .load_session("permission-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = expired.store.expect_session("permission-parent").await;
         assert_eq!(
             outcome::state(&parent, &expired.request),
             Ok(State::Terminal(false))
@@ -454,12 +429,7 @@ mod tests {
             Ok(State::Terminal(false)),
             "a late approval must observe the Deny winner"
         );
-        let parent = expired
-            .store
-            .load_session("permission-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = expired.store.expect_session("permission-parent").await;
         assert_eq!(parent.messages.len(), 2);
         let marker = parent.messages[1]
             .metadata
@@ -486,12 +456,7 @@ mod tests {
 
         let mut seed = seed_request(chrono::Duration::seconds(5), false).await;
         seed.sessions = seed.sessions.with_root_actor_directory(seed.store.clone());
-        let parent = seed
-            .store
-            .load_session("permission-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = seed.store.expect_session("permission-parent").await;
         let mut initial = seed
             .sessions
             .bind_root_actor_execution(&parent, "before-permission-deadline")
@@ -517,12 +482,7 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {
-                let parent = seed
-                    .store
-                    .load_session("permission-parent")
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let parent = seed.store.expect_session("permission-parent").await;
                 if outcome::state(&parent, &seed.request) == Ok(State::Terminal(false)) {
                     assert_eq!(parent.messages.len(), 2);
                     let current = seed
@@ -578,12 +538,7 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(4), async {
             loop {
-                let parent = seed
-                    .store
-                    .load_session("permission-parent")
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let parent = seed.store.expect_session("permission-parent").await;
                 if outcome::state(&parent, &seed.request) == Ok(State::Terminal(false)) {
                     assert_eq!(parent.messages.len(), 2);
                     break;
@@ -605,12 +560,7 @@ mod tests {
         );
         assert_eq!(first, Ok(State::Terminal(false)));
         assert_eq!(second, Ok(State::Terminal(false)));
-        let parent = seed
-            .store
-            .load_session("permission-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = seed.store.expect_session("permission-parent").await;
         assert_eq!(parent.messages.len(), 2);
         assert_eq!(
             outcome::state(&parent, &seed.request),
@@ -629,15 +579,13 @@ mod tests {
                 let now = Utc::now();
                 let activation = seed
                     .store
-                    .claim_activation(&ActorActivationClaim {
-                        actor_id: "permission-child".into(),
-                        run_id: "old-run".into(),
-                        lease_owner: "permission-restart-fixture".into(),
-                        lease_expires_at: now + chrono::Duration::seconds(2),
-                        inbox_generation: 0,
-                        placement_ref: None,
+                    .claim_activation(&ActorActivationClaim::local_for(
+                        "permission-child".into(),
+                        "old-run".into(),
+                        "permission-restart-fixture".into(),
                         now,
-                    })
+                        chrono::Duration::seconds(2),
+                    ))
                     .await
                     .unwrap();
                 seed.store
@@ -659,15 +607,8 @@ mod tests {
             drop(store);
             // The bounded startup sweep completes this two-record fixture
             // before serving; a lost in-memory approval scope is no death proof.
-            let restarted = super::super::AppState::new(home.path().to_path_buf())
-                .await
-                .unwrap();
-            let parent = restarted
-                .storage
-                .load_session("permission-parent")
-                .await
-                .unwrap()
-                .unwrap();
+            let restarted = super::super::AppState::for_test(home.path()).await;
+            let parent = restarted.storage.expect_session("permission-parent").await;
             assert_eq!(
                 outcome::state(&parent, &request),
                 Ok(State::Terminal(false))
@@ -676,12 +617,7 @@ mod tests {
             if let Some(fence) = fence {
                 tokio::time::timeout(Duration::from_secs(5), async {
                     loop {
-                        let child = restarted
-                            .storage
-                            .load_session("permission-child")
-                            .await
-                            .unwrap()
-                            .unwrap();
+                        let child = restarted.storage.expect_session("permission-child").await;
                         if child.last_run_status().as_deref() == Some("error") {
                             assert_eq!(
                                 child.agent_runtime_state.as_ref().unwrap().status,
@@ -705,12 +641,7 @@ mod tests {
                 assert_eq!(current.run_id, "old-run");
                 assert_eq!(current.status, ActorActivationStatus::Failed);
             } else {
-                let child = restarted
-                    .storage
-                    .load_session("permission-child")
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let child = restarted.storage.expect_session("permission-child").await;
                 assert!(restarted
                     .storage
                     .reconcile_session_runtime(
@@ -722,12 +653,7 @@ mod tests {
                     .await
                     .unwrap()
                     .is_none());
-                let current = restarted
-                    .storage
-                    .load_session("permission-child")
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let current = restarted.storage.expect_session("permission-child").await;
                 assert_eq!(current.last_run_status().as_deref(), Some("running"));
                 assert_eq!(
                     current.agent_runtime_state.as_ref().unwrap().status,
@@ -754,12 +680,7 @@ mod tests {
                 outcome::commit(&restarted.session_repo, &request, Some(true), false).await,
                 Ok(State::Terminal(false))
             );
-            let current = restarted
-                .storage
-                .load_session("permission-parent")
-                .await
-                .unwrap()
-                .unwrap();
+            let current = restarted.storage.expect_session("permission-parent").await;
             assert_eq!(current.messages.len(), 2);
         }
     }

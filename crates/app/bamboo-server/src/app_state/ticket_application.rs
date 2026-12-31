@@ -128,10 +128,17 @@ fn write_fixture_marker(
 }
 
 impl TicketApplication {
+    async fn require_ticket_mutation(&self) -> Result<()> {
+        if !self.config.read().await.features.ticket_mutation {
+            return Err(Error::unavailable("Ticket mutation feature is disabled"));
+        }
+        Ok(())
+    }
+
     fn project_work_host(&self) -> Result<&managed_work::ManagedWorkHost> {
         self.managed_work_host
             .get()
-            .ok_or_else(|| Error::AuthorityUnavailable("Project Work Host is unavailable".into()))
+            .ok_or_else(|| Error::unavailable("Project Work Host is unavailable"))
     }
 
     pub async fn open(root: &Path, storage: Arc<dyn Storage>, config: Arc<RwLock<Config>>) -> Self {
@@ -209,14 +216,10 @@ impl TicketApplication {
             })
             .with_work_start_check(move |snapshot| {
                 let config = config.try_read().map_err(|_| {
-                    Error::ResourceBlocked(
-                        "Retry the dispatch after Work settings finish updating.".into(),
-                    )
+                    Error::blocked("Retry the dispatch after Work settings finish updating.")
                 })?;
                 if !config.features.ticket_mutation {
-                    return Err(Error::AuthorityUnavailable(
-                        "Ticket mutation feature is disabled".into(),
-                    ));
+                    return Err(Error::unavailable("Ticket mutation feature is disabled"));
                 }
                 bamboo_orchestration::check_work_dispatch_capacity(
                     snapshot,
@@ -300,7 +303,7 @@ impl TicketApplication {
         self.update_admission
             .record_dispatch()
             .await
-            .map_err(|error| Error::ResourceBlocked(error.to_string()))
+            .map_err(Error::blocked)
     }
 
     pub(in crate::app_state) fn close_cancellation_tasks(&self) {
@@ -332,39 +335,32 @@ impl TicketApplication {
             None if config.features.ticket_mutation => {
                 let model =
                     bamboo_engine::model_config_helper::get_default_model_from_config(&config)
-                        .map_err(|e| Error::AuthorityUnavailable(e.to_string()))?;
+                        .map_err(Error::unavailable)?;
                 // Only this atomic Storage port can confer Supervisor identity.
                 let receipt = storage.get_or_create_default_supervisor(&model).await?;
                 if !receipt.created {
-                    return Err(Error::AuthorityUnavailable(
-                        "Supervisor was concurrently created; explicit scope recovery required"
-                            .into(),
+                    return Err(Error::unavailable(
+                        "Supervisor was concurrently created; explicit scope recovery required",
                     ));
                 }
                 let supervisor = storage
                     .load_root_authority(&receipt.session_id)
                     .await?
-                    .ok_or_else(|| Error::AuthorityUnavailable("new Supervisor missing".into()))?;
+                    .ok_or_else(|| Error::unavailable("new Supervisor missing"))?;
                 (supervisor, true)
             }
-            None => {
-                return Err(Error::AuthorityUnavailable(
-                    "Ticket mutation feature is disabled".into(),
-                ))
-            }
+            None => return Err(Error::unavailable("Ticket mutation feature is disabled")),
         };
         let SessionAuthorityIdentity::Supervisor { incarnation_id } = supervisor.authority_identity
         else {
-            return Err(Error::ScopeDenied(
-                "canonical Supervisor identity required".into(),
-            ));
+            return Err(Error::denied("canonical Supervisor identity required"));
         };
         let scope_root = root.join("tickets").join(incarnation_id.to_string());
         // Existing Supervisors are never silently attached, even with the flag
         // enabled. A new empty bootstrap has no legacy history to take over.
         if !scope_root.join("HEAD").exists() && !freshly_created {
-            return Err(Error::AuthorityUnavailable(
-                "existing Supervisor needs explicit attach/import; no automatic takeover".into(),
+            return Err(Error::unavailable(
+                "existing Supervisor needs explicit attach/import; no automatic takeover",
             ));
         }
         drop(config);
@@ -389,9 +385,7 @@ impl TicketApplication {
         Self::install_fixture_fault(&service)?;
         if freshly_created {
             if service.health() != Health::Writable {
-                return Err(Error::AuthorityUnavailable(
-                    "new Ticket scope is not writable".into(),
-                ));
+                return Err(Error::unavailable("new Ticket scope is not writable"));
             }
             storage.save_session(&supervisor).await?;
         }
@@ -410,11 +404,7 @@ impl TicketApplication {
             Ok("after_head") => (FaultPoint::AfterHeadRename, None),
             Ok("before_head_enospc") => (FaultPoint::BeforeHeadRename, Some(28)),
             Ok("before_head_eacces") => (FaultPoint::BeforeHeadRename, Some(13)),
-            _ => {
-                return Err(Error::AuthorityUnavailable(
-                    "unsupported Ticket fixture boundary".into(),
-                ))
-            }
+            _ => return Err(Error::unavailable("unsupported Ticket fixture boundary")),
         };
         if !matches!(
             (prefix.as_str(), errno),
@@ -423,9 +413,7 @@ impl TicketApplication {
                 None
             ) | ("worker-file/", Some(13 | 28))
         ) {
-            return Err(Error::AuthorityUnavailable(
-                "unsupported Ticket fixture operation".into(),
-            ));
+            return Err(Error::unavailable("unsupported Ticket fixture operation"));
         }
         let label = prefix.clone();
         service.set_operation_publication_fault(
@@ -553,7 +541,7 @@ impl TicketApplication {
         let intent = snapshot
             .intents
             .get(&assignment.dispatch_key)
-            .ok_or_else(|| Error::ScopeDenied("completed Ticket dispatch intent missing".into()))?;
+            .ok_or_else(|| Error::denied("completed Ticket dispatch intent missing"))?;
         let expected = ticket_runtime::dispatch_binding(
             service,
             &assignment.dispatch_key,
@@ -577,20 +565,16 @@ impl TicketApplication {
         let raw = child
             .metadata
             .get("ticket.runtime.owned_stop.v1")
-            .ok_or_else(|| {
-                Error::AuthorityUnavailable("canonical native Ticket stop missing".into())
-            })?;
+            .ok_or_else(|| Error::unavailable("canonical native Ticket stop missing"))?;
         if raw.len() > 4096 {
-            return Err(Error::ScopeDenied("stop checkpoint exceeds limit".into()));
+            return Err(Error::denied("stop checkpoint exceeds limit"));
         }
         let stop: Value = serde_json::from_str(raw)?;
         if !stop.get("pid").is_none_or(Value::is_null)
             || stop.get("completed").and_then(Value::as_bool) != Some(true)
             || stop.get("task_instance").and_then(Value::as_str).is_none()
         {
-            return Err(Error::ScopeDenied(
-                "completed native Ticket stop required".into(),
-            ));
+            return Err(Error::denied("completed native Ticket stop required"));
         }
         ticket_runtime::checkpoint_ticket_result(
             service,
@@ -618,14 +602,23 @@ impl TicketApplication {
         principal: Principal,
         command: &Command,
     ) -> Result<OperationReceipt> {
+        self.update_guarded(principal, command, || Ok(())).await
+    }
+
+    // Acquire any additional Host proof after the async admission and
+    // authority reads. Hold it for the synchronous ledger mutation only.
+    async fn update_guarded<G>(
+        &self,
+        principal: Principal,
+        command: &Command,
+        retain: impl FnOnce() -> Result<G>,
+    ) -> Result<OperationReceipt> {
         if command
             .operations
             .iter()
             .any(|op| matches!(op, Operation::Start { .. }))
         {
-            return Err(Error::ScopeDenied(
-                "Start requires the dispatch endpoint".into(),
-            ));
+            return Err(Error::denied("Start requires the dispatch endpoint"));
         }
         if command.operations.iter().any(|op| {
             matches!(
@@ -633,15 +626,11 @@ impl TicketApplication {
                 Operation::Import { .. } | Operation::AttachLegacy { .. }
             )
         }) {
-            return Err(Error::ScopeDenied(
-                "legacy attach/import requires the explicit verified offline Host port".into(),
+            return Err(Error::denied(
+                "legacy attach/import requires the explicit verified offline Host port",
             ));
         }
-        if !self.config.read().await.features.ticket_mutation {
-            return Err(Error::AuthorityUnavailable(
-                "Ticket mutation feature is disabled".into(),
-            ));
-        }
+        self.require_ticket_mutation().await?;
         let receipt = {
             // Hold the mutation through retained cancellation registration.
             // A planning edit with no runtime work leaves the gate reusable.
@@ -649,10 +638,13 @@ impl TicketApplication {
                 .update_admission
                 .enter()
                 .await
-                .map_err(|error| Error::ResourceBlocked(error.to_string()))?;
+                .map_err(Error::blocked)?;
             let (service, authority) = self.authority(principal.clone()).await?;
             self.validate_project_operations(&service, command)?;
-            let receipt = service.work_update(&authority, command)?;
+            let receipt = {
+                let _guard = retain()?;
+                service.work_update(&authority, command)?
+            };
             if self.cancel_after_commit(&service, command) {
                 admission.record_dispatch();
             }
@@ -742,9 +734,7 @@ impl TicketApplication {
                                 .and_then(|hash| snapshot.project.contexts.get(hash))
                         })
                         .filter(|context| &context.project_id == project_id)
-                        .ok_or_else(|| {
-                            Error::InvalidTransition("Project context is required".into())
-                        })?;
+                        .ok_or_else(|| Error::invalid("Project context is required"))?;
                     self.validate_project_execution_workspace(
                         project_id,
                         context,
@@ -775,9 +765,7 @@ impl TicketApplication {
     ) -> Result<Value> {
         let flags = self.config.read().await.features.clone();
         if !flags.ticket_mutation {
-            return Err(Error::AuthorityUnavailable(
-                "Ticket mutation feature is disabled".into(),
-            ));
+            return Err(Error::unavailable("Ticket mutation feature is disabled"));
         }
         let (service, authority) = self.authority(principal).await?;
         // A committed replay still goes through the service's exact request
@@ -816,8 +804,8 @@ impl TicketApplication {
                 .get()
                 .is_none_or(|adapter| !adapter.supports_native_ticket_budget())
         {
-            return Err(Error::ResourceBlocked(
-                "configured token accounting requires the assembled Native backend".into(),
+            return Err(Error::blocked(
+                "configured token accounting requires the assembled Native backend",
             ));
         }
         {
@@ -832,8 +820,8 @@ impl TicketApplication {
                     .iter()
                     .any(|placement| placement.role == "worker")
             {
-                return Err(Error::ScopeDenied(
-                    "Ticket execution requires local placement and owned stop proof".into(),
+                return Err(Error::denied(
+                    "Ticket execution requires local placement and owned stop proof",
                 ));
             }
         }
@@ -1059,8 +1047,8 @@ impl TicketApplication {
         self.record_update_dispatch().await?;
         if spec.managed_root.is_some() {
             if max_rounds.is_some() || fence.is_some() {
-                return Err(Error::ScopeDenied(
-                    "managed Work requires its explicit dispatch route".into(),
+                return Err(Error::denied(
+                    "managed Work requires its explicit dispatch route",
                 ));
             }
             return self.ensure_managed_work(&service, key, spec).await;
@@ -1090,9 +1078,10 @@ impl TicketApplication {
             self.preflight_ticket_starts(vec![None]).await?;
             tokio::fs::create_dir_all(&self.workspace).await?;
         }
-        let adapter = self.adapter.get().ok_or_else(|| {
-            Error::AuthorityUnavailable("existing Child adapter not ready".into())
-        })?;
+        let adapter = self
+            .adapter
+            .get()
+            .ok_or_else(|| Error::unavailable("existing Child adapter not ready"))?;
         adapter
             .ensure_ticket_dispatch(
                 service.clone(),
@@ -1123,7 +1112,7 @@ impl TicketApplication {
             .1
             .intents
             .get(key)
-            .ok_or_else(|| Error::InvalidTransition("dispatch key absent".into()))?
+            .ok_or_else(|| Error::invalid("dispatch key absent"))?
             .immutable_spec
             .clone();
         ticket_runtime::query_dispatch(self.storage.as_ref(), &service, key, &spec).await

@@ -5,12 +5,13 @@
 //! SSE reconnect semantics). Replaces the per-session polling the frontend used
 //! to do for session-index, health, and pending-question state.
 
-use actix_web::{web, HttpRequest, HttpResponse, Responder};
+use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse, Responder};
 use bamboo_domain::ledger::LedgerScope;
 use serde::Deserialize;
 
 use super::response::{account_feed_response, LedgerSubscription};
 use crate::app_state::AppState;
+use crate::error::json_error;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct StreamQuery {
@@ -47,11 +48,10 @@ pub async fn handler(
             Some(LedgerSubscription::Project(key.to_owned()))
         }
         _ => {
-            return HttpResponse::BadRequest().json(serde_json::json!({
-                "error": crate::error::error_value(
-                    "Select a global Ledger scope or a project Ledger scope with one project key"
-                )
-            }));
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "Select a global Ledger scope or a project Ledger scope with one project key",
+            );
         }
     };
 

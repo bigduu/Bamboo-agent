@@ -2138,7 +2138,7 @@ mod tests {
 
     async fn test_state(session_id: &str) -> (web::Data<AppState>, tempfile::TempDir) {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let state = web::Data::new(AppState::new(tmp.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(tmp.path()).await;
         let mut session = bamboo_agent_core::Session::new(session_id, "test-model");
         // Last message = Assistant → does not prevent the one-shot terminal.
         session.add_message(bamboo_agent_core::Message::assistant("done", None));
@@ -2790,7 +2790,7 @@ mod tests {
     async fn live_ws_reconciles_abandoned_startup_in_both_batch_paths() {
         for batch_ms in [0, 1_000] {
             let tmp = tempfile::tempdir().expect("tempdir");
-            let state = web::Data::new(AppState::new(tmp.path().to_path_buf()).await.unwrap());
+            let state = AppState::test_data(tmp.path()).await;
             let session_id = format!("ws-abandoned-{batch_ms}");
             let mut session = bamboo_agent_core::Session::new(&session_id, "test-model");
             session.add_message(bamboo_agent_core::Message::user("slow startup"));
@@ -2849,7 +2849,7 @@ mod tests {
     async fn live_ws_idle_probe_discovers_later_abandoned_turn() {
         for batch_ms in [0, 1_000] {
             let tmp = tempfile::tempdir().expect("tempdir");
-            let state = web::Data::new(AppState::new(tmp.path().to_path_buf()).await.unwrap());
+            let state = AppState::test_data(tmp.path()).await;
             let session_id = format!("ws-late-pending-{batch_ms}");
             let mut session = bamboo_agent_core::Session::new(&session_id, "test-model");
             state.save_session(&mut session).await;

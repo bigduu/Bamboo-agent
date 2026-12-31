@@ -52,6 +52,16 @@ pub struct AgentRef {
     pub role: Option<String>,
 }
 
+impl AgentRef {
+    /// Address a session without specifying an agent role.
+    pub fn session(session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            role: None,
+        }
+    }
+}
+
 /// In-band message kind (control signals like `cancel` do NOT travel here — they are out-of-band).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -167,6 +177,26 @@ pub struct InboxMessage {
     /// for unsolicited messages (Task/Ask/Handoff).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correlation_id: Option<MsgId>,
+}
+
+impl InboxMessage {
+    /// Stamp an outgoing message after the caller has prepared its ID and payload.
+    pub fn new(id: MsgId, from: AgentRef, kind: InboxKind, body: serde_json::Value) -> Self {
+        Self {
+            id,
+            from,
+            kind,
+            body,
+            created_at: Utc::now(),
+            correlation_id: None,
+        }
+    }
+
+    /// Link a reply or event to the message that started the exchange.
+    pub fn with_correlation_id(mut self, id: MsgId) -> Self {
+        self.correlation_id = Some(id);
+        self
+    }
 }
 
 /// A claimed message plus its location in `cur/` (for `ack`).
@@ -501,17 +531,12 @@ mod tests {
     }
 
     fn msg(seq: u32) -> InboxMessage {
-        InboxMessage {
-            id: MsgId::new(),
-            from: AgentRef {
-                session_id: "parent".into(),
-                role: None,
-            },
-            kind: InboxKind::Task,
-            body: json!({ "seq": seq }),
-            created_at: Utc::now(),
-            correlation_id: None,
-        }
+        InboxMessage::new(
+            MsgId::new(),
+            AgentRef::session("parent"),
+            InboxKind::Task,
+            json!({ "seq": seq }),
+        )
     }
 
     #[test]
@@ -535,20 +560,16 @@ mod tests {
 
         // Reply correlation: a Reply carries the Ask's id.
         let ask_id = MsgId::new();
-        let reply = InboxMessage {
-            id: MsgId::new(),
-            from: AgentRef {
-                session_id: "child".into(),
-                role: None,
-            },
-            kind: InboxKind::Reply,
-            body: serde_json::to_value(ReplyBody {
+        let reply = InboxMessage::new(
+            MsgId::new(),
+            AgentRef::session("child"),
+            InboxKind::Reply,
+            serde_json::to_value(ReplyBody {
                 answer: "found X".into(),
             })
             .unwrap(),
-            created_at: Utc::now(),
-            correlation_id: Some(ask_id.clone()),
-        };
+        )
+        .with_correlation_id(ask_id.clone());
         let round: InboxMessage =
             serde_json::from_value(serde_json::to_value(&reply).unwrap()).unwrap();
         assert_eq!(round.correlation_id, Some(ask_id));

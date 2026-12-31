@@ -23,9 +23,7 @@ pub(super) async fn prepare_forward(
 
     let model = mapped_model.trim().to_string();
     if model.is_empty() {
-        return Err(AppError::BadRequest(
-            "No Gemini model mapping configured for requested model. Please configure gemini_model_mapping.".to_string(),
-        ));
+        return Err(AppError::bad_request("No Gemini model mapping configured for requested model. Please configure gemini_model_mapping."));
     }
 
     let config_snapshot = state.config.read().await.clone();
@@ -54,21 +52,15 @@ pub(super) fn convert_gemini_tools(
             let mut all_schemas = Vec::new();
             for tool in tools {
                 for function_declaration in &tool.function_declarations {
-                    let schema = ToolSchema {
-                        schema_type: "function".to_string(),
-                        function: bamboo_agent_core::tools::FunctionSchema {
-                            name: function_declaration.name.clone(),
-                            description: function_declaration
-                                .description
-                                .clone()
-                                .unwrap_or_default(),
-                            parameters: function_declaration
-                                .parameters_json_schema
-                                .clone()
-                                .or(function_declaration.parameters.clone())
-                                .unwrap_or(serde_json::Value::Null),
-                        },
-                    };
+                    let schema = ToolSchema::function(
+                        function_declaration.name.clone(),
+                        function_declaration.description.clone().unwrap_or_default(),
+                        function_declaration
+                            .parameters_json_schema
+                            .clone()
+                            .or(function_declaration.parameters.clone())
+                            .unwrap_or(serde_json::Value::Null),
+                    );
                     all_schemas.push(schema);
                 }
             }

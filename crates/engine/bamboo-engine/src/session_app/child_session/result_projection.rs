@@ -1,4 +1,5 @@
 //! Bounded projection of child-reported content. No reported reference is read.
+pub(super) use bamboo_domain::is_lowercase_hex_64 as lowercase_sha256;
 use bamboo_domain::{ChildContextBinding, Message, MessagePhase, Session};
 use serde::{
     de::{self, MapAccess, SeqAccess, Visitor},
@@ -266,7 +267,8 @@ pub(in crate::session_app) fn coordinator_read_count(
         return None;
     }
     let initial = super::named_profile::default_read_context(parent, child)?;
-    let assignment = super::terminal_wait::batch_assignment(parent, child, before, &initial)?;
+    let assignment =
+        super::terminal_wait::batch_assignment(parent, child, before, || Some(initial))?;
     let mut paths = Vec::with_capacity(n);
     for (i, call) in calls.iter().enumerate() {
         if calls[..i].iter().any(|c| c.id == call.id) {
@@ -279,10 +281,7 @@ pub(in crate::session_app) fn coordinator_read_count(
         if request.created_at > receipt.created_at
             || receipt.created_at > answer.created_at
             || paths.contains(&path)
-            || !assignment
-                .message
-                .split(|c: char| c.is_whitespace() || "'\"`，、：；。".contains(c))
-                .any(|token| token == path)
+            || !mentions_path(&assignment.message, &path)
         {
             return None;
         }
@@ -293,10 +292,108 @@ pub(in crate::session_app) fn coordinator_read_count(
 
 pub(in crate::session_app) const MAX_CONSECUTIVE_READS: usize = 8;
 
+pub(crate) fn mentions_path(assignment: &str, path: &str) -> bool {
+    assignment
+        .split(|c: char| c.is_whitespace() || "'\"`，、：；。".contains(c))
+        .any(|token| token == path)
+}
+
+struct ReadSeries<'a> {
+    before: &'a [Message],
+    // Chronological, bounded by MAX_CONSECUTIVE_READS and MAX_READ_RECEIPT_BYTES.
+    reads: Vec<(String, &'a str)>,
+    answer: &'a str,
+}
+
+impl ReadSeries<'_> {
+    /// Only attest to a literal mention of the first path. Match the launch
+    /// or admitted follow-up immediately before the series, never the answer.
+    /// This does not validate links between files or the member's conclusion.
+    fn starts_at_mentioned_path(&self, parent: &Session, child: &Session) -> Option<()> {
+        let first = child.messages.get(self.before.len())?;
+        let input = self.before.last()?;
+        if input.created_at > first.created_at
+            || input.content_parts.as_ref().is_some_and(|p| !p.is_empty())
+        {
+            return None;
+        }
+        let assignment =
+            super::terminal_wait::batch_assignment(parent, child, self.before, || {
+                if super::named_profile::has_named_profile(child) {
+                    return super::named_profile::default_read_context(parent, child);
+                }
+                if ChildContextBinding::from_session(child).ok()?.is_some() {
+                    return None;
+                }
+                super::opening::reconstruct(child, child.metadata.get("assignment_prompt")?)
+            })?;
+        mentions_path(&assignment.message, &self.reads.first()?.0).then_some(())
+    }
+
+    /// A lexical witness only. A name can appear in a comment and an answer
+    /// can cite a real identifier while getting the corresponding values wrong.
+    /// Do not return the tokens, resolve the paths or validate the report.
+    fn linked_reads(&self) -> bool {
+        fn words(text: &str) -> impl Iterator<Item = &str> {
+            text.split(|c: char| !c.is_alphanumeric() && !"_-.\\/".contains(c))
+        }
+
+        let [(_, entry), _, ..] = self.reads.as_slice() else {
+            return false;
+        };
+        // Single-line key=value or key: value, optionally followed by
+        // colon-delimited fields. Require both the label and first field
+        // in the entry result, since unrelated inputs may reuse a value.
+        // Bare numbers could match line numbers added by Read.
+        let Some((key, rest)) = self.answer.split_once(['=', ':']) else {
+            return false;
+        };
+        let atom =
+            |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || "_-.".contains(c));
+        let field = rest.split(':').next().unwrap_or_default().trim();
+        let key = key.trim();
+        if self.answer.contains(['\n', '\r'])
+            || !atom(key)
+            || !rest.split(':').all(|v| atom(v.trim()))
+            || key == field
+            || ![key, field].iter().all(|&term| {
+                term.chars().any(char::is_alphabetic) && words(entry).any(|word| word == term)
+            })
+        {
+            return false;
+        }
+        // For each adjacent pair, require a literal sibling filename, or
+        // the exact module stem when the two files have the same suffix.
+        self.reads.windows(2).all(|pair| {
+            let (from, text) = &pair[0];
+            let to = &pair[1].0;
+            let (Some((dir, previous)), Some((next_dir, name))) =
+                (from.rsplit_once(['/', '\\']), to.rsplit_once(['/', '\\']))
+            else {
+                return false;
+            };
+            let Some((stem, extension)) = name.rsplit_once('.') else {
+                return false;
+            };
+            // A numeric stem alone can be a line number added by Read.
+            let allow_stem = stem.chars().any(char::is_alphabetic)
+                && previous
+                    .rsplit_once('.')
+                    .is_some_and(|(_, ext)| ext == extension);
+            dir == next_dir
+                && !stem.is_empty()
+                && !extension.is_empty()
+                && ![key, field].contains(&stem)
+                && ![key, field].contains(&name)
+                && words(text).any(|token| token == name || (allow_stem && token == stem))
+        })
+    }
+}
+
 /// The last Read was already checked by read_before_answer. A consecutive
 /// series attests only to calls in this run, never coverage or correctness.
 /// Keep the single-Read receipt if any adjacent pair is ambiguous.
-fn consecutive_reads(child: &Session, run: &str, last_path: &str) -> Option<usize> {
+fn consecutive_reads<'a>(child: &'a Session, run: &str, last_path: &str) -> Option<ReadSeries<'a>> {
     let [history @ .., request, receipt, answer] = child.messages.as_slice() else {
         return None;
     };
@@ -310,7 +407,7 @@ fn consecutive_reads(child: &Session, run: &str, last_path: &str) -> Option<usiz
         return None;
     }
     let mut ids = vec![receipt.tool_call_id.as_deref()?];
-    let mut paths = vec![last_path.to_owned()];
+    let mut reads = vec![(last_path.to_owned(), receipt.content.as_str())];
     let mut next = request.created_at;
     let mut before = history;
     while let [rest @ .., call, result] = before {
@@ -330,15 +427,20 @@ fn consecutive_reads(child: &Session, run: &str, last_path: &str) -> Option<usiz
             return None;
         }
         let path = successful_read(tool, result, run)?;
-        if paths.contains(&path) {
+        if reads.iter().any(|(p, _)| *p == path) {
             return None;
         }
-        paths.push(path);
+        reads.push((path, &result.content));
         ids.push(&tool.id);
         next = call.created_at;
         before = rest;
     }
-    (ids.len() > 1).then_some(ids.len())
+    reads.reverse();
+    (reads.len() > 1).then_some(ReadSeries {
+        before,
+        reads,
+        answer: &answer.content,
+    })
 }
 
 /// Only Host facts are emitted here. The ordinal counts every sibling call
@@ -357,8 +459,14 @@ pub(crate) fn read_observation(
             Some("worker" | "explorer")
         )
     {
-        if let Some(n) = consecutive_reads(child, &source.activation_run_id, &path) {
-            evidence["consecutive_reads"] = json!(n);
+        if let Some(series) = consecutive_reads(child, &source.activation_run_id, &path) {
+            evidence["consecutive_reads"] = json!(series.reads.len());
+            if series.starts_at_mentioned_path(parent, child).is_some() {
+                evidence["first_path_mentioned"] = json!(true);
+                if series.linked_reads() {
+                    evidence["linked_reads"] = json!(true);
+                }
+            }
         }
     }
     if let Some(assignment) = super::terminal_wait::read_assignment(parent, child) {
@@ -536,13 +644,6 @@ pub(crate) fn plain_child_report_message(message: &Message) -> bool {
         && message.compressed_by_event_id.is_none()
         && message.compression_level == 0
         && !message.content.starts_with("[post-compaction-recovery]")
-}
-
-pub(super) fn lowercase_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 #[derive(Deserialize, Serialize)]

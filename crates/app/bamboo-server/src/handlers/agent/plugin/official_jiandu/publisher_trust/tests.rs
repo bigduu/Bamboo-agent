@@ -1,5 +1,6 @@
 use super::super::tests::isolated_state;
 use super::*;
+use crate::test_http::TestApp as _;
 use actix_web::{test, App};
 use bamboo_config::{ConfigFacade, PluginTrustEnforcement};
 use serde_json::{json, Value};
@@ -29,13 +30,7 @@ async fn policy_mode_revoke_legacy_save_and_reviewed_restore_keep_one_cas_author
             ),
     )
     .await;
-    let report: Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get()
-            .uri("/api/v1/plugins/publishers")
-            .to_request(),
-    )
-    .await;
+    let report: Value = app.get_json("/api/v1/plugins/publishers").await;
     assert_eq!(report["publisher_mode"], "explicit");
     assert_eq!(snapshot(&state).revision, before.revision);
     for (change, mode, trusted, revoked) in [
@@ -70,22 +65,11 @@ async fn policy_mode_revoke_legacy_save_and_reviewed_restore_keep_one_cas_author
             false,
         ),
     ] {
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/plugins/publishers")
-                .set_json(policy_change(&state, change))
-                .to_request(),
-        )
-        .await;
+        let response = app
+            .post_json("/api/v1/plugins/publishers", policy_change(&state, change))
+            .await;
         assert_eq!(response.status(), 204);
-        let report: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/plugins/publishers")
-                .to_request(),
-        )
-        .await;
+        let report: Value = app.get_json("/api/v1/plugins/publishers").await;
         assert_eq!(report["publisher_mode"], mode);
         let jiandu = report["publishers"]
             .as_array()
@@ -133,14 +117,12 @@ async fn policy_mode_revoke_legacy_save_and_reviewed_restore_keep_one_cas_author
         .revoked_publishers
         .contains_key("jiandu"));
     let saved_policy = snapshot(&state).data.plugin_trust.clone();
-    let reset = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/sections/tools-skills/reset")
-            .set_json(json!({"expected_revision":snapshot(&state).revision}))
-            .to_request(),
-    )
-    .await;
+    let reset = app
+        .post_json(
+            "/sections/tools-skills/reset",
+            json!({"expected_revision":snapshot(&state).revision}),
+        )
+        .await;
     assert_eq!(reset.status(), 200);
     assert_eq!(snapshot(&state).data.plugin_trust, saved_policy);
     let reopened = ConfigFacade::open(&state.app_data_dir).unwrap();
@@ -156,6 +138,10 @@ async fn policy_mode_revoke_legacy_save_and_reviewed_restore_keep_one_cas_author
     assert_eq!(tree_bytes(&state.memory_store.data_dir()), memory_before);
 }
 
+fn plugin_routes(cfg: &mut actix_web::web::ServiceConfig) {
+    cfg.service(web::scope("/api/v1").service(crate::routes::plugin_scope()));
+}
+
 #[actix_web::test]
 async fn policy_rejects_stale_revision_catalog_replacement_and_unknown_actions_without_writes() {
     let (_dir, state) = legacy_state(
@@ -167,12 +153,7 @@ async fn policy_rejects_stale_revision_catalog_replacement_and_unknown_actions_w
     let bytes = tokio::fs::read(state.app_data_dir.join("tools-skills.json"))
         .await
         .unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .service(web::scope("/api/v1").service(crate::routes::plugin_scope())),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), plugin_routes).await;
     let valid = policy_change(&state, json!({"type":"trust", "publisher_id":"jiandu"}));
     let mut stale = valid.clone();
     stale["expected_revision"] = json!(0);
@@ -191,14 +172,7 @@ async fn policy_rejects_stale_revision_catalog_replacement_and_unknown_actions_w
         (extra, 400),
         (invalid, 400),
     ] {
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/plugins/publishers")
-                .set_json(body)
-                .to_request(),
-        )
-        .await;
+        let response = app.post_json("/api/v1/plugins/publishers", body).await;
         assert_eq!(response.status().as_u16(), status);
         assert_eq!(snapshot(&state).revision, before.revision);
         assert_eq!(
@@ -336,19 +310,8 @@ async fn explicit_adoption_preserves_legacy_custom_and_empty_lists_and_survives_
         let bytes = tokio::fs::read(state.app_data_dir.join("tools-skills.json"))
             .await
             .unwrap();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .service(web::scope("/api/v1").service(crate::routes::plugin_scope())),
-        )
-        .await;
-        let report: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/plugins/jiandu/setup")
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), plugin_routes).await;
+        let report: Value = app.get_json("/api/v1/plugins/jiandu/setup").await;
         assert_eq!(report["trust"]["reason"], "publisher_not_trusted");
         assert_eq!(
             tokio::fs::read(state.app_data_dir.join("tools-skills.json"))
@@ -367,14 +330,9 @@ async fn explicit_adoption_preserves_legacy_custom_and_empty_lists_and_survives_
         }
         assert_eq!(report["trust_action"]["available"], true);
         let request = json!({"expected_revision":before.revision,"expected_public_key":JIANDU_PLUGIN_PUBLIC_KEY});
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/plugins/official/jiandu/trust")
-                .set_json(&request)
-                .to_request(),
-        )
-        .await;
+        let response = app
+            .post_json("/api/v1/plugins/official/jiandu/trust", &request)
+            .await;
         assert_eq!(response.status(), 204);
         let mut expected = before.data.clone();
         expected.plugin_trust.trust_official_publisher("jiandu");
@@ -395,17 +353,11 @@ async fn explicit_adoption_preserves_legacy_custom_and_empty_lists_and_survives_
             loaded.registry().tools_skills.snapshot().data.plugin_trust,
             expected.plugin_trust
         );
-        let fresh: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri("/api/v1/plugins/jiandu/setup")
-                .to_request(),
-        )
-        .await;
+        let fresh: Value = app.get_json("/api/v1/plugins/jiandu/setup").await;
         assert_eq!(fresh["trust"]["trusted"], true);
         assert_eq!(fresh["install"]["available"], true);
         // A repeat with the current revision is a no-op, never a duplicate key.
-        let response = test::call_service(&app, test::TestRequest::post().uri("/api/v1/plugins/official/jiandu/trust").set_json(json!({"expected_revision":after.revision,"expected_public_key":JIANDU_PLUGIN_PUBLIC_KEY})).to_request()).await;
+        let response = app.post_json("/api/v1/plugins/official/jiandu/trust", json!({"expected_revision":after.revision,"expected_public_key":JIANDU_PLUGIN_PUBLIC_KEY})).await;
         assert_eq!(response.status(), 200);
         assert_eq!(snapshot(&state).revision, after.revision);
     }
@@ -442,26 +394,16 @@ async fn adoption_rejects_stale_revisions_wrong_identity_and_caller_authority() 
     )
     .await;
     let before = snapshot(&state);
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .service(web::scope("/api/v1").service(crate::routes::plugin_scope())),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), plugin_routes).await;
     for request in [
         json!({"expected_revision":before.revision,"expected_public_key":"00".repeat(32)}),
         json!({"expected_revision":before.revision,"expected_public_key":JIANDU_PLUGIN_PUBLIC_KEY,"insecure":true}),
         json!({"expected_revision":before.revision,"expected_public_key":JIANDU_PLUGIN_PUBLIC_KEY,"url":"https://evil.invalid"}),
         json!({"expected_public_key":JIANDU_PLUGIN_PUBLIC_KEY}),
     ] {
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/plugins/official/jiandu/trust")
-                .set_json(request)
-                .to_request(),
-        )
-        .await;
+        let response = app
+            .post_json("/api/v1/plugins/official/jiandu/trust", request)
+            .await;
         assert_eq!(response.status(), 400);
         assert_eq!(snapshot(&state).revision, before.revision);
     }
@@ -474,7 +416,7 @@ async fn adoption_rejects_stale_revisions_wrong_identity_and_caller_authority() 
         .registry()
         .commit_value_with_envelope(SectionId::ToolsSkills, before.revision, candidate.clone())
         .unwrap();
-    let response = test::call_service(&app, test::TestRequest::post().uri("/api/v1/plugins/official/jiandu/trust").set_json(json!({"expected_revision":before.revision,"expected_public_key":JIANDU_PLUGIN_PUBLIC_KEY})).to_request()).await;
+    let response = app.post_json("/api/v1/plugins/official/jiandu/trust", json!({"expected_revision":before.revision,"expected_public_key":JIANDU_PLUGIN_PUBLIC_KEY})).await;
     assert_eq!(response.status(), 409);
     let disk: Value = serde_json::from_slice(
         &tokio::fs::read(state.app_data_dir.join("tools-skills.json"))
@@ -520,13 +462,8 @@ async fn source_platform_artifact_and_install_state_restrictions_are_not_repaire
         assert!(!action.available);
         assert_eq!(action.reason, Some(reason));
     }
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .service(web::scope("/api/v1").service(crate::routes::plugin_scope())),
-    )
-    .await;
-    let response = test::call_service(&app, test::TestRequest::post().uri("/api/v1/plugins/official/jiandu/trust").set_json(json!({"expected_revision":before.revision,"expected_public_key":JIANDU_PLUGIN_PUBLIC_KEY})).to_request()).await;
+    let app = crate::test_http::app(state.clone(), plugin_routes).await;
+    let response = app.post_json("/api/v1/plugins/official/jiandu/trust", json!({"expected_revision":before.revision,"expected_public_key":JIANDU_PLUGIN_PUBLIC_KEY})).await;
     assert_eq!(response.status(), 409);
     assert_eq!(snapshot(&state).revision, before.revision);
 }
@@ -535,12 +472,7 @@ async fn source_platform_artifact_and_install_state_restrictions_are_not_repaire
 async fn npm_source_is_validated_persisted_and_reread_without_granting_trust() {
     let (_dir, state) = legacy_state(None, json!(["github.com/bigduu/"])).await;
     let before = snapshot(&state).data.plugin_trust.clone();
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .service(web::scope("/api/v1").service(crate::routes::plugin_scope())),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), plugin_routes).await;
     let uri = "/api/v1/plugins/publishers";
     for (registry, status) in [
         ("http://plain.example", 400),
@@ -550,18 +482,10 @@ async fn npm_source_is_validated_persisted_and_reread_without_granting_trust() {
     ] {
         let change =
             json!({"type":"set_npm_source","npm_source":{"source":"custom","registry":registry}});
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(uri)
-                .set_json(policy_change(&state, change))
-                .to_request(),
-        )
-        .await;
+        let response = app.post_json(uri, policy_change(&state, change)).await;
         assert_eq!(response.status(), status);
     }
-    let report: Value =
-        test::call_and_read_body_json(&app, test::TestRequest::get().uri(uri).to_request()).await;
+    let report: Value = app.get_json(uri).await;
     assert_eq!(
         report["npm_source"],
         json!({"source":"custom","registry":"https://example.org/npm"})

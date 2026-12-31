@@ -296,13 +296,6 @@ fn git_by(repo: &Path, args: &[&str], deadline_at: Instant) -> Result<String, St
         .map_err(|_| "Git returned non-UTF-8 text".into())
 }
 
-/// Test-only convenience wrapper; production callers share the inventory
-/// deadline through `git_path_by`.
-#[cfg(test)]
-fn git_path(repo: &Path, args: &[&str]) -> Result<PathBuf, String> {
-    git_path_by(repo, args, Instant::now() + git_command_timeout())
-}
-
 fn git_path_by(repo: &Path, args: &[&str], deadline_at: Instant) -> Result<PathBuf, String> {
     let mut bytes = git_bytes_by(repo, args, deadline_at)?;
     if bytes.last() == Some(&b'\n') {
@@ -803,13 +796,6 @@ fn registered_worktree_by(path: &Path, deadline_at: Instant) -> Result<bool, Str
         .is_some_and(|configured| configured == path))
 }
 
-/// Test-only convenience wrapper; the list path threads its deadline through
-/// `configured_main_worktree_by`.
-#[cfg(test)]
-fn configured_main_worktree(repo: &Path, common: &Path) -> Result<Option<PathBuf>, String> {
-    configured_main_worktree_by(repo, common, Instant::now() + git_command_timeout())
-}
-
 fn configured_main_worktree_by(
     repo: &Path,
     common: &Path,
@@ -847,13 +833,6 @@ fn configured_main_worktree_by(
     fs::canonicalize(common.join(configured))
         .map(Some)
         .map_err(|error| format!("Configured Git checkout is unavailable: {error}"))
-}
-
-/// Test-only convenience wrapper; `list_until` calls `main_worktree_by` with
-/// the inventory deadline.
-#[cfg(test)]
-fn main_worktree_for_list(repo: &Path, common: &Path) -> Result<PathBuf, String> {
-    main_worktree_by(repo, common, Instant::now() + git_command_timeout())
 }
 
 /// Verify a main checkout whose native Git list entry names its metadata.

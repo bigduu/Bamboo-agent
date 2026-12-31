@@ -431,12 +431,7 @@ pub(super) async fn handle_execute_ready(context: ExecuteReadyContext<'_>) -> Ht
                             &mut session,
                             expected,
                             std::sync::Arc::new(move |saved| {
-                                cache.insert(
-                                    saved.id.clone(),
-                                    std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(
-                                        saved.clone(),
-                                    )),
-                                );
+                                cache.publish(saved.clone());
                             }),
                         ))
                         .await
@@ -483,10 +478,7 @@ pub(super) async fn handle_execute_ready(context: ExecuteReadyContext<'_>) -> Ht
             ready.startup_guard,
         )
         .await;
-        if error
-            .get_ref()
-            .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>())
-        {
+        if bamboo_domain::SessionAuthorityConflict::is_cause_of(&error) {
             return HttpResponse::Conflict().json(serde_json::json!({
                 "status": "rejected", "session_id": session_id,
                 "error": crate::error::error_value(error.to_string())

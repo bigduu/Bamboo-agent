@@ -9,9 +9,7 @@ use crate::app_state::{AgentStatus, AppState};
 use actix_web::web::Data;
 use async_trait::async_trait;
 use bamboo_agent_core::Session;
-use bamboo_agent_core::{
-    AgentEvent, FunctionCall, Message, PendingQuestionSource, ToolCall, ToolSchema,
-};
+use bamboo_agent_core::{AgentEvent, Message, PendingQuestionSource, ToolCall, ToolSchema};
 use bamboo_engine::config::GoldConfig;
 use bamboo_engine::gold_auto_answer::{maybe_auto_answer_pending_question, GoldAutoAnswerOutcome};
 use bamboo_engine::session_app::execute::has_pending_clarification_resume;
@@ -30,14 +28,7 @@ use tokio::time::{sleep, timeout, Duration};
 include!("gold_router_registry_fixture.rs");
 
 fn auto_answer_call(arguments: serde_json::Value) -> ToolCall {
-    ToolCall {
-        id: "call-1".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "report_gold_auto_answer".to_string(),
-            arguments: arguments.to_string(),
-        },
-    }
+    ToolCall::function("call-1", "report_gold_auto_answer", arguments.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,14 +131,11 @@ impl LLMProvider for ScriptedProvider {
 }
 
 fn gold_evaluation_call(arguments: serde_json::Value) -> ToolCall {
-    ToolCall {
-        id: "gold-evaluation-call-1".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "report_gold_evaluation".to_string(),
-            arguments: arguments.to_string(),
-        },
-    }
+    ToolCall::function(
+        "gold-evaluation-call-1",
+        "report_gold_evaluation",
+        arguments.to_string(),
+    )
 }
 
 fn test_gold_config() -> GoldConfig {

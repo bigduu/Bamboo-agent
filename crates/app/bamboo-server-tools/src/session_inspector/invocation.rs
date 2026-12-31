@@ -52,11 +52,11 @@ enum Request {
 }
 
 fn unavailable() -> ToolError {
-    ToolError::Execution("Current invocation history unavailable".into())
+    ToolError::execution("Current invocation history unavailable")
 }
 
 fn invalid() -> ToolError {
-    ToolError::InvalidArguments("Invalid invocation history parameters or cursor".into())
+    ToolError::invalid_arguments("Invalid invocation history parameters or cursor")
 }
 
 pub(super) async fn read(
@@ -321,16 +321,9 @@ fn respond(req: Request, rows: &[Entry<'_>]) -> Result<Value, ToolError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use bamboo_agent_core::tools::ToolCall;
     fn call(id: &str, name: &str, args: &str) -> ToolCall {
-        ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: args.into(),
-            },
-        }
+        ToolCall::function(id, name, args)
     }
     fn fixture() -> (Session, String) {
         let mut s = Session::new("active", "model");

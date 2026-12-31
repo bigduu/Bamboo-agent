@@ -134,8 +134,7 @@ fn maybe_persist_exit_plan_file(
     let plan = payload
         .get("plan")
         .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())?;
+        .and_then(bamboo_domain::trim_nonempty)?;
     let app_data_dir = config.app_data_dir.as_ref()?;
     let store = PlanStore::new(app_data_dir).ok()?;
     let path = store.write_plan(session_id, plan).ok()?;
@@ -332,12 +331,7 @@ pub(super) async fn publish_question(
         emit_clarification_persistence_error(event_tx, session_id, &error).await;
         return;
     }
-    if session
-        .metadata
-        .get("runtime.suspend_reason")
-        .map(String::as_str)
-        == Some("awaiting_parent_approval")
-    {
+    if session.suspend_reason() == Some("awaiting_parent_approval") {
         return;
     }
     if let Some(question) = &session.pending_question {

@@ -102,12 +102,7 @@ fn render_chat_messages<T>(
             flush_relayed_images(&mut out, &mut pending_tool_images);
         }
 
-        let role = match m.role {
-            Role::System => "system",
-            Role::User => "user",
-            Role::Assistant => "assistant",
-            Role::Tool => "tool",
-        };
+        let role = m.role.as_str();
 
         // OpenAI-compatible APIs accept either a string content, or an array of
         // typed parts for multimodal messages. A `role:tool` message stays a

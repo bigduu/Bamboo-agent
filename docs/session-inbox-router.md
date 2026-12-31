@@ -8,9 +8,9 @@ execution run ids are never durable addresses.
 
 ## Model-facing peer messaging
 
-`session_message` exposes the existing Messenger directly to members of the
-same logical task tree. It needs no broker, worker address, or parent relay.
-Discover the Deferred capability and use one of these actions:
+`session_message` connects Sessions directly. For other local Projects or
+task trees, see [current-user peer messaging](guides/SESSION_MESSAGING.md#contact-another-bamboo-session).
+The following examples use the original same-tree route where available.
 
 ```json
 {"action":"list_targets"}
@@ -25,6 +25,16 @@ status. It returns at most 128 targets within a 32 KiB JSON result and reports
 transcript. Reply derives the recipient and thread from an exact,
 canonical peer message already saved in the caller's transcript. A guessed id
 or a provider-supplied metadata object cannot authorize a reply.
+
+An ordinary final answer does not automatically reply to a peer. When an
+admitted threaded message ends the current request's history and the receiver
+can use or discover `reply`, Bamboo may add a short reminder to that request.
+It names the routing fields without copying their values into the reminder.
+Use `reply_to=message_id` from the received envelope. With `scope=current_user`,
+also specify `target_session_id=source.session_id` and `delivery_intent`.
+Send a reply only when it helps the sender and your own permissions allow it.
+Avoid acknowledgment loops. The reminder grants no access and stays out of
+saved history and summaries.
 
 For ordinary same-tree `list_targets`, `send` and `reply`, both Sessions and
 every ancestor on their paths to the same Root must agree on Project identity.
@@ -71,9 +81,8 @@ require `ExecuteCommand` permission because delivery can activate the receiver;
 `list_targets` remains read-only. ASK pauses and DENY rejects before admission
 or activation. Plan rejects sends and replies before ASK can emit an approval
 or pause. Approval displays omit peer text and routing identifiers.
-Restricted named profiles and native tool ceilings retain
-their existing exact tool lists; installing this capability does not expand
-those profiles.
+Eligible local named profiles use the current-user peer channel without
+expanding their native tool grants or enabling nested delegation.
 
 The server installs one shared Messenger-backed tool on Base, Child, Root, and
 scheduled WithTask surfaces, including nested and headless runs using those
@@ -162,6 +171,21 @@ reserved `session_message` proof: Bamboo writes and verifies that marker from
 the canonical typed envelope. Logs and metrics identify ids, generations, and
 failure classes, never body content or secret values.
 
+### Peer evidence in child assignments
+
+An incoming peer observation may appear in a model request with the
+`user` role. For a new context packet, the Host checks the original
+envelope before selecting a user instruction. For example, put a
+teammate's test result in `background_message_ids` and keep the human's
+original request in `source_user_message_ids`. A peer selected as a human
+source fails validation. Saved v1 bindings retain their content checks.
+
+An authorized assignment replacement preserves the latest typed Inbox
+record and adds the new task under its own message ID. A reset removes the
+answer and tool tail after that record. An update that retains history
+keeps the complete tail. Existing activation and authority checks still
+govern whether an update may run.
+
 ## Delivery and activation state machine
 
 1. Validate the envelope and authorization without logging body content.
@@ -210,6 +234,33 @@ Retrying the same id, body, and intent reuses the original generation. Changing
 the body or policy, or upgrading a staged id to immediate, fails closed even
 after ACK. Legacy envelopes/receipts without intent remain staged; recovery
 does not infer their original sender's permission.
+
+### When an independent reply can leave the owner idle
+
+A native SubAgent Worker or Explorer can answer a different tree directly.
+On a successful Inbox follow-up the Host still seals the result, announces
+completion and delivers the parent's exact ChildOutcome. The parent can pick
+up that outcome on its next independent turn without another model call
+solely to acknowledge it.
+
+This requires an ordinary, finished Root with no outstanding wait or control
+transition. The previous result of this specific member must already have been
+accepted by the owner or deferred by this same rule. The live publication
+must prove a complete exchange with one peer, including both Session lifetimes,
+admitted inputs and successful reply receipts. A reply to a query sent on
+the owner's original assignment follows the normal notification path. The
+same applies to failures, missing evidence, mixed work and explicit waits.
+
+The coordinator writes a claimable queue-only grant for that exact staged
+outcome. It never changes the original envelope or a sibling's scheduling.
+Restart and duplicate callbacks preserve the grant, even while the owner
+waits for a different member. An explicit wait for this member can authorize
+that result to wake the parent. At the smaller of one claim batch and the
+Inbox capacity, the new result follows normal activation so a busy exchange
+cannot keep filling an idle parent's Inbox. Original peer queue-only
+messages retain their own delivery intent. Before a downgrade, let the
+parent consume pending deferred results on an independent turn. An older
+Host can read them but may reject explicit promotion of the new grant.
 
 Cancellation between external runner reservation and owner publication uses an
 asynchronous exact-run rollback handshake. Coalesced deliveries are released

@@ -486,7 +486,7 @@ impl Workspace {
 
     pub(crate) fn render(&mut self, frame: &mut Frame, app: &App) {
         let screen = frame.area();
-        if screen.width < super::MIN_TERMINAL_WIDTH || screen.height < super::MIN_TERMINAL_HEIGHT {
+        if super::terminal_too_small(screen.width, screen.height) {
             self.set_focused(false);
             super::render(frame, app);
             return;
@@ -657,20 +657,8 @@ impl SettingsMenu {
             && event.row < area.bottom())
         .then(|| usize::from(event.row - area.y))
         .filter(|index| *index < SETTINGS.len());
-        match event.kind {
-            MouseEventKind::Down(TerminalButton::Left) => {
-                self.pressed = index;
-            }
-            MouseEventKind::Up(TerminalButton::Left) => {
-                let pressed = self.pressed.take();
-                if let Some(index) = index.filter(|index| Some(*index) == pressed) {
-                    self.selected = index;
-                    return Some(self.selected());
-                }
-            }
-            _ => self.pressed = None,
-        }
-        None
+        self.selected = crate::components::left_click(event.kind, &mut self.pressed, || index)?;
+        Some(self.selected())
     }
 }
 

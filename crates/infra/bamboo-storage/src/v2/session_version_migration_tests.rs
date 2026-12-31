@@ -17,17 +17,15 @@ pub(super) fn lifecycle_attempted(path: &Path) {
 
 async fn fixture(supervisor: bool) -> (tempfile::TempDir, SessionStoreV2, Session) {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let mut session = if supervisor {
         store
             .get_or_create_default_supervisor("retained-model")
             .await
             .unwrap();
         store
-            .load_session(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
+            .expect_session(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID)
             .await
-            .unwrap()
-            .unwrap()
     } else {
         let mut session = Session::new("migration-root", "retained-model");
         session.session_version = None;
@@ -59,7 +57,7 @@ async fn fixture(supervisor: bool) -> (tempfile::TempDir, SessionStoreV2, Sessio
                 .await
                 .unwrap();
         }
-        session = store.load_session(&session.id).await.unwrap().unwrap();
+        session = store.expect_session(&session.id).await;
     }
     (home, store, session)
 }
@@ -107,7 +105,7 @@ async fn version_migration_preserves_ordinary_and_supervisor_state_after_reopen(
         assert_eq!(receipt.target_version, CURRENT_SESSION_VERSION);
         let mut expected = serde_json::to_value(&original).unwrap();
         expected["session_version"] = serde_json::json!(CURRENT_SESSION_VERSION);
-        let migrated = store.load_session(&original.id).await.unwrap().unwrap();
+        let migrated = store.expect_session(&original.id).await;
         assert_eq!(serde_json::to_value(&migrated).unwrap(), expected);
         assert_eq!(migrated.created_at, original.created_at);
         assert_eq!(migrated.authority_identity, original.authority_identity);
@@ -125,7 +123,7 @@ async fn version_migration_preserves_ordinary_and_supervisor_state_after_reopen(
         let before_reopen = pair(home.path(), &original.id).await;
         store.flush_search_index().await;
         drop(store);
-        let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let reopened = SessionStoreV2::for_test(home.path()).await;
         assert_eq!(
             reopened
                 .migrate_session_version(&original.id, &intent)
@@ -152,7 +150,7 @@ async fn version_migration_preserves_ordinary_and_supervisor_state_after_reopen(
 async fn version_migration_keeps_the_visible_presentation_revision() {
     let (home, store, original) = fixture(false).await;
     store.ensure_actor(&original.id).await.unwrap();
-    let mut renamed = store.load_session(&original.id).await.unwrap().unwrap();
+    let mut renamed = store.expect_session(&original.id).await;
     renamed.title = "Presentation before migration".into();
     renamed.title_version += 1;
     renamed.metadata_version += 1;
@@ -180,15 +178,7 @@ async fn version_migration_keeps_the_visible_presentation_revision() {
         SessionVersionMigrationDecision::Committed(_)
     ));
     assert_eq!(fs::read(sidecar).await.unwrap(), before);
-    assert_eq!(
-        store
-            .load_session(&renamed.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .title,
-        renamed.title
-    );
+    assert_eq!(store.expect_session(&renamed.id).await.title, renamed.title);
 }
 
 #[tokio::test]
@@ -358,7 +348,7 @@ pub(super) async fn cleanup_loss_regression() {
         assert_eq!(fs::read(&cleanup).await.unwrap(), journal);
         fs::remove_file(&cleanup).await.unwrap();
     }
-    let mut later = store.load_session(&original.id).await.unwrap().unwrap();
+    let mut later = store.expect_session(&original.id).await;
     later.add_message(Message::user("valid history after migration committed"));
     store.save_session(&later).await.unwrap();
     let committed = pair(home.path(), &original.id).await;
@@ -370,21 +360,11 @@ pub(super) async fn cleanup_loss_regression() {
     fs::write(&cleanup, &journal).await.unwrap();
     // Snapshot readers open the storage root without following symlinks.
     // On macOS the default TempDir path can start with /var -> /private/var.
-    let reopened = SessionStoreV2::new(home.path().canonicalize().unwrap())
-        .await
-        .unwrap();
+    let reopened = SessionStoreV2::for_test(home.path().canonicalize().unwrap()).await;
     assert!(!is_published_migration_journal(&cleanup));
     assert_eq!(pair(home.path(), &original.id).await, committed);
     assert_eq!(
-        serde_json::to_value(
-            reopened
-                .load_session(&original.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .messages
-        )
-        .unwrap(),
+        serde_json::to_value(reopened.expect_session(&original.id).await.messages).unwrap(),
         serde_json::to_value(&later.messages).unwrap()
     );
     assert!(matches!(
@@ -459,7 +439,7 @@ async fn version_migration_recovers_each_pair_publication_boundary_after_restart
         assert_eq!(pair(home.path(), &original.id).await, interrupted);
         store.flush_search_index().await;
         drop(store);
-        let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let reopened = SessionStoreV2::for_test(home.path()).await;
         let receipt = reopened
             .migrate_session_version(&original.id, &intent)
             .await
@@ -469,12 +449,7 @@ async fn version_migration_recovers_each_pair_publication_boundary_after_restart
             SessionVersionMigrationDecision::Committed(_)
         ));
         assert_eq!(
-            reopened
-                .load_session(&original.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .session_version,
+            reopened.expect_session(&original.id).await.session_version,
             Some(CURRENT_SESSION_VERSION)
         );
         assert!(reopened
@@ -521,7 +496,7 @@ async fn version_migration_unpublished_staging_never_blocks_actor_views_after_re
     }
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
-    let store = SessionStoreV2::new(home.clone()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.clone()).await;
     let mut root = Session::new("orphan-migration-root", "model");
     root.session_version = None;
     store.save_session(&root).await.unwrap();
@@ -566,7 +541,7 @@ async fn version_migration_unpublished_staging_never_blocks_actor_views_after_re
     assert_eq!(pair(&home, &root.id).await, initial);
     store.flush_search_index().await;
     drop(store);
-    let store = SessionStoreV2::new(home.clone()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.clone()).await;
     readable(&store, &root.id).await;
     assert_eq!(pair(&home, &root.id).await, initial);
     *store.session_version_migration_fault.lock().unwrap() =
@@ -607,7 +582,7 @@ async fn version_migration_unpublished_staging_never_blocks_actor_views_after_re
     let committed = pair(&home, &root.id).await;
     store.flush_search_index().await;
     drop(store);
-    let reopened = SessionStoreV2::new(home.clone()).await.unwrap();
+    let reopened = SessionStoreV2::for_test(home.clone()).await;
     assert!(matches!(
         reopened
             .migrate_session_version(&root.id, &intent)
@@ -727,12 +702,7 @@ async fn version_migration_concurrent_constructor_waits_for_actual_publication()
         .unwrap()
         .unwrap();
     assert_eq!(
-        reopened
-            .load_session(&original.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .session_version,
+        reopened.expect_session(&original.id).await.session_version,
         Some(CURRENT_SESSION_VERSION)
     );
     assert!(reopened
@@ -909,7 +879,7 @@ async fn version_migration_pending_pair_refuses_both_public_task_paths_without_w
         bytes
     }
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let (_, child_updated, root, root_updated) =
         super::tests::seed_runtime_task_transaction_pair(&store)
             .await
@@ -1003,14 +973,11 @@ async fn version_migration_preserves_raw_unknown_numbers_and_frozen_argument_byt
     let (home, store, mut source) = fixture(false).await;
     let arguments = r#"{"number":18446744073709551617,"escaped":"\u4e2d"}"#;
     let mut call = Message::assistant("completed tool request", None);
-    call.tool_calls = Some(vec![bamboo_domain::ToolCall {
-        id: "frozen-call".into(),
-        tool_type: "function".into(),
-        function: bamboo_domain::FunctionCall {
-            name: "Read".into(),
-            arguments: arguments.into(),
-        },
-    }]);
+    call.tool_calls = Some(vec![bamboo_domain::ToolCall::function(
+        "frozen-call",
+        "Read",
+        arguments,
+    )]);
     source.add_message(call);
     source.add_message(Message::tool_result("frozen-call", "completed"));
     store.save_session(&source).await.unwrap();
@@ -1050,12 +1017,7 @@ async fn version_migration_preserves_raw_unknown_numbers_and_frozen_argument_byt
             .unwrap();
     assert_eq!(&before[0][..length], &after[0][..length]);
     assert_eq!(
-        store
-            .load_session(&source.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .messages[2]
+        store.expect_session(&source.id).await.messages[2]
             .tool_calls
             .as_ref()
             .unwrap()[0]
@@ -1072,7 +1034,7 @@ async fn version_migration_refuses_transformed_main_over_real_byte_bound_before_
     const LIMIT: usize = 64 * 1024 * 1024;
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
-    let store = SessionStoreV2::new(home.clone()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.clone()).await;
     let mut legacy = Session::new("near-limit-legacy", "model");
     legacy.session_version = None;
     store.save_session(&legacy).await.unwrap();
@@ -1130,7 +1092,7 @@ async fn version_migration_refuses_transformed_main_over_real_byte_bound_before_
     );
     store.flush_search_index().await;
     drop(store);
-    let reopened = SessionStoreV2::new(home).await.unwrap();
+    let reopened = SessionStoreV2::for_test(home).await;
     assert_eq!(fs::read(&main_path).await.unwrap(), main);
     assert_eq!(fs::read(&runtime_path).await.unwrap(), runtime);
     reopened

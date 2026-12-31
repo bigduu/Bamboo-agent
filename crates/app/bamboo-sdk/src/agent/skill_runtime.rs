@@ -15,7 +15,7 @@ use bamboo_agent_core::tools::{
     observed_tool_output_cap, ToolCall, ToolCtx, ToolError, ToolExecutionContext, ToolExecutor,
     ToolOutcome, ToolResult, ToolSchema,
 };
-use bamboo_agent_core::{AgentError, Message, Role, Session, ToolMutability};
+use bamboo_agent_core::{AgentError, Message, Role, Session};
 use bamboo_domain::{SessionMessageKind, SessionMessageSource, SessionSkillRequest};
 use bamboo_engine::config::{SdkSkillExecutionHost, UntrustedExecutionInputs};
 use bamboo_engine::runtime::managers::lifecycle::{
@@ -845,27 +845,7 @@ impl ToolExecutor for ScopedSdkSkillExecutor {
     fn exact_tool_owner(&self, name: &str) -> Option<&dyn ToolExecutor> {
         self.tools.exact_tool_owner(name)
     }
-    fn tool_guidance(&self) -> Option<String> {
-        self.tools.tool_guidance()
-    }
-    fn tool_guidance_for(&self, exposed: &[&str]) -> Option<String> {
-        self.tools.tool_guidance_for(exposed)
-    }
-    fn tool_mutability(&self, name: &str) -> ToolMutability {
-        self.tools.tool_mutability(name)
-    }
-    fn call_mutability(&self, call: &ToolCall) -> ToolMutability {
-        self.tools.call_mutability(call)
-    }
-    fn tool_concurrency_safe(&self, name: &str) -> bool {
-        self.tools.tool_concurrency_safe(name)
-    }
-    fn call_concurrency_safe(&self, call: &ToolCall) -> bool {
-        self.tools.call_concurrency_safe(call)
-    }
-    fn call_parallel_classification(&self, call: &ToolCall) -> (ToolMutability, bool) {
-        self.tools.call_parallel_classification(call)
-    }
+    bamboo_server_tools::forward_skill_tool_metadata!(tools);
 }
 
 #[cfg(test)]

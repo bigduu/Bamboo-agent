@@ -607,11 +607,7 @@ mod tests {
     #[tokio::test]
     async fn full_run_expires_reconciles_and_distills() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let session_store = SessionStoreV2::shared_for_test(temp.path()).await;
         let ledger = LedgerStore::new(session_store.bamboo_home_dir());
         let jiandu_root = temp.path().join("jiandu");
         let memory = MemoryStore::new(&jiandu_root);

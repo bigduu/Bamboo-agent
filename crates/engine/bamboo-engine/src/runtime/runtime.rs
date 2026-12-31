@@ -237,6 +237,55 @@ pub struct AgentRuntimeBuilder {
     hook_runner: Arc<HookRunner>,
 }
 
+// Both entry points accept exactly the same settings. Only build() differs.
+// Option<T> fields wrap the supplied value, while fields with defaults replace it.
+macro_rules! runtime_settings {
+    ($($(#[$doc:meta])* $field:ident: $ty:ty),+ $(,)?) => {
+        impl AgentRuntimeBuilder {
+            $(
+                $(#[$doc])*
+                pub fn $field(mut self, value: $ty) -> Self {
+                    self.$field = value.into();
+                    self
+                }
+            )+
+        }
+
+        impl super::agent::AgentBuilder {
+            $(
+                $(#[$doc])*
+                pub fn $field(mut self, value: $ty) -> Self {
+                    self.inner = self.inner.$field(value);
+                    self
+                }
+            )+
+        }
+    };
+}
+
+runtime_settings! {
+    storage: Arc<dyn Storage>,
+    persistence: Arc<dyn RuntimeSessionPersistence>,
+    session_inbox: Arc<dyn SessionInboxPort>,
+    activation_router: Arc<SessionActivationRouter>,
+    session_messenger: Arc<SessionMessenger>,
+    attachment_reader: Arc<dyn AttachmentReader>,
+    skill_manager: Arc<SkillManager>,
+    project_context_resolver: Arc<crate::project_context::ProjectContextResolver>,
+    metrics_collector: MetricsCollector,
+    config: Arc<RwLock<Config>>,
+    /// Use the host's validated, last-known-good model limits on each round.
+    /// The host owns reloads and section health. Budget resolution performs no file I/O.
+    model_limits_section: Arc<bamboo_config::LiveSection<bamboo_config::ModelLimitsSection>>,
+    permission_config: Arc<bamboo_tools::permission::PermissionConfig>,
+    permission_mode: PermissionMode,
+    provider: Arc<dyn LLMProvider>,
+    memory_store: bamboo_memory::memory_store::MemoryStore,
+    default_tools: Arc<dyn ToolExecutor>,
+    /// Install the immutable lifecycle hook registry used by all runs from this runtime.
+    hook_runner: Arc<HookRunner>,
+}
+
 impl AgentRuntimeBuilder {
     pub fn new() -> Self {
         Self {
@@ -260,101 +309,6 @@ impl AgentRuntimeBuilder {
         }
     }
 
-    pub fn storage(mut self, v: Arc<dyn Storage>) -> Self {
-        self.storage = Some(v);
-        self
-    }
-
-    pub fn persistence(mut self, v: Arc<dyn RuntimeSessionPersistence>) -> Self {
-        self.persistence = Some(v);
-        self
-    }
-
-    pub fn session_inbox(mut self, v: Arc<dyn SessionInboxPort>) -> Self {
-        self.session_inbox = Some(v);
-        self
-    }
-
-    pub fn activation_router(mut self, v: Arc<SessionActivationRouter>) -> Self {
-        self.activation_router = Some(v);
-        self
-    }
-
-    pub fn session_messenger(mut self, v: Arc<SessionMessenger>) -> Self {
-        self.session_messenger = Some(v);
-        self
-    }
-
-    pub fn attachment_reader(mut self, v: Arc<dyn AttachmentReader>) -> Self {
-        self.attachment_reader = Some(v);
-        self
-    }
-
-    pub fn skill_manager(mut self, v: Arc<SkillManager>) -> Self {
-        self.skill_manager = Some(v);
-        self
-    }
-
-    pub fn project_context_resolver(
-        mut self,
-        v: Arc<crate::project_context::ProjectContextResolver>,
-    ) -> Self {
-        self.project_context_resolver = Some(v);
-        self
-    }
-
-    pub fn metrics_collector(mut self, v: MetricsCollector) -> Self {
-        self.metrics_collector = Some(v);
-        self
-    }
-
-    pub fn config(mut self, v: Arc<RwLock<Config>>) -> Self {
-        self.config = Some(v);
-        self
-    }
-
-    /// Use a host's validated model-limit snapshots for every agent round.
-    /// The host owns reloads and section health; budget resolution performs no
-    /// file I/O when this handle is installed.
-    pub fn model_limits_section(
-        mut self,
-        section: Arc<bamboo_config::LiveSection<bamboo_config::ModelLimitsSection>>,
-    ) -> Self {
-        self.model_limits_section = Some(section);
-        self
-    }
-
-    pub fn permission_config(mut self, v: Arc<bamboo_tools::permission::PermissionConfig>) -> Self {
-        self.permission_config = Some(v);
-        self
-    }
-
-    pub fn permission_mode(mut self, v: PermissionMode) -> Self {
-        self.permission_mode = v;
-        self
-    }
-
-    pub fn provider(mut self, v: Arc<dyn LLMProvider>) -> Self {
-        self.provider = Some(v);
-        self
-    }
-
-    pub fn memory_store(mut self, v: bamboo_memory::memory_store::MemoryStore) -> Self {
-        self.memory_store = v;
-        self
-    }
-
-    pub fn default_tools(mut self, v: Arc<dyn ToolExecutor>) -> Self {
-        self.default_tools = Some(v);
-        self
-    }
-
-    /// Install the lifecycle hook registry used by all runs from this runtime.
-    pub fn hook_runner(mut self, v: Arc<HookRunner>) -> Self {
-        self.hook_runner = v;
-        self
-    }
-
     pub fn build(self) -> Result<AgentRuntime, &'static str> {
         if let (Some(router), Some(inbox)) = (&self.activation_router, &self.session_inbox) {
             router.set_inbox(inbox.clone());
@@ -367,10 +321,10 @@ impl AgentRuntimeBuilder {
             legacy_image_provider_source: None,
             sdk_skill_execution_host: None,
             workspace_execution_host: None,
-            storage: self.storage.ok_or_else(|| format_missing("storage"))?,
+            storage: self.storage.ok_or("AgentRuntimeBuilder: missing storage")?,
             persistence: self
                 .persistence
-                .ok_or_else(|| format_missing("persistence"))?,
+                .ok_or("AgentRuntimeBuilder: missing persistence")?,
             session_inbox: self.session_inbox,
             managed_work: None,
             live_bootstrap_host: None,
@@ -386,44 +340,30 @@ impl AgentRuntimeBuilder {
             team_observer: Default::default(),
             attachment_reader: self
                 .attachment_reader
-                .ok_or_else(|| format_missing("attachment_reader"))?,
+                .ok_or("AgentRuntimeBuilder: missing attachment_reader")?,
             skill_manager: self
                 .skill_manager
-                .ok_or_else(|| format_missing("skill_manager"))?,
+                .ok_or("AgentRuntimeBuilder: missing skill_manager")?,
             project_context_resolver: self.project_context_resolver,
             metrics_collector: self
                 .metrics_collector
-                .ok_or_else(|| format_missing("metrics_collector"))?,
-            config: self.config.ok_or_else(|| format_missing("config"))?,
+                .ok_or("AgentRuntimeBuilder: missing metrics_collector")?,
+            config: self.config.ok_or("AgentRuntimeBuilder: missing config")?,
             context_compactions: Default::default(),
             segment_warmups: Default::default(),
             background_message_summaries: Default::default(),
             model_limits_section: self.model_limits_section,
             permission_config: self.permission_config,
             permission_mode: self.permission_mode,
-            provider: self.provider.ok_or_else(|| format_missing("provider"))?,
+            provider: self
+                .provider
+                .ok_or("AgentRuntimeBuilder: missing provider")?,
             memory_store: self.memory_store,
             default_tools: self
                 .default_tools
-                .ok_or_else(|| format_missing("default_tools"))?,
+                .ok_or("AgentRuntimeBuilder: missing default_tools")?,
             hook_runner: self.hook_runner,
         })
-    }
-}
-
-fn format_missing(field: &str) -> &'static str {
-    // Static strings for the common fields keep the error type `&'static str`.
-    // This is good enough for a builder that only runs at startup.
-    match field {
-        "storage" => "AgentRuntimeBuilder: missing storage",
-        "persistence" => "AgentRuntimeBuilder: missing persistence",
-        "attachment_reader" => "AgentRuntimeBuilder: missing attachment_reader",
-        "skill_manager" => "AgentRuntimeBuilder: missing skill_manager",
-        "metrics_collector" => "AgentRuntimeBuilder: missing metrics_collector",
-        "config" => "AgentRuntimeBuilder: missing config",
-        "provider" => "AgentRuntimeBuilder: missing provider",
-        "default_tools" => "AgentRuntimeBuilder: missing default_tools",
-        _ => "AgentRuntimeBuilder: missing required field",
     }
 }
 
@@ -526,43 +466,7 @@ pub struct ExecuteRequest {
 /// schedule manager) and the root `bamboo_agent` SDK facade (which re-exports
 /// it) construct requests through one shared builder — no forked assembly.
 pub struct ExecuteRequestBuilder {
-    ticket_token_budget: Option<Arc<crate::ticket_token_budget::NativeWorkTokenBudget>>,
-    ticket_worker_plan: Option<Arc<dyn crate::ticket_worker_plan::WorkerLocalPlan>>,
-    initial_message: String,
-    event_tx: mpsc::Sender<AgentEvent>,
-    cancel_token: CancellationToken,
-
-    tools: Option<Arc<dyn ToolExecutor>>,
-    provider_override: Option<Arc<dyn LLMProvider>>,
-    // Individual model fields are accumulated here for backward-compatible
-    // fluent setters; `build()` assembles them into a `ModelRoster`. A
-    // `.model_roster(..)` setter seeds all of them at once.
-    model: Option<String>,
-    provider_name: Option<String>,
-    provider_type: Option<String>,
-    fast_model: Option<String>,
-    fast_model_provider: Option<Arc<dyn LLMProvider>>,
-    background_model: Option<String>,
-    background_model_provider: Option<Arc<dyn LLMProvider>>,
-    summarization_model: Option<String>,
-    summarization_model_provider: Option<Arc<dyn LLMProvider>>,
-    reasoning_effort: Option<ReasoningEffort>,
-    auxiliary_model_resolver: Option<Arc<dyn Fn() -> AuxiliaryModelConfig + Send + Sync>>,
-    disabled_filter_resolver: Option<DisabledFilterResolver>,
-    disabled_tools: Option<BTreeSet<String>>,
-    disabled_skill_ids: Option<BTreeSet<String>>,
-    selected_skill_ids: Option<Vec<String>>,
-    selected_skill_mode: Option<String>,
-    image_fallback: Option<ImageFallbackConfig>,
-    gold_config: Option<GoldConfig>,
-    guardian_config: Option<GuardianConfig>,
-    guardian_spawner: Option<Arc<dyn GuardianSpawner>>,
-    bash_resume_hook: Option<Arc<dyn BashResumeHook>>,
-    bash_completion_sink: Option<Arc<dyn BashCompletionSink>>,
-    app_data_dir: Option<std::path::PathBuf>,
-    run_budget: Option<bamboo_config::RunBudgetConfig>,
-    counted_loop: Option<super::counted_loop::CountedLoopConfig>,
-    loop_control: Option<super::loop_control::LoopControlConfig>,
+    request: ExecuteRequest,
 }
 
 impl ExecuteRequestBuilder {
@@ -570,7 +474,7 @@ impl ExecuteRequestBuilder {
         mut self,
         budget: Arc<crate::ticket_token_budget::NativeWorkTokenBudget>,
     ) -> Self {
-        self.ticket_token_budget = Some(budget);
+        self.request.ticket_token_budget = Some(budget);
         self
     }
 
@@ -582,39 +486,33 @@ impl ExecuteRequestBuilder {
         cancel_token: CancellationToken,
     ) -> Self {
         Self {
-            initial_message: initial_message.into(),
-            ticket_worker_plan: None,
-            ticket_token_budget: None,
-            event_tx,
-            cancel_token,
-            tools: None,
-            provider_override: None,
-            model: None,
-            provider_name: None,
-            provider_type: None,
-            fast_model: None,
-            fast_model_provider: None,
-            background_model: None,
-            background_model_provider: None,
-            summarization_model: None,
-            summarization_model_provider: None,
-            reasoning_effort: None,
-            auxiliary_model_resolver: None,
-            disabled_filter_resolver: None,
-            disabled_tools: None,
-            disabled_skill_ids: None,
-            selected_skill_ids: None,
-            selected_skill_mode: None,
-            image_fallback: None,
-            gold_config: None,
-            guardian_config: None,
-            guardian_spawner: None,
-            bash_resume_hook: None,
-            bash_completion_sink: None,
-            app_data_dir: None,
-            run_budget: None,
-            counted_loop: None,
-            loop_control: None,
+            request: ExecuteRequest {
+                initial_message: initial_message.into(),
+                ticket_worker_plan: None,
+                ticket_token_budget: None,
+                event_tx,
+                cancel_token,
+                tools: None,
+                provider_override: None,
+                model_roster: ModelRoster::default(),
+                reasoning_effort: None,
+                auxiliary_model_resolver: None,
+                disabled_filter_resolver: None,
+                disabled_tools: None,
+                disabled_skill_ids: None,
+                selected_skill_ids: None,
+                selected_skill_mode: None,
+                image_fallback: None,
+                gold_config: None,
+                guardian_config: None,
+                guardian_spawner: None,
+                bash_resume_hook: None,
+                bash_completion_sink: None,
+                app_data_dir: None,
+                run_budget: None,
+                counted_loop: None,
+                loop_control: None,
+            },
         }
     }
 
@@ -623,97 +521,117 @@ impl ExecuteRequestBuilder {
         mut self,
         plan: Arc<dyn crate::ticket_worker_plan::WorkerLocalPlan>,
     ) -> Self {
-        self.ticket_worker_plan = Some(plan);
+        self.request.ticket_worker_plan = Some(plan);
         self
     }
 
     /// Override the tool executor for this execution.
     pub fn tools(mut self, v: Arc<dyn ToolExecutor>) -> Self {
-        self.tools = Some(v);
+        self.request.tools = Some(v);
         self
     }
 
     /// Override the LLM provider for this execution.
     pub fn provider_override(mut self, v: Arc<dyn LLMProvider>) -> Self {
-        self.provider_override = Some(v);
+        self.request.provider_override = Some(v);
         self
     }
 
     /// Seed the full model selection from a [`ModelRoster`].
     ///
-    /// Decomposes the roster back into the builder's individual fields so it
-    /// composes with the existing per-field fluent setters; later individual
-    /// setters override the corresponding roster entry.
-    pub fn model_roster(mut self, roster: ModelRoster) -> Self {
-        self.fast_model = roster.fast_model();
-        self.fast_model_provider = roster.fast_model_provider();
-        self.background_model = roster.background_model();
-        self.background_model_provider = roster.background_model_provider();
-        self.summarization_model = roster.summarization_model();
-        self.summarization_model_provider = roster.summarization_model_provider();
-        self.model = roster.model;
-        self.provider_name = roster.provider_name;
-        self.provider_type = roster.provider_type;
+    /// Later field setters override only the selected name or provider.
+    pub fn model_roster(mut self, mut roster: ModelRoster) -> Self {
+        // An empty role has always meant “use the configured fallback”.
+        for role in [
+            &mut roster.fast,
+            &mut roster.background,
+            &mut roster.summarization,
+        ] {
+            *role = role
+                .take()
+                .and_then(|r| RoleModel::from_parts(r.name, r.provider_override));
+        }
+        self.request.model_roster = roster;
         self
     }
 
     /// Override the primary model name.
     pub fn model(mut self, v: impl Into<String>) -> Self {
-        self.model = Some(v.into());
+        self.request.model_roster.model = Some(v.into());
         self
     }
 
     /// Override the provider name.
     pub fn provider_name(mut self, v: impl Into<String>) -> Self {
-        self.provider_name = Some(v.into());
+        self.request.model_roster.provider_name = Some(v.into());
         self
     }
 
     /// Override the provider type.
     pub fn provider_type(mut self, v: impl Into<String>) -> Self {
-        self.provider_type = Some(v.into());
+        self.request.model_roster.provider_type = Some(v.into());
         self
     }
 
     /// Override the fast-model name.
     pub fn fast_model(mut self, v: impl Into<String>) -> Self {
-        self.fast_model = Some(v.into());
+        self.request.model_roster.fast.get_or_insert_default().name = Some(v.into());
         self
     }
 
     /// Override the provider used for fast-model calls.
     pub fn fast_model_provider(mut self, v: Arc<dyn LLMProvider>) -> Self {
-        self.fast_model_provider = Some(v);
+        self.request
+            .model_roster
+            .fast
+            .get_or_insert_default()
+            .provider_override = Some(v);
         self
     }
 
     /// Override the background-model name.
     pub fn background_model(mut self, v: impl Into<String>) -> Self {
-        self.background_model = Some(v.into());
+        self.request
+            .model_roster
+            .background
+            .get_or_insert_default()
+            .name = Some(v.into());
         self
     }
 
     /// Override the provider used for background/memory model calls.
     pub fn background_model_provider(mut self, v: Arc<dyn LLMProvider>) -> Self {
-        self.background_model_provider = Some(v);
+        self.request
+            .model_roster
+            .background
+            .get_or_insert_default()
+            .provider_override = Some(v);
         self
     }
 
     /// Override the summarization-model name.
     pub fn summarization_model(mut self, v: impl Into<String>) -> Self {
-        self.summarization_model = Some(v.into());
+        self.request
+            .model_roster
+            .summarization
+            .get_or_insert_default()
+            .name = Some(v.into());
         self
     }
 
     /// Override the provider used for summarization/compression calls.
     pub fn summarization_model_provider(mut self, v: Arc<dyn LLMProvider>) -> Self {
-        self.summarization_model_provider = Some(v);
+        self.request
+            .model_roster
+            .summarization
+            .get_or_insert_default()
+            .provider_override = Some(v);
         self
     }
 
     /// Set the reasoning effort.
     pub fn reasoning_effort(mut self, v: ReasoningEffort) -> Self {
-        self.reasoning_effort = Some(v);
+        self.request.reasoning_effort = Some(v);
         self
     }
 
@@ -722,43 +640,43 @@ impl ExecuteRequestBuilder {
         mut self,
         v: Arc<dyn Fn() -> AuxiliaryModelConfig + Send + Sync>,
     ) -> Self {
-        self.auxiliary_model_resolver = Some(v);
+        self.request.auxiliary_model_resolver = Some(v);
         self
     }
 
     /// Set the per-round resolver for the live disabled tool/skill sets (#136).
     pub fn disabled_filter_resolver(mut self, v: DisabledFilterResolver) -> Self {
-        self.disabled_filter_resolver = Some(v);
+        self.request.disabled_filter_resolver = Some(v);
         self
     }
 
     /// Set the disabled tool names (merged with config defaults at runtime).
     pub fn disabled_tools(mut self, v: BTreeSet<String>) -> Self {
-        self.disabled_tools = Some(v);
+        self.request.disabled_tools = Some(v);
         self
     }
 
     /// Set the disabled skill ids.
     pub fn disabled_skill_ids(mut self, v: BTreeSet<String>) -> Self {
-        self.disabled_skill_ids = Some(v);
+        self.request.disabled_skill_ids = Some(v);
         self
     }
 
     /// Set the explicitly selected skill ids.
     pub fn selected_skill_ids(mut self, v: Vec<String>) -> Self {
-        self.selected_skill_ids = Some(v);
+        self.request.selected_skill_ids = Some(v);
         self
     }
 
     /// Set the skill-selection mode.
     pub fn selected_skill_mode(mut self, v: impl Into<String>) -> Self {
-        self.selected_skill_mode = Some(v.into());
+        self.request.selected_skill_mode = Some(v.into());
         self
     }
 
     /// Set the image fallback configuration.
     pub fn image_fallback(mut self, v: ImageFallbackConfig) -> Self {
-        self.image_fallback = Some(v);
+        self.request.image_fallback = Some(v);
         self
     }
 
@@ -769,41 +687,41 @@ impl ExecuteRequestBuilder {
     /// leave it `None`; the in-crate spawn paths thread a resolved value through
     /// here. Defaults to `None`.
     pub(crate) fn gold_config(mut self, v: Option<GoldConfig>) -> Self {
-        self.gold_config = v;
+        self.request.gold_config = v;
         self
     }
 
     /// Set the internal `guardian_config` feature flag (crate-visible, like
     /// [`Self::gold_config`]). Public SDK callers leave it `None`.
     pub(crate) fn guardian_config(mut self, v: Option<GuardianConfig>) -> Self {
-        self.guardian_config = v;
+        self.request.guardian_config = v;
         self
     }
 
     /// Set the late-bound guardian reviewer spawner (crate-visible; wired by the
     /// server's spawn path so the runner can create the reviewer child).
     pub(crate) fn guardian_spawner(mut self, v: Option<Arc<dyn GuardianSpawner>>) -> Self {
-        self.guardian_spawner = v;
+        self.request.guardian_spawner = v;
         self
     }
 
     /// Set the late-bound bash self-resume hook (crate-visible; wired by the
     /// server so a session suspended on background bash is always resumed).
     pub(crate) fn bash_resume_hook(mut self, v: Option<Arc<dyn BashResumeHook>>) -> Self {
-        self.bash_resume_hook = v;
+        self.request.bash_resume_hook = v;
         self
     }
 
     /// Set the late-bound bash completion sink (crate-visible; wired by the
     /// server so a completed background shell's result is pushed into the loop).
     pub(crate) fn bash_completion_sink(mut self, v: Option<Arc<dyn BashCompletionSink>>) -> Self {
-        self.bash_completion_sink = v;
+        self.request.bash_completion_sink = v;
         self
     }
 
     /// Set the Bamboo application data directory.
     pub fn app_data_dir(mut self, v: std::path::PathBuf) -> Self {
-        self.app_data_dir = Some(v);
+        self.request.app_data_dir = Some(v);
         self
     }
 
@@ -812,21 +730,21 @@ impl ExecuteRequestBuilder {
     /// config-level default — this can never loosen the operator's ceiling;
     /// see [`bamboo_config::RunBudgetConfig::merged_with_override`].
     pub fn run_budget(mut self, v: bamboo_config::RunBudgetConfig) -> Self {
-        self.run_budget = Some(v);
+        self.request.run_budget = Some(v);
         self
     }
 
     /// Repeat the submitted prompt with explicit iteration and total-round bounds.
     /// This is live-only; lifecycle/model management is a separate application seam.
     pub fn counted_loop(mut self, config: super::counted_loop::CountedLoopConfig) -> Self {
-        self.counted_loop = Some(config);
+        self.request.counted_loop = Some(config);
         self
     }
 
     /// Authorize live self start/status/update/stop within explicit host ceilings.
     /// This starts no loop and grants no Session ownership.
     pub fn loop_control(mut self, config: super::loop_control::LoopControlConfig) -> Self {
-        self.loop_control = Some(config);
+        self.request.loop_control = Some(config);
         self
     }
 
@@ -835,47 +753,7 @@ impl ExecuteRequestBuilder {
     /// `gold_config` is an internal feature flag with only a crate-visible
     /// setter ([`Self::gold_config`]); public SDK callers leave it `None`.
     pub fn build(self) -> ExecuteRequest {
-        let model_roster = ModelRoster {
-            model: self.model,
-            provider_name: self.provider_name,
-            provider_type: self.provider_type,
-            fast: RoleModel::from_parts(self.fast_model, self.fast_model_provider),
-            background: RoleModel::from_parts(
-                self.background_model,
-                self.background_model_provider,
-            ),
-            summarization: RoleModel::from_parts(
-                self.summarization_model,
-                self.summarization_model_provider,
-            ),
-        };
-        ExecuteRequest {
-            ticket_worker_plan: self.ticket_worker_plan,
-            ticket_token_budget: self.ticket_token_budget,
-            initial_message: self.initial_message,
-            event_tx: self.event_tx,
-            cancel_token: self.cancel_token,
-            tools: self.tools,
-            provider_override: self.provider_override,
-            model_roster,
-            reasoning_effort: self.reasoning_effort,
-            auxiliary_model_resolver: self.auxiliary_model_resolver,
-            disabled_filter_resolver: self.disabled_filter_resolver,
-            disabled_tools: self.disabled_tools,
-            disabled_skill_ids: self.disabled_skill_ids,
-            selected_skill_ids: self.selected_skill_ids,
-            selected_skill_mode: self.selected_skill_mode,
-            image_fallback: self.image_fallback,
-            gold_config: self.gold_config,
-            guardian_config: self.guardian_config,
-            guardian_spawner: self.guardian_spawner,
-            bash_resume_hook: self.bash_resume_hook,
-            bash_completion_sink: self.bash_completion_sink,
-            app_data_dir: self.app_data_dir,
-            run_budget: self.run_budget,
-            counted_loop: self.counted_loop,
-            loop_control: self.loop_control,
-        }
+        self.request
     }
 }
 
@@ -1080,9 +958,15 @@ impl AgentRuntime {
             ))),
             None => None,
         };
-        let guidance_active_run_id = match self.activation_router.as_ref() {
-            Some(router) => router.current_run_id(&session.id).await,
-            None => None,
+        let guidance_active_run_id = if managed_root {
+            self.persistence
+                .root_actor_writer()
+                .map(|owner| owner.fence.run_id.clone())
+        } else {
+            match self.activation_router.as_ref() {
+                Some(router) => router.current_run_id(&session.id).await,
+                None => None,
+            }
         };
         if let Some(counted) = req.counted_loop.as_ref() {
             if !counted
@@ -1131,10 +1015,7 @@ impl AgentRuntime {
             .as_ref()
             .map(|config| config.mode())
             .unwrap_or(self.permission_mode);
-        let active_plan_gate = session
-            .agent_runtime_state
-            .as_ref()
-            .is_some_and(|state| state.plan_mode.is_some());
+        let active_plan_gate = session.has_plan_overlay();
 
         // Explicit SDK role overrides retain their supplied client/name seam.
         // Unset roles use the same strict live defaults as Host consumers.
@@ -1287,6 +1168,11 @@ impl AgentRuntime {
                 None
             } else {
                 self.session_inbox.clone()
+            },
+            work_peer_inbox: if managed_root {
+                self.session_inbox.clone()
+            } else {
+                None
             },
             mcp_task_messenger: if managed_root {
                 None

@@ -1,3 +1,4 @@
+mod schedule_edits;
 pub mod sse;
 pub mod types;
 
@@ -387,6 +388,71 @@ async fn read_bounded_body(
     Ok(body)
 }
 
+fn validate_schedule_id(schedule_id: &str) -> Result<()> {
+    anyhow::ensure!(
+        !matches!(schedule_id, "" | "." | ".."),
+        "Invalid schedule ID"
+    );
+    Ok(())
+}
+
+// The caller selects the client: rename suppresses redirects, dedicated
+// editors also disable retries, and toggling uses the existing Host client.
+async fn send_schedule_patch(
+    client: &Client,
+    url: reqwest::Url,
+    body: &impl serde::Serialize,
+    timeout: Duration,
+    operation: &str,
+) -> Result<reqwest::Response> {
+    let request = client.patch(url).timeout(timeout).json(body);
+    request.send().await.map_err(|error| {
+        if error.is_timeout() {
+            anyhow::anyhow!("Timed out contacting the Host to {operation}")
+        } else {
+            anyhow::anyhow!("Could not contact the Host to {operation}")
+        }
+    })
+}
+
+fn has_schedule_state(receipt: &serde_json::Value) -> bool {
+    ["state", "run_config"]
+        .iter()
+        .all(|key| receipt.get(*key).is_some_and(serde_json::Value::is_object))
+}
+
+async fn schedule_edit_body(
+    response: reqwest::Response,
+    label: &str,
+    subject: &str,
+) -> Result<Vec<u8>> {
+    read_bounded_body(response, MAX_SCHEDULE_RESPONSE_BYTES)
+        .await
+        .map_err(|error| match error {
+            BoundedBodyError::TooLarge => {
+                anyhow::anyhow!("{label} response is too large (2 MiB limit)")
+            }
+            BoundedBodyError::Read(error) if error.is_timeout() => {
+                anyhow::anyhow!("Timed out waiting for the {subject} response")
+            }
+            BoundedBodyError::Read(_) => anyhow::anyhow!("Invalid {subject} response"),
+        })
+}
+
+async fn schedule_time_receipt(response: reqwest::Response, label: &str) -> Result<ScheduleView> {
+    let subject = format!("{label} time");
+    let body = schedule_edit_body(response, &subject, &subject).await?;
+    let receipt: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|_| anyhow::anyhow!("Invalid {label} time response"))?;
+    // Save acknowledgements carry the state and run configuration. Keep
+    // their presence check separate from compatibility decoding of lists.
+    anyhow::ensure!(
+        has_schedule_state(&receipt),
+        "Invalid {label} time response"
+    );
+    serde_json::from_value(receipt).map_err(|_| anyhow::anyhow!("Invalid {label} time response"))
+}
+
 async fn schedule_response_code(response: reqwest::Response) -> Option<String> {
     const MAX_ERROR_BYTES: usize = 8 * 1024;
     let body = read_bounded_body(response, MAX_ERROR_BYTES).await.ok()?;
@@ -423,8 +489,51 @@ async fn schedule_project_conflict(response: reqwest::Response) -> Option<&'stat
     }
 }
 
-fn schedule_action_unconfirmed(status: reqwest::StatusCode) -> bool {
-    status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT
+async fn send_schedule_action(
+    request: reqwest::RequestBuilder,
+    unconfirmed: &'static str,
+) -> Result<reqwest::Response> {
+    let response = request
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!(unconfirmed))?;
+    let status = response.status();
+    anyhow::ensure!(
+        !status.is_server_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT,
+        unconfirmed
+    );
+    Ok(response)
+}
+
+// Some older endpoints surface the server's full diagnostic, including whitespace.
+enum ErrorBody {
+    Verbatim(&'static str),
+    Trimmed(&'static str),
+}
+use ErrorBody::{Trimmed, Verbatim};
+
+async fn checked(
+    request: reqwest::RequestBuilder,
+    on_error: ErrorBody,
+) -> Result<reqwest::Response> {
+    let response = request.send().await?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        let (operation, detail) = match on_error {
+            Verbatim(name) => (name, body.as_str()),
+            Trimmed(name) => (name, body.trim()),
+        };
+        anyhow::bail!("{operation} failed ({status}): {detail}");
+    }
+    Ok(response)
+}
+
+async fn read_json<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    on_error: ErrorBody,
+) -> Result<T> {
+    Ok(checked(request, on_error).await?.json().await?)
 }
 
 #[derive(Clone)]
@@ -455,13 +564,7 @@ impl BambooClient {
         if let Some(session_id) = session_id.filter(|value| !value.trim().is_empty()) {
             request = request.query(&[("session_id", session_id)]);
         }
-        let response = request.send().await?;
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            anyhow::bail!("list commands failed ({status}): {}", body.trim());
-        }
-        Ok(response.json().await?)
+        read_json(request, Trimmed("list commands")).await
     }
 
     /// Resolve a prompt/workflow command into preview content. Path segments
@@ -491,13 +594,7 @@ impl BambooClient {
                 query.append_pair("arguments", arguments);
             }
         }
-        let response = self.client.get(url).send().await?;
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            anyhow::bail!("resolve command failed ({status}): {}", body.trim());
-        }
-        Ok(response.json().await?)
+        read_json(self.client.get(url), Trimmed("resolve command")).await
     }
 
     // ── Chat ──
@@ -666,12 +763,7 @@ impl BambooClient {
         if let Some(run_id) = run_id {
             request = request.header("Bamboo-Run-Id", run_id);
         }
-        let resp = request.send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("stop failed ({status}): {}", body.trim());
-        }
+        let resp = checked(request, Trimmed("stop")).await?;
         if let Some(run_id) = run_id {
             let receipt: serde_json::Value = resp.json().await?;
             anyhow::ensure!(
@@ -718,6 +810,31 @@ impl BambooClient {
         parse_auto_resume_status(&body)
     }
 
+    async fn submit_decision<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        decision: &impl serde::Serialize,
+        label: &'static str,
+    ) -> std::result::Result<T, RespondFailure> {
+        let resp = self
+            .client
+            .post(self.url(path))
+            .json(decision)
+            .send()
+            .await
+            .map_err(RespondFailure::transport)?;
+        let status = resp.status();
+        let body = resp.text().await.map_err(|error| {
+            RespondFailure::protocol(format!("failed to read {label} response: {error}"))
+        })?;
+        if !status.is_success() {
+            return Err(RespondFailure::rejected(status, body));
+        }
+        serde_json::from_str(&body).map_err(|error| {
+            RespondFailure::protocol(format!("invalid {label} response JSON: {error}"))
+        })
+    }
+
     /// Submit one machine-readable decision to the typed permission endpoint.
     /// Request id, allowed scope, matcher, policy revision, and global
     /// confirmation remain structured all the way to the server.
@@ -726,30 +843,13 @@ impl BambooClient {
         session_id: &str,
         decision: &PermissionDecision,
     ) -> std::result::Result<PermissionDecisionResponse, RespondFailure> {
-        let resp = self
-            .client
-            .post(self.url(&format!(
-                "/api/v1/sessions/{session_id}/permission-decisions"
-            )))
-            .json(decision)
-            .send()
-            .await
-            .map_err(RespondFailure::transport)?;
-        let status = resp.status();
-        let body = resp.text().await.map_err(|error| {
-            RespondFailure::protocol(format!(
-                "failed to read permission decision response: {error}"
-            ))
-        })?;
-        if !status.is_success() {
-            return Err(RespondFailure::rejected(status, body));
-        }
-        let response: PermissionDecisionResponse =
-            serde_json::from_str(&body).map_err(|error| {
-                RespondFailure::protocol(format!(
-                    "invalid permission decision response JSON: {error}"
-                ))
-            })?;
+        let response: PermissionDecisionResponse = self
+            .submit_decision(
+                &format!("/api/v1/sessions/{session_id}/permission-decisions"),
+                decision,
+                "permission decision",
+            )
+            .await?;
         if !response.success {
             return Err(RespondFailure::protocol(
                 "permission decision response did not confirm success",
@@ -765,25 +865,13 @@ impl BambooClient {
         child_session_id: &str,
         decision: &ChildApprovalDecision,
     ) -> std::result::Result<ChildApprovalResponse, RespondFailure> {
-        let resp = self
-            .client
-            .post(self.url(&format!(
-                "/api/v1/sessions/{child_session_id}/child-approval"
-            )))
-            .json(decision)
-            .send()
-            .await
-            .map_err(RespondFailure::transport)?;
-        let status = resp.status();
-        let body = resp.text().await.map_err(|error| {
-            RespondFailure::protocol(format!("failed to read child approval response: {error}"))
-        })?;
-        if !status.is_success() {
-            return Err(RespondFailure::rejected(status, body));
-        }
-        let response: ChildApprovalResponse = serde_json::from_str(&body).map_err(|error| {
-            RespondFailure::protocol(format!("invalid child approval response JSON: {error}"))
-        })?;
+        let response: ChildApprovalResponse = self
+            .submit_decision(
+                &format!("/api/v1/sessions/{child_session_id}/child-approval"),
+                decision,
+                "child approval",
+            )
+            .await?;
         if !response.delivered {
             return Err(RespondFailure::protocol("child approval was not delivered"));
         }
@@ -791,17 +879,11 @@ impl BambooClient {
     }
 
     pub async fn get_subagent_snapshot(&self) -> Result<SubagentSnapshotResponse> {
-        let resp = self
-            .client
-            .get(self.url("/api/v1/subagents/snapshot"))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("sub-agent snapshot failed ({status}): {}", body.trim());
-        }
-        Ok(resp.json().await?)
+        read_json(
+            self.client.get(self.url("/api/v1/subagents/snapshot")),
+            Trimmed("sub-agent snapshot"),
+        )
+        .await
     }
 
     // ── Session resume ──
@@ -809,18 +891,12 @@ impl BambooClient {
     /// `GET /api/v1/history/{session_id}` — full message history, used to
     /// replay a resumed session's transcript into the Chat tab.
     pub async fn get_history(&self, session_id: &str) -> Result<HistoryResponse> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/api/v1/history/{}", session_id)))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get history failed ({status}): {body}");
-        }
-        let history: HistoryResponse = resp.json().await?;
-        Ok(history)
+        read_json(
+            self.client
+                .get(self.url(&format!("/api/v1/history/{session_id}"))),
+            Verbatim("get history"),
+        )
+        .await
     }
 
     pub(crate) async fn turn_history(
@@ -873,18 +949,23 @@ impl BambooClient {
     /// the question modal) and by the Ctrl+Q recovery path when no dismissed
     /// question is cached locally.
     pub async fn get_pending_question(&self, session_id: &str) -> Result<PendingQuestion> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/api/v1/respond/{}/pending", session_id)))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get pending question failed ({status}): {body}");
+        read_json(
+            self.client
+                .get(self.url(&format!("/api/v1/respond/{session_id}/pending"))),
+            Verbatim("get pending question"),
+        )
+        .await
+    }
+
+    fn session_page(&self, limit: Option<usize>, offset: Option<usize>) -> reqwest::RequestBuilder {
+        let mut query = Vec::new();
+        if let Some(limit) = limit {
+            query.push(("limit", limit));
         }
-        let pending: PendingQuestion = resp.json().await?;
-        Ok(pending)
+        if let Some(offset) = offset {
+            query.push(("offset", offset));
+        }
+        self.client.get(self.url("/api/v1/sessions")).query(&query)
     }
 
     // ── Sessions ──
@@ -899,43 +980,19 @@ impl BambooClient {
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> Result<ListSessionsEnvelope> {
-        let mut query: Vec<(&str, String)> = Vec::new();
-        if let Some(limit) = limit {
-            query.push(("limit", limit.to_string()));
-        }
-        if let Some(offset) = offset {
-            query.push(("offset", offset.to_string()));
-        }
-        let resp = self
-            .client
-            .get(self.url("/api/v1/sessions"))
-            .query(&query)
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("list sessions failed ({status}): {body}");
-        }
-        let envelope: ListSessionsEnvelope = resp.json().await?;
-        Ok(envelope)
+        read_json(self.session_page(limit, offset), Verbatim("list sessions")).await
     }
 
     /// `GET /api/v1/sessions/{session_id}` — unwraps the `{ "session": ... }`
     /// envelope. Used by session resume to get the model + `is_running` /
     /// `has_pending_question` flags the history endpoint doesn't carry.
     pub async fn get_session(&self, session_id: &str) -> Result<SessionSummary> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/api/v1/sessions/{}", session_id)))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get session failed ({status}): {body}");
-        }
-        let envelope: GetSessionEnvelope = resp.json().await?;
+        let envelope: GetSessionEnvelope = read_json(
+            self.client
+                .get(self.url(&format!("/api/v1/sessions/{session_id}"))),
+            Verbatim("get session"),
+        )
+        .await?;
         Ok(envelope.session)
     }
 
@@ -943,17 +1000,12 @@ impl BambooClient {
     /// explicit refresh. Child session IDs are resolved to their shared root
     /// list by the server.
     pub async fn get_task_list(&self, session_id: &str) -> Result<TaskListResponse> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/api/v1/sessions/{session_id}/task")))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get task list failed ({status}): {body}");
-        }
-        Ok(resp.json().await?)
+        read_json(
+            self.client
+                .get(self.url(&format!("/api/v1/sessions/{session_id}/task"))),
+            Verbatim("get task list"),
+        )
+        .await
     }
 
     /// Same paginated session endpoint as [`Self::list_sessions`], decoded
@@ -963,41 +1015,22 @@ impl BambooClient {
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> Result<ListSessionTreeEnvelope> {
-        let mut query: Vec<(&str, String)> = Vec::new();
-        if let Some(limit) = limit {
-            query.push(("limit", limit.to_string()));
-        }
-        if let Some(offset) = offset {
-            query.push(("offset", offset.to_string()));
-        }
-        let resp = self
-            .client
-            .get(self.url("/api/v1/sessions"))
-            .query(&query)
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("list child-session tree failed ({status}): {body}");
-        }
-        Ok(resp.json().await?)
+        read_json(
+            self.session_page(limit, offset),
+            Verbatim("list child-session tree"),
+        )
+        .await
     }
 
     /// Relationship-rich detail lookup used to discover the active session's
     /// durable root before the paginated tree is assembled.
     pub async fn get_session_tree(&self, session_id: &str) -> Result<SessionTreeSummary> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/api/v1/sessions/{session_id}")))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get child-session root failed ({status}): {body}");
-        }
-        let envelope: GetSessionTreeEnvelope = resp.json().await?;
+        let envelope: GetSessionTreeEnvelope = read_json(
+            self.client
+                .get(self.url(&format!("/api/v1/sessions/{session_id}"))),
+            Verbatim("get child-session root"),
+        )
+        .await?;
         Ok(envelope.session)
     }
 
@@ -1006,16 +1039,12 @@ impl BambooClient {
     /// `If-Match` so concurrent updates become a recoverable 412 instead of a
     /// silent last-writer-wins overwrite.
     pub async fn get_session_versioned(&self, session_id: &str) -> Result<VersionedSession> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/api/v1/sessions/{}", session_id)))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get session failed ({status}): {body}");
-        }
+        let resp = checked(
+            self.client
+                .get(self.url(&format!("/api/v1/sessions/{session_id}"))),
+            Verbatim("get session"),
+        )
+        .await?;
         let metadata_version = parse_etag(resp.headers())
             .ok_or_else(|| anyhow::anyhow!("get session response omitted metadata ETag"))?;
         let envelope: GetSessionEnvelope = resp.json().await?;
@@ -1026,28 +1055,26 @@ impl BambooClient {
     }
 
     pub async fn delete_session(&self, id: &str) -> Result<()> {
-        let resp = self
-            .client
-            .delete(self.url(&format!("/api/v1/sessions/{}", id)))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("delete session failed ({status}): {body}");
-        }
+        checked(
+            self.client
+                .delete(self.url(&format!("/api/v1/sessions/{id}"))),
+            Verbatim("delete session"),
+        )
+        .await?;
         Ok(())
     }
 
-    pub async fn patch_session_metadata(
+    // All session edits use the same If-Match and return an authoritative version.
+    async fn patch_session(
         &self,
         session_id: &str,
         expected_version: u64,
-        patch: &PatchSessionMetadataRequest,
+        patch: &impl serde::Serialize,
+        operation: &'static str,
     ) -> std::result::Result<VersionedSession, SessionMutationFailure> {
         let resp = self
             .client
-            .patch(self.url(&format!("/api/v1/sessions/{}", session_id)))
+            .patch(self.url(&format!("/api/v1/sessions/{session_id}")))
             .header(reqwest::header::IF_MATCH, format!("\"{expected_version}\""))
             .json(patch)
             .send()
@@ -1064,17 +1091,27 @@ impl BambooClient {
             ));
         }
         let metadata_version = metadata_version.ok_or_else(|| {
-            SessionMutationFailure::protocol("session PATCH response omitted metadata ETag")
+            SessionMutationFailure::protocol(format!("{operation} response omitted metadata ETag"))
         })?;
         let envelope: GetSessionEnvelope = resp.json().await.map_err(|error| {
             SessionMutationFailure::protocol(format!(
-                "session PATCH returned an unreadable response: {error}"
+                "{operation} returned an unreadable response: {error}"
             ))
         })?;
         Ok(VersionedSession {
             summary: envelope.session,
             metadata_version,
         })
+    }
+
+    pub async fn patch_session_metadata(
+        &self,
+        session_id: &str,
+        expected_version: u64,
+        patch: &PatchSessionMetadataRequest,
+    ) -> std::result::Result<VersionedSession, SessionMutationFailure> {
+        self.patch_session(session_id, expected_version, patch, "session PATCH")
+            .await
     }
 
     /// Change the per-session permission posture with the same metadata CAS as
@@ -1086,36 +1123,13 @@ impl BambooClient {
         expected_version: u64,
         permission_mode: SessionPermissionMode,
     ) -> std::result::Result<VersionedSession, SessionMutationFailure> {
-        let resp = self
-            .client
-            .patch(self.url(&format!("/api/v1/sessions/{session_id}")))
-            .header(reqwest::header::IF_MATCH, format!("\"{expected_version}\""))
-            .json(&PatchSessionPermissionModeRequest { permission_mode })
-            .send()
-            .await
-            .map_err(SessionMutationFailure::transport)?;
-        let status = resp.status();
-        let metadata_version = parse_etag(resp.headers());
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(SessionMutationFailure::rejected(
-                status,
-                body,
-                metadata_version,
-            ));
-        }
-        let metadata_version = metadata_version.ok_or_else(|| {
-            SessionMutationFailure::protocol("session PATCH response omitted metadata ETag")
-        })?;
-        let envelope: GetSessionEnvelope = resp.json().await.map_err(|error| {
-            SessionMutationFailure::protocol(format!(
-                "session PATCH returned an unreadable response: {error}"
-            ))
-        })?;
-        Ok(VersionedSession {
-            summary: envelope.session,
-            metadata_version,
-        })
+        self.patch_session(
+            session_id,
+            expected_version,
+            &PatchSessionPermissionModeRequest { permission_mode },
+            "session PATCH",
+        )
+        .await
     }
 
     // ── Provider catalog (model picker, Ctrl+O) ──
@@ -1123,18 +1137,11 @@ impl BambooClient {
     /// `GET /v1/bamboo/provider-catalog` — note the `/v1` prefix (like
     /// `get_config`/`set_config` below), not `/api/v1`.
     pub async fn get_provider_catalog(&self) -> Result<ProviderCatalog> {
-        let resp = self
-            .client
-            .get(self.url("/v1/bamboo/provider-catalog"))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get provider catalog failed ({status}): {}", body.trim());
-        }
-        let catalog: ProviderCatalog = resp.json().await?;
-        Ok(catalog)
+        read_json(
+            self.client.get(self.url("/v1/bamboo/provider-catalog")),
+            Trimmed("get provider catalog"),
+        )
+        .await
     }
 
     /// PATCH the active session's model and reasoning choice as one CAS-guarded
@@ -1148,117 +1155,60 @@ impl BambooClient {
         model_ref: &CatalogModelRef,
         reasoning_effort: Option<ReasoningEffort>,
     ) -> std::result::Result<VersionedSession, SessionMutationFailure> {
-        let resp = self
-            .client
-            .patch(self.url(&format!("/api/v1/sessions/{}", session_id)))
-            .header(reqwest::header::IF_MATCH, format!("\"{expected_version}\""))
-            .json(&PatchSessionExecutionProfileRequest::new(
-                model_ref,
-                reasoning_effort,
-            ))
-            .send()
-            .await
-            .map_err(SessionMutationFailure::transport)?;
-        let status = resp.status();
-        let metadata_version = parse_etag(resp.headers());
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(SessionMutationFailure::rejected(
-                status,
-                body,
-                metadata_version,
-            ));
-        }
-        let metadata_version = metadata_version.ok_or_else(|| {
-            SessionMutationFailure::protocol(
-                "session execution-profile PATCH response omitted metadata ETag",
-            )
-        })?;
-        let envelope: GetSessionEnvelope = resp.json().await.map_err(|error| {
-            SessionMutationFailure::protocol(format!(
-                "session execution-profile PATCH returned an unreadable response: {error}"
-            ))
-        })?;
-        Ok(VersionedSession {
-            summary: envelope.session,
-            metadata_version,
-        })
+        self.patch_session(
+            session_id,
+            expected_version,
+            &PatchSessionExecutionProfileRequest::new(model_ref, reasoning_effort),
+            "session execution-profile PATCH",
+        )
+        .await
     }
 
     // ── MCP ──
 
     pub async fn list_mcp_servers(&self) -> Result<Vec<McpServer>> {
-        let resp = self
-            .client
-            .get(self.url("/api/v1/mcp/servers"))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("list mcp servers failed ({status}): {body}");
-        }
-        let servers = resp.json().await?;
-        Ok(servers)
+        read_json(
+            self.client.get(self.url("/api/v1/mcp/servers")),
+            Verbatim("list mcp servers"),
+        )
+        .await
     }
 
     pub async fn connect_mcp(&self, id: &str) -> Result<()> {
-        let resp = self
-            .client
-            .post(self.url(&format!("/api/v1/mcp/servers/{}/connect", id)))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("connect mcp failed ({status}): {}", body.trim());
-        }
+        checked(
+            self.client
+                .post(self.url(&format!("/api/v1/mcp/servers/{id}/connect"))),
+            Trimmed("connect mcp"),
+        )
+        .await?;
         Ok(())
     }
 
     pub async fn disconnect_mcp(&self, id: &str) -> Result<()> {
-        let resp = self
-            .client
-            .post(self.url(&format!("/api/v1/mcp/servers/{}/disconnect", id)))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("disconnect mcp failed ({status}): {}", body.trim());
-        }
+        checked(
+            self.client
+                .post(self.url(&format!("/api/v1/mcp/servers/{id}/disconnect"))),
+            Trimmed("disconnect mcp"),
+        )
+        .await?;
         Ok(())
     }
 
     pub async fn get_mcp_tools(&self, id: &str) -> Result<Vec<ToolInfo>> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/api/v1/mcp/servers/{}/tools", id)))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get mcp tools failed ({status}): {body}");
-        }
-        let tools = resp.json().await?;
-        Ok(tools)
+        read_json(
+            self.client
+                .get(self.url(&format!("/api/v1/mcp/servers/{id}/tools"))),
+            Verbatim("get mcp tools"),
+        )
+        .await
     }
 
     // ── Schedules ──
 
     pub async fn list_schedules(&self) -> Result<Vec<Schedule>> {
-        let resp = self
-            .client
-            .get(self.url("/api/v1/schedules"))
-            .send()
-            .await
-            .map_err(|_| anyhow::anyhow!(SCHEDULE_LIST_UNAVAILABLE))?;
+        let request = self.client.get(self.url("/api/v1/schedules"));
+        let resp = send_schedule_action(request, SCHEDULE_LIST_UNAVAILABLE).await?;
         let status = resp.status();
-        anyhow::ensure!(
-            !schedule_action_unconfirmed(status),
-            SCHEDULE_LIST_UNAVAILABLE
-        );
         anyhow::ensure!(
             status.is_success(),
             "The Host refused to load schedules. Reopen Schedules to try again."
@@ -1277,6 +1227,21 @@ impl BambooClient {
             .into_iter()
             .map(Schedule::from_view)
             .collect())
+    }
+
+    // Validate before building the URL where the endpoint requires an ID.
+    // History and cancellation retain their original validation semantics.
+    fn schedule_url(&self, id: &str, suffix: &[&str]) -> Result<reqwest::Url> {
+        let mut url = reqwest::Url::parse(&self.base_url).context("Invalid Bamboo URL")?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("Invalid Bamboo URL"))?
+            .pop_if_empty()
+            .extend(
+                ["api", "v1", "schedules", id]
+                    .into_iter()
+                    .chain(suffix.iter().copied()),
+            );
+        Ok(url)
     }
 
     pub async fn set_schedule_enabled(&self, schedule_id: &str, enabled: bool) -> Result<Schedule> {
@@ -1301,29 +1266,16 @@ impl BambooClient {
             view: ScheduleView,
         }
 
-        anyhow::ensure!(
-            !matches!(schedule_id, "" | "." | ".."),
-            "Invalid schedule ID"
-        );
-        let mut url = reqwest::Url::parse(&self.base_url).context("Invalid Bamboo URL")?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid Bamboo URL"))?
-            .pop_if_empty()
-            .extend(["api", "v1", "schedules", schedule_id]);
-        let response = self
-            .client
-            .patch(url)
-            .timeout(timeout)
-            .json(&serde_json::json!({ "enabled": enabled }))
-            .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    anyhow::anyhow!("Timed out contacting the Host to update the schedule")
-                } else {
-                    anyhow::anyhow!("Could not contact the Host to update the schedule")
-                }
-            })?;
+        validate_schedule_id(schedule_id)?;
+        let url = self.schedule_url(schedule_id, &[])?;
+        let response = send_schedule_patch(
+            &self.client,
+            url,
+            &serde_json::json!({ "enabled": enabled }),
+            timeout,
+            "update the schedule",
+        )
+        .await?;
         let status = response.status();
         if status == StatusCode::OK {
             let mut reply: ToggleReply = response.json().await.map_err(|error| {
@@ -1361,35 +1313,23 @@ impl BambooClient {
             name: String,
         }
 
-        anyhow::ensure!(
-            !matches!(schedule_id, "" | "." | ".."),
-            "Invalid schedule ID"
-        );
+        validate_schedule_id(schedule_id)?;
         let name = name.trim();
         anyhow::ensure!(!name.is_empty(), "Enter a schedule name");
-        let mut url = reqwest::Url::parse(&self.base_url).context("Invalid Bamboo URL")?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid Bamboo URL"))?
-            .pop_if_empty()
-            .extend(["api", "v1", "schedules", schedule_id, "name"]);
+        let url = self.schedule_url(schedule_id, &["name"])?;
         // The dedicated route guarantees that a rename preserves saved cadence.
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| anyhow::anyhow!("Could not connect to the Host to rename the schedule"))?;
-        let response = client
-            .patch(url)
-            .timeout(Duration::from_secs(30))
-            .json(&serde_json::json!({ "name": name }))
-            .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    anyhow::anyhow!("Timed out contacting the Host to rename the schedule")
-                } else {
-                    anyhow::anyhow!("Could not contact the Host to rename the schedule")
-                }
-            })?;
+        let response = send_schedule_patch(
+            &client,
+            url,
+            &serde_json::json!({ "name": name }),
+            Duration::from_secs(30),
+            "rename the schedule",
+        )
+        .await?;
         let status = response.status();
         if status == StatusCode::NOT_FOUND {
             if schedule_response_has_code(response, "schedule_not_found").await {
@@ -1406,17 +1346,7 @@ impl BambooClient {
             status.as_u16()
         );
 
-        let body = read_bounded_body(response, MAX_SCHEDULE_RESPONSE_BYTES)
-            .await
-            .map_err(|error| match error {
-                BoundedBodyError::TooLarge => {
-                    anyhow::anyhow!("Schedule rename response is too large (2 MiB limit)")
-                }
-                BoundedBodyError::Read(error) if error.is_timeout() => {
-                    anyhow::anyhow!("Timed out waiting for the schedule rename response")
-                }
-                BoundedBodyError::Read(_) => anyhow::anyhow!("Invalid schedule rename response"),
-            })?;
+        let body = schedule_edit_body(response, "Schedule rename", "schedule rename").await?;
         let reply: RenameReply = serde_json::from_slice(&body)
             .map_err(|_| anyhow::anyhow!("Invalid schedule rename response"))?;
         anyhow::ensure!(
@@ -1426,521 +1356,9 @@ impl BambooClient {
         Ok(reply.name)
     }
 
-    pub(crate) async fn update_schedule_interval(
-        &self,
-        schedule_id: &str,
-        every_seconds: u64,
-    ) -> Result<Schedule> {
-        use reqwest::StatusCode;
-
-        const INVALID_PERIOD: &str =
-            "Schedule interval must be a positive representable number of seconds";
-
-        anyhow::ensure!(
-            !matches!(schedule_id, "" | "." | ".."),
-            "Invalid schedule ID"
-        );
-        anyhow::ensure!(
-            is_valid_schedule_interval(every_seconds),
-            "{INVALID_PERIOD}"
-        );
-        let mut url = reqwest::Url::parse(&self.base_url).context("Invalid Bamboo URL")?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid Bamboo URL"))?
-            .pop_if_empty()
-            .extend(["api", "v1", "schedules", schedule_id, "interval"]);
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-            .map_err(|_| {
-                anyhow::anyhow!("Could not contact the Host to update the schedule interval")
-            })?;
-        let response = client
-            .patch(url)
-            .timeout(Duration::from_secs(30))
-            .json(&serde_json::json!({ "every_seconds": every_seconds }))
-            .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    anyhow::anyhow!("Timed out contacting the Host to update the schedule interval")
-                } else {
-                    anyhow::anyhow!("Could not contact the Host to update the schedule interval")
-                }
-            })?;
-        let status = response.status();
-        if status != StatusCode::OK {
-            let code = match status {
-                StatusCode::BAD_REQUEST | StatusCode::CONFLICT | StatusCode::NOT_FOUND => {
-                    schedule_response_code(response).await
-                }
-                _ => None,
-            };
-            let message = match (status, code.as_deref()) {
-                (StatusCode::BAD_REQUEST, Some("invalid_schedule_interval")) => INVALID_PERIOD,
-                (StatusCode::CONFLICT, Some("schedule_trigger_changed")) => {
-                    "Schedule is no longer an Interval schedule"
-                }
-                (StatusCode::CONFLICT, Some("schedule_no_future_occurrence")) => {
-                    "Schedule has no future occurrence"
-                }
-                (StatusCode::NOT_FOUND, Some("schedule_not_found")) => "Schedule no longer exists",
-                (StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED, _) => {
-                    "Editing the interval requires a newer Host"
-                }
-                _ => anyhow::bail!(
-                    "Could not update schedule interval (HTTP {})",
-                    status.as_u16()
-                ),
-            };
-            anyhow::bail!("{message}");
-        }
-
-        let body = read_bounded_body(response, MAX_SCHEDULE_RESPONSE_BYTES)
-            .await
-            .map_err(|error| match error {
-                BoundedBodyError::TooLarge => {
-                    anyhow::anyhow!("Schedule interval response is too large (2 MiB limit)")
-                }
-                BoundedBodyError::Read(error) if error.is_timeout() => {
-                    anyhow::anyhow!("Timed out waiting for the schedule interval response")
-                }
-                BoundedBodyError::Read(_) => anyhow::anyhow!("Invalid schedule interval response"),
-            })?;
-        let view: ScheduleView = serde_json::from_slice(&body)
-            .map_err(|_| anyhow::anyhow!("Invalid schedule interval response"))?;
-        let schedule = Schedule::from_view(view);
-        anyhow::ensure!(
-            schedule.id == schedule_id && schedule.interval_seconds == Some(every_seconds),
-            "Schedule interval response does not match the request"
-        );
-        Ok(schedule)
-    }
-
-    pub(crate) async fn update_schedule_clock_time(
-        &self,
-        schedule_id: &str,
-        kind: ScheduleClockKind,
-        time: ScheduleClockTime,
-    ) -> Result<Schedule> {
-        use reqwest::StatusCode;
-
-        let label = kind.label();
-        let (route, invalid_code) = match kind {
-            ScheduleClockKind::Daily => ("daily-time", "invalid_schedule_daily_time"),
-            ScheduleClockKind::Weekly => ("weekly-time", "invalid_schedule_weekly_time"),
-            ScheduleClockKind::Monthly => ("monthly-time", "invalid_schedule_monthly_time"),
-        };
-
-        anyhow::ensure!(
-            !matches!(schedule_id, "" | "." | ".."),
-            "Invalid schedule ID"
-        );
-        anyhow::ensure!(
-            ScheduleClockTime::new(time.hour, time.minute, time.second).is_some(),
-            "Enter a {label} time in HH:MM or HH:MM:SS format"
-        );
-        let mut url = reqwest::Url::parse(&self.base_url).context("Invalid Bamboo URL")?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid Bamboo URL"))?
-            .pop_if_empty()
-            .extend(["api", "v1", "schedules", schedule_id, route]);
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-            .map_err(|_| anyhow::anyhow!("Could not contact the Host to update {label} time"))?;
-        let response = client
-            .patch(url)
-            .timeout(Duration::from_secs(30))
-            .json(&time)
-            .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    anyhow::anyhow!("Timed out contacting the Host to update {label} time")
-                } else {
-                    anyhow::anyhow!("Could not contact the Host to update {label} time")
-                }
-            })?;
-        let status = response.status();
-        if status != StatusCode::OK {
-            let code = match status {
-                StatusCode::BAD_REQUEST | StatusCode::CONFLICT | StatusCode::NOT_FOUND => {
-                    schedule_response_code(response).await
-                }
-                _ => None,
-            };
-            match (status, code.as_deref()) {
-                (StatusCode::BAD_REQUEST, Some(code)) if code == invalid_code => {
-                    anyhow::bail!("Enter a {label} time in HH:MM or HH:MM:SS format")
-                }
-                (StatusCode::CONFLICT, Some("schedule_trigger_changed")) => {
-                    anyhow::bail!("Schedule is no longer a {label} schedule")
-                }
-                (StatusCode::CONFLICT, Some("schedule_no_future_occurrence")) => {
-                    anyhow::bail!("Schedule has no future occurrence")
-                }
-                (StatusCode::NOT_FOUND, Some("schedule_not_found")) => {
-                    anyhow::bail!("Schedule no longer exists")
-                }
-                (StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED, _) => {
-                    anyhow::bail!("Editing {label} time requires a newer Host")
-                }
-                _ => anyhow::bail!("Could not update {label} time (HTTP {})", status.as_u16()),
-            }
-        }
-
-        let body = read_bounded_body(response, MAX_SCHEDULE_RESPONSE_BYTES)
-            .await
-            .map_err(|error| match error {
-                BoundedBodyError::TooLarge => {
-                    anyhow::anyhow!("{label} time response is too large (2 MiB limit)")
-                }
-                BoundedBodyError::Read(error) if error.is_timeout() => {
-                    anyhow::anyhow!("Timed out waiting for the {label} time response")
-                }
-                BoundedBodyError::Read(_) => anyhow::anyhow!("Invalid {label} time response"),
-            })?;
-        let receipt: serde_json::Value = serde_json::from_slice(&body)
-            .map_err(|_| anyhow::anyhow!("Invalid {label} time response"))?;
-        // Save acknowledgements carry the state and run configuration. Keep
-        // their presence check separate from compatibility decoding of lists.
-        anyhow::ensure!(
-            receipt
-                .get("state")
-                .is_some_and(serde_json::Value::is_object)
-                && receipt
-                    .get("run_config")
-                    .is_some_and(serde_json::Value::is_object),
-            "Invalid {label} time response"
-        );
-        let view: ScheduleView = serde_json::from_value(receipt)
-            .map_err(|_| anyhow::anyhow!("Invalid {label} time response"))?;
-        // Canonical mutation replies include seconds. Older list rows may omit them.
-        let exact_time = <ScheduleClockTime as serde::Deserialize>::deserialize(&view.trigger).ok()
-            == Some(time);
-        let schedule = Schedule::from_view(view);
-        anyhow::ensure!(
-            schedule.id == schedule_id && schedule.clock_time(kind) == Some(time) && exact_time,
-            "{label} time response does not match the request"
-        );
-        Ok(schedule)
-    }
-
-    pub(crate) async fn update_schedule_cron_expression(
-        &self,
-        schedule_id: &str,
-        expression: &str,
-    ) -> Result<Schedule> {
-        use reqwest::StatusCode;
-
-        #[derive(serde::Deserialize)]
-        struct CronExpressionReceipt {
-            trigger: ScheduleTriggerReq,
-            #[serde(flatten)]
-            view: ScheduleView,
-        }
-
-        anyhow::ensure!(
-            !matches!(schedule_id, "" | "." | ".."),
-            "Invalid schedule ID"
-        );
-        let expression = expression.trim();
-        anyhow::ensure!(!expression.is_empty(), "Enter a valid Cron expression");
-        let mut url = reqwest::Url::parse(&self.base_url).context("Invalid Bamboo URL")?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid Bamboo URL"))?
-            .pop_if_empty()
-            .extend(["api", "v1", "schedules", schedule_id, "cron-expression"]);
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-            .map_err(|_| {
-                anyhow::anyhow!("Could not contact the Host to update the Cron expression")
-            })?;
-        let response = client
-            .patch(url)
-            .timeout(Duration::from_secs(30))
-            .json(&serde_json::json!({ "expr": expression }))
-            .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    anyhow::anyhow!("Timed out contacting the Host to update the Cron expression")
-                } else {
-                    anyhow::anyhow!("Could not contact the Host to update the Cron expression")
-                }
-            })?;
-        let status = response.status();
-        if status != StatusCode::OK {
-            let code = match status {
-                StatusCode::BAD_REQUEST | StatusCode::CONFLICT | StatusCode::NOT_FOUND => {
-                    schedule_response_code(response).await
-                }
-                _ => None,
-            };
-            match (status, code.as_deref()) {
-                (StatusCode::BAD_REQUEST, Some("invalid_schedule_cron")) => {
-                    anyhow::bail!("Enter a valid Cron expression")
-                }
-                (StatusCode::CONFLICT, Some("schedule_trigger_changed")) => {
-                    anyhow::bail!("Schedule is no longer an editable Cron Task schedule")
-                }
-                (StatusCode::CONFLICT, Some("schedule_no_future_occurrence")) => {
-                    anyhow::bail!("Schedule has no future occurrence")
-                }
-                (StatusCode::NOT_FOUND, Some("schedule_not_found")) => {
-                    anyhow::bail!("Schedule no longer exists")
-                }
-                (StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED, _) => {
-                    anyhow::bail!("Editing a Cron expression requires a newer Host")
-                }
-                _ => anyhow::bail!(
-                    "Could not update the Cron expression (HTTP {})",
-                    status.as_u16()
-                ),
-            }
-        }
-
-        let body = read_bounded_body(response, MAX_SCHEDULE_RESPONSE_BYTES)
-            .await
-            .map_err(|error| match error {
-                BoundedBodyError::TooLarge => {
-                    anyhow::anyhow!("Cron expression response is too large (2 MiB limit)")
-                }
-                BoundedBodyError::Read(error) if error.is_timeout() => {
-                    anyhow::anyhow!("Timed out waiting for the Cron expression response")
-                }
-                BoundedBodyError::Read(_) => anyhow::anyhow!("Invalid Cron expression response"),
-            })?;
-        let shape: serde_json::Value = serde_json::from_slice(&body)
-            .map_err(|_| anyhow::anyhow!("Invalid Cron expression response"))?;
-        // Keep list-row defaults separate from a receipt that will replace the
-        // row. An exhausted no-op can omit the next timestamp.
-        anyhow::ensure!(
-            shape.get("name").is_some_and(serde_json::Value::is_string)
-                && shape
-                    .get("enabled")
-                    .is_some_and(serde_json::Value::is_boolean)
-                && shape.get("state").is_some_and(serde_json::Value::is_object)
-                && shape
-                    .get("run_config")
-                    .is_some_and(serde_json::Value::is_object),
-            "Invalid Cron expression response"
-        );
-        // Decode the original bytes with a typed trigger so conflicting
-        // known keys cannot be collapsed by the object shape check.
-        let CronExpressionReceipt { trigger, mut view } = serde_json::from_slice(&body)
-            .map_err(|_| anyhow::anyhow!("Invalid Cron expression response"))?;
-        let ScheduleTriggerReq::Cron { expr } = trigger else {
-            anyhow::bail!("Cron expression response does not match the request");
-        };
-        anyhow::ensure!(
-            view.id == schedule_id
-                && view.run_config.workflow_target.is_none()
-                && expr.trim() == expression,
-            "Cron expression response does not match the request"
-        );
-        view.trigger = serde_json::json!({ "type": "cron", "expr": expr });
-        Ok(Schedule::from_view(view))
-    }
-
-    pub(crate) async fn update_schedule_once_at(
-        &self,
-        schedule_id: &str,
-        at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Schedule> {
-        use reqwest::StatusCode;
-
-        anyhow::ensure!(
-            !matches!(schedule_id, "" | "." | ".."),
-            "Invalid schedule ID"
-        );
-        let timestamp = format_schedule_once_at(at)
-            .context("Enter a future RFC3339 timestamp for Once time")?;
-        let mut url = reqwest::Url::parse(&self.base_url).context("Invalid Bamboo URL")?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid Bamboo URL"))?
-            .pop_if_empty()
-            .extend(["api", "v1", "schedules", schedule_id, "once-at"]);
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-            .map_err(|_| anyhow::anyhow!("Could not contact the Host to update Once time"))?;
-        let response = client
-            .patch(url)
-            .timeout(Duration::from_secs(30))
-            .json(&serde_json::json!({ "at": timestamp }))
-            .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    anyhow::anyhow!("Timed out contacting the Host to update Once time")
-                } else {
-                    anyhow::anyhow!("Could not contact the Host to update Once time")
-                }
-            })?;
-        let status = response.status();
-        if status != StatusCode::OK {
-            let code = match status {
-                StatusCode::BAD_REQUEST | StatusCode::CONFLICT | StatusCode::NOT_FOUND => {
-                    schedule_response_code(response).await
-                }
-                _ => None,
-            };
-            match (status, code.as_deref()) {
-                (StatusCode::BAD_REQUEST, Some("invalid_schedule_once_at")) => {
-                    anyhow::bail!("Enter a future RFC3339 timestamp for Once time")
-                }
-                (StatusCode::CONFLICT, Some("schedule_trigger_changed")) => {
-                    anyhow::bail!("Schedule is no longer a Once schedule")
-                }
-                (StatusCode::CONFLICT, Some("schedule_once_not_pending")) => {
-                    anyhow::bail!("Once schedule no longer has a pending occurrence")
-                }
-                (StatusCode::CONFLICT, Some("schedule_no_future_occurrence")) => {
-                    anyhow::bail!("Schedule has no future occurrence")
-                }
-                (StatusCode::NOT_FOUND, Some("schedule_not_found")) => {
-                    anyhow::bail!("Schedule no longer exists")
-                }
-                (StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED, _) => {
-                    anyhow::bail!("Editing Once time requires a newer Host")
-                }
-                _ => anyhow::bail!("Could not update Once time (HTTP {})", status.as_u16()),
-            }
-        }
-
-        let body = read_bounded_body(response, MAX_SCHEDULE_RESPONSE_BYTES)
-            .await
-            .map_err(|error| match error {
-                BoundedBodyError::TooLarge => {
-                    anyhow::anyhow!("Once time response is too large (2 MiB limit)")
-                }
-                BoundedBodyError::Read(error) if error.is_timeout() => {
-                    anyhow::anyhow!("Timed out waiting for the Once time response")
-                }
-                BoundedBodyError::Read(_) => anyhow::anyhow!("Invalid Once time response"),
-            })?;
-        let receipt: serde_json::Value = serde_json::from_slice(&body)
-            .map_err(|_| anyhow::anyhow!("Invalid Once time response"))?;
-        anyhow::ensure!(
-            receipt
-                .get("state")
-                .is_some_and(serde_json::Value::is_object)
-                && receipt
-                    .get("run_config")
-                    .is_some_and(serde_json::Value::is_object),
-            "Invalid Once time response"
-        );
-        let view: ScheduleView = serde_json::from_value(receipt)
-            .map_err(|_| anyhow::anyhow!("Invalid Once time response"))?;
-        let schedule = Schedule::from_view(view);
-        anyhow::ensure!(
-            schedule.id == schedule_id
-                && schedule.once_at == Some(at)
-                && schedule.next_run == Some(at),
-            "Once time response does not match the request"
-        );
-        Ok(schedule)
-    }
-
-    pub(crate) async fn set_schedule_prompt(
-        &self,
-        schedule_id: &str,
-        task_message: &str,
-    ) -> Result<String> {
-        use reqwest::StatusCode;
-
-        #[derive(serde::Deserialize)]
-        struct PromptReply {
-            id: String,
-            run_config: PromptRunConfig,
-        }
-
-        #[derive(serde::Deserialize)]
-        struct PromptRunConfig {
-            task_message: String,
-        }
-
-        anyhow::ensure!(
-            !matches!(schedule_id, "" | "." | ".."),
-            "Invalid schedule ID"
-        );
-        anyhow::ensure!(!task_message.trim().is_empty(), "Enter a task prompt");
-        let mut url = reqwest::Url::parse(&self.base_url).context("Invalid Bamboo URL")?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid Bamboo URL"))?
-            .pop_if_empty()
-            .extend(["api", "v1", "schedules", schedule_id, "prompt"]);
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-            .map_err(|_| anyhow::anyhow!("Could not contact the Host to update the task prompt"))?;
-        let response = client
-            .patch(url)
-            .timeout(Duration::from_secs(30))
-            .json(&serde_json::json!({ "task_message": task_message }))
-            .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    anyhow::anyhow!("Timed out contacting the Host to update the task prompt")
-                } else {
-                    anyhow::anyhow!("Could not contact the Host to update the task prompt")
-                }
-            })?;
-        let status = response.status();
-        if status != StatusCode::OK {
-            let code = match status {
-                StatusCode::BAD_REQUEST | StatusCode::CONFLICT | StatusCode::NOT_FOUND => {
-                    schedule_response_code(response).await
-                }
-                _ => None,
-            };
-            let message = match (status, code.as_deref()) {
-                (StatusCode::BAD_REQUEST, Some("invalid_schedule_prompt")) => "Enter a task prompt",
-                (StatusCode::CONFLICT, Some("schedule_prompt_changed")) => {
-                    "Schedule task prompt can no longer be edited"
-                }
-                (StatusCode::NOT_FOUND, Some("schedule_not_found")) => "Schedule no longer exists",
-                (StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED, _) => {
-                    "Editing the task prompt requires a newer Host"
-                }
-                _ => anyhow::bail!("Could not update task prompt (HTTP {})", status.as_u16()),
-            };
-            anyhow::bail!("{message}");
-        }
-
-        let reply: PromptReply = response.json().await.map_err(|error| {
-            if error.is_timeout() {
-                anyhow::anyhow!("Timed out waiting for the task prompt response")
-            } else {
-                anyhow::anyhow!("Invalid schedule task prompt response")
-            }
-        })?;
-        anyhow::ensure!(
-            reply.id == schedule_id && reply.run_config.task_message == task_message,
-            "Schedule task prompt response does not match the request"
-        );
-        Ok(reply.run_config.task_message)
-    }
-
     pub async fn list_schedule_sessions(&self, schedule_id: &str) -> Result<Vec<SessionSummary>> {
-        anyhow::ensure!(
-            !matches!(schedule_id, "" | "." | ".."),
-            "Invalid schedule ID"
-        );
-        let mut url = reqwest::Url::parse(&self.base_url).context("Invalid Bamboo URL")?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid Bamboo URL"))?
-            .pop_if_empty()
-            .extend(["api", "v1", "schedules", schedule_id, "sessions"]);
+        validate_schedule_id(schedule_id)?;
+        let url = self.schedule_url(schedule_id, &["sessions"])?;
         let response = self
             .client
             .get(url)
@@ -1984,11 +1402,7 @@ impl BambooClient {
     }
 
     pub async fn list_schedule_runs(&self, schedule_id: &str) -> Result<Vec<ScheduleRunView>> {
-        let mut url = reqwest::Url::parse(&self.base_url).context("Invalid Bamboo URL")?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid Bamboo URL"))?
-            .pop_if_empty()
-            .extend(["api", "v1", "schedules", schedule_id, "runs"]);
+        let url = self.schedule_url(schedule_id, &["runs"])?;
         let response = self
             .client
             .get(url)
@@ -2032,19 +1446,7 @@ impl BambooClient {
             run: ScheduleRunView,
         }
 
-        let mut url = reqwest::Url::parse(&self.base_url).context("Invalid Bamboo URL")?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid Bamboo URL"))?
-            .pop_if_empty()
-            .extend([
-                "api",
-                "v1",
-                "schedules",
-                schedule_id,
-                "runs",
-                run_id,
-                "cancel",
-            ]);
+        let url = self.schedule_url(schedule_id, &["runs", run_id, "cancel"])?;
         let response = self.client.post(url).send().await.map_err(|_| {
             anyhow::anyhow!("Could not contact the Host to cancel the schedule run")
         })?;
@@ -2108,18 +1510,11 @@ impl BambooClient {
     pub async fn create_schedule(&self, req: CreateScheduleRequest) -> Result<()> {
         use reqwest::StatusCode;
 
-        let resp = self
-            .client
-            .post(self.url("/api/v1/schedules"))
-            .json(&req)
-            .send()
-            .await
-            .map_err(|_| anyhow::anyhow!(SCHEDULE_CREATE_UNCONFIRMED))?;
-        let status = resp.status();
+        let request = self.client.post(self.url("/api/v1/schedules")).json(&req);
+        let resp = send_schedule_action(request, SCHEDULE_CREATE_UNCONFIRMED).await?;
         let refused = "The Host refused to create the schedule.";
-        let message = match status {
+        let message = match resp.status() {
             status if status.is_success() => return Ok(()),
-            status if schedule_action_unconfirmed(status) => SCHEDULE_CREATE_UNCONFIRMED,
             StatusCode::BAD_REQUEST => {
                 "Could not create the schedule. Check its details and Host settings."
             }
@@ -2130,17 +1525,11 @@ impl BambooClient {
     }
 
     pub async fn delete_schedule(&self, id: &str) -> Result<()> {
-        let resp = self
+        let request = self
             .client
-            .delete(self.url(&format!("/api/v1/schedules/{}", id)))
-            .send()
-            .await
-            .map_err(|_| anyhow::anyhow!(SCHEDULE_DELETE_UNCONFIRMED))?;
+            .delete(self.url(&format!("/api/v1/schedules/{id}")));
+        let resp = send_schedule_action(request, SCHEDULE_DELETE_UNCONFIRMED).await?;
         let status = resp.status();
-        anyhow::ensure!(
-            !schedule_action_unconfirmed(status),
-            SCHEDULE_DELETE_UNCONFIRMED
-        );
         anyhow::ensure!(
             status != reqwest::StatusCode::NOT_FOUND,
             SCHEDULE_UNAVAILABLE_OR_CHANGED
@@ -2155,17 +1544,13 @@ impl BambooClient {
     pub async fn run_schedule_now(&self, id: &str) -> Result<()> {
         use reqwest::StatusCode;
 
-        let resp = self
+        let request = self
             .client
-            .post(self.url(&format!("/api/v1/schedules/{}/run", id)))
-            .send()
-            .await
-            .map_err(|_| anyhow::anyhow!(SCHEDULE_RUN_UNCONFIRMED))?;
-        let status = resp.status();
+            .post(self.url(&format!("/api/v1/schedules/{id}/run")));
+        let resp = send_schedule_action(request, SCHEDULE_RUN_UNCONFIRMED).await?;
         let refused = "The Host refused Run Now. Check the saved schedule and Host settings.";
-        let message = match status {
+        let message = match resp.status() {
             status if status.is_success() => return Ok(()),
-            status if schedule_action_unconfirmed(status) => SCHEDULE_RUN_UNCONFIRMED,
             StatusCode::NOT_FOUND => SCHEDULE_UNAVAILABLE_OR_CHANGED,
             StatusCode::CONFLICT => schedule_project_conflict(resp).await.unwrap_or(refused),
             _ => refused,
@@ -2176,77 +1561,61 @@ impl BambooClient {
     // ── Skills ──
 
     pub async fn list_skills(&self) -> Result<Vec<Skill>> {
-        let resp = self.client.get(self.url("/v1/skills")).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("list skills failed ({status}): {body}");
-        }
-        let skills = resp.json().await?;
-        Ok(skills)
+        read_json(
+            self.client.get(self.url("/v1/skills")),
+            Verbatim("list skills"),
+        )
+        .await
     }
 
     pub async fn get_skill(&self, id: &str) -> Result<SkillDetail> {
-        let resp = self
-            .client
-            .get(self.url(&format!("/v1/skills/{}", id)))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get skill failed ({status}): {body}");
-        }
-        let detail = resp.json().await?;
-        Ok(detail)
+        read_json(
+            self.client.get(self.url(&format!("/v1/skills/{id}"))),
+            Verbatim("get skill"),
+        )
+        .await
     }
 
     // ── Config ──
 
     pub async fn get_config(&self) -> Result<serde_json::Value> {
-        let resp = self
-            .client
-            .get(self.url("/v1/bamboo/config"))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get config failed ({status}): {body}");
-        }
-        let val = resp.json().await?;
-        Ok(val)
+        read_json(
+            self.client.get(self.url("/v1/bamboo/config")),
+            Verbatim("get config"),
+        )
+        .await
     }
 
     pub async fn set_config(&self, config: &serde_json::Value) -> Result<()> {
-        let resp = self
-            .client
-            .post(self.url("/v1/bamboo/config"))
-            .json(config)
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("set config failed ({status}): {body}");
-        }
+        checked(
+            self.client.post(self.url("/v1/bamboo/config")).json(config),
+            Verbatim("set config"),
+        )
+        .await?;
         Ok(())
     }
 
     // ── Permission policy ──
 
     pub async fn get_permission_policy(&self) -> Result<PermissionPolicyResponse> {
-        let resp = self
-            .client
-            .get(self.url("/v1/bamboo/permission/policy"))
-            .send()
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("get permission policy failed ({status}): {}", body.trim());
-        }
-        Ok(resp.json().await?)
+        read_json(
+            self.client.get(self.url("/v1/bamboo/permission/policy")),
+            Trimmed("get permission policy"),
+        )
+        .await
+    }
+
+    fn permission_rule_url(
+        &self,
+        rule_id: &str,
+    ) -> std::result::Result<reqwest::Url, PermissionMutationFailure> {
+        let mut url = reqwest::Url::parse(&self.base_url)
+            .map_err(|error| PermissionMutationFailure::protocol(error.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|_| PermissionMutationFailure::protocol("invalid Bamboo base URL"))?
+            .pop_if_empty()
+            .extend(["v1", "bamboo", "permission", "rules", rule_id]);
+        Ok(url)
     }
 
     pub async fn create_permission_rule(
@@ -2254,13 +1623,8 @@ impl BambooClient {
         expected_revision: u64,
         rule: &DurablePermissionRule,
     ) -> std::result::Result<PermissionPolicyResponse, PermissionMutationFailure> {
-        self.mutate_permission_rule(
-            reqwest::Method::POST,
-            "/v1/bamboo/permission/rules".to_string(),
-            expected_revision,
-            rule,
-        )
-        .await
+        let request = self.client.post(self.url("/v1/bamboo/permission/rules"));
+        Self::mutate_permission_rule(request, expected_revision, rule).await
     }
 
     pub async fn update_permission_rule(
@@ -2268,40 +1632,14 @@ impl BambooClient {
         expected_revision: u64,
         rule: &DurablePermissionRule,
     ) -> std::result::Result<PermissionPolicyResponse, PermissionMutationFailure> {
-        let mut url = reqwest::Url::parse(&self.base_url)
-            .map_err(|error| PermissionMutationFailure::protocol(error.to_string()))?;
-        url.path_segments_mut()
-            .map_err(|_| PermissionMutationFailure::protocol("invalid Bamboo base URL"))?
-            .pop_if_empty()
-            .extend(["v1", "bamboo", "permission", "rules", rule.id.as_str()]);
-        self.mutate_permission_rule(
-            reqwest::Method::PUT,
-            url.to_string(),
-            expected_revision,
-            rule,
-        )
-        .await
+        let request = self.client.put(self.permission_rule_url(&rule.id)?);
+        Self::mutate_permission_rule(request, expected_revision, rule).await
     }
 
-    async fn mutate_permission_rule(
-        &self,
-        method: reqwest::Method,
-        url_or_path: String,
-        expected_revision: u64,
-        rule: &DurablePermissionRule,
+    async fn send_policy_update(
+        request: reqwest::RequestBuilder,
     ) -> std::result::Result<PermissionPolicyResponse, PermissionMutationFailure> {
-        let url = if url_or_path.starts_with('/') {
-            self.url(&url_or_path)
-        } else {
-            url_or_path
-        };
-        let resp = self
-            .client
-            .request(method, url)
-            .json(&PutPermissionRuleRequest {
-                expected_revision,
-                rule: rule.clone(),
-            })
+        let resp = request
             .send()
             .await
             .map_err(PermissionMutationFailure::transport)?;
@@ -2319,6 +1657,18 @@ impl BambooClient {
                 "invalid permission policy response JSON: {error}"
             ))
         })
+    }
+
+    async fn mutate_permission_rule(
+        request: reqwest::RequestBuilder,
+        expected_revision: u64,
+        rule: &DurablePermissionRule,
+    ) -> std::result::Result<PermissionPolicyResponse, PermissionMutationFailure> {
+        let request = request.json(&PutPermissionRuleRequest {
+            expected_revision,
+            rule: rule.clone(),
+        });
+        Self::send_policy_update(request).await
     }
 
     pub async fn delete_permission_rule(
@@ -2326,33 +1676,12 @@ impl BambooClient {
         rule_id: &str,
         expected_revision: u64,
     ) -> std::result::Result<PermissionPolicyResponse, PermissionMutationFailure> {
-        let mut url = reqwest::Url::parse(&self.base_url)
-            .map_err(|error| PermissionMutationFailure::protocol(error.to_string()))?;
-        url.path_segments_mut()
-            .map_err(|_| PermissionMutationFailure::protocol("invalid Bamboo base URL"))?
-            .pop_if_empty()
-            .extend(["v1", "bamboo", "permission", "rules", rule_id]);
-        let resp = self
+        let url = self.permission_rule_url(rule_id)?;
+        let request = self
             .client
             .delete(url)
-            .query(&[("expected_revision", expected_revision)])
-            .send()
-            .await
-            .map_err(PermissionMutationFailure::transport)?;
-        let status = resp.status();
-        let body = resp.text().await.map_err(|error| {
-            PermissionMutationFailure::protocol(format!(
-                "failed to read permission policy response: {error}"
-            ))
-        })?;
-        if !status.is_success() {
-            return Err(PermissionMutationFailure::rejected(status, body));
-        }
-        serde_json::from_str(&body).map_err(|error| {
-            PermissionMutationFailure::protocol(format!(
-                "invalid permission policy response JSON: {error}"
-            ))
-        })
+            .query(&[("expected_revision", expected_revision)]);
+        Self::send_policy_update(request).await
     }
 
     pub async fn diagnose_permission(
@@ -2763,6 +2092,7 @@ mod tests {
     }
 
     async fn schedule_action_reply<T, F>(
+        base_path: &str,
         request_line: &str,
         request_body: Option<serde_json::Value>,
         status: &str,
@@ -2775,7 +2105,10 @@ mod tests {
         use tokio::{net::TcpListener, time::timeout};
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = BambooClient::new(&format!("http://{}", listener.local_addr().unwrap()));
+        let client = BambooClient::new(&format!(
+            "http://{}{base_path}",
+            listener.local_addr().unwrap()
+        ));
         let serve = async {
             let (mut socket, _) = listener.accept().await.unwrap();
             let request = read_request(&mut socket).await;
@@ -2800,7 +2133,7 @@ mod tests {
         const GET: &str = "GET /api/v1/schedules HTTP/1.1";
         for body in [r#"{"schedules":[]}"#, "{}"] {
             assert!(
-                schedule_action_reply(GET, None, "200 OK", body, |client| async move {
+                schedule_action_reply("", GET, None, "200 OK", body, |client| async move {
                     client.list_schedules().await
                 })
                 .await
@@ -2831,7 +2164,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                schedule_action_reply(GET, None, status, body, |client| async move {
+                schedule_action_reply("", GET, None, status, body, |client| async move {
                     client.list_schedules().await
                 })
                 .await
@@ -2844,6 +2177,7 @@ mod tests {
 
     async fn create_schedule_action_reply(expr: &str, status: &str, body: &str) -> Result<()> {
         schedule_action_reply(
+            "",
             "POST /api/v1/schedules HTTP/1.1",
             Some(serde_json::json!({
                 "name":"Review results",
@@ -2930,7 +2264,7 @@ mod tests {
         const POST: &str = "POST /api/v1/schedules/schedule-17/run HTTP/1.1";
         let run =
             |client: BambooClient| async move { client.run_schedule_now("schedule-17").await };
-        schedule_action_reply(POST, None, "202 Accepted", "", run)
+        schedule_action_reply("", POST, None, "202 Accepted", "", run)
             .await
             .unwrap();
         for (status, body, expected) in [
@@ -2961,7 +2295,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                schedule_action_reply(POST, None, status, body, run)
+                schedule_action_reply("", POST, None, status, body, run)
                     .await
                     .unwrap_err()
                     .to_string(),
@@ -2975,7 +2309,7 @@ mod tests {
         const DELETE: &str = "DELETE /api/v1/schedules/schedule-17 HTTP/1.1";
         let delete =
             |client: BambooClient| async move { client.delete_schedule("schedule-17").await };
-        schedule_action_reply(DELETE, None, "204 No Content", "", delete)
+        schedule_action_reply("", DELETE, None, "204 No Content", "", delete)
             .await
             .unwrap();
         for (status, expected) in [
@@ -2990,7 +2324,7 @@ mod tests {
             ("403 Forbidden", "The Host refused to delete the schedule."),
         ] {
             assert_eq!(
-                schedule_action_reply(DELETE, None, status, "RAW_HOST_BODY", delete)
+                schedule_action_reply("", DELETE, None, status, "RAW_HOST_BODY", delete)
                     .await
                     .unwrap_err()
                     .to_string(),
@@ -3299,30 +2633,15 @@ mod tests {
     }
 
     async fn schedule_sessions_reply(status: &str, body: &str) -> Result<Vec<SessionSummary>> {
-        use tokio::{net::TcpListener, time::timeout};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = BambooClient::new(&format!(
-            "http://{}/gateway/",
-            listener.local_addr().unwrap()
-        ));
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut socket).await;
-            let (head, body_sent) = request.split_once("\r\n\r\n").unwrap();
-            assert_eq!(
-                head.lines().next(),
-                Some("GET /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25/sessions HTTP/1.1")
-            );
-            assert!(body_sent.is_empty());
-            respond(&mut socket, status, "1", body).await;
-        };
-        let (result, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(client.list_schedule_sessions(SESSIONS_SCHEDULE_ID), serve)
-        })
+        schedule_action_reply(
+            "/gateway/",
+            "GET /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25/sessions HTTP/1.1",
+            None,
+            status,
+            body,
+            |client| async move { client.list_schedule_sessions(SESSIONS_SCHEDULE_ID).await },
+        )
         .await
-        .unwrap();
-        result
     }
 
     #[tokio::test]
@@ -3403,28 +2722,15 @@ mod tests {
     }
 
     async fn schedule_runs_reply(status: &str, body: &str) -> Result<Vec<ScheduleRunView>> {
-        use std::time::Duration;
-        use tokio::{net::TcpListener, time::timeout};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = BambooClient::new(&format!("http://{}", listener.local_addr().unwrap()));
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut socket).await;
-            let (head, body_sent) = request.split_once("\r\n\r\n").unwrap();
-            assert_eq!(
-                head.lines().next(),
-                Some("GET /api/v1/schedules/schedule-17/runs HTTP/1.1")
-            );
-            assert_eq!(body_sent, "");
-            respond(&mut socket, status, "1", body).await;
-        };
-        let (result, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(client.list_schedule_runs("schedule-17"), serve)
-        })
+        schedule_action_reply(
+            "",
+            "GET /api/v1/schedules/schedule-17/runs HTTP/1.1",
+            None,
+            status,
+            body,
+            |client| async move { client.list_schedule_runs("schedule-17").await },
+        )
         .await
-        .unwrap();
-        result
     }
 
     const TOGGLE_SCHEDULE_ID: &str = "schedule/17 ?#%";
@@ -3926,12 +3232,18 @@ mod tests {
         }
     }
 
-    async fn schedule_clock_time_reply(
-        kind: ScheduleClockKind,
+    // The expected path is independent of the production route builder.
+    async fn schedule_patch_reply<T, F>(
+        field: &str,
+        expected: serde_json::Value,
         status: &str,
         extra: &str,
         body: &str,
-    ) -> Result<Schedule> {
+        request: impl FnOnce(BambooClient) -> F,
+    ) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>>,
+    {
         use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3941,41 +3253,80 @@ mod tests {
         ));
         let serve = async {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut socket).await;
-            assert_eq!(
-                request.lines().next(),
-                Some(match kind {
-                    ScheduleClockKind::Daily => "PATCH /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25/daily-time HTTP/1.1",
-                    ScheduleClockKind::Weekly => "PATCH /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25/weekly-time HTTP/1.1",
-                    ScheduleClockKind::Monthly => "PATCH /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25/monthly-time HTTP/1.1",
-                })
+            let incoming = read_request(&mut socket).await;
+            let expected_line = format!(
+                "PATCH /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25/{field} HTTP/1.1"
             );
-            assert_eq!(
-                request_json(&request),
-                serde_json::json!({"hour":8,"minute":15,"second":0})
-            );
+            assert_eq!(incoming.lines().next(), Some(expected_line.as_str()));
+            assert_eq!(request_json(&incoming), expected);
+            let content_type = if field == "prompt" {
+                "Content-Type: application/json\r\n"
+            } else {
+                ""
+            };
             let response = format!(
-                "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\n{extra}{content_type}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             socket.write_all(response.as_bytes()).await.unwrap();
             socket.shutdown().await.unwrap();
-            if status.starts_with("404") || status.starts_with("405") || status.starts_with("307") {
-                assert!(timeout(Duration::from_millis(100), listener.accept())
-                    .await
-                    .is_err());
-            }
+            // Preserve each fixture's original no-fallback observation window.
+            let wait_ms = match field {
+                "interval" => return,
+                "prompt"
+                    if matches!(
+                        status,
+                        "404 Not Found" | "405 Method Not Allowed" | "307 Temporary Redirect"
+                    ) =>
+                {
+                    120
+                }
+                "prompt" => return,
+                _ if status.starts_with("404")
+                    || status.starts_with("405")
+                    || status.starts_with("307") =>
+                {
+                    100
+                }
+                _ => return,
+            };
+            assert!(timeout(Duration::from_millis(wait_ms), listener.accept())
+                .await
+                .is_err());
         };
-        let time = ScheduleClockTime::new(8, 15, 0).unwrap();
         let (result, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                client.update_schedule_clock_time(TOGGLE_SCHEDULE_ID, kind, time),
-                serve
-            )
+            tokio::join!(request(client), serve)
         })
         .await
         .unwrap();
         result
+    }
+
+    async fn schedule_clock_time_reply(
+        kind: ScheduleClockKind,
+        status: &str,
+        extra: &str,
+        body: &str,
+    ) -> Result<Schedule> {
+        let field = match kind {
+            ScheduleClockKind::Daily => "daily-time",
+            ScheduleClockKind::Weekly => "weekly-time",
+            ScheduleClockKind::Monthly => "monthly-time",
+        };
+        let time = ScheduleClockTime::new(8, 15, 0).unwrap();
+        schedule_patch_reply(
+            field,
+            serde_json::json!({"hour":8,"minute":15,"second":0}),
+            status,
+            extra,
+            body,
+            |client| async move {
+                client
+                    .update_schedule_clock_time(TOGGLE_SCHEDULE_ID, kind, time)
+                    .await
+            },
+        )
+        .await
     }
 
     #[tokio::test]
@@ -4140,45 +3491,18 @@ mod tests {
         extra: &str,
         body: &str,
     ) -> Result<Schedule> {
-        use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = BambooClient::new(&format!(
-            "http://{}/gateway/",
-            listener.local_addr().unwrap()
-        ));
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut socket).await;
-            assert_eq!(
-                request.lines().next(),
-                Some("PATCH /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25/once-at HTTP/1.1")
-            );
-            assert_eq!(request_json(&request), serde_json::json!({"at":wire_at}));
-            let response = format!(
-                "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-            socket.shutdown().await.unwrap();
-            if status.starts_with("404") || status.starts_with("405") || status.starts_with("307") {
-                assert!(timeout(Duration::from_millis(100), listener.accept())
-                    .await
-                    .is_err());
-            }
-        };
         let at = chrono::DateTime::parse_from_rfc3339(wire_at)
             .unwrap()
             .to_utc();
-        let (result, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                client.update_schedule_once_at(TOGGLE_SCHEDULE_ID, at),
-                serve
-            )
-        })
+        schedule_patch_reply(
+            "once-at",
+            serde_json::json!({"at":wire_at}),
+            status,
+            extra,
+            body,
+            |client| async move { client.update_schedule_once_at(TOGGLE_SCHEDULE_ID, at).await },
+        )
         .await
-        .unwrap();
-        result
     }
 
     const CRON_EXPRESSION: &str = "0  30 8 * * MON-FRI";
@@ -4351,45 +3675,19 @@ mod tests {
         extra: &str,
         body: &str,
     ) -> Result<Schedule> {
-        use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = BambooClient::new(&format!(
-            "http://{}/gateway/",
-            listener.local_addr().unwrap()
-        ));
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut socket).await;
-            assert_eq!(
-                request.lines().next(),
-                Some("PATCH /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25/cron-expression HTTP/1.1")
-            );
-            assert_eq!(
-                request_json(&request),
-                serde_json::json!({"expr": CRON_EXPRESSION})
-            );
-            let response = format!(
-                "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-            socket.shutdown().await.unwrap();
-            if status.starts_with("404") || status.starts_with("405") || status.starts_with("307") {
-                assert!(timeout(Duration::from_millis(100), listener.accept())
+        schedule_patch_reply(
+            "cron-expression",
+            serde_json::json!({"expr":CRON_EXPRESSION}),
+            status,
+            extra,
+            body,
+            |client| async move {
+                client
+                    .update_schedule_cron_expression(TOGGLE_SCHEDULE_ID, input)
                     .await
-                    .is_err());
-            }
-        };
-        let (result, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                client.update_schedule_cron_expression(TOGGLE_SCHEDULE_ID, input),
-                serve
-            )
-        })
+            },
+        )
         .await
-        .unwrap();
-        result
     }
 
     #[tokio::test]
@@ -4525,40 +3823,19 @@ mod tests {
     }
 
     async fn schedule_interval_reply(status: &str, extra: &str, body: &str) -> Result<Schedule> {
-        use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = BambooClient::new(&format!(
-            "http://{}/gateway/",
-            listener.local_addr().unwrap()
-        ));
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut socket).await;
-            assert_eq!(
-                request.lines().next(),
-                Some("PATCH /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25/interval HTTP/1.1")
-            );
-            assert_eq!(
-                request_json(&request),
-                serde_json::json!({"every_seconds":120})
-            );
-            let response = format!(
-                "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-            socket.shutdown().await.unwrap();
-        };
-        let (result, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                client.update_schedule_interval(TOGGLE_SCHEDULE_ID, 120),
-                serve
-            )
-        })
+        schedule_patch_reply(
+            "interval",
+            serde_json::json!({"every_seconds":120}),
+            status,
+            extra,
+            body,
+            |client| async move {
+                client
+                    .update_schedule_interval(TOGGLE_SCHEDULE_ID, 120)
+                    .await
+            },
+        )
         .await
-        .unwrap();
-        result
     }
 
     const SCHEDULE_TASK_PROMPT: &str =
@@ -4690,48 +3967,19 @@ mod tests {
     }
 
     async fn schedule_prompt_reply(status: &str, extra: &str, body: &str) -> Result<String> {
-        use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = BambooClient::new(&format!(
-            "http://{}/gateway/",
-            listener.local_addr().unwrap()
-        ));
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut socket).await;
-            assert_eq!(
-                request.lines().next(),
-                Some("PATCH /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25/prompt HTTP/1.1")
-            );
-            assert_eq!(
-                request_json(&request),
-                serde_json::json!({"task_message": SCHEDULE_TASK_PROMPT})
-            );
-            let response = format!(
-                "HTTP/1.1 {status}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-            socket.shutdown().await.unwrap();
-            if matches!(
-                status,
-                "404 Not Found" | "405 Method Not Allowed" | "307 Temporary Redirect"
-            ) {
-                assert!(timeout(Duration::from_millis(120), listener.accept())
+        schedule_patch_reply(
+            "prompt",
+            serde_json::json!({"task_message":SCHEDULE_TASK_PROMPT}),
+            status,
+            extra,
+            body,
+            |client| async move {
+                client
+                    .set_schedule_prompt(TOGGLE_SCHEDULE_ID, SCHEDULE_TASK_PROMPT)
                     .await
-                    .is_err());
-            }
-        };
-        let (result, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                client.set_schedule_prompt(TOGGLE_SCHEDULE_ID, SCHEDULE_TASK_PROMPT),
-                serve
-            )
-        })
+            },
+        )
         .await
-        .unwrap();
-        result
     }
 
     #[tokio::test]
@@ -4907,36 +4155,19 @@ mod tests {
     }
 
     async fn schedule_toggle_reply(enabled: bool, status: &str, body: &str) -> Result<Schedule> {
-        use std::time::Duration;
-        use tokio::{net::TcpListener, time::timeout};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = BambooClient::new(&format!(
-            "http://{}/gateway/",
-            listener.local_addr().unwrap()
-        ));
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut socket).await;
-            assert_eq!(
-                request.lines().next(),
-                Some("PATCH /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25 HTTP/1.1")
-            );
-            assert_eq!(
-                request_json(&request),
-                serde_json::json!({ "enabled": enabled })
-            );
-            respond(&mut socket, status, "1", body).await;
-        };
-        let (result, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                client.set_schedule_enabled(TOGGLE_SCHEDULE_ID, enabled),
-                serve
-            )
-        })
+        schedule_action_reply(
+            "/gateway/",
+            "PATCH /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25 HTTP/1.1",
+            Some(serde_json::json!({ "enabled":enabled })),
+            status,
+            body,
+            |client| async move {
+                client
+                    .set_schedule_enabled(TOGGLE_SCHEDULE_ID, enabled)
+                    .await
+            },
+        )
         .await
-        .unwrap();
-        result
     }
 
     #[tokio::test]
@@ -5096,28 +4327,15 @@ mod tests {
     }
 
     async fn schedule_cancel_reply(status: &str, body: &str) -> Result<CancelScheduleRunOutcome> {
-        use std::time::Duration;
-        use tokio::{net::TcpListener, time::timeout};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = BambooClient::new(&format!("http://{}", listener.local_addr().unwrap()));
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut socket).await;
-            let (head, body_sent) = request.split_once("\r\n\r\n").unwrap();
-            assert_eq!(
-                head.lines().next(),
-                Some("POST /api/v1/schedules/schedule-17/runs/run-42/cancel HTTP/1.1")
-            );
-            assert!(body_sent.is_empty());
-            respond(&mut socket, status, "1", body).await;
-        };
-        let (result, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(client.cancel_schedule_run("schedule-17", "run-42"), serve)
-        })
+        schedule_action_reply(
+            "",
+            "POST /api/v1/schedules/schedule-17/runs/run-42/cancel HTTP/1.1",
+            None,
+            status,
+            body,
+            |client| async move { client.cancel_schedule_run("schedule-17", "run-42").await },
+        )
         .await
-        .unwrap();
-        result
     }
 
     async fn read_request(stream: &mut tokio::net::TcpStream) -> String {

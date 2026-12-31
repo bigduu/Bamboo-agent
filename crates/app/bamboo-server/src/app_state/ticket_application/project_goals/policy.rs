@@ -15,45 +15,63 @@ pub(super) struct Update {
 }
 
 pub(super) enum Outcome {
-    Updated(Update),
+    Updated(Box<Update>),
     Deferred(Reason),
     Held(Reason),
     Expired,
 }
 
+impl Outcome {
+    pub(super) fn updated(update: Update) -> Self {
+        Self::Updated(Box::new(update))
+    }
+}
+
 impl Portfolio {
-    pub(super) fn reserve(&mut self, id: &ProjectId, now: DateTime<Utc>) -> bool {
-        self.attempts.retain(|(_, at)| *at > now - WINDOW);
-        let mut all = self.attempts.iter().map(|(_, at)| *at).collect::<Vec<_>>();
-        let mut local = self
-            .attempts
-            .iter()
-            .filter(|(p, _)| p == id)
-            .map(|(_, at)| *at)
-            .collect::<Vec<_>>();
-        let Some(entry) = self.projects.get_mut(id) else {
-            return false;
-        };
-        let goal = &mut entry.goal;
+    pub(super) fn next_permit(
+        &self,
+        id: &ProjectId,
+        now: DateTime<Utc>,
+    ) -> Option<(DateTime<Utc>, Reason)> {
+        let mut all = Vec::new();
+        let mut local = Vec::new();
+        for (project, at) in &self.attempts {
+            if *at > now - WINDOW {
+                all.push(*at);
+                if project == id {
+                    local.push(*at);
+                }
+            }
+        }
         if let Some(at) = budget_end(&mut all, DAILY_HOST)
             .into_iter()
             .chain(budget_end(&mut local, DAILY_PROJECT))
             .max()
         {
-            goal.schedule(at, Some(Reason::Budget));
-            return false;
+            return Some((at, Reason::Budget));
         }
-        if let Some(at) = local
+        local
             .iter()
             .max()
             .map(|t| *t + MIN_INTERVAL)
             .filter(|t| *t > now)
-        {
-            goal.schedule(at, Some(Reason::Cooldown));
+            .map(|at| (at, Reason::Cooldown))
+    }
+
+    pub(super) fn reserve(&mut self, id: &ProjectId, now: DateTime<Utc>) -> bool {
+        self.attempts.retain(|(_, at)| *at > now - WINDOW);
+        let gate = self.next_permit(id, now);
+        let Some(entry) = self.projects.get_mut(id) else {
+            return false;
+        };
+        let goal = &mut entry.goal;
+        if let Some((at, reason)) = gate {
+            goal.schedule(at, Some(reason));
             return false;
         }
         self.attempts.push((id.clone(), now));
         goal.last_check_at = Some(now);
+        goal.last_check_result = Some(CheckResult::Checking);
         goal.schedule(now + MIN_INTERVAL, Some(Reason::Cooldown));
         true
     }
@@ -65,6 +83,16 @@ impl Portfolio {
         let mut blocked = None;
         let mut manager_blocked = false;
         let mut repeated_attention = false;
+        if matches!(entry.goal.last_check_result, Some(CheckResult::Checking)) {
+            entry.goal.last_check_result = Some(match &outcome {
+                Outcome::Updated(update) if update.decision.action != Action::Blocked => {
+                    CheckResult::Checked
+                }
+                Outcome::Deferred(_) => CheckResult::Deferred,
+                Outcome::Expired => CheckResult::Interrupted,
+                _ => CheckResult::Blocked,
+            });
+        }
         if let Outcome::Updated(ref update) = outcome {
             let action = update.decision.action;
             manager_blocked = action == Action::Blocked;
@@ -109,10 +137,11 @@ impl Portfolio {
                     None
                 }
             }
-            Outcome::Updated(update) => entry.publish(update, now),
+            Outcome::Updated(update) => entry.publish(*update, now),
         };
         if entry.goal.status != Status::Active {
             entry.revoke();
+            entry.resume_until = None;
         }
         if let Some((text, changed)) = blocked {
             entry.goal.blocker = Some(text.clone());
@@ -191,6 +220,16 @@ impl Entry {
         self.goal
             .schedule(now + Duration::minutes(i64::from(d.next_minutes)), None);
         match d.action {
+            Action::Plan => {
+                let text = self.say(
+                    "请审核项目经理拟定的工单和依赖关系，确认后才会创建工单。",
+                    "Review the proposed Tickets and dependencies before creating them.",
+                );
+                self.goal.proposed_plan = d.proposed_plan.unwrap_or_default();
+                self.goal.hold(Status::Active, Some(Reason::Owner));
+                self.goal.blocker = Some(text.clone());
+                Some((Kind::Blocked, text))
+            }
             Action::Blocked => {
                 // A pending Ticket decision or dependency may be resolved
                 // outside this dialog. Preserve only the existing grant and

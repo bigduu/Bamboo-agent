@@ -7,7 +7,7 @@ use bamboo_agent_core::{AgentEvent, Session};
 use bamboo_domain::TaskList;
 use bamboo_tools::TaskTool;
 
-pub(super) async fn maybe_handle_taskwrite(
+pub(in crate::runtime::runner) async fn maybe_handle_taskwrite(
     tool_call: &ToolCall,
     result: &ToolResult,
     session: &mut Session,
@@ -100,31 +100,8 @@ pub(super) async fn maybe_handle_taskwrite(
         Ok(pair) => pair,
         Err(error) => return Some(ToolResult::text(false, error.to_string())),
     };
-    let graph = bamboo_domain::TaskGraph::new(&task_list.items);
-    if let Err(error) = graph.validate() {
-        return Some(ToolResult::text(
-            false,
-            format!("Invalid Task graph. {error}"),
-        ));
-    }
-    for item in &task_list.items {
-        let state = graph.state(&item.id).expect("validated Task");
-        let invalid = match item.status {
-            bamboo_domain::TaskItemStatus::InProgress => {
-                !state.waiting_on.is_empty() || state.held_by.is_some()
-            }
-            bamboo_domain::TaskItemStatus::Completed => !state.completed,
-            _ => false,
-        };
-        if invalid {
-            return Some(ToolResult::text(
-                false,
-                format!(
-                    "Resolve prerequisites and unfinished children before advancing Task {}",
-                    item.id
-                ),
-            ));
-        }
+    if let Err(error) = crate::runtime::runner::task_lifecycle::validate_task_progress(&task_list) {
+        return Some(ToolResult::text(false, error));
     }
     if status_update {
         let outcome = apply_status_updates(
@@ -155,16 +132,21 @@ pub(super) async fn maybe_handle_taskwrite(
         return Some(ToolResult::text(false,"This plan owns delivery requirements. Use updates or a versioned replan to preserve them."));
     }
 
-    // Keep the executing session in sync so this run's prompt context remains coherent.
+    // A rejected replacement must never become the plan checkpointed at
+    // finalization. Keep only the fields staged by this write.
+    let previous_plan = session.task_list.take();
+    let previous_version = session.task_list_version_meta();
+    let previous_updated_at = session.updated_at;
     session.set_task_list(task_list.clone());
     let next_version = task_context
         .as_ref()
         .map(|ctx| ctx.version.saturating_add(1))
         .or_else(|| {
-            session
-                .task_list_version_meta()
-                .and_then(|value| value.parse::<u64>().ok())
-                .map(|value| value.saturating_add(1))
+            previous_version
+                .as_ref()?
+                .parse::<u64>()
+                .ok()
+                .map(|v| v.saturating_add(1))
         })
         .unwrap_or(1);
     session.set_task_list_version_meta(next_version.to_string());
@@ -178,8 +160,16 @@ pub(super) async fn maybe_handle_taskwrite(
     if let Some(persistence) = &config.persistence {
         if let Err(error) = persistence.save_task_plan(session).await {
             tracing::warn!(%session_id, %error, "failed to save Task control plane");
-            reinitialize_task_context(task_context, session, session_id, false);
-            return None;
+            crate::session_repository::replace_task_control_plane(
+                session,
+                previous_plan,
+                previous_version,
+            );
+            session.updated_at = previous_updated_at;
+            return Some(ToolResult::text(
+                false,
+                "Task replacement could not be saved. Reload the plan and retry.",
+            ));
         }
     }
     if let Some(mut task_list) = session.task_list.clone() {

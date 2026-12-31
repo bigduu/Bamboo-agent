@@ -10,13 +10,11 @@ impl TicketApplication {
         context: Option<&ProjectContextSnapshot>,
         adopting: bool,
     ) -> Result<Option<WorkContextWorkspace>> {
-        let store = bamboo_projects::ProjectStore::open(self.root.clone())
-            .map_err(|e| Error::AuthorityUnavailable(e.to_string()))?;
-        let manifest = store
-            .get(project_id)
-            .map_err(|e| Error::InvalidTransition(e.to_string()))?;
+        let store =
+            bamboo_projects::ProjectStore::open(self.root.clone()).map_err(Error::unavailable)?;
+        let manifest = store.get(project_id).map_err(Error::invalid)?;
         if manifest.status != bamboo_domain::ProjectStatus::Active {
-            return Err(Error::InvalidTransition("Project is archived".into()));
+            return Err(Error::invalid("Project is archived"));
         }
         let Some(context) = context else {
             return Ok(None);
@@ -45,7 +43,7 @@ impl TicketApplication {
                 || !std::fs::symlink_metadata(path.join(".git")).is_ok_and(|entry| entry.is_file())
                 || store
                     .workspace_owner_for_project(&binding.path, Some(project_id))
-                    .map_err(|error| Error::ScopeDenied(error.to_string()))?
+                    .map_err(Error::denied)?
                     .is_none_or(|owner| {
                         owner.id != *project_id
                             || owner.status != manifest.status
@@ -70,8 +68,8 @@ impl TicketApplication {
             && workspace
                 .is_none_or(|workspace| workspace.worktree != context.workspace_binding.path)
         {
-            return Err(Error::ScopeDenied(
-                "The assignment must use the adopted Project worktree".into(),
+            return Err(Error::denied(
+                "The assignment must use the adopted Project worktree",
             ));
         }
         Ok(())
@@ -104,9 +102,11 @@ impl TicketApplication {
                 {
                     return Err(Error::IdempotencyConflict);
                 }
-                let context = snapshot.project.contexts.get(hash).ok_or_else(|| {
-                    Error::InvalidTransition("adopted Project context is missing".into())
-                })?;
+                let context = snapshot
+                    .project
+                    .contexts
+                    .get(hash)
+                    .ok_or_else(|| Error::invalid("adopted Project context is missing"))?;
                 if &context.project_id != project_id
                     || context.contract_revision != spec.contract_revision
                     || context.contract != spec.contract
@@ -140,16 +140,16 @@ impl TicketApplication {
             .iter()
             .any(|tool| matches!(tool.as_str(), "Read" | "Write"))
         {
-            return Err(Error::ScopeDenied(
-                "Ticket file tools require an explicit isolated Git worktree".into(),
+            return Err(Error::denied(
+                "Ticket file tools require an explicit isolated Git worktree",
             ));
         }
         self.preflight_ticket_starts(vec![None]).await?;
         {
             let config = self.config.read().await;
             if !config.features.ticket_dispatch || !config.features.ticket_mutation {
-                return Err(Error::AuthorityUnavailable(
-                    "Ticket scheduling features are disabled".into(),
+                return Err(Error::unavailable(
+                    "Ticket scheduling features are disabled",
                 ));
             }
         }
@@ -157,9 +157,7 @@ impl TicketApplication {
         // observed context or process-local policy is allowed to substitute it.
         let (current, _) = self.authority(Principal::Runtime).await?;
         if current.published()?.1.binding != service.published()?.1.binding {
-            return Err(Error::ScopeDenied(
-                "Supervisor scope binding changed".into(),
-            ));
+            return Err(Error::denied("Supervisor scope binding changed"));
         }
         let snapshot = current.published()?.1;
         self.validate_dispatch_project_context(&snapshot, spec)?;

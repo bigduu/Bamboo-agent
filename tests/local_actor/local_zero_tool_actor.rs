@@ -100,10 +100,10 @@ async fn root_tool_result(
     base: &str,
     call_id: &str,
 ) -> Value {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    bamboo_infrastructure::test_support::within_secs(30, async {
         loop {
-            let store = SessionStoreV2::new(probe.data.clone()).await.unwrap();
-            let parent = store.load_session("plain-root").await.unwrap().unwrap();
+            let store = SessionStoreV2::for_test(probe.data.clone()).await;
+            let parent = store.expect_session("plain-root").await;
             let results: Vec<_> = parent
                 .messages
                 .iter()
@@ -131,14 +131,13 @@ async fn root_tool_result(
         }
     })
     .await
-    .unwrap()
 }
 async fn observe_two_provider(body: &Value, probe: &Probe, index: usize) {
     assert!(index < 3, "no fourth provider admission");
     assert!(body["tools"].is_null() || body["tools"].as_array().is_some_and(Vec::is_empty));
     let id = probe.child_id.lock().unwrap().clone().unwrap();
-    let store = std::sync::Arc::new(SessionStoreV2::new(probe.data.clone()).await.unwrap());
-    let child = store.load_session(&id).await.unwrap().unwrap();
+    let store = SessionStoreV2::shared_for_test(probe.data.clone()).await;
+    let child = store.expect_session(&id).await;
     let actor = store.inspect_actor(&id).await.unwrap();
     assert_eq!(actor.actor.current_attempt, 1);
     assert_eq!(
@@ -532,14 +531,14 @@ async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 1
             );
             let id = probe.child_id.lock().unwrap().clone().unwrap();
-            let store = std::sync::Arc::new(SessionStoreV2::new(probe.data.clone()).await.unwrap());
+            let store = SessionStoreV2::shared_for_test(probe.data.clone()).await;
             let actor = store.inspect_actor(&id).await.unwrap();
             assert_eq!(actor.actor.current_attempt, 2);
             assert_eq!(
                 actor.activation.unwrap().status,
                 ActorActivationStatus::Running
             );
-            let child = store.load_session(&id).await.unwrap().unwrap();
+            let child = store.expect_session(&id).await;
             let input = child
                 .messages
                 .iter()
@@ -579,8 +578,8 @@ async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 1
             );
             let id = probe.child_id.lock().unwrap().clone().unwrap();
-            let store = std::sync::Arc::new(SessionStoreV2::new(probe.data.clone()).await.unwrap());
-            let canonical = store.load_session(&id).await.unwrap().unwrap();
+            let store = SessionStoreV2::shared_for_test(probe.data.clone()).await;
+            let canonical = store.expect_session(&id).await;
             if probe.retry {
                 let entry = store.inspect_actor(&id).await.unwrap();
                 assert_eq!(entry.actor.current_attempt, 2);
@@ -705,7 +704,7 @@ async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                         },
                         "actual Root create failed: {diagnostic}"
                     );
-                    let store = SessionStoreV2::new(probe.data.clone()).await.unwrap();
+                    let store = SessionStoreV2::for_test(probe.data.clone()).await;
                     let id = store
                         .list_index_entries()
                         .await
@@ -717,25 +716,24 @@ async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                     if probe.recovery {
                         // Ordinary, pre-activation fixture configuration only: the
                         // Host still probes/spawns and writes every claim/placement.
-                        let mut child = store.load_session(&id).await.unwrap().unwrap();
+                        let mut child = store.expect_session(&id).await;
                         child
                             .metadata
                             .insert("child_watchdog.max_total_secs".into(), "30".into());
                         store.save_session(&child).await.unwrap();
                     }
                     if probe.correction || probe.retry {
-                        tokio::time::timeout(Duration::from_secs(30), async {
+                        bamboo_infrastructure::test_support::within_secs(30, async {
                             while !probe.ready.load(Ordering::SeqCst) {
                                 tokio::time::sleep(Duration::from_millis(10)).await;
                             }
                         })
-                        .await
-                        .unwrap();
+                        .await;
                         if probe.retry {
-                            tokio::time::timeout(Duration::from_secs(60), async {
+                            bamboo_infrastructure::test_support::within_secs(60, async {
                                 loop {
                                     let actual = store.inspect_actor(&id).await.unwrap();
-                                    let child = store.load_session(&id).await.unwrap().unwrap();
+                                    let child = store.expect_session(&id).await;
                                     if actual.activation.as_ref().unwrap().status
                                         == ActorActivationStatus::Failed
                                         && child.last_run_status().as_deref() == Some("error")
@@ -758,8 +756,7 @@ async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                                     tokio::time::sleep(Duration::from_millis(10)).await;
                                 }
                             })
-                            .await
-                            .unwrap();
+                            .await;
                         }
                         (
                             call(json!({"action":"send_message","child_session_id":id,
@@ -776,13 +773,12 @@ async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                     }
                 }
                 2 if probe.recovery => {
-                    tokio::time::timeout(Duration::from_secs(30), async {
+                    bamboo_infrastructure::test_support::within_secs(30, async {
                         while !probe.ready.load(Ordering::SeqCst) {
                             tokio::time::sleep(Duration::from_millis(10)).await;
                         }
                     })
-                    .await
-                    .unwrap();
+                    .await;
                     (
                         call(
                             json!({"action":"send_message", "child_session_id":probe.child_id.lock().unwrap().clone().unwrap(),
@@ -848,7 +844,7 @@ async fn await_host_pre_ack_cut(
     original_fence: &ActorActivationFence,
 ) -> (bamboo_domain::Session, chrono::DateTime<chrono::Utc>) {
     use bamboo_domain::SessionInboxPort;
-    let store = std::sync::Arc::new(SessionStoreV2::new(probe.data.clone()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(probe.data.clone()).await;
     let inbox = bamboo_storage::FileSessionInbox::new(
         store.clone(),
         bamboo_domain::SessionInboxLimits::default(),
@@ -858,7 +854,7 @@ async fn await_host_pre_ack_cut(
     let run_field = format!("activation_run_id={:?}", original_fence.run_id);
     let cut = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let child = store.load_session(id).await.unwrap().unwrap();
+            let child = store.expect_session(id).await;
             let entry = store.inspect_actor(id).await.unwrap();
             let activation = entry.activation.as_ref().unwrap();
             // A rejected successor can overwrite the Session's latest error.
@@ -1634,17 +1630,16 @@ async fn fixture_with_followups(
         *probe.child_id.lock().unwrap() =
             Some(created["child_session_id"].as_str().unwrap().to_owned());
     }
-    tokio::time::timeout(Duration::from_secs(60), async {
+    bamboo_infrastructure::test_support::within_secs(60, async {
         while !probe.ready.load(Ordering::SeqCst) {
             assert!(host.0.try_wait().unwrap().is_none(), "actual Host exited");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     let id = probe.child_id.lock().unwrap().clone().unwrap();
-    let store = SessionStoreV2::new(data.clone()).await.unwrap();
-    let before = store.load_session(&id).await.unwrap().unwrap();
+    let store = SessionStoreV2::for_test(data.clone()).await;
+    let before = store.expect_session(&id).await;
     assert_eq!(before.root_session_id, "plain-root");
     assert_eq!(before.parent_session_id.as_deref(), Some("plain-root"));
     assert_eq!(before.spawn_depth, 1);
@@ -1659,21 +1654,20 @@ async fn fixture_with_followups(
     let mut recovery_prefix = None;
     if recovery {
         let inbox = bamboo_storage::FileSessionInbox::new(
-            std::sync::Arc::new(SessionStoreV2::new(data.clone()).await.unwrap()),
+            SessionStoreV2::shared_for_test(data.clone()).await,
             bamboo_domain::SessionInboxLimits::default(),
         );
         // run(false) suspends the Root; a real new Root turn sends the live correction.
-        tokio::time::timeout(Duration::from_secs(30), async {
+        bamboo_infrastructure::test_support::within_secs(30, async {
             loop {
-                let parent = store.load_session("plain-root").await.unwrap().unwrap();
+                let parent = store.expect_session("plain-root").await;
                 if parent.last_run_status().as_deref() == Some("suspended") {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         let initial = store.inspect_actor(&id).await.unwrap();
         assert_eq!(initial.actor.current_attempt, 1);
         let initial_activation = initial.activation.as_ref().unwrap();
@@ -1695,7 +1689,7 @@ async fn fixture_with_followups(
                 let backlog = bamboo_domain::SessionInboxPort::inspect(&inbox, &id)
                     .await
                     .unwrap();
-                let parent = store.load_session("plain-root").await.unwrap().unwrap();
+                let parent = store.expect_session("plain-root").await;
                 let delivered = parent.messages.iter().rev().find(|m| {
                     m.role == bamboo_domain::Role::Tool
                         && m.tool_call_id.as_deref() == Some("subagent-send_message")
@@ -1752,7 +1746,7 @@ async fn fixture_with_followups(
         let (cut, deadline) = await_host_pre_ack_cut(&probe, &id, &original_fence).await;
         let parent_done = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                let parent = store.load_session("plain-root").await.unwrap().unwrap();
+                let parent = store.expect_session("plain-root").await;
                 if probe.root_calls.load(Ordering::SeqCst) >= 4
                     && parent.last_run_status().as_deref() == Some("completed")
                     && parent.messages.last().is_some_and(|m| {
@@ -1783,13 +1777,10 @@ async fn fixture_with_followups(
         host = restarted;
         base = format!("http://{address}/api/v1");
         drop(restart_admission);
-        let cold_cut = SessionStoreV2::new(data.clone())
+        let cold_cut = SessionStoreV2::for_test(data.clone())
             .await
-            .unwrap()
-            .load_session(&id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(&id)
+            .await;
         assert_eq!(
             serde_json::to_value(&cold_cut.messages).unwrap(),
             serde_json::to_value(&cut.messages).unwrap()
@@ -1804,13 +1795,12 @@ async fn fixture_with_followups(
         );
         // The persisted Root remains activated after restart. Its chat input
         // starts recovery; the real Child provider below proves the handoff.
-        tokio::time::timeout(Duration::from_secs(60), async {
+        bamboo_infrastructure::test_support::within_secs(60, async {
             while probe.child_calls.load(Ordering::SeqCst) < 2 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
     }
     let requests = probe.requests.lock().unwrap().clone();
     let role_description = requests
@@ -1889,16 +1879,16 @@ async fn fixture_with_followups(
     }
     if correction {
         let inbox = bamboo_storage::FileSessionInbox::new(
-            std::sync::Arc::new(SessionStoreV2::new(data.clone()).await.unwrap()),
+            SessionStoreV2::shared_for_test(data.clone()).await,
             bamboo_domain::SessionInboxLimits::default(),
         );
-        tokio::time::timeout(Duration::from_secs(30), async {
+        bamboo_infrastructure::test_support::within_secs(30, async {
             loop {
                 let backlog = bamboo_domain::SessionInboxPort::inspect(&inbox, &id)
                     .await
                     .unwrap();
                 if backlog.activation_pending() {
-                    let actual = store.load_session(&id).await.unwrap().unwrap();
+                    let actual = store.expect_session(&id).await;
                     assert!(!actual
                         .messages
                         .iter()
@@ -1912,8 +1902,7 @@ async fn fixture_with_followups(
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         // The Inbox receipt is durable before the Root turn finishes its own
         // transcript write. Keep the Child's first provider response held until
         // that ordinary Root writer settles, so this fixture tests a live
@@ -1938,7 +1927,7 @@ async fn fixture_with_followups(
     }
     if let Some(mode) = two {
         let inbox = bamboo_storage::FileSessionInbox::new(
-            std::sync::Arc::new(SessionStoreV2::new(data.clone()).await.unwrap()),
+            SessionStoreV2::shared_for_test(data.clone()).await,
             bamboo_domain::SessionInboxLimits::default(),
         );
         for turn in 1..=2 {
@@ -1991,7 +1980,7 @@ async fn fixture_with_followups(
                 original_activation.as_ref().unwrap().fence()
             );
             assert_eq!(current.actor.current_attempt, 1);
-            let actual = store.load_session(&id).await.unwrap().unwrap();
+            let actual = store.expect_session(&id).await;
             assert_eq!(actual.created_at, before.created_at);
             assert_eq!(actual.project_id_meta(), before.project_id_meta());
             assert!(!actual
@@ -2005,7 +1994,7 @@ async fn fixture_with_followups(
     probe.wake.notify_waiters();
     let completed = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
-            let child = store.load_session(&id).await.unwrap().unwrap();
+            let child = store.expect_session(&id).await;
             let status = child.last_run_status();
             if matches!(status.as_deref(), Some("completed" | "error" | "cancelled"))
                 && (!retry
@@ -2075,9 +2064,9 @@ async fn fixture_with_followups(
         }
     };
     if probe.replay {
-        tokio::time::timeout(Duration::from_secs(60), async {
+        bamboo_infrastructure::test_support::within_secs(60, async {
             loop {
-                let parent = store.load_session("plain-root").await.unwrap().unwrap();
+                let parent = store.expect_session("plain-root").await;
                 if parent
                     .messages
                     .iter()
@@ -2089,8 +2078,7 @@ async fn fixture_with_followups(
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert!(
             probe.root_calls.load(Ordering::SeqCst) >= 4,
             "actual second SubAgent run was dispatched"
@@ -2135,7 +2123,7 @@ async fn fixture_with_followups(
                     "run_id":a.run_id,"inbox_generation":a.inbox_generation}))})
         });
         let inbox = bamboo_storage::FileSessionInbox::new(
-            std::sync::Arc::new(SessionStoreV2::new(data.clone()).await.unwrap()),
+            SessionStoreV2::shared_for_test(data.clone()).await,
             bamboo_domain::SessionInboxLimits::default(),
         );
         let backlog = bamboo_domain::SessionInboxPort::inspect(&inbox, &id).await;
@@ -2225,8 +2213,8 @@ async fn fixture_with_followups(
     // Genuine cold reopen, without a live worker/Host cache or a manual authority claim.
     drop(host);
     drop(store);
-    let reopened = std::sync::Arc::new(SessionStoreV2::new(data).await.unwrap());
-    let cold = reopened.load_session(&id).await.unwrap().unwrap();
+    let reopened = SessionStoreV2::shared_for_test(data).await;
+    let cold = reopened.expect_session(&id).await;
     assert_eq!(cold.id, before.id);
     assert_eq!(cold.created_at, before.created_at);
     assert_eq!(cold.parent_session_id, before.parent_session_id);
@@ -2388,15 +2376,7 @@ async fn fixture_with_followups(
             .await
             .is_err());
         assert_eq!(
-            serde_json::to_value(
-                &reopened
-                    .load_session(&cold.id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .messages
-            )
-            .unwrap(),
+            serde_json::to_value(&reopened.expect_session(&cold.id).await.messages).unwrap(),
             serde_json::to_value(&cold.messages).unwrap()
         );
     }
@@ -2498,7 +2478,7 @@ async fn finish_two_fixture(
         3
     };
     // Observe actual runner finalization, including any pending-successor attempt.
-    tokio::time::timeout(Duration::from_secs(30), async {
+    bamboo_infrastructure::test_support::within_secs(30, async {
         loop {
             let rows: Value = poll_sessions(client, base).await.unwrap();
             let row = rows["sessions"]
@@ -2507,7 +2487,7 @@ async fn finish_two_fixture(
                 .iter()
                 .find(|r| r["id"] == id)
                 .unwrap();
-            let parent = store.load_session("plain-root").await.unwrap().unwrap();
+            let parent = store.expect_session("plain-root").await;
             let root_settled = rows["sessions"]
                 .as_array()
                 .unwrap()
@@ -2531,8 +2511,7 @@ async fn finish_two_fixture(
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(probe.child_calls.load(Ordering::SeqCst), expected_calls);
     assert_eq!(probe.runs.lock().unwrap().len(), expected_calls);
     let finished = store.inspect_actor(&id).await.unwrap();
@@ -2545,7 +2524,7 @@ async fn finish_two_fixture(
     // A pending Inbox item can start an unsupported successor and replace the
     // original Session error. Use the settled Session only for final status;
     // the Actor activation and cold Inbox state below carry the durable proof.
-    let completed = store.load_session(&id).await.unwrap().unwrap();
+    let completed = store.expect_session(&id).await;
     assert_eq!(
         activation.status,
         if mode == TwoFollowups::Complete {
@@ -2583,8 +2562,8 @@ async fn finish_two_fixture(
     drop(host);
     drop(store);
     drop(probe.ack_fault.lock().unwrap().take());
-    let cold_store = std::sync::Arc::new(SessionStoreV2::new(probe.data.clone()).await.unwrap());
-    let cold = cold_store.load_session(&id).await.unwrap().unwrap();
+    let cold_store = SessionStoreV2::shared_for_test(probe.data.clone()).await;
+    let cold = cold_store.expect_session(&id).await;
     assert_eq!(cold.created_at, before.created_at);
     assert_eq!(cold.project_id_meta(), before.project_id_meta());
     assert_eq!(cold.root_session_id, before.root_session_id);
@@ -2891,7 +2870,7 @@ async fn root_catalog_turn(
         "catalog chat: {}",
         chat.text().await.unwrap()
     );
-    let store = SessionStoreV2::new(data.to_path_buf()).await.unwrap();
+    let store = SessionStoreV2::for_test(data.to_path_buf()).await;
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             assert!(host.0.try_wait().unwrap().is_none(), "actual Host exited");
@@ -3161,7 +3140,7 @@ async fn root_catalog_fixture() {
     );
     // The Host created these Roots after `store` opened. Its in-memory index
     // does not reload across processes; reopen for this final assertion.
-    let index_store = SessionStoreV2::new(data.clone()).await.unwrap();
+    let index_store = SessionStoreV2::for_test(data.clone()).await;
     let index = index_store.list_index_entries().await;
     assert_eq!(index.len(), 2, "two Root Sessions and no Child");
     assert!(index.iter().all(|row| row.parent_session_id.is_none()));
@@ -3173,17 +3152,9 @@ async fn root_catalog_fixture() {
     host.0.kill().unwrap();
     host.0.wait().unwrap();
     drop(host);
-    let cold_store = SessionStoreV2::new(data).await.unwrap();
-    let cold_standard = cold_store
-        .load_session("f1-standard-root")
-        .await
-        .unwrap()
-        .unwrap();
-    let cold_ultra = cold_store
-        .load_session("f1-ultra-root")
-        .await
-        .unwrap()
-        .unwrap();
+    let cold_store = SessionStoreV2::for_test(data).await;
+    let cold_standard = cold_store.expect_session("f1-standard-root").await;
+    let cold_ultra = cold_store.expect_session("f1-ultra-root").await;
     assert!(!cold_standard.root_orchestration_only_enabled());
     assert!(cold_ultra.root_orchestration_only_enabled());
     assert_eq!(cold_standard.id, standard.id);
@@ -3391,9 +3362,9 @@ async fn message_only_provider(
             assert_eq!(result.as_object().unwrap().len(), 5);
             let child_id = result["actor_id"].as_str().unwrap();
             assert!(!child_id.is_empty() && child_id != "plain-root");
-            let store = SessionStoreV2::new(probe.data.clone()).await.unwrap();
-            let root = store.load_session("plain-root").await.unwrap().unwrap();
-            let selected_child = store.load_session(child_id).await.unwrap().unwrap();
+            let store = SessionStoreV2::for_test(probe.data.clone()).await;
+            let root = store.expect_session("plain-root").await;
+            let selected_child = store.expect_session(child_id).await;
             assert_eq!(result["model"], json!(selected_child.model));
             assert_eq!(result["model_ref"], json!(selected_child.model_ref));
             assert_eq!(
@@ -3412,7 +3383,7 @@ async fn message_only_provider(
             if provider_outcomes == 1 {
                 // Provider text alone is not authority: bind it to the unique
                 // admitted canonical ChildOutcome and its committed SDK seal.
-                let child = store.load_session(child_id).await.unwrap().unwrap();
+                let child = store.expect_session(child_id).await;
                 let actor = store.inspect_actor(child_id).await.unwrap();
                 assert_message_only_child_outcome(&root, &child, &actor.activation.unwrap().run_id);
                 assert_eq!(probe.outcome_calls.fetch_add(1, Ordering::SeqCst), 0);
@@ -3741,7 +3712,9 @@ async fn message_only_fixture(
         assert!(subagents.get("worker_bin").is_none());
         assert!(subagents.get("worker_args").is_none());
     }
-    std::fs::write(data.join("config.json"), serde_json::to_vec(&json!({"provider":"openai","features":{"provider_model_ref":true},"providers":{"openai":{"api_key":format!("fixture-{}", uuid::Uuid::new_v4()),"base_url":provider_url,"model":"plain-root","runtime_models":["plain-root","plain-child"]}},"defaults":{"chat":{"provider":"openai","model":"plain-root"}},"subagents":subagents})).unwrap()).unwrap();
+    // This fixture needs a genuinely tool-free Child. The role's native
+    // deny list does not cover the independent Host messaging channel.
+    std::fs::write(data.join("config.json"), serde_json::to_vec(&json!({"provider":"openai","tools":{"disabled":["session_message"]},"features":{"provider_model_ref":true},"providers":{"openai":{"api_key":format!("fixture-{}", uuid::Uuid::new_v4()),"base_url":provider_url,"model":"plain-root","runtime_models":["plain-root","plain-child"]}},"defaults":{"chat":{"provider":"openai","model":"plain-root"}},"subagents":subagents})).unwrap()).unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -3794,11 +3767,11 @@ async fn message_only_fixture(
         "chat: {}",
         chat.text().await.unwrap()
     );
-    let store = SessionStoreV2::new(data.clone()).await.unwrap();
+    let store = SessionStoreV2::for_test(data.clone()).await;
     let parent = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             assert!(host.0.try_wait().unwrap().is_none(), "actual Host exited");
-            let parent = store.load_session("plain-root").await.unwrap().unwrap();
+            let parent = store.expect_session("plain-root").await;
             let rows: Value = poll_sessions(&client, &base).await.unwrap();
             let settled = rows["sessions"]
                 .as_array()
@@ -3850,8 +3823,8 @@ async fn message_only_fixture(
     assert_eq!(wait.child_session_ids.as_slice(), std::slice::from_ref(&id));
     assert_eq!(wait.registered_by_tool_call_id, None);
     drop(store);
-    let store = SessionStoreV2::new(data.clone()).await.unwrap();
-    let before = store.load_session(&id).await.unwrap().unwrap();
+    let store = SessionStoreV2::for_test(data.clone()).await;
+    let before = store.expect_session(&id).await;
     assert_eq!(result["model"], json!(before.model));
     assert_eq!(result["model_ref"], json!(before.model_ref));
     assert_eq!(result["reasoning_effort"], json!(before.reasoning_effort));
@@ -3983,58 +3956,62 @@ async fn message_only_fixture(
     }
     probe.release_child.store(true, Ordering::SeqCst);
     probe.wake.notify_waiters();
-    let (completed, parent_completed) = tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            assert!(host.0.try_wait().unwrap().is_none(), "actual Host exited");
-            let child = store.load_session(&id).await.unwrap().unwrap();
-            let parent = store.load_session("plain-root").await.unwrap().unwrap();
-            assert_ne!(
-                child.last_run_status().as_deref(),
-                Some("error"),
-                "Child: {:?}",
-                child.last_run_error()
-            );
-            assert_ne!(
-                parent.last_run_status().as_deref(),
-                Some("error"),
-                "Root: {:?}",
-                parent.last_run_error()
-            );
-            let actor = store.inspect_actor(&id).await.unwrap();
-            let rows: Value = poll_sessions(&client, &base).await.unwrap();
-            let settled = [id.as_str(), "plain-root"].iter().all(|target| {
-                rows["sessions"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|row| row["id"] == *target && row["is_running"] == false)
-            });
-            if settled
-                && child.last_run_status().as_deref() == Some("completed")
-                && actor.activation.as_ref().unwrap().status == ActorActivationStatus::Succeeded
-                && parent.last_run_status().as_deref() == Some("completed")
-                && parent.messages.iter().any(|message| {
-                    message.role == bamboo_domain::Role::Assistant
-                        && message.content == "F2_ROOT_CHILD_RESULT_DONE"
-                })
-            {
-                assert_eq!(probe.outcome_calls.load(Ordering::SeqCst), 1);
-                assert_message_only_child_outcome(&parent, &child, &activation.run_id);
-                assert_eq!(actor.actor.current_attempt, 1);
-                assert_eq!(actor.activation.as_ref().unwrap().run_id, activation.run_id);
-                if execution == MessageOnlyExecution::Tokio {
-                    assert!(actor.activation.as_ref().unwrap().placement_ref.is_none());
-                    assert_no_message_only_broker_artifacts(&data);
-                    assert_message_only_tokio_observation(&child, &activation.run_id, "stopped");
-                    assert_message_only_completion_source(&child, &activation.run_id);
+    let (completed, parent_completed) =
+        bamboo_infrastructure::test_support::within_secs(60, async {
+            loop {
+                assert!(host.0.try_wait().unwrap().is_none(), "actual Host exited");
+                let child = store.expect_session(&id).await;
+                let parent = store.expect_session("plain-root").await;
+                assert_ne!(
+                    child.last_run_status().as_deref(),
+                    Some("error"),
+                    "Child: {:?}",
+                    child.last_run_error()
+                );
+                assert_ne!(
+                    parent.last_run_status().as_deref(),
+                    Some("error"),
+                    "Root: {:?}",
+                    parent.last_run_error()
+                );
+                let actor = store.inspect_actor(&id).await.unwrap();
+                let rows: Value = poll_sessions(&client, &base).await.unwrap();
+                let settled = [id.as_str(), "plain-root"].iter().all(|target| {
+                    rows["sessions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["id"] == *target && row["is_running"] == false)
+                });
+                if settled
+                    && child.last_run_status().as_deref() == Some("completed")
+                    && actor.activation.as_ref().unwrap().status == ActorActivationStatus::Succeeded
+                    && parent.last_run_status().as_deref() == Some("completed")
+                    && parent.messages.iter().any(|message| {
+                        message.role == bamboo_domain::Role::Assistant
+                            && message.content == "F2_ROOT_CHILD_RESULT_DONE"
+                    })
+                {
+                    assert_eq!(probe.outcome_calls.load(Ordering::SeqCst), 1);
+                    assert_message_only_child_outcome(&parent, &child, &activation.run_id);
+                    assert_eq!(actor.actor.current_attempt, 1);
+                    assert_eq!(actor.activation.as_ref().unwrap().run_id, activation.run_id);
+                    if execution == MessageOnlyExecution::Tokio {
+                        assert!(actor.activation.as_ref().unwrap().placement_ref.is_none());
+                        assert_no_message_only_broker_artifacts(&data);
+                        assert_message_only_tokio_observation(
+                            &child,
+                            &activation.run_id,
+                            "stopped",
+                        );
+                        assert_message_only_completion_source(&child, &activation.run_id);
+                    }
+                    break (child, parent);
                 }
-                break (child, parent);
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+        })
+        .await;
     assert_eq!(message_only_root_result(&parent_completed, true), result);
     let progress_calls = probe.progress_calls.load(Ordering::SeqCst);
     assert_eq!(progress_calls, 1);
@@ -4053,7 +4030,7 @@ async fn message_only_fixture(
         "initial implicit-wait candidate must never become a canonical reply"
     );
     assert_eq!(probe.child_calls.load(Ordering::SeqCst), 1);
-    let index_store = SessionStoreV2::new(data.clone()).await.unwrap();
+    let index_store = SessionStoreV2::for_test(data.clone()).await;
     let indexed: Vec<_> = index_store
         .list_index_entries()
         .await
@@ -4101,13 +4078,9 @@ async fn message_only_fixture(
     drop(host); // Confirmed kill/wait precedes the cold Store reopen.
     drop(index_store);
     drop(store);
-    let cold_store = SessionStoreV2::new(data.clone()).await.unwrap();
-    let cold = cold_store.load_session(&id).await.unwrap().unwrap();
-    let cold_root = cold_store
-        .load_session("plain-root")
-        .await
-        .unwrap()
-        .unwrap();
+    let cold_store = SessionStoreV2::for_test(data.clone()).await;
+    let cold = cold_store.expect_session(&id).await;
+    let cold_root = cold_store.expect_session("plain-root").await;
     assert_eq!(cold.id, before.id);
     assert_eq!(cold.created_at, before.created_at);
     assert_eq!(cold.parent_session_id, before.parent_session_id);
@@ -4248,13 +4221,13 @@ async fn message_only_fixture(
             1,
             "restart did not admit another Child execution"
         );
-        let after = SessionStoreV2::new(data.clone()).await.unwrap();
-        let child = after.load_session(&id).await.unwrap().unwrap();
+        let after = SessionStoreV2::for_test(data.clone()).await;
+        let child = after.expect_session(&id).await;
         assert_eq!(
             serde_json::to_value(&child.messages).unwrap(),
             serde_json::to_value(&completed.messages).unwrap()
         );
-        let parent = after.load_session("plain-root").await.unwrap().unwrap();
+        let parent = after.expect_session("plain-root").await;
         assert_eq!(
             serde_json::to_value(&parent.messages).unwrap(),
             serde_json::to_value(&parent_completed.messages).unwrap()

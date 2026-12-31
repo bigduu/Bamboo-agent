@@ -42,7 +42,7 @@ fn decision(action: &str) -> Value {
 }
 
 fn update(action: &str, marker: &str) -> Outcome {
-    Outcome::Updated(Update {
+    Outcome::updated(Update {
         decision: Decision::parse(&decision(action).to_string()).unwrap(),
         marker: marker.into(),
         attention: None,
@@ -146,7 +146,7 @@ fn pending_owner_decisions_keep_only_an_event_watch_until_the_submission_changes
         for marker in ["submission", "unrelated-progress"] {
             book.finish(
                 id,
-                Outcome::Updated(Update {
+                Outcome::updated(Update {
                     decision: Decision::parse(&reply.to_string()).unwrap(),
                     marker: marker.into(),
                     attention: Some("await-acceptance".into()),
@@ -178,7 +178,7 @@ fn an_independent_dispatch_reports_the_pending_decision_once() {
         reply["record_revision"] = json!(1);
         book.finish(
             id,
-            Outcome::Updated(Update {
+            Outcome::updated(Update {
                 decision: Decision::parse(&reply.to_string()).unwrap(),
                 marker: work.to_string(),
                 attention: Some("unchanged pending decision".to_string()),
@@ -258,6 +258,10 @@ async fn a_second_host_cannot_claim_or_replay_a_live_reservation() {
     let guard = other.access().await.unwrap();
     let reloaded = &guard.as_ref().unwrap().book;
     assert_eq!(reloaded.attempts.len(), 1);
+    assert!(matches!(
+        reloaded.projects[&project.id].goal.last_check_result,
+        Some(CheckResult::Interrupted)
+    ));
     assert!(!reloaded.projects[&project.id].running());
     let base = ProjectActivity {
         paused: false,
@@ -272,4 +276,48 @@ async fn a_second_host_cannot_claim_or_replay_a_live_reservation() {
         .snapshot(Utc::now())
         .next_check_at
         .is_none());
+}
+
+#[test]
+fn recovery_only_observes_and_cannot_extend_either_deadline() {
+    let (project, mut book, _token) = fixture();
+    let entry = book.projects.get_mut(&project.id).unwrap();
+    let now = Utc::now();
+    assert!(!entry.can_recover(now));
+    entry.goal.mode = Mode::Manage;
+    entry.monitor_only = true;
+    let end = now + Duration::minutes(2);
+    entry.resume_until = Some(end);
+    assert!(entry.can_recover(now));
+    assert_eq!(entry.check_mode(), Mode::Observe);
+    assert_eq!(entry.check_deadline(), Some(end));
+    assert!(!entry.can_recover(end));
+    entry.goal.expires_at = Some(now);
+    assert!(!entry.can_recover(now));
+    assert_eq!(entry.check_deadline(), Some(now));
+    assert!(!entry.running());
+}
+
+#[test]
+fn plan_dependencies_only_reference_distinct_earlier_items() {
+    let mut reply = decision("plan");
+    let item = json!({"title":"First","objective":"Produce evidence","acceptance":"Evidence verified","depends_on":[]});
+    reply["proposed_plan"] = json!([item, item]);
+    reply["proposed_plan"][1]["title"] = json!("Next");
+    for invalid in [
+        json!([0]),
+        json!([2]),
+        json!([1, 1]),
+        json!(["other-project"]),
+    ] {
+        reply["proposed_plan"][1]["depends_on"] = invalid;
+        assert!(Decision::parse(&reply.to_string()).is_err());
+    }
+    reply["proposed_plan"][1]["depends_on"] = json!([1]);
+    Decision::parse(&reply.to_string()).unwrap();
+    reply["proposed_plan"][0]["depends_on"] = json!([2]);
+    assert!(Decision::parse(&reply.to_string()).is_err());
+    reply["proposed_plan"][0]["depends_on"] = json!([]);
+    reply["action"] = json!("wait");
+    assert!(Decision::parse(&reply.to_string()).is_err());
 }

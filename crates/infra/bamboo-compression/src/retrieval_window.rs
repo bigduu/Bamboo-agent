@@ -856,19 +856,15 @@ pub fn apply_retrieval_window_plan_with_event_id(
         });
     session.token_usage = Some(TokenBudgetUsage {
         system_tokens: usage.system_tokens,
-        summary_tokens: 0,
         window_tokens: usage.window_tokens,
         total_tokens: plan.projected_active_tokens_after,
         max_context_tokens: current_budget.max_context_tokens,
         budget_limit: plan.request_input_limit_tokens,
-        truncation_occurred: false,
         segments_removed: plan.archive_group_count,
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-        thinking_tokens: 0,
         cache_read_input_tokens: previous_cache_read_input_tokens,
         provider_prompt_usage: previous_provider_prompt_usage,
         context_pressure: current_budget.context_pressure(plan.projected_active_tokens_after),
+        ..Default::default()
     });
     session.reset_model_context_epoch(ModelContextResetReason::Compression);
     session.updated_at = Utc::now();
@@ -1858,7 +1854,7 @@ fn protect_evidence(groups: &mut [LogicalGroup<'_>]) {
 mod tests {
     use super::*;
     use bamboo_domain::{
-        provider_transcript_boundary_sha256, ConversationSummary, FunctionCall, ModelContextState,
+        provider_transcript_boundary_sha256, ConversationSummary, ModelContextState,
         ProviderFamily, ProviderProtocol, ProviderTranscriptAuthor, ProviderTranscriptItem,
         ProviderTranscriptOrigin, ProviderTranscriptResetReason, ToolCall,
     };
@@ -1910,14 +1906,11 @@ mod tests {
 
     fn tool_call(message_id: &str, call_id: &str, tokens: usize, name: &str) -> Message {
         let mut message = assistant(message_id, tokens);
-        message.tool_calls = Some(vec![ToolCall {
-            id: call_id.to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: "{}".to_string(),
-            },
-        }]);
+        message.tool_calls = Some(vec![ToolCall::function(
+            call_id.to_string(),
+            name.to_string(),
+            "{}",
+        )]);
         message
     }
 
@@ -3730,14 +3723,11 @@ mod tests {
         session.add_message(system("system", 5));
         session.add_message(user("old-u", 10));
         let mut mixed = tool_call("mixed-call", "skill-call", 10, "Read");
-        mixed.tool_calls.as_mut().unwrap().push(ToolCall {
-            id: "other-call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Grep".into(),
-                arguments: "{}".into(),
-            },
-        });
+        mixed
+            .tool_calls
+            .as_mut()
+            .unwrap()
+            .push(ToolCall::function("other-call", "Grep", "{}"));
         session.add_message(mixed);
         session.add_message(tool_result("skill-result", "skill-call", 10));
         session.add_message(tool_result("other-result", "other-call", 10));

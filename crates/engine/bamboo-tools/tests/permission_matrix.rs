@@ -2,7 +2,7 @@
 //! Native project confinement is tested independently by project_shell.rs.
 #![cfg(unix)]
 
-use bamboo_agent_core::{FunctionCall, ToolCall, ToolError, ToolExecutionContext, ToolExecutor};
+use bamboo_agent_core::{ToolCall, ToolError, ToolExecutionContext, ToolExecutor};
 use bamboo_tools::{
     permission::{ConfigPermissionChecker, PermissionConfig, PermissionRule, PermissionType},
     BuiltinToolExecutor,
@@ -45,15 +45,11 @@ async fn auto_shell_rechecks_explicit_denial_before_a_second_effect() {
     let tools = BuiltinToolExecutor::new_with_permissions(Arc::new(ConfigPermissionChecker::new(
         policy.clone(),
     )));
-    let mut call = ToolCall {
-        id: "first".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "exec_command".into(),
-            arguments: serde_json::json!({"cmd":COMMAND,"workdir":project,"yield_time_ms":15000})
-                .to_string(),
-        },
-    };
+    let mut call = ToolCall::function(
+        "first",
+        "exec_command",
+        serde_json::json!({"cmd":COMMAND,"workdir":project,"yield_time_ms":15000}).to_string(),
+    );
     async fn execute(
         tools: &BuiltinToolExecutor,
         call: &ToolCall,

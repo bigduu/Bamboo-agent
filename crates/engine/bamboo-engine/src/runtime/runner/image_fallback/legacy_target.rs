@@ -34,9 +34,7 @@ fn selected_target(
             .unwrap_or(&defaults.chat)
             .clone()
     });
-    let requested = requested_model
-        .map(str::trim)
-        .filter(|model| !model.is_empty());
+    let requested = requested_model.and_then(bamboo_domain::trim_nonempty);
     if let Some(target) = configured.as_ref() {
         if requested.is_none() {
             if target.provider != active_provider

@@ -195,11 +195,7 @@ fn degraded_activation_result(
         context: format!(
             "\n\n## Workflow Activation Degraded\nBamboo could not restore or activate the selected workflow: {message}\nContinue the main session without workflow instructions; do not guess or load a newer revision.\n"
         ),
-        activation_diagnostic: Some(bamboo_skills::WorkflowActivationDiagnostic {
-            code,
-            message,
-            recoverable: true,
-        }),
+        activation_diagnostic: Some(code.recoverable(message)),
         ..Default::default()
     }
 }
@@ -312,8 +308,7 @@ pub(super) async fn load_skill_context(
             let requested_mode = config
                 .selected_skill_mode
                 .as_deref()
-                .map(str::trim)
-                .filter(|mode| !mode.is_empty())
+                .and_then(bamboo_domain::trim_nonempty)
                 .map(str::to_ascii_lowercase);
             let mode_matches = requested_mode.as_ref().is_none_or(|requested| {
                 retained.descriptor.selected_skill_mode.as_ref() == Some(requested)
@@ -620,20 +615,8 @@ pub(super) async fn load_skill_context(
     }
 }
 
-pub(super) fn selection_matches_loaded_activation(
-    session: &Session,
-    selection: &SkillContextLoadResult,
-) -> bool {
-    super::legacy_instruction::selection_matches_loaded_activation(session, selection)
-}
+pub(super) use super::legacy_instruction::selection_matches_loaded_activation;
 
-pub(super) fn reset_activation_state_for_new_selection(
-    session: &mut Session,
-    selection: &SkillContextLoadResult,
-) {
-    super::legacy_instruction::reset_activation_state_for_new_selection(session, selection)
-}
+pub(super) use super::legacy_instruction::reset_activation_state_for_new_selection;
 
-pub(crate) fn explicit_activation_pending(session: &Session) -> bool {
-    super::legacy_instruction::explicit_activation_pending(session)
-}
+pub(crate) use super::legacy_instruction::explicit_activation_pending;

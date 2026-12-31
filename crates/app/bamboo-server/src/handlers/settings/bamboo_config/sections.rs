@@ -298,6 +298,18 @@ struct ProviderCredentialStatusView {
     updated_at: Option<String>,
 }
 
+// Built-in provider structs have different protocol fields. Share the ordered
+// list here so read, scrub, retain, edit and validate always visit the same slots.
+// Bodhi has no environment binding field.
+macro_rules! for_each_builtin {
+    ($visit:ident) => {
+        $visit!(openai, api_key_from_env);
+        $visit!(anthropic, api_key_from_env);
+        $visit!(gemini, api_key_from_env);
+        $visit!(bodhi);
+    };
+}
+
 /// Read-only, secret-free provider section projection. Credential values,
 /// ciphertext, UI masks, request override headers, and forward-compatible
 /// unknown fields are intentionally excluded; callers use the credential
@@ -335,52 +347,24 @@ pub async fn get_provider_settings_section(
     let mut builtin_status = Map::new();
 
     macro_rules! builtin_status {
-        ($name:literal, $field:ident, $from_env:expr) => {
+        (@bound $provider:ident) => { false };
+        (@bound $provider:ident, $flag:ident) => { $provider.$flag };
+        ($field:ident $(, $flag:ident)?) => {
             if let Some(provider) = config.providers().$field.as_ref() {
-                let environment_bound = $from_env;
-                let runtime_configured =
-                    !provider.api_key.trim().is_empty() || provider.api_key_encrypted.is_some();
-                builtin_status.insert(
-                    $name.to_string(),
-                    serde_json::to_value(provider_credential_status(
-                        &app_state,
-                        provider.credential_ref.as_ref(),
-                        environment_bound,
-                        environment_bound && !provider.api_key.trim().is_empty(),
-                        runtime_configured,
-                    )?)?,
-                );
+                let bound = builtin_status!(@bound provider $(, $flag)?);
+                let has_key = !provider.api_key.trim().is_empty();
+                let status = provider_credential_status(
+                    &app_state,
+                    provider.credential_ref.as_ref(),
+                    bound,
+                    bound && has_key,
+                    has_key || provider.api_key_encrypted.is_some(),
+                )?;
+                builtin_status.insert(stringify!($field).to_string(), serde_json::to_value(status)?);
             }
         };
     }
-    builtin_status!(
-        "openai",
-        openai,
-        config
-            .providers()
-            .openai
-            .as_ref()
-            .is_some_and(|p| p.api_key_from_env)
-    );
-    builtin_status!(
-        "anthropic",
-        anthropic,
-        config
-            .providers()
-            .anthropic
-            .as_ref()
-            .is_some_and(|p| p.api_key_from_env)
-    );
-    builtin_status!(
-        "gemini",
-        gemini,
-        config
-            .providers()
-            .gemini
-            .as_ref()
-            .is_some_and(|p| p.api_key_from_env)
-    );
-    builtin_status!("bodhi", bodhi, false);
+    for_each_builtin!(builtin_status);
 
     let mut instance_status = Map::new();
     for (id, instance) in &config.provider_instances {
@@ -436,7 +420,7 @@ pub async fn put_provider_settings_section(
         for action in changes.values() {
             action.validate("provider credential")?;
         }
-        changes.retain(|_, action| !matches!(action, CredentialAction::Keep));
+        changes.retain(|_, action| !action.is_keep());
     }
     app_state
         .put_provider_settings(expected_revision, move |current, candidate| {
@@ -539,9 +523,7 @@ pub async fn put_provider_settings_section(
 pub async fn get_mcp_section(app_state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
     let _io = app_state.config_io_lock.lock().await;
     let facade = app_state.config_facade.as_ref().ok_or_else(|| {
-        AppError::BadRequest(
-            "typed MCP settings require the modular configuration facade".to_string(),
-        )
+        AppError::bad_request("typed MCP settings require the modular configuration facade")
     })?;
     let snapshot = facade.registry().mcp.snapshot();
     let config = secret_free_mcp_config(&snapshot.data.0);
@@ -584,9 +566,7 @@ pub async fn put_mcp_section(
         .config_facade
         .as_ref()
         .ok_or_else(|| {
-            AppError::BadRequest(
-                "typed MCP settings require the modular configuration facade".to_string(),
-            )
+            AppError::bad_request("typed MCP settings require the modular configuration facade")
         })?
         .registry()
         .mcp
@@ -632,9 +612,7 @@ pub async fn get_typed_section(
             let _io = app_state.config_io_lock.lock().await;
             require_policy_owner(&app_state, &req, id).await?;
             let facade = app_state.config_facade.as_ref().ok_or_else(|| {
-                AppError::BadRequest(
-                    "typed sections require the modular configuration facade".to_string(),
-                )
+                AppError::bad_request("typed sections require the modular configuration facade")
             })?;
             let envelope = facade
                 .registry()
@@ -696,8 +674,8 @@ pub async fn put_typed_section(
 ) -> Result<HttpResponse, AppError> {
     let id = section_id(&path.into_inner())?;
     if !id.allows_generic_edit() {
-        return Err(AppError::BadRequest(
-            "this section requires its dedicated endpoint".to_string(),
+        return Err(AppError::bad_request(
+            "this section requires its dedicated endpoint",
         ));
     }
     let payload = payload.into_inner();
@@ -805,8 +783,8 @@ fn default_section_value(id: SectionId) -> Result<Value, AppError> {
         SectionId::ModelPolicy => serde_json::to_value(ModelPolicySection::default()),
         SectionId::ModelLimits => serde_json::to_value(ModelLimitsSection::default()),
         _ => {
-            return Err(AppError::BadRequest(
-                "this section requires its dedicated reset path".to_string(),
+            return Err(AppError::bad_request(
+                "this section requires its dedicated reset path",
             ))
         }
     };
@@ -815,7 +793,7 @@ fn default_section_value(id: SectionId) -> Result<Value, AppError> {
 
 pub(super) fn section_id(name: &str) -> Result<bamboo_config::SectionId, AppError> {
     bamboo_config::SectionId::from_name(name)
-        .ok_or_else(|| AppError::BadRequest("unknown configuration section".to_string()))
+        .ok_or_else(|| AppError::bad_request("unknown configuration section"))
 }
 
 pub(crate) fn map_mutation_error(error: ConfigSectionMutationError) -> AppError {
@@ -837,7 +815,7 @@ pub(crate) fn map_mutation_error(error: ConfigSectionMutationError) -> AppError 
             AppError::StorageError(error)
         }
         ConfigSectionMutationError::Store(ConfigStoreError::Json(_)) => {
-            AppError::BadRequest("section document is invalid".to_string())
+            AppError::bad_request("section document is invalid")
         }
         ConfigSectionMutationError::Store(ConfigStoreError::LegacyCredential(error)) => {
             error.into()
@@ -852,7 +830,7 @@ fn sanitized_provider_metadata(providers: &ProviderConfigs) -> Result<Value, App
     let mut providers = providers.clone();
     providers.extra.clear();
     macro_rules! sanitize {
-        ($field:ident) => {
+        ($field:ident $(, $flag:ident)?) => {
             if let Some(provider) = providers.$field.as_mut() {
                 provider.api_key.clear();
                 provider.api_key_encrypted = None;
@@ -862,16 +840,7 @@ fn sanitized_provider_metadata(providers: &ProviderConfigs) -> Result<Value, App
             }
         };
     }
-    sanitize!(openai);
-    sanitize!(anthropic);
-    sanitize!(gemini);
-    if let Some(provider) = providers.bodhi.as_mut() {
-        provider.api_key.clear();
-        provider.api_key_encrypted = None;
-        provider.credential_ref = None;
-        provider.base_url = safe_url_diagnostic(provider.base_url.as_deref());
-        provider.extra.clear();
-    }
+    for_each_builtin!(sanitize);
     let mut value = serde_json::to_value(providers)?;
     scrub_unsafe_request_override_literals(&mut value);
     Ok(value)
@@ -1032,8 +1001,8 @@ fn retain_provider_settings_server_owned_fields(
         .providers_mut()
         .instance_create_receipts
         .clone_from(&current.providers().instance_create_receipts);
-    macro_rules! retain_env_provider {
-        ($field:ident) => {
+    macro_rules! retain_provider {
+        ($field:ident $(, $flag:ident)?) => {
             if let (Some(current), Some(candidate)) = (
                 current.providers().$field.as_ref(),
                 candidate.providers_mut().$field.as_mut(),
@@ -1041,23 +1010,12 @@ fn retain_provider_settings_server_owned_fields(
                 candidate.api_key = current.api_key.clone();
                 candidate.api_key_encrypted = current.api_key_encrypted.clone();
                 candidate.credential_ref = current.credential_ref.clone();
-                candidate.api_key_from_env = current.api_key_from_env;
+                $(candidate.$flag = current.$flag;)?
                 candidate.extra = secret_free_provider_extra(&current.extra);
             }
         };
     }
-    retain_env_provider!(openai);
-    retain_env_provider!(anthropic);
-    retain_env_provider!(gemini);
-    if let (Some(current), Some(candidate)) = (
-        current.providers().bodhi.as_ref(),
-        candidate.providers_mut().bodhi.as_mut(),
-    ) {
-        candidate.api_key = current.api_key.clone();
-        candidate.api_key_encrypted = current.api_key_encrypted.clone();
-        candidate.credential_ref = current.credential_ref.clone();
-        candidate.extra = secret_free_provider_extra(&current.extra);
-    }
+    for_each_builtin!(retain_provider);
     for (id, instance) in &mut candidate.provider_instances {
         if let Some(current) = current.provider_instances.get(id) {
             instance.api_key = current.api_key.clone();
@@ -1104,73 +1062,70 @@ fn secret_free_provider_extra(extra: &BTreeMap<String, Value>) -> BTreeMap<Strin
     }
 }
 
+enum CredentialTarget<'a> {
+    Builtin(&'a str),
+    Instance(&'a str),
+}
+
+impl CredentialTarget<'_> {
+    // Preserve the endpoint's distinct error messages and the idempotent
+    // clear of a removed provider. Only an explicit edit drops the env pin.
+    fn apply<T>(
+        self,
+        provider: Option<&mut T>,
+        action: &CredentialAction,
+        assign: impl FnOnce(&mut T, &str),
+    ) -> Result<(), ConfigSectionMutationError> {
+        let Some(provider) = provider else {
+            if matches!(action, CredentialAction::Clear) {
+                return Ok(());
+            }
+            let target = match self {
+                Self::Builtin(name) => format!("provider '{name}'"),
+                Self::Instance(id) => format!("provider instance '{id}'"),
+            };
+            return Err(ConfigSectionMutationError::Invalid(format!(
+                "credential replacement targets missing {target}"
+            )));
+        };
+        match action {
+            CredentialAction::Keep => {}
+            CredentialAction::Clear => assign(provider, ""),
+            CredentialAction::Replace { value } if !value.trim().is_empty() => {
+                assign(provider, value)
+            }
+            CredentialAction::Replace { .. } => {
+                let target = match self {
+                    Self::Builtin(name) => format!("'{name}'"),
+                    Self::Instance(id) => format!("provider instance '{id}'"),
+                };
+                return Err(ConfigSectionMutationError::Invalid(format!(
+                    "replacement credential for {target} must not be empty"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn apply_provider_credential_changes(
     candidate: &mut bamboo_config::Config,
     changes: &BTreeMap<String, CredentialAction>,
 ) -> Result<(), ConfigSectionMutationError> {
-    macro_rules! apply_env_provider {
-        ($name:literal, $field:ident) => {
-            if let Some(change) = changes.get($name) {
-                match candidate.providers_mut().$field.as_mut() {
-                    Some(provider) => match change {
-                        CredentialAction::Keep => {}
-                        CredentialAction::Replace { value } if !value.trim().is_empty() => {
-                            provider.api_key = value.clone();
-                            provider.api_key_encrypted = None;
-                            provider.api_key_from_env = false;
-                        }
-                        CredentialAction::Replace { .. } => {
-                            return Err(ConfigSectionMutationError::Invalid(format!(
-                                "replacement credential for '{}' must not be empty",
-                                $name
-                            )));
-                        }
-                        CredentialAction::Clear => {
-                            provider.api_key.clear();
-                            provider.api_key_encrypted = None;
-                            provider.api_key_from_env = false;
-                        }
-                    },
-                    None if matches!(change, CredentialAction::Clear) => {}
-                    None => {
-                        return Err(ConfigSectionMutationError::Invalid(format!(
-                            "credential replacement targets missing provider '{}'",
-                            $name
-                        )));
+    macro_rules! apply {
+        ($field:ident $(, $flag:ident)?) => {
+            if let Some(change) = changes.get(stringify!($field)) {
+                CredentialTarget::Builtin(stringify!($field)).apply(
+                    candidate.providers_mut().$field.as_mut(), change, |provider, value| {
+                        value.clone_into(&mut provider.api_key);
+                        provider.api_key_encrypted = None;
+                        $(provider.$flag = false;)?
                     }
-                }
+                )?;
             }
         };
     }
-    apply_env_provider!("openai", openai);
-    apply_env_provider!("anthropic", anthropic);
-    apply_env_provider!("gemini", gemini);
-    if let Some(change) = changes.get("bodhi") {
-        match candidate.providers_mut().bodhi.as_mut() {
-            Some(provider) => match change {
-                CredentialAction::Keep => {}
-                CredentialAction::Replace { value } if !value.trim().is_empty() => {
-                    provider.api_key = value.clone();
-                    provider.api_key_encrypted = None;
-                }
-                CredentialAction::Replace { .. } => {
-                    return Err(ConfigSectionMutationError::Invalid(
-                        "replacement credential for 'bodhi' must not be empty".to_string(),
-                    ));
-                }
-                CredentialAction::Clear => {
-                    provider.api_key.clear();
-                    provider.api_key_encrypted = None;
-                }
-            },
-            None if matches!(change, CredentialAction::Clear) => {}
-            None => {
-                return Err(ConfigSectionMutationError::Invalid(
-                    "credential replacement targets missing provider 'bodhi'".to_string(),
-                ));
-            }
-        }
-    }
+    for_each_builtin!(apply);
     if let Some(name) = changes
         .keys()
         .find(|name| !matches!(name.as_str(), "openai" | "anthropic" | "gemini" | "bodhi"))
@@ -1187,36 +1142,17 @@ fn apply_provider_instance_credential_changes(
     changes: &BTreeMap<String, CredentialAction>,
 ) -> Result<(), ConfigSectionMutationError> {
     for (id, change) in changes {
-        match candidate.provider_instances.get_mut(id) {
-            Some(instance) => match change {
-                CredentialAction::Keep => {}
-                CredentialAction::Replace { value } if !value.trim().is_empty() => {
-                    instance.api_key = value.clone();
-                    instance.api_key_encrypted = None;
-                    instance
-                        .extra
-                        .remove(bamboo_config::PROVIDER_INSTANCE_API_KEY_FROM_ENV_CONFIG_KEY);
-                }
-                CredentialAction::Replace { .. } => {
-                    return Err(ConfigSectionMutationError::Invalid(format!(
-                        "replacement credential for provider instance '{id}' must not be empty"
-                    )));
-                }
-                CredentialAction::Clear => {
-                    instance.api_key.clear();
-                    instance.api_key_encrypted = None;
-                    instance
-                        .extra
-                        .remove(bamboo_config::PROVIDER_INSTANCE_API_KEY_FROM_ENV_CONFIG_KEY);
-                }
+        CredentialTarget::Instance(id).apply(
+            candidate.provider_instances.get_mut(id),
+            change,
+            |instance, value| {
+                value.clone_into(&mut instance.api_key);
+                instance.api_key_encrypted = None;
+                instance
+                    .extra
+                    .remove(bamboo_config::PROVIDER_INSTANCE_API_KEY_FROM_ENV_CONFIG_KEY);
             },
-            None if matches!(change, CredentialAction::Clear) => {}
-            None => {
-                return Err(ConfigSectionMutationError::Invalid(format!(
-                    "credential replacement targets missing provider instance '{id}'"
-                )));
-            }
-        }
+        )?;
     }
     Ok(())
 }
@@ -1433,7 +1369,7 @@ fn validate_provider_shape(candidate: &ProviderConfigs) -> Result<(), String> {
         return Err("unknown provider fields are not accepted by the typed endpoint".to_string());
     }
     macro_rules! validate {
-        ($field:ident) => {
+        ($field:ident $(, $flag:ident)?) => {
             if let Some(provider) = &candidate.$field {
                 if !provider.extra.is_empty() {
                     return Err(
@@ -1447,19 +1383,7 @@ fn validate_provider_shape(candidate: &ProviderConfigs) -> Result<(), String> {
             }
         };
     }
-    validate!(openai);
-    validate!(anthropic);
-    validate!(gemini);
-    if let Some(provider) = &candidate.bodhi {
-        if !provider.extra.is_empty() {
-            return Err(
-                "unknown provider fields are not accepted by the typed endpoint".to_string(),
-            );
-        }
-        if let Some(url) = provider.base_url.as_deref() {
-            validate_public_url(url)?;
-        }
-    }
+    for_each_builtin!(validate);
     Ok(())
 }
 
@@ -2019,6 +1943,7 @@ fn apply_mcp_header_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::TestApp as _;
     use actix_web::{test, App};
     use bamboo_config::{OpenAIConfig, ProviderConfigs, SectionSourceKind, SectionStatus};
     use bamboo_engine::events::{AccountEventSink, ChangeEvent};
@@ -2043,6 +1968,50 @@ mod tests {
             denied_tools: vec!["delete".to_string()],
             task_tools: Vec::new(),
         }
+    }
+
+    #[actix_web::test]
+    async fn builtin_edits_keep_provider_order_and_preserve_untrimmed_replacements() {
+        let mut config = bamboo_config::Config::default();
+        *config.providers_mut() = serde_json::from_value(json!({
+            "openai": {"api_key_encrypted":"old"},
+            "bodhi": {"api_key_encrypted":"old"}
+        }))
+        .unwrap();
+        config
+            .providers_mut()
+            .openai
+            .as_mut()
+            .unwrap()
+            .api_key_from_env = true;
+        let replace = || CredentialAction::Replace {
+            value: " synthetic ".into(),
+        };
+        let edits = BTreeMap::from([
+            ("gemini".into(), CredentialAction::Clear),
+            ("openai".into(), replace()),
+            ("bodhi".into(), replace()),
+        ]);
+        apply_provider_credential_changes(&mut config, &edits).unwrap();
+        let openai = config.providers().openai.as_ref().unwrap();
+        let bodhi = config.providers().bodhi.as_ref().unwrap();
+        assert_eq!(openai.api_key, " synthetic ");
+        assert_eq!(bodhi.api_key, openai.api_key);
+        assert!(!openai.api_key_from_env);
+        assert!(openai.api_key_encrypted.is_none() && bodhi.api_key_encrypted.is_none());
+
+        let bad = BTreeMap::from([
+            ("anthropic".into(), replace()),
+            ("unknown".into(), replace()),
+            (
+                "openai".into(),
+                CredentialAction::Replace { value: " ".into() },
+            ),
+        ]);
+        assert!(matches!(
+            apply_provider_credential_changes(&mut config, &bad),
+            Err(ConfigSectionMutationError::Invalid(message)) if message == "replacement credential for 'openai' must not be empty"
+        ));
     }
 
     #[actix_web::test]
@@ -2164,7 +2133,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         assert!(
             state.config_facade.is_some(),
             "repairable AccessControl metadata must not disable the modular facade"
@@ -2177,25 +2146,13 @@ mod tests {
         .await;
 
         for section in ["tools-skills", "mcp"] {
-            let response = test::call_service(
-                &app,
-                test::TestRequest::get()
-                    .uri(&format!("/sections/{section}"))
-                    .to_request(),
-            )
-            .await;
+            let response = app.get(&format!("/sections/{section}")).await;
             assert!(
                 response.status().is_success(),
                 "{section} must remain independently available"
             );
         }
-        let response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/sections/access-control")
-                .to_request(),
-        )
-        .await;
+        let response = app.get("/sections/access-control").await;
         assert!(response.status().is_success());
         let body: Value = test::read_body_json(response).await;
         assert_eq!(body["status"], "degraded");
@@ -2221,7 +2178,7 @@ mod tests {
     async fn typed_sections_expose_health_and_diagnostics_without_secret_material() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x49; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let env_reference = bamboo_config::credential_ref("mcp", "stdio", "env_TOKEN").unwrap();
         let header_reference =
             bamboo_config::credential_ref("mcp", "http", "header_Authorization").unwrap();
@@ -2380,11 +2337,7 @@ mod tests {
         )
         .await;
 
-        let provider_response = test::call_service(
-            &app,
-            test::TestRequest::get().uri("/providers").to_request(),
-        )
-        .await;
+        let provider_response = app.get("/providers").await;
         assert!(provider_response.status().is_success());
         let provider_body =
             String::from_utf8(test::read_body(provider_response).await.to_vec()).unwrap();
@@ -2432,13 +2385,7 @@ mod tests {
             "https://provider.example/v1"
         );
 
-        let provider_settings_response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/provider-settings")
-                .to_request(),
-        )
-        .await;
+        let provider_settings_response = app.get("/provider-settings").await;
         assert!(provider_settings_response.status().is_success());
         let provider_settings_body =
             String::from_utf8(test::read_body(provider_settings_response).await.to_vec()).unwrap();
@@ -2477,8 +2424,7 @@ mod tests {
             "https://provider.example/v1"
         );
 
-        let mcp_response =
-            test::call_service(&app, test::TestRequest::get().uri("/mcp").to_request()).await;
+        let mcp_response = app.get("/mcp").await;
         assert!(mcp_response.status().is_success());
         let mcp_body = String::from_utf8(test::read_body(mcp_response).await.to_vec()).unwrap();
         for forbidden in [
@@ -2533,7 +2479,7 @@ mod tests {
     #[actix_web::test]
     async fn provider_section_waits_for_atomic_config_and_health_publication() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let io = state.config_io_lock.lock().await;
         let mut response = Box::pin(get_provider_section(state.clone()));
 
@@ -2570,7 +2516,7 @@ mod tests {
     async fn provider_put_uses_observed_legacy_cas_preserves_secret_and_redacts_response() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x51; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let secret = "provider-put-secret-597";
         let reference = bamboo_config::credential_ref("provider", "openai", "api_key").unwrap();
         state
@@ -2615,17 +2561,15 @@ mod tests {
                 .route("/providers", web::put().to(put_provider_section)),
         )
         .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/providers")
-                .set_json(json!({
+        let response = app
+            .put_json(
+                "/providers",
+                json!({
                     "expected_revision": 1,
                     "data": {"openai": {"model": "new-model"}}
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         let status = response.status();
         let body = String::from_utf8(test::read_body(response).await.to_vec()).unwrap();
         assert!(status.is_success(), "unexpected response {status}: {body}");
@@ -2688,17 +2632,15 @@ mod tests {
             "the provider watcher echo must not publish a duplicate event: {duplicate_provider:?}"
         );
 
-        let stale = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/providers")
-                .set_json(json!({
+        let stale = app
+            .put_json(
+                "/providers",
+                json!({
                     "expected_revision": 0,
                     "data": {"openai": {"model": "stale-model"}}
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         let stale_status = stale.status();
         let stale_body = String::from_utf8(test::read_body(stale).await.to_vec()).unwrap();
         assert_eq!(
@@ -2746,45 +2688,58 @@ mod tests {
             serde_json::from_slice(&std::fs::read(dir.path().join("providers.json")).unwrap())
                 .unwrap();
         assert_eq!(normalized, serde_json::to_value(&external).unwrap());
-        let stale_after_external = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/providers")
-                .set_json(json!({
+        let stale_after_external = app
+            .put_json(
+                "/providers",
+                json!({
                     "expected_revision": 2,
                     "data": {"openai": {"model": "lost-update"}}
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(
             stale_after_external.status(),
             actix_web::http::StatusCode::CONFLICT
         );
     }
 
+    fn reset_route(cfg: &mut actix_web::web::ServiceConfig) {
+        cfg.route(
+            "/sections/{section}/reset",
+            web::post().to(reset_typed_section),
+        );
+    }
+
+    fn provider_routes(cfg: &mut actix_web::web::ServiceConfig) {
+        cfg.service(
+            web::resource("/provider-settings")
+                .route(web::get().to(get_provider_settings_section))
+                .route(web::put().to(put_provider_settings_section)),
+        );
+    }
+
+    fn section_routes(cfg: &mut actix_web::web::ServiceConfig) {
+        cfg.service(
+            web::resource("/sections/{section}")
+                .route(web::get().to(get_typed_section))
+                .route(web::put().to(put_typed_section)),
+        );
+    }
+
     #[actix_web::test]
     async fn provider_settings_round_trip_is_full_cas_and_credentials_are_explicit_and_redacted() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
-        let app = test::init_service(
-            App::new().app_data(state.clone()).service(
-                web::resource("/provider-settings")
-                    .route(web::get().to(get_provider_settings_section))
-                    .route(web::put().to(put_provider_settings_section)),
-            ),
-        )
-        .await;
+        let state = AppState::test_data(dir.path()).await;
+        let app = crate::test_http::app(state.clone(), provider_routes).await;
         let openai_secret = "provider-settings-openai-secret";
         let anthropic_secret = "provider-settings-anthropic-secret";
         let instance_secret = "provider-settings-instance-secret";
         let deleted_instance_secret = "provider-settings-deleted-instance-secret";
 
-        let created = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/provider-settings")
-                .set_json(json!({
+        let created = app
+            .put_json(
+                "/provider-settings",
+                json!({
                     "expected_revision": 0,
                     "data": editable_provider_settings(),
                     "credential_changes": {
@@ -2793,10 +2748,9 @@ mod tests {
                             "anthropic": {"action": "replace", "value": anthropic_secret}
                         }
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         let status = created.status();
         let created_body = String::from_utf8(test::read_body(created).await.to_vec()).unwrap();
         assert!(
@@ -2870,11 +2824,10 @@ mod tests {
         });
         edited["default_provider_instance_id"] = json!("work");
 
-        let updated = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/provider-settings")
-                .set_json(json!({
+        let updated = app
+            .put_json(
+                "/provider-settings",
+                json!({
                     "expected_revision": 1,
                     "data": edited,
                     "credential_changes": {
@@ -2886,10 +2839,9 @@ mod tests {
                             }
                         }
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         let status = updated.status();
         let updated_body = String::from_utf8(test::read_body(updated).await.to_vec()).unwrap();
         assert!(
@@ -2919,17 +2871,15 @@ mod tests {
 
         let mut stale_data = updated["data"].clone();
         stale_data["defaults"]["fast"]["model"] = json!("lost-update");
-        let stale = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/provider-settings")
-                .set_json(json!({
+        let stale = app
+            .put_json(
+                "/provider-settings",
+                json!({
                     "expected_revision": 1,
                     "data": stale_data
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(stale.status(), actix_web::http::StatusCode::CONFLICT);
         assert_eq!(
             state
@@ -2950,11 +2900,10 @@ mod tests {
         cleared["provider_instances"] = json!({});
         cleared["default_provider_instance_id"] = Value::Null;
         cleared["providers"] = editable_provider_settings()["providers"].clone();
-        let cleared = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/provider-settings")
-                .set_json(json!({
+        let cleared = app
+            .put_json(
+                "/provider-settings",
+                json!({
                     "expected_revision": 2,
                     "data": cleared,
                     "credential_changes": {
@@ -2966,10 +2915,9 @@ mod tests {
                             "work": {"action": "clear"}
                         }
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         let status = cleared.status();
         let cleared_body = String::from_utf8(test::read_body(cleared).await.to_vec()).unwrap();
         assert!(
@@ -2997,17 +2945,15 @@ mod tests {
         let mut metadata_only = cleared["data"].clone();
         metadata_only["providers"]["openai"]["model"] = json!("gpt-metadata-only");
         metadata_only["features"]["dynamic_model_routing"] = json!(true);
-        let metadata_only = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/provider-settings")
-                .set_json(json!({
+        let metadata_only = app
+            .put_json(
+                "/provider-settings",
+                json!({
                     "expected_revision": 3,
                     "data": metadata_only
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         let status = metadata_only.status();
         let metadata_only_body =
             String::from_utf8(test::read_body(metadata_only).await.to_vec()).unwrap();
@@ -3040,17 +2986,15 @@ mod tests {
 
         let mut unknown = metadata_only["data"].clone();
         unknown["providers"]["openai"]["future_client_field"] = json!("must-reject");
-        let unknown = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/provider-settings")
-                .set_json(json!({
+        let unknown = app
+            .put_json(
+                "/provider-settings",
+                json!({
                     "expected_revision": 4,
                     "data": unknown
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(unknown.status(), actix_web::http::StatusCode::BAD_REQUEST);
 
         let store = bamboo_config::CredentialStore::open(dir.path());
@@ -3086,7 +3030,7 @@ mod tests {
     async fn instance_native_provider_settings_save_without_legacy_provider_fields() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.json"), b"{}").unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         {
             let mut config = state.config.write().await;
             config.provider = "anthropic".to_string();
@@ -3096,22 +3040,14 @@ mod tests {
             }))
             .unwrap();
         }
-        let app = test::init_service(
-            App::new().app_data(state.clone()).service(
-                web::resource("/provider-settings")
-                    .route(web::get().to(get_provider_settings_section))
-                    .route(web::put().to(put_provider_settings_section)),
-            ),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), provider_routes).await;
         let work_secret = "instance-native-work-secret";
         let personal_secret = "instance-native-personal-secret";
 
-        let saved = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/provider-settings")
-                .set_json(json!({
+        let saved = app
+            .put_json(
+                "/provider-settings",
+                json!({
                     "expected_revision": 0,
                     "data": {
                         "provider": "anthropic",
@@ -3144,10 +3080,9 @@ mod tests {
                             "personal": {"action": "replace", "value": personal_secret}
                         }
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         let status = saved.status();
         let body = String::from_utf8(test::read_body(saved).await.to_vec()).unwrap();
         assert!(
@@ -3168,17 +3103,15 @@ mod tests {
             true
         );
 
-        let no_op = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/provider-settings")
-                .set_json(json!({
+        let no_op = app
+            .put_json(
+                "/provider-settings",
+                json!({
                     "expected_revision": 1,
                     "data": saved["data"].clone()
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         let status = no_op.status();
         let no_op_body = String::from_utf8(test::read_body(no_op).await.to_vec()).unwrap();
         assert!(
@@ -3191,17 +3124,15 @@ mod tests {
         assert_eq!(no_op["revision"], 1);
         assert_eq!(no_op["data"]["providers"], json!({}));
 
-        let round_trip = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/provider-settings")
-                .set_json(json!({
+        let round_trip = app
+            .put_json(
+                "/provider-settings",
+                json!({
                     "expected_revision": 1,
                     "data": saved["data"].clone()
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         let status = round_trip.status();
         let round_trip_body =
             String::from_utf8(test::read_body(round_trip).await.to_vec()).unwrap();
@@ -3279,7 +3210,7 @@ mod tests {
 
         drop(app);
         drop(state);
-        let restarted = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let restarted = AppState::test_data(dir.path()).await;
         let restarted_health = restarted
             .config_live_health
             .read()
@@ -3312,22 +3243,14 @@ mod tests {
     async fn provider_settings_rejects_provider_type_change_for_existing_instance() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.json"), b"{}").unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
-        let app = test::init_service(
-            App::new().app_data(state.clone()).service(
-                web::resource("/provider-settings")
-                    .route(web::get().to(get_provider_settings_section))
-                    .route(web::put().to(put_provider_settings_section)),
-            ),
-        )
-        .await;
+        let state = AppState::test_data(dir.path()).await;
+        let app = crate::test_http::app(state.clone(), provider_routes).await;
         let secret = "immutable-provider-type-secret";
 
-        let created = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/provider-settings")
-                .set_json(json!({
+        let created = app
+            .put_json(
+                "/provider-settings",
+                json!({
                     "expected_revision": 0,
                     "data": {
                         "provider": "openai",
@@ -3348,10 +3271,9 @@ mod tests {
                             "work": {"action": "replace", "value": secret}
                         }
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         let status = created.status();
         let body = String::from_utf8(test::read_body(created).await.to_vec()).unwrap();
         assert!(
@@ -3370,17 +3292,15 @@ mod tests {
 
         let mut changed = created["data"].clone();
         changed["provider_instances"]["work"]["provider_type"] = json!("anthropic");
-        let rejected = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/provider-settings")
-                .set_json(json!({
+        let rejected = app
+            .put_json(
+                "/provider-settings",
+                json!({
                     "expected_revision": 1,
                     "data": changed
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(rejected.status(), actix_web::http::StatusCode::BAD_REQUEST);
         let rejected_body = String::from_utf8(test::read_body(rejected).await.to_vec()).unwrap();
         assert!(rejected_body.contains(
@@ -3405,13 +3325,7 @@ mod tests {
             credentials_before
         );
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/provider-settings")
-                .to_request(),
-        )
-        .await;
+        let response = app.get("/provider-settings").await;
         let response: Value = test::read_body_json(response).await;
         assert_eq!(response["revision"], 1);
         assert_eq!(
@@ -3424,22 +3338,14 @@ mod tests {
     async fn hybrid_legacy_default_provider_settings_preserves_alias_until_restart_migration() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.json"), b"{}").unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
-        let app = test::init_service(
-            App::new().app_data(state.clone()).service(
-                web::resource("/provider-settings")
-                    .route(web::get().to(get_provider_settings_section))
-                    .route(web::put().to(put_provider_settings_section)),
-            ),
-        )
-        .await;
+        let state = AppState::test_data(dir.path()).await;
+        let app = crate::test_http::app(state.clone(), provider_routes).await;
         let legacy_secret = "hybrid-legacy-openai-secret";
 
-        let saved = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/provider-settings")
-                .set_json(json!({
+        let saved = app
+            .put_json(
+                "/provider-settings",
+                json!({
                     "expected_revision": 0,
                     "data": {
                         "provider": "openai",
@@ -3463,10 +3369,9 @@ mod tests {
                             "openai": {"action": "replace", "value": legacy_secret}
                         }
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         let status = saved.status();
         let body = String::from_utf8(test::read_body(saved).await.to_vec()).unwrap();
         assert!(
@@ -3496,7 +3401,7 @@ mod tests {
 
         drop(app);
         drop(state);
-        let restarted = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let restarted = AppState::test_data(dir.path()).await;
         let restarted_config = restarted.config.read().await;
         assert_eq!(
             restarted_config.default_provider_instance.as_deref(),
@@ -3530,7 +3435,7 @@ mod tests {
         let _gemini =
             bamboo_config::test_support::override_runtime_env_var("BAMBOO_GEMINI_API_KEY", None);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         {
             let mut config = state.config.write().await;
             for (id, provider_type, api_key) in [
@@ -3553,13 +3458,7 @@ mod tests {
         ))
         .await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/provider-settings")
-                .to_request(),
-        )
-        .await;
+        let response = app.get("/provider-settings").await;
         assert!(response.status().is_success());
         let body: Value = test::read_body_json(response).await;
         assert_eq!(
@@ -3625,7 +3524,7 @@ mod tests {
             .unwrap();
         drop(facade);
 
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         assert_eq!(
             state.config.read().await.provider_instances["work"].api_key,
             "sk-runtime-openai-override"
@@ -3636,13 +3535,7 @@ mod tests {
         ))
         .await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/provider-settings")
-                .to_request(),
-        )
-        .await;
+        let response = app.get("/provider-settings").await;
         let body: Value = test::read_body_json(response).await;
         let active = &body["data"]["credential_status"]["provider_instances"]["work"];
         assert_eq!(active["configured"], true);
@@ -3652,7 +3545,7 @@ mod tests {
         drop(app);
         drop(state);
         openai.replace(None);
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         assert_eq!(
             state.config.read().await.provider_instances["work"].api_key,
             "sk-stored-fallback"
@@ -3662,13 +3555,7 @@ mod tests {
             web::get().to(get_provider_settings_section),
         ))
         .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/provider-settings")
-                .to_request(),
-        )
-        .await;
+        let response = app.get("/provider-settings").await;
         let body: Value = test::read_body_json(response).await;
         let fallback = &body["data"]["credential_status"]["provider_instances"]["work"];
         assert_eq!(fallback["configured"], true);
@@ -3681,7 +3568,7 @@ mod tests {
     {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x71; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let facade = state.config_facade.as_ref().unwrap();
         let snapshot = facade.registry().providers.snapshot();
         let mut saved = snapshot.data.as_ref().clone();
@@ -3701,15 +3588,8 @@ mod tests {
             .commit(snapshot.revision, saved)
             .unwrap();
         drop(state);
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
-        let app = test::init_service(
-            App::new().app_data(state.clone()).service(
-                web::resource("/provider-settings")
-                    .route(web::get().to(get_provider_settings_section))
-                    .route(web::put().to(put_provider_settings_section)),
-            ),
-        )
-        .await;
+        let state = AppState::test_data(dir.path()).await;
+        let app = crate::test_http::app(state.clone(), provider_routes).await;
         let data = json!({
             "provider": "openai",
             "providers": {
@@ -3744,11 +3624,10 @@ mod tests {
             "default_provider_instance_id": null
         });
 
-        let created = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/provider-settings")
-                .set_json(json!({
+        let created = app
+            .put_json(
+                "/provider-settings",
+                json!({
                     "expected_revision": 1,
                     "data": data,
                     "credential_changes": {
@@ -3759,10 +3638,9 @@ mod tests {
                             }
                         }
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         let status = created.status();
         let created_body = String::from_utf8(test::read_body(created).await.to_vec()).unwrap();
         assert!(
@@ -3819,14 +3697,12 @@ mod tests {
         updated["provider_instances"]["glm-compat"]["max_tokens"] = json!(4096);
         updated["provider_instances"]["openai-proxy"]["explicit_prompt_cache"] = json!(true);
         updated["provider_instances"]["openai-proxy"]["openai_wire_protocol"] = json!("responses");
-        let updated = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/provider-settings")
-                .set_json(json!({"expected_revision": 2, "data": updated}))
-                .to_request(),
-        )
-        .await;
+        let updated = app
+            .put_json(
+                "/provider-settings",
+                json!({"expected_revision": 2, "data": updated}),
+            )
+            .await;
         assert!(updated.status().is_success());
         let updated_body = String::from_utf8(test::read_body(updated).await.to_vec()).unwrap();
         assert!(!updated_body.contains(hidden_value));
@@ -3902,14 +3778,12 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("explicit_prompt_cache");
-        let removed = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/provider-settings")
-                .set_json(json!({"expected_revision": 3, "data": removed}))
-                .to_request(),
-        )
-        .await;
+        let removed = app
+            .put_json(
+                "/provider-settings",
+                json!({"expected_revision": 3, "data": removed}),
+            )
+            .await;
         assert!(removed.status().is_success());
         let removed: Value = test::read_body_json(removed).await;
         assert_eq!(removed["revision"], 4);
@@ -3963,14 +3837,12 @@ mod tests {
         ] {
             let mut invalid = removed["data"].clone();
             invalid["provider_instances"][id][field] = value;
-            let response = test::call_service(
-                &app,
-                test::TestRequest::put()
-                    .uri("/provider-settings")
-                    .set_json(json!({"expected_revision": 4, "data": invalid}))
-                    .to_request(),
-            )
-            .await;
+            let response = app
+                .put_json(
+                    "/provider-settings",
+                    json!({"expected_revision": 4, "data": invalid}),
+                )
+                .await;
             assert_eq!(response.status(), actix_web::http::StatusCode::BAD_REQUEST);
         }
 
@@ -3991,13 +3863,7 @@ mod tests {
                 .extra
                 .insert("target_provider".to_string(), json!("openai"));
         }
-        let sanitized = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri("/provider-settings")
-                .to_request(),
-        )
-        .await;
+        let sanitized = app.get("/provider-settings").await;
         assert!(sanitized.status().is_success());
         let sanitized_body = String::from_utf8(test::read_body(sanitized).await.to_vec()).unwrap();
         assert!(!sanitized_body.contains(invalid_server_value));
@@ -4015,7 +3881,7 @@ mod tests {
     #[actix_web::test]
     async fn provider_put_rejects_invalid_credential_refs_without_mutating_lkg() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let providers_before = std::fs::read(dir.path().join("providers.json")).unwrap();
         state.config.write().await.providers_mut().openai = Some(OpenAIConfig {
             model: Some("lkg-model".to_string()),
@@ -4029,20 +3895,18 @@ mod tests {
         .await;
 
         for invalid_ref in ["../credentials".to_string(), "x".repeat(161)] {
-            let response = test::call_service(
-                &app,
-                test::TestRequest::put()
-                    .uri("/providers")
-                    .set_json(json!({
+            let response = app
+                .put_json(
+                    "/providers",
+                    json!({
                         "expected_revision": 0,
                         "data": {"openai": {
                             "model": "must-not-publish",
                             "credential_ref": invalid_ref
                         }}
-                    }))
-                    .to_request(),
-            )
-            .await;
+                    }),
+                )
+                .await;
             assert_eq!(response.status(), actix_web::http::StatusCode::BAD_REQUEST);
         }
         assert_eq!(
@@ -4068,7 +3932,7 @@ mod tests {
     async fn mcp_put_preserves_secret_stages_runtime_and_retains_lkg_on_failure() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x52; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let health = state
@@ -4196,20 +4060,18 @@ mod tests {
                 ),
             ],
         };
-        let response = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/mcp")
-                .set_json(json!({
+        let response = app
+            .put_json(
+                "/mcp",
+                json!({
                     "expected_revision": 1,
                     "data": {
                         "version": candidate.version,
                         "servers": candidate.servers,
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         let status = response.status();
         let body = String::from_utf8(test::read_body(response).await.to_vec()).unwrap();
         assert!(status.is_success(), "unexpected response {status}: {body}");
@@ -4278,20 +4140,18 @@ mod tests {
         if let TransportConfig::Stdio(stdio) = &mut failing.servers[0].transport {
             stdio.command = "definitely-not-a-real-mcp-command-597".to_string();
         }
-        let failure = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/mcp")
-                .set_json(json!({
+        let failure = app
+            .put_json(
+                "/mcp",
+                json!({
                     "expected_revision": 2,
                     "data": {
                         "version": failing.version,
                         "servers": secret_free_mcp_config(&failing).servers,
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(failure.status(), actix_web::http::StatusCode::BAD_REQUEST);
         let persisted: McpConfig =
             serde_json::from_slice(&std::fs::read(dir.path().join("mcp.json")).unwrap()).unwrap();
@@ -4313,7 +4173,7 @@ mod tests {
     #[actix_web::test]
     async fn mcp_settings_credentials_replace_clear_and_stale_cas_are_atomic_and_secret_free() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let health = state
@@ -4374,11 +4234,10 @@ mod tests {
             ],
             "credential_status": {}
         });
-        let response = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/mcp")
-                .set_json(json!({
+        let response = app
+            .put_json(
+                "/mcp",
+                json!({
                     "expected_revision": 0,
                     "data": initial,
                     "credential_changes": {
@@ -4387,10 +4246,9 @@ mod tests {
                             "http": {"headers": {"Authorization": first_header_secret}}
                         }
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         let status = response.status();
         let body = String::from_utf8(test::read_body(response).await.to_vec()).unwrap();
         assert!(status.is_success(), "unexpected response {status}: {body}");
@@ -4468,27 +4326,24 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("TOKEN");
-        let implicit_clear = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/mcp")
-                .set_json(json!({
+        let implicit_clear = app
+            .put_json(
+                "/mcp",
+                json!({
                     "expected_revision": 1,
                     "data": missing_explicit_clear
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(
             implicit_clear.status(),
             actix_web::http::StatusCode::BAD_REQUEST
         );
 
-        let masked_replacement = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/mcp")
-                .set_json(json!({
+        let masked_replacement = app
+            .put_json(
+                "/mcp",
+                json!({
                     "expected_revision": 1,
                     "data": first["data"].clone(),
                     "credential_changes": {
@@ -4496,19 +4351,17 @@ mod tests {
                             "stdio": {"env": {"TOKEN": "****...****"}}
                         }
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(
             masked_replacement.status(),
             actix_web::http::StatusCode::BAD_REQUEST
         );
-        let masked_header_replacement = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/mcp")
-                .set_json(json!({
+        let masked_header_replacement = app
+            .put_json(
+                "/mcp",
+                json!({
                     "expected_revision": 1,
                     "data": first["data"].clone(),
                     "credential_changes": {
@@ -4516,10 +4369,9 @@ mod tests {
                             "http": {"headers": {"Authorization": "****...****"}}
                         }
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(
             masked_header_replacement.status(),
             actix_web::http::StatusCode::BAD_REQUEST
@@ -4536,17 +4388,15 @@ mod tests {
             1
         );
 
-        let stale = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/mcp")
-                .set_json(json!({
+        let stale = app
+            .put_json(
+                "/mcp",
+                json!({
                     "expected_revision": 0,
                     "data": first["data"].clone()
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         let stale_status = stale.status();
         let stale_body = String::from_utf8(test::read_body(stale).await.to_vec()).unwrap();
         assert_eq!(
@@ -4557,11 +4407,10 @@ mod tests {
 
         let second_env_secret = "mcp-env-second-secret-701";
         let second_header_secret = "mcp-header-second-secret-701";
-        let replaced = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/mcp")
-                .set_json(json!({
+        let replaced = app
+            .put_json(
+                "/mcp",
+                json!({
                     "expected_revision": 1,
                     "data": first["data"].clone(),
                     "credential_changes": {
@@ -4570,21 +4419,19 @@ mod tests {
                             "http": {"headers": {"Authorization": second_header_secret}}
                         }
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         let replaced_body = String::from_utf8(test::read_body(replaced).await.to_vec()).unwrap();
         assert!(!replaced_body.contains(second_env_secret));
         assert!(!replaced_body.contains(second_header_secret));
         let replaced: Value = serde_json::from_str(&replaced_body).unwrap();
         assert_eq!(replaced["revision"], 2);
 
-        let cleared = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/mcp")
-                .set_json(json!({
+        let cleared = app
+            .put_json(
+                "/mcp",
+                json!({
                     "expected_revision": 2,
                     "data": replaced["data"].clone(),
                     "credential_changes": {
@@ -4593,10 +4440,9 @@ mod tests {
                             "http": {"headers": {"Authorization": null}}
                         }
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         let cleared_status = cleared.status();
         let cleared_body = String::from_utf8(test::read_body(cleared).await.to_vec()).unwrap();
         assert!(
@@ -4725,64 +4571,47 @@ mod tests {
     #[actix_web::test]
     async fn ordinary_typed_section_put_is_single_section_cas_and_keeps_refs_server_owned() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
-        let app = test::init_service(
-            App::new().app_data(state.clone()).service(
-                web::resource("/sections/{section}")
-                    .route(web::get().to(get_typed_section))
-                    .route(web::put().to(put_typed_section)),
-            ),
-        )
-        .await;
+        let state = AppState::test_data(dir.path()).await;
+        let app = crate::test_http::app(state.clone(), section_routes).await;
 
-        let initial: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get().uri("/sections/core").to_request(),
-        )
-        .await;
+        let initial: Value = app.get_json("/sections/core").await;
         let revision = initial["revision"].as_u64().unwrap();
         let mut data = initial["data"].clone();
         data["headless_auth"] = json!(true);
-        let updated = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/sections/core")
-                .set_json(json!({"expected_revision": revision, "data": data}))
-                .to_request(),
-        )
-        .await;
+        let updated = app
+            .put_json(
+                "/sections/core",
+                json!({"expected_revision": revision, "data": data}),
+            )
+            .await;
         assert!(updated.status().is_success());
         let updated: Value = test::read_body_json(updated).await;
         assert_eq!(updated["revision"], revision + 1);
         assert_eq!(updated["data"]["headless_auth"], true);
         assert!(state.config.read().await.headless_auth);
 
-        let stale = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/sections/core")
-                .set_json(json!({
+        let stale = app
+            .put_json(
+                "/sections/core",
+                json!({
                     "expected_revision": revision,
                     "data": updated["data"].clone()
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(stale.status(), actix_web::http::StatusCode::CONFLICT);
 
         let mut forged = updated["data"].clone();
         forged["proxy_auth_credential_ref"] = json!("proxy.default.auth");
-        let rejected = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/sections/core")
-                .set_json(json!({
+        let rejected = app
+            .put_json(
+                "/sections/core",
+                json!({
                     "expected_revision": revision + 1,
                     "data": forged
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(rejected.status(), actix_web::http::StatusCode::BAD_REQUEST);
         assert!(state
             .config
@@ -4843,7 +4672,7 @@ mod tests {
     #[actix_web::test]
     async fn exact_core_get_can_commit_over_a_stopped_watchers_durable_base() {
         let dir = tempfile::tempdir().unwrap();
-        let mut stale = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut stale = AppState::for_test(dir.path()).await;
         let background = isolate_core_feed(&mut stale);
         assert_eq!(
             stale
@@ -4857,7 +4686,7 @@ mod tests {
             0
         );
 
-        let writer = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let writer = AppState::for_test(dir.path()).await;
         writer
             .update_proxy_auth_credential(
                 Some(bamboo_config::ProxyAuth {
@@ -4872,19 +4701,8 @@ mod tests {
 
         let reference = bamboo_config::credential_ref("proxy", "default", "auth").unwrap();
         let stale = web::Data::new(stale);
-        let app = test::init_service(
-            App::new().app_data(stale.clone()).service(
-                web::resource("/sections/{section}")
-                    .route(web::get().to(get_typed_section))
-                    .route(web::put().to(put_typed_section)),
-            ),
-        )
-        .await;
-        let exact: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get().uri("/sections/core").to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(stale.clone(), section_routes).await;
+        let exact: Value = app.get_json("/sections/core").await;
         assert_eq!(exact["revision"], 1);
         assert_eq!(
             exact["data"]["proxy_auth_credential_ref"],
@@ -4895,14 +4713,12 @@ mod tests {
 
         let mut candidate = exact["data"].clone();
         candidate["headless_auth"] = json!(true);
-        let response = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/sections/core")
-                .set_json(json!({"expected_revision": 1, "data": candidate}))
-                .to_request(),
-        )
-        .await;
+        let response = app
+            .put_json(
+                "/sections/core",
+                json!({"expected_revision": 1, "data": candidate}),
+            )
+            .await;
         assert!(response.status().is_success());
         let committed: Value = test::read_body_json(response).await;
         assert_eq!(committed["revision"], 2);
@@ -4985,10 +4801,10 @@ mod tests {
     #[actix_web::test]
     async fn failed_stale_core_put_emits_nothing_until_normal_reload_installs_r1() {
         let dir = tempfile::tempdir().unwrap();
-        let mut stale = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut stale = AppState::for_test(dir.path()).await;
         let background = isolate_core_feed(&mut stale);
 
-        let writer = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let writer = AppState::for_test(dir.path()).await;
         writer
             .update_proxy_auth_credential(
                 Some(bamboo_config::ProxyAuth {
@@ -5003,30 +4819,17 @@ mod tests {
 
         let stale = web::Data::new(stale);
         let mut feed = stale.account_sink.subscribe();
-        let app = test::init_service(
-            App::new().app_data(stale.clone()).service(
-                web::resource("/sections/{section}")
-                    .route(web::get().to(get_typed_section))
-                    .route(web::put().to(put_typed_section)),
-            ),
-        )
-        .await;
-        let exact: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get().uri("/sections/core").to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(stale.clone(), section_routes).await;
+        let exact: Value = app.get_json("/sections/core").await;
         assert_eq!(exact["revision"], 1);
         let mut invalid = exact["data"].clone();
         invalid["http_proxy"] = json!("http://user:secret@proxy.example");
-        let response = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/sections/core")
-                .set_json(json!({"expected_revision": 1, "data": invalid}))
-                .to_request(),
-        )
-        .await;
+        let response = app
+            .put_json(
+                "/sections/core",
+                json!({"expected_revision": 1, "data": invalid}),
+            )
+            .await;
         assert_eq!(response.status(), actix_web::http::StatusCode::BAD_REQUEST);
         assert_eq!(
             stale
@@ -5105,7 +4908,7 @@ mod tests {
     #[actix_web::test]
     async fn core_metadata_rejects_invalid_proxy_keep_while_replace_repairs_it() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         state
             .update_proxy_auth_credential(
                 Some(bamboo_config::ProxyAuth {
@@ -5146,14 +4949,12 @@ mod tests {
                 .route("/sections/{section}", web::put().to(put_typed_section)),
         )
         .await;
-        let keep = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/sections/core")
-                .set_json(json!({"expected_revision": 1, "data": candidate}))
-                .to_request(),
-        )
-        .await;
+        let keep = app
+            .put_json(
+                "/sections/core",
+                json!({"expected_revision": 1, "data": candidate}),
+            )
+            .await;
         assert_eq!(keep.status(), actix_web::http::StatusCode::BAD_REQUEST);
         assert_eq!(std::fs::read(&core_path).unwrap(), core_before);
         assert_eq!(std::fs::read(&credential_path).unwrap(), credentials_before);
@@ -5181,7 +4982,7 @@ mod tests {
     #[actix_web::test]
     async fn stale_generic_core_put_cannot_rebind_proxy_ref_cleared_by_exact_api() {
         let dir = tempfile::tempdir().unwrap();
-        let writer = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let writer = AppState::for_test(dir.path()).await;
         writer
             .update_proxy_auth_credential(
                 Some(bamboo_config::ProxyAuth {
@@ -5194,7 +4995,7 @@ mod tests {
             .await
             .unwrap();
 
-        let mut stale = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut stale = AppState::for_test(dir.path()).await;
         stale.stop_config_watcher_for_test();
         let mut stale_core = stale
             .config_facade
@@ -5229,17 +5030,15 @@ mod tests {
                 .route("/sections/{section}", web::put().to(put_typed_section)),
         )
         .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/sections/core")
-                .set_json(json!({
+        let response = app
+            .put_json(
+                "/sections/core",
+                json!({
                     "expected_revision": 2,
                     "data": stale_core
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), actix_web::http::StatusCode::BAD_REQUEST);
 
         let exact = bamboo_config::read_exact_credential_section_snapshot(
@@ -5262,30 +5061,16 @@ mod tests {
     #[actix_web::test]
     async fn generic_cluster_section_put_cannot_bypass_dedicated_transaction() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let cluster_path = dir.path().join("cluster-fabric.json");
         let before = std::fs::read(&cluster_path).unwrap();
-        let app = test::init_service(
-            App::new().app_data(state.clone()).service(
-                web::resource("/sections/{section}")
-                    .route(web::get().to(get_typed_section))
-                    .route(web::put().to(put_typed_section)),
-            ),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), section_routes).await;
 
-        let initial: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri("/sections/cluster-fabric")
-                .to_request(),
-        )
-        .await;
-        let rejected = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/sections/cluster-fabric")
-                .set_json(json!({
+        let initial: Value = app.get_json("/sections/cluster-fabric").await;
+        let rejected = app
+            .put_json(
+                "/sections/cluster-fabric",
+                json!({
                     "expected_revision": initial["revision"],
                     "data": {
                         "nodes": [{
@@ -5294,10 +5079,9 @@ mod tests {
                             "placement": {"type": "local"}
                         }]
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(rejected.status(), actix_web::http::StatusCode::BAD_REQUEST);
         assert_eq!(std::fs::read(cluster_path).unwrap(), before);
         assert!(state.config.read().await.cluster_fabric.nodes.is_empty());
@@ -5307,7 +5091,7 @@ mod tests {
     async fn delayed_cluster_reset_response_stays_bound_to_its_exact_commit() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x67; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let reference = bamboo_config::cluster_password_credential_ref("reset-race-node").unwrap();
         state
             .update_cluster_fabric_credentials(
@@ -5323,24 +5107,23 @@ mod tests {
                     },
                 )]),
                 |config| {
-                    config.cluster_fabric.nodes.push(bamboo_config::Node {
-                        id: "reset-race-node".to_string(),
-                        label: "reset-race-node".to_string(),
-                        placement: bamboo_config::NodePlacement::Ssh(bamboo_config::SshTarget {
-                            host: "reset.example.test".to_string(),
-                            port: 22,
-                            username: "deploy".to_string(),
-                            auth: bamboo_config::SshAuth::Password {
-                                password: String::new(),
-                                password_encrypted: None,
-                            },
-                            host_key_fingerprint: None,
-                        }),
-                        trust_level: bamboo_config::TrustLevel::Trusted,
-                        deploy: bamboo_config::DeployProfile::default(),
-                        state: None,
-                        enabled: true,
-                    });
+                    config
+                        .cluster_fabric
+                        .nodes
+                        .push(bamboo_config::Node::trusted_for_test(
+                            "reset-race-node".to_string(),
+                            "reset-race-node".to_string(),
+                            bamboo_config::NodePlacement::Ssh(bamboo_config::SshTarget {
+                                host: "reset.example.test".to_string(),
+                                port: 22,
+                                username: "deploy".to_string(),
+                                auth: bamboo_config::SshAuth::Password {
+                                    password: String::new(),
+                                    password_encrypted: None,
+                                },
+                                host_key_fingerprint: None,
+                            }),
+                        ));
                     Ok(())
                 },
             )
@@ -5387,15 +5170,14 @@ mod tests {
                         bamboo_config::ClusterNodeCredentialIntents::clear_all(),
                     )]),
                     |config| {
-                        config.cluster_fabric.nodes.push(bamboo_config::Node {
-                            id: "queued-node".to_string(),
-                            label: "queued-second-commit".to_string(),
-                            placement: bamboo_config::NodePlacement::Local,
-                            trust_level: bamboo_config::TrustLevel::Trusted,
-                            deploy: bamboo_config::DeployProfile::default(),
-                            state: None,
-                            enabled: true,
-                        });
+                        config
+                            .cluster_fabric
+                            .nodes
+                            .push(bamboo_config::Node::trusted_for_test(
+                                "queued-node".to_string(),
+                                "queued-second-commit".to_string(),
+                                bamboo_config::NodePlacement::Local,
+                            ));
                         Ok(())
                     },
                 )
@@ -5430,7 +5212,7 @@ mod tests {
     #[actix_web::test]
     async fn delayed_non_cluster_reset_response_stays_bound_to_its_exact_commit() {
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         state
             .update_notification_credentials(
                 0,
@@ -5484,7 +5266,7 @@ mod tests {
     #[actix_web::test]
     async fn generic_typed_put_rejects_credential_backed_domain_bypasses() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let app = test::init_service(
             App::new()
                 .app_data(state)
@@ -5493,14 +5275,12 @@ mod tests {
         .await;
 
         for section in ["env", "notifications", "connect", "access-control"] {
-            let response = test::call_service(
-                &app,
-                test::TestRequest::put()
-                    .uri(&format!("/sections/{section}"))
-                    .set_json(json!({"expected_revision": 0, "data": {}}))
-                    .to_request(),
-            )
-            .await;
+            let response = app
+                .put_json(
+                    &format!("/sections/{section}"),
+                    json!({"expected_revision": 0, "data": {}}),
+                )
+                .await;
             assert_eq!(
                 response.status(),
                 actix_web::http::StatusCode::BAD_REQUEST,
@@ -5514,7 +5294,7 @@ mod tests {
     #[actix_web::test]
     async fn ordinary_section_reset_uses_backend_default_and_section_cas() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let app = test::init_service(
             App::new()
                 .app_data(state)
@@ -5526,50 +5306,42 @@ mod tests {
         )
         .await;
 
-        let updated = test::call_service(
-            &app,
-            test::TestRequest::put()
-                .uri("/sections/model-limits")
-                .set_json(json!({
+        let updated = app
+            .put_json(
+                "/sections/model-limits",
+                json!({
                     "expected_revision": 0,
                     "data": [{"model_pattern": "custom", "max_context_tokens": 42}]
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert!(updated.status().is_success());
 
-        let reset = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/sections/model-limits/reset")
-                .set_json(json!({"expected_revision": 1}))
-                .to_request(),
-        )
-        .await;
+        let reset = app
+            .post_json(
+                "/sections/model-limits/reset",
+                json!({"expected_revision": 1}),
+            )
+            .await;
         assert!(reset.status().is_success());
         let reset: Value = test::read_body_json(reset).await;
         assert_eq!(reset["revision"], 2);
         assert_eq!(reset["data"], json!([]));
 
-        let stale = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/sections/model-limits/reset")
-                .set_json(json!({"expected_revision": 1}))
-                .to_request(),
-        )
-        .await;
+        let stale = app
+            .post_json(
+                "/sections/model-limits/reset",
+                json!({"expected_revision": 1}),
+            )
+            .await;
         assert_eq!(stale.status(), actix_web::http::StatusCode::CONFLICT);
 
-        let repeated = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/sections/model-limits/reset")
-                .set_json(json!({"expected_revision": 2}))
-                .to_request(),
-        )
-        .await;
+        let repeated = app
+            .post_json(
+                "/sections/model-limits/reset",
+                json!({"expected_revision": 2}),
+            )
+            .await;
         assert!(repeated.status().is_success());
         let repeated: Value = test::read_body_json(repeated).await;
         assert_eq!(repeated["revision"], 3);
@@ -5580,7 +5352,7 @@ mod tests {
     async fn notification_reset_atomically_clears_owned_secret_and_rejects_stale_cas() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x61; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         state
             .update_notification_credentials(
                 0,
@@ -5614,19 +5386,13 @@ mod tests {
             )
             .unwrap();
 
-        let app = test::init_service(App::new().app_data(state.clone()).route(
-            "/sections/{section}/reset",
-            web::post().to(reset_typed_section),
-        ))
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/sections/notifications/reset")
-                .set_json(json!({"expected_revision": 1}))
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), reset_route).await;
+        let response = app
+            .post_json(
+                "/sections/notifications/reset",
+                json!({"expected_revision": 1}),
+            )
+            .await;
         let status = response.status();
         let body = String::from_utf8(test::read_body(response).await.to_vec()).unwrap();
         assert!(status.is_success(), "unexpected response {status}: {body}");
@@ -5649,14 +5415,12 @@ mod tests {
         );
         assert_eq!(state.config.read().await.notifications, Default::default());
 
-        let stale = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/sections/notifications/reset")
-                .set_json(json!({"expected_revision": 1}))
-                .to_request(),
-        )
-        .await;
+        let stale = app
+            .post_json(
+                "/sections/notifications/reset",
+                json!({"expected_revision": 1}),
+            )
+            .await;
         assert_eq!(stale.status(), actix_web::http::StatusCode::CONFLICT);
     }
 
@@ -5664,7 +5428,7 @@ mod tests {
     async fn core_reset_clears_proxy_credential_with_core_metadata() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x64; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         state.config.write().await.http_proxy = "http://proxy.example:8080".to_string();
         state
             .update_proxy_auth_credential(
@@ -5686,19 +5450,10 @@ mod tests {
                 .configured
         );
 
-        let app = test::init_service(App::new().app_data(state.clone()).route(
-            "/sections/{section}/reset",
-            web::post().to(reset_typed_section),
-        ))
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/sections/core/reset")
-                .set_json(json!({"expected_revision": 1}))
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), reset_route).await;
+        let response = app
+            .post_json("/sections/core/reset", json!({"expected_revision": 1}))
+            .await;
         let status = response.status();
         let body = String::from_utf8(test::read_body(response).await.to_vec()).unwrap();
         assert!(status.is_success(), "unexpected response {status}: {body}");
@@ -5718,7 +5473,7 @@ mod tests {
     async fn access_control_reset_restores_none_and_clears_verifier() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x65; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         state
             .update_access_control_credentials(0, true, BTreeSet::new(), |config| {
                 config.access_control = Some(bamboo_config::AccessControlConfig {
@@ -5741,19 +5496,13 @@ mod tests {
                 .configured
         );
 
-        let app = test::init_service(App::new().app_data(state.clone()).route(
-            "/sections/{section}/reset",
-            web::post().to(reset_typed_section),
-        ))
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/sections/access-control/reset")
-                .set_json(json!({"expected_revision": 1}))
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), reset_route).await;
+        let response = app
+            .post_json(
+                "/sections/access-control/reset",
+                json!({"expected_revision": 1}),
+            )
+            .await;
         let status = response.status();
         let body = String::from_utf8(test::read_body(response).await.to_vec()).unwrap();
         assert!(status.is_success(), "unexpected response {status}: {body}");
@@ -5782,7 +5531,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let recovery = bamboo_config::CredentialRef::parse("access_repair.root.payload").unwrap();
         assert!(state.credential_store.resolve(&recovery).unwrap().is_some());
         let revision = state
@@ -5794,19 +5543,13 @@ mod tests {
             .snapshot()
             .revision;
 
-        let app = test::init_service(App::new().app_data(state.clone()).route(
-            "/sections/{section}/reset",
-            web::post().to(reset_typed_section),
-        ))
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/sections/access-control/reset")
-                .set_json(json!({"expected_revision": revision}))
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), reset_route).await;
+        let response = app
+            .post_json(
+                "/sections/access-control/reset",
+                json!({"expected_revision": revision}),
+            )
+            .await;
         let status = response.status();
         let body = String::from_utf8(test::read_body(response).await.to_vec()).unwrap();
         assert!(status.is_success(), "unexpected response {status}: {body}");
@@ -5820,7 +5563,7 @@ mod tests {
     async fn provider_reset_clears_owned_credential_and_uses_provider_revision() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x62; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         state
             .update_config_with_provider_credentials(
                 |config| {
@@ -5855,19 +5598,13 @@ mod tests {
             .snapshot()
             .revision;
 
-        let app = test::init_service(App::new().app_data(state.clone()).route(
-            "/sections/{section}/reset",
-            web::post().to(reset_typed_section),
-        ))
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/sections/providers/reset")
-                .set_json(json!({"expected_revision": revision}))
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), reset_route).await;
+        let response = app
+            .post_json(
+                "/sections/providers/reset",
+                json!({"expected_revision": revision}),
+            )
+            .await;
         let status = response.status();
         let body = String::from_utf8(test::read_body(response).await.to_vec()).unwrap();
         assert!(status.is_success(), "unexpected response {status}: {body}");
@@ -5881,14 +5618,12 @@ mod tests {
         );
         assert!(state.config.read().await.providers().openai.is_none());
 
-        let stale = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/sections/providers/reset")
-                .set_json(json!({"expected_revision": revision}))
-                .to_request(),
-        )
-        .await;
+        let stale = app
+            .post_json(
+                "/sections/providers/reset",
+                json!({"expected_revision": revision}),
+            )
+            .await;
         assert_eq!(stale.status(), actix_web::http::StatusCode::CONFLICT);
     }
 
@@ -5896,8 +5631,8 @@ mod tests {
     async fn mcp_reset_clears_owned_credentials_at_runtime_commit_boundary() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x66; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
-        tokio::time::timeout(Duration::from_secs(3), async {
+        let state = AppState::test_data(dir.path()).await;
+        bamboo_infrastructure::test_support::within_secs(3, async {
             loop {
                 let health = state
                     .mcp_config_live_health
@@ -5910,8 +5645,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         let reference = bamboo_config::credential_ref("mcp", "reset-server", "env_TOKEN").unwrap();
         state
             .credential_store
@@ -5950,19 +5684,10 @@ mod tests {
             .await
             .unwrap();
 
-        let app = test::init_service(App::new().app_data(state.clone()).route(
-            "/sections/{section}/reset",
-            web::post().to(reset_typed_section),
-        ))
-        .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/sections/mcp/reset")
-                .set_json(json!({"expected_revision": 1}))
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), reset_route).await;
+        let response = app
+            .post_json("/sections/mcp/reset", json!({"expected_revision": 1}))
+            .await;
         let status = response.status();
         let body = String::from_utf8(test::read_body(response).await.to_vec()).unwrap();
         assert!(status.is_success(), "unexpected response {status}: {body}");
@@ -5976,14 +5701,9 @@ mod tests {
                 .configured
         );
 
-        let stale = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/sections/mcp/reset")
-                .set_json(json!({"expected_revision": 1}))
-                .to_request(),
-        )
-        .await;
+        let stale = app
+            .post_json("/sections/mcp/reset", json!({"expected_revision": 1}))
+            .await;
         assert_eq!(stale.status(), actix_web::http::StatusCode::CONFLICT);
     }
 }

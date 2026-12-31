@@ -28,10 +28,7 @@ pub struct PromptSnapshotExternalMemoryParts {
 pub fn parse_prompt_external_memory_sections(
     external_memory: Option<&str>,
 ) -> PromptSnapshotExternalMemoryParts {
-    let Some(external_memory) = external_memory
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
+    let Some(external_memory) = external_memory.and_then(bamboo_domain::trim_nonempty) else {
         return PromptSnapshotExternalMemoryParts::default();
     };
 

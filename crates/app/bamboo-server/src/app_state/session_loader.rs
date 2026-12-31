@@ -106,9 +106,7 @@ mod tests {
     #[tokio::test]
     async fn load_session_returns_from_memory_first() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
-        let state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state");
+        let state = AppState::for_test(temp_dir.path()).await;
 
         let session_id = "session-memory-first";
         let session = bamboo_agent_core::Session::new(session_id.to_string(), "test-model");
@@ -127,9 +125,7 @@ mod tests {
     #[tokio::test]
     async fn load_session_falls_back_to_storage() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
-        let state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state");
+        let state = AppState::for_test(temp_dir.path()).await;
 
         let session_id = "session-storage-fallback";
         let session = bamboo_agent_core::Session::new(session_id.to_string(), "test-model");
@@ -149,9 +145,7 @@ mod tests {
     #[tokio::test]
     async fn load_session_returns_none_when_missing() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
-        let state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state");
+        let state = AppState::for_test(temp_dir.path()).await;
 
         let loaded = state.load_session("nonexistent").await;
         assert!(loaded.is_none());
@@ -160,9 +154,7 @@ mod tests {
     #[tokio::test]
     async fn load_or_create_creates_new_when_missing() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
-        let state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state");
+        let state = AppState::for_test(temp_dir.path()).await;
 
         let session = state.load_or_create_session("new-session", "gpt-4").await;
         assert_eq!(session.id, "new-session");
@@ -172,9 +164,7 @@ mod tests {
     #[tokio::test]
     async fn load_session_merged_prefers_storage_with_pending_question() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
-        let state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state");
+        let state = AppState::for_test(temp_dir.path()).await;
 
         let session_id = "session-merge-pending";
         let memory_session = bamboo_agent_core::Session::new(session_id.to_string(), "test-model");
@@ -205,9 +195,7 @@ mod tests {
     #[tokio::test]
     async fn save_and_cache_session_writes_both() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
-        let state = AppState::new(temp_dir.path().to_path_buf())
-            .await
-            .expect("app state");
+        let state = AppState::for_test(temp_dir.path()).await;
 
         let session_id = "session-save-cache";
         let mut session = bamboo_agent_core::Session::new(session_id.to_string(), "test-model");

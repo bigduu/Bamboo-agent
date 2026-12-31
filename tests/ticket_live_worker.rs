@@ -237,6 +237,8 @@ async fn native_bridge_requires_explicit_bounded_worker_catalog() {
         (vec!["Task", "Read", "Write"], 200),
         (vec!["Task", "Read", "Bash"], 403),
         (vec!["Task", "Read", "Write", "Bash"], 403),
+        (vec!["Task", "Read", "Write", "discover_capabilities"], 403),
+        (vec!["Task", "Read", "Write", "session_message"], 403),
         (vec!["Task", "Task", "Write"], 403),
         (vec!["work_overview", "work_update"], 200),
     ] {
@@ -317,8 +319,11 @@ impl LiveWork {
             .unwrap();
         let data = temp.join("host");
         std::fs::create_dir(&data).unwrap();
+        // This opt-in bridge only authorizes Task, Read and Write for Workers.
+        // Keep peer messaging out of this isolated provider trial.
         std::fs::write(data.join("config.json"), serde_json::to_vec(&json!({
             "provider":"openai","setup":{"completed":true},
+            "tools":{"disabled":["session_message"]},
             "features":{"provider_model_ref":true,"ticket_mutation":true,"ticket_dispatch":true},
             "providers":{"openai":{"api_key":HOST_CREDENTIAL,"base_url":bridge.base,
                 "model":bridge.model,"responses_only_models":bridge.responses_only_models}},
@@ -377,14 +382,10 @@ impl LiveWork {
             "model_ref":{"provider":"openai","model":self.bridge.model}});
         self.save(&format!("{id}-request"), &request);
         let admitted = post(&self.client, &self.base, "/chat", &request).await;
-        let store = SessionStoreV2::new(self.data.clone()).await.unwrap();
+        let store = SessionStoreV2::for_test(self.data.clone()).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
         loop {
-            let root = store
-                .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-                .await
-                .unwrap()
-                .unwrap();
+            let root = store.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
             let messages = json!(root.messages);
             let completed = current_turn_finished(&messages, id)
                 && root.last_run_status().as_deref() == Some("completed");
@@ -865,7 +866,7 @@ async fn real_model_single_work_code_delivery_acceptance_and_restart() {
     assert_eq!(s["generation"], a["generation"]);
     assert_eq!(s["contract_revision"], row["ticket"]["contract_revision"]);
     assert_eq!(s["runtime"], a["runtime"]);
-    let storage = SessionStoreV2::new(f.data.clone()).await.unwrap();
+    let storage = SessionStoreV2::for_test(f.data.clone()).await;
     let worker = storage
         .load_session(s["runtime"]["session_id"].as_str().unwrap())
         .await

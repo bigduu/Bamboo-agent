@@ -46,11 +46,7 @@ impl Fixture {
             project_id: ProjectId::parse("combined-project").unwrap(),
             project_revision: 1,
             resource_revision: 1,
-            workspace_binding: WorkspaceBinding {
-                path: path.clone(),
-                label: None,
-                git_common_dir: None,
-            },
+            workspace_binding: WorkspaceBinding::path_only(path.clone()),
             contract_revision: 1,
             contract: contract.clone(),
             sources: BTreeMap::from([("spec".into(), "v1".into())]),
@@ -68,13 +64,7 @@ impl Fixture {
                 &owner,
                 "create",
                 vec![
-                    Operation::Create {
-                        temp_id: "w".into(),
-                        kind: TicketKind::Work,
-                        parent: None,
-                        contract,
-                        depends_on: BTreeSet::new(),
-                    },
+                    Operation::create_work("w".into(), contract),
                     Operation::AssociateProject {
                         ticket_id: "w".into(),
                         project_id: context.project_id.clone(),

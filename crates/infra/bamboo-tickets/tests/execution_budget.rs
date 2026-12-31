@@ -35,11 +35,9 @@ fn create(service: &TicketService) -> String {
             &user(),
             "create-budget-work",
             vec![
-                Operation::Create {
-                    temp_id: "work".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: Contract {
+                Operation::create_work(
+                    "work".into(),
+                    Contract {
                         title: "Budgeted Work".into(),
                         objective: "Produce an attributable result".into(),
                         constraints: vec![],
@@ -47,8 +45,7 @@ fn create(service: &TicketService) -> String {
                         user_acceptance_required: true,
                         allowed_tools: BTreeSet::from(["Task".into()]),
                     },
-                    depends_on: BTreeSet::new(),
-                },
+                ),
                 Operation::AssociateProject {
                     ticket_id: "work".into(),
                     project_id: "budget-project".parse().unwrap(),
@@ -416,13 +413,10 @@ fn accounting_preserves_fact_revision_but_real_work_mutation_advances_it() {
         .prepare_command(
             &user(),
             "new-work-facts",
-            vec![Operation::Create {
-                temp_id: "second".into(),
-                kind: TicketKind::Work,
-                parent: None,
-                contract: snapshot.tickets[&work].contract.clone(),
-                depends_on: BTreeSet::new(),
-            }],
+            vec![Operation::create_work(
+                "second".into(),
+                snapshot.tickets[&work].contract.clone(),
+            )],
         )
         .unwrap();
     service.execute(&user(), &command).unwrap();

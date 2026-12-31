@@ -8,7 +8,7 @@ use chrono::{Duration, Utc};
 #[tokio::test]
 async fn init_storage_does_not_reconstruct_activated_child_runtime_and_stays_nonfatal() {
     let home = tempfile::tempdir().unwrap();
-    let original = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let original = SessionStoreV2::for_test(home.path()).await;
     let root = Session::new("startup-root", "model");
     original.save_session(&root).await.unwrap();
     let mut child = Session::new_child_of("startup-child", &root, "model", "child");
@@ -16,15 +16,13 @@ async fn init_storage_does_not_reconstruct_activated_child_runtime_and_stays_non
     original.save_session(&child).await.unwrap();
     let now = Utc::now();
     let activation = original
-        .claim_activation(&ActorActivationClaim {
-            actor_id: child.id.clone(),
-            run_id: "run".into(),
-            lease_owner: "owner".into(),
-            lease_expires_at: now + Duration::minutes(5),
-            inbox_generation: 0,
-            placement_ref: None,
+        .claim_activation(&ActorActivationClaim::local_for(
+            child.id.clone(),
+            "run".into(),
+            "owner".into(),
             now,
-        })
+            Duration::minutes(5),
+        ))
         .await
         .unwrap();
     let directory = home

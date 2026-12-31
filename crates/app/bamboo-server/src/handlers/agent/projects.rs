@@ -71,9 +71,7 @@ impl ProjectSidebarSnapshotRequest {
                 let description = match &section.description {
                     Some(value) => value
                         .as_deref()
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_owned),
+                        .and_then(bamboo_domain::trim_nonempty_owned),
                     None => previous
                         .and_then(|sidebar| {
                             sidebar.sections.iter().find(|old| old.id == section.id)
@@ -443,6 +441,11 @@ fn parse_id(raw: &str) -> ResponseResult<ProjectId> {
         .map_err(|_| crate::error::json_error(StatusCode::BAD_REQUEST, "invalid Project id").into())
 }
 
+fn parse_project_edit(raw_id: &str, request: &HttpRequest) -> ResponseResult<(ProjectId, u64)> {
+    // An invalid id takes precedence over a missing or invalid revision.
+    Ok((parse_id(raw_id)?, parse_if_match(request)?))
+}
+
 fn project_error(error: ProjectStoreError) -> HttpResponse {
     if let ProjectStoreError::NotArchived(project_id) = &error {
         return HttpResponse::Conflict().json(serde_json::json!({
@@ -545,6 +548,54 @@ fn with_etag(project: ProjectManifest, status: StatusCode) -> HttpResponse {
         .json(project.into_public_view())
 }
 
+enum ProjectChange {
+    Created,
+    Updated,
+    Archived,
+}
+
+impl ProjectChange {
+    /// A failed write must publish nothing. Use the *committed* manifest for both
+    /// the account event and the ETag, even if another writer updates it meanwhile.
+    fn response(
+        self,
+        state: &AppState,
+        result: std::result::Result<ProjectManifest, ProjectStoreError>,
+    ) -> HttpResponse {
+        let project = match result {
+            Ok(project) => project,
+            Err(error) => return project_error(error),
+        };
+        let project_id = project.id.to_string();
+        let revision = project.revision;
+        let (event, status) = match self {
+            Self::Created => (
+                AgentEvent::ProjectCreated {
+                    project_id,
+                    revision,
+                },
+                StatusCode::CREATED,
+            ),
+            Self::Updated => (
+                AgentEvent::ProjectUpdated {
+                    project_id,
+                    revision,
+                },
+                StatusCode::OK,
+            ),
+            Self::Archived => (
+                AgentEvent::ProjectArchived {
+                    project_id,
+                    revision,
+                },
+                StatusCode::OK,
+            ),
+        };
+        state.account_sink.record(None, &event);
+        with_etag(project, status)
+    }
+}
+
 fn project_read_response() -> HttpResponseBuilder {
     let mut response = HttpResponse::Ok();
     response
@@ -637,23 +688,13 @@ pub async fn create_project(
             Err(error) => return Ok(project_path_validation_error(error)),
         };
     }
-    let project = match state.project_store.create_with_project_path(
+    let result = state.project_store.create_with_project_path(
         request.name.clone(),
         request.description.clone(),
         project_path,
         bindings,
-    ) {
-        Ok(project) => project,
-        Err(error) => return Ok(project_error(error)),
-    };
-    state.account_sink.record(
-        None,
-        &AgentEvent::ProjectCreated {
-            project_id: project.id.to_string(),
-            revision: project.revision,
-        },
     );
-    Ok(with_etag(project, StatusCode::CREATED))
+    Ok(ProjectChange::Created.response(&state, result))
 }
 
 pub async fn get_project(
@@ -712,12 +753,8 @@ pub async fn patch_project(
     http_request: HttpRequest,
     request: web::Json<PatchProjectRequest>,
 ) -> Result<HttpResponse> {
-    let id = match parse_id(&path) {
-        Ok(id) => id,
-        Err(response) => return Ok(*response),
-    };
-    let expected = match parse_if_match(&http_request) {
-        Ok(revision) => revision,
+    let (id, expected) = match parse_project_edit(&path, &http_request) {
+        Ok(edit) => edit,
         Err(response) => return Ok(*response),
     };
     for sidebar in request
@@ -847,18 +884,7 @@ pub async fn patch_project(
     } else {
         state.project_store.update(&id, expected, mutate)
     };
-    let project = match result {
-        Ok(project) => project,
-        Err(error) => return Ok(project_error(error)),
-    };
-    state.account_sink.record(
-        None,
-        &AgentEvent::ProjectUpdated {
-            project_id: project.id.to_string(),
-            revision: project.revision,
-        },
-    );
-    Ok(with_etag(project, StatusCode::OK))
+    Ok(ProjectChange::Updated.response(&state, result))
 }
 
 pub async fn bind_workspace(
@@ -867,12 +893,8 @@ pub async fn bind_workspace(
     http_request: HttpRequest,
     request: web::Json<WorkspaceMutationRequest>,
 ) -> Result<HttpResponse> {
-    let id = match parse_id(&path) {
-        Ok(id) => id,
-        Err(response) => return Ok(*response),
-    };
-    let expected = match parse_if_match(&http_request) {
-        Ok(revision) => revision,
+    let (id, expected) = match parse_project_edit(&path, &http_request) {
+        Ok(edit) => edit,
         Err(response) => return Ok(*response),
     };
     let workspace = match crate::project_context::validate_project_path_candidate_with_resolver(
@@ -884,7 +906,7 @@ pub async fn bind_workspace(
         Ok(path) => bamboo_config::paths::path_to_display_string(&path),
         Err(error) => return Ok(project_path_validation_error(error)),
     };
-    let project = match state.project_store.bind_workspace(
+    let result = state.project_store.bind_workspace(
         &id,
         expected,
         WorkspaceBinding {
@@ -892,18 +914,8 @@ pub async fn bind_workspace(
             label: request.label.clone(),
             git_common_dir: request.git_common_dir.clone(),
         },
-    ) {
-        Ok(project) => project,
-        Err(error) => return Ok(project_error(error)),
-    };
-    state.account_sink.record(
-        None,
-        &AgentEvent::ProjectUpdated {
-            project_id: project.id.to_string(),
-            revision: project.revision,
-        },
     );
-    Ok(with_etag(project, StatusCode::OK))
+    Ok(ProjectChange::Updated.response(&state, result))
 }
 
 pub async fn unbind_workspace(
@@ -912,29 +924,14 @@ pub async fn unbind_workspace(
     http_request: HttpRequest,
     request: web::Json<WorkspaceMutationRequest>,
 ) -> Result<HttpResponse> {
-    let id = match parse_id(&path) {
-        Ok(id) => id,
+    let (id, expected) = match parse_project_edit(&path, &http_request) {
+        Ok(edit) => edit,
         Err(response) => return Ok(*response),
     };
-    let expected = match parse_if_match(&http_request) {
-        Ok(revision) => revision,
-        Err(response) => return Ok(*response),
-    };
-    let project = match state
+    let result = state
         .project_store
-        .unbind_workspace(&id, expected, &request.path)
-    {
-        Ok(project) => project,
-        Err(error) => return Ok(project_error(error)),
-    };
-    state.account_sink.record(
-        None,
-        &AgentEvent::ProjectUpdated {
-            project_id: project.id.to_string(),
-            revision: project.revision,
-        },
-    );
-    Ok(with_etag(project, StatusCode::OK))
+        .unbind_workspace(&id, expected, &request.path);
+    Ok(ProjectChange::Updated.response(&state, result))
 }
 
 pub async fn project_resources(
@@ -956,26 +953,12 @@ pub async fn archive_project(
     path: web::Path<String>,
     http_request: HttpRequest,
 ) -> Result<HttpResponse> {
-    let id = match parse_id(&path) {
-        Ok(id) => id,
+    let (id, expected) = match parse_project_edit(&path, &http_request) {
+        Ok(edit) => edit,
         Err(response) => return Ok(*response),
     };
-    let expected = match parse_if_match(&http_request) {
-        Ok(revision) => revision,
-        Err(response) => return Ok(*response),
-    };
-    let project = match state.project_store.archive(&id, expected) {
-        Ok(project) => project,
-        Err(error) => return Ok(project_error(error)),
-    };
-    state.account_sink.record(
-        None,
-        &AgentEvent::ProjectArchived {
-            project_id: project.id.to_string(),
-            revision: project.revision,
-        },
-    );
-    Ok(with_etag(project, StatusCode::OK))
+    let result = state.project_store.archive(&id, expected);
+    Ok(ProjectChange::Archived.response(&state, result))
 }
 
 pub async fn unarchive_project(
@@ -983,26 +966,12 @@ pub async fn unarchive_project(
     path: web::Path<String>,
     http_request: HttpRequest,
 ) -> Result<HttpResponse> {
-    let id = match parse_id(&path) {
-        Ok(id) => id,
+    let (id, expected) = match parse_project_edit(&path, &http_request) {
+        Ok(edit) => edit,
         Err(response) => return Ok(*response),
     };
-    let expected = match parse_if_match(&http_request) {
-        Ok(revision) => revision,
-        Err(response) => return Ok(*response),
-    };
-    let project = match state.project_store.unarchive(&id, expected) {
-        Ok(project) => project,
-        Err(error) => return Ok(project_error(error)),
-    };
-    state.account_sink.record(
-        None,
-        &AgentEvent::ProjectUpdated {
-            project_id: project.id.to_string(),
-            revision: project.revision,
-        },
-    );
-    Ok(with_etag(project, StatusCode::OK))
+    let result = state.project_store.unarchive(&id, expected);
+    Ok(ProjectChange::Updated.response(&state, result))
 }
 
 pub async fn legacy_dry_run(
@@ -1034,6 +1003,8 @@ mod summary_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::TestApp as _;
+    use bamboo_infrastructure::test_support::within_secs;
     use std::collections::BTreeSet;
     use std::process::Command;
 
@@ -1043,9 +1014,7 @@ mod tests {
 
     async fn app_state() -> (tempfile::TempDir, web::Data<AppState>) {
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().to_path_buf())
-            .await
-            .expect("test AppState");
+        let state = AppState::for_test(dir.path()).await;
         (dir, web::Data::new(state))
     }
 
@@ -1111,17 +1080,15 @@ mod tests {
         let app = test::init_service(project_app!(state.clone())).await;
         let missing = dir.path().join("missing-project");
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/projects")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/projects",
+                serde_json::json!({
                     "name": "Must not persist",
                     "project_path": missing
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body: Value = test::read_body_json(response).await;
         assert_eq!(
@@ -1139,24 +1106,20 @@ mod tests {
         let child = root.join("nested");
         std::fs::create_dir_all(&child).unwrap();
         for name in ["Alpha", "Beta"] {
-            let response = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri("/projects")
-                    .set_json(serde_json::json!({"name": name, "project_path": root}))
-                    .to_request(),
-            )
-            .await;
+            let response = app
+                .post_json(
+                    "/projects",
+                    serde_json::json!({"name": name, "project_path": root}),
+                )
+                .await;
             assert_eq!(response.status(), StatusCode::CREATED);
         }
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/projects")
-                .set_json(serde_json::json!({"name":"Nested","project_path":child}))
-                .to_request(),
-        )
-        .await;
+        let response = app
+            .post_json(
+                "/projects",
+                serde_json::json!({"name":"Nested","project_path":child}),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body: Value = test::read_body_json(response).await;
         assert_eq!(body["error"]["code"], "project_path_conflict");
@@ -1172,18 +1135,16 @@ mod tests {
         let project_path = dir.path().join("zenith");
         std::fs::create_dir_all(&project_path).unwrap();
 
-        let create = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/projects")
-                .set_json(serde_json::json!({
+        let create = app
+            .post_json(
+                "/projects",
+                serde_json::json!({
                     "name": "Zenith",
                     "description": "first",
                     "project_path": project_path
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(create.status(), StatusCode::CREATED);
         assert_eq!(create.headers().get(header::ETAG).unwrap(), "\"1\"");
         let created: ProjectManifest = test::read_body_json(create).await;
@@ -1204,23 +1165,18 @@ mod tests {
         );
         let home = state.project_store.paths().project_home(&created.id);
         assert!(home.ends_with(created.id.as_str()));
-        let event = tokio::time::timeout(std::time::Duration::from_secs(1), feed.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let event = within_secs(1, feed.recv()).await.unwrap();
         assert!(matches!(
             &event.event,
             AgentEvent::ProjectCreated { project_id, .. } if project_id == created.id.as_str()
         ));
 
-        let missing_precondition = test::call_service(
-            &app,
-            test::TestRequest::patch()
-                .uri(&format!("/projects/{}", created.id))
-                .set_json(serde_json::json!({"name":"Renamed"}))
-                .to_request(),
-        )
-        .await;
+        let missing_precondition = app
+            .patch_json(
+                &format!("/projects/{}", created.id),
+                serde_json::json!({"name":"Renamed"}),
+            )
+            .await;
         assert_eq!(
             missing_precondition.status(),
             StatusCode::PRECONDITION_REQUIRED
@@ -1258,10 +1214,7 @@ mod tests {
         assert_eq!(renamed.section.as_deref(), Some("Development"));
         assert!(renamed.new_chat_worktree);
         assert_eq!(state.project_store.paths().project_home(&renamed.id), home);
-        let updated_event = tokio::time::timeout(std::time::Duration::from_secs(1), feed.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let updated_event = within_secs(1, feed.recv()).await.unwrap();
         assert!(matches!(
             &updated_event.event,
             AgentEvent::ProjectUpdated { project_id, .. } if project_id == renamed.id.as_str()
@@ -1293,11 +1246,7 @@ mod tests {
                     .as_ref()
             )
         );
-        let path_updated_event =
-            tokio::time::timeout(std::time::Duration::from_secs(1), feed.recv())
-                .await
-                .unwrap()
-                .unwrap();
+        let path_updated_event = within_secs(1, feed.recv()).await.unwrap();
         assert!(matches!(
             &path_updated_event.event,
             AgentEvent::ProjectUpdated {
@@ -1326,8 +1275,7 @@ mod tests {
             moved.project_path
         );
 
-        let listed =
-            test::call_service(&app, test::TestRequest::get().uri("/projects").to_request()).await;
+        let listed = app.get("/projects").await;
         assert_eq!(listed.status(), StatusCode::OK);
         let listed: Value = test::read_body_json(listed).await;
         assert_eq!(listed["projects"][0]["id"], renamed.id.to_string());
@@ -1340,13 +1288,9 @@ mod tests {
         let commands = home.join("commands");
         std::fs::create_dir_all(&commands).unwrap();
         std::fs::write(commands.join("private.md"), "TOP-SECRET-VALUE").unwrap();
-        let resources = test::call_service(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/projects/{}/resources", renamed.id))
-                .to_request(),
-        )
-        .await;
+        let resources = app
+            .get(&format!("/projects/{}/resources", renamed.id))
+            .await;
         assert_eq!(resources.status(), StatusCode::OK);
         let body = test::read_body(resources).await;
         let body = String::from_utf8(body.to_vec()).unwrap();
@@ -1385,10 +1329,7 @@ mod tests {
         let archived: ProjectManifest = test::read_body_json(archive).await;
         assert_eq!(archived.status, ProjectStatus::Archived);
         loop {
-            let event = tokio::time::timeout(std::time::Duration::from_secs(1), feed.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let event = within_secs(1, feed.recv()).await.unwrap();
             if matches!(
                 &event.event,
                 AgentEvent::ProjectArchived { project_id, .. }
@@ -1398,14 +1339,12 @@ mod tests {
             }
         }
 
-        let dry_run = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/projects/migrations/legacy/dry-run")
-                .set_json(serde_json::json!({"sessions":[]}))
-                .to_request(),
-        )
-        .await;
+        let dry_run = app
+            .post_json(
+                "/projects/migrations/legacy/dry-run",
+                serde_json::json!({"sessions":[]}),
+            )
+            .await;
         assert_eq!(dry_run.status(), StatusCode::OK);
         drop(dir);
     }
@@ -1498,19 +1437,17 @@ mod tests {
         let index_bytes = std::fs::read(&index_path).unwrap();
         let app = test::init_service(project_app!(state.clone())).await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/projects/migrations/legacy/dry-run")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/projects/migrations/legacy/dry-run",
+                serde_json::json!({
                     "sessions": [{
                         "session_id": "canonical-exact",
                         "workspace_path": alias_child.join("..")
                     }]
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::OK);
         let report: LegacyProjectDryRunReport = test::read_body_json(response).await;
         assert_eq!(report.assignments.len(), 1);
@@ -1545,19 +1482,17 @@ mod tests {
             .unwrap();
         let app = test::init_service(project_app!(state.clone())).await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/projects/migrations/legacy/dry-run")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/projects/migrations/legacy/dry-run",
+                serde_json::json!({
                     "sessions": [{
                         "session_id": "linked-session",
                         "workspace_path": linked_worktree
                     }]
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::OK);
         let report: LegacyProjectDryRunReport = test::read_body_json(response).await;
         assert_eq!(report.assignments.len(), 1);
@@ -1584,11 +1519,10 @@ mod tests {
         );
         let app = test::init_service(project_app!(state)).await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/projects/migrations/legacy/dry-run")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/projects/migrations/legacy/dry-run",
+                serde_json::json!({
                     "sessions": [
                         {
                             "session_id": "main-session",
@@ -1599,10 +1533,9 @@ mod tests {
                             "workspace_path": linked_worktree
                         }
                     ]
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::OK);
         let report: LegacyProjectDryRunReport = test::read_body_json(response).await;
         assert!(report.assignments.is_empty());
@@ -1632,11 +1565,10 @@ mod tests {
         let workspace = workspace.to_string_lossy().into_owned();
         let app = test::init_service(project_app!(state)).await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/projects/migrations/legacy/dry-run")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/projects/migrations/legacy/dry-run",
+                serde_json::json!({
                     "sessions": [
                         {
                             "session_id": "explicit-a",
@@ -1651,10 +1583,9 @@ mod tests {
                             "git_common_dir": "/caller/shared/.git"
                         }
                     ]
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::OK);
         let report: LegacyProjectDryRunReport = test::read_body_json(response).await;
         assert!(report.assignments.is_empty());
@@ -1686,11 +1617,10 @@ mod tests {
         }));
         let app = test::init_service(project_app!(state)).await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/projects/migrations/legacy/dry-run")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/projects/migrations/legacy/dry-run",
+                serde_json::json!({
                     "sessions": [
                         {
                             "session_id": "missing-session",
@@ -1700,10 +1630,9 @@ mod tests {
                             "session_id": "absent-session"
                         }
                     ]
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::OK);
         let report: LegacyProjectDryRunReport = test::read_body_json(response).await;
         assert!(report.assignments.is_empty());

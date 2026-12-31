@@ -198,14 +198,11 @@ mod tests {
             total_tokens: 10000,
             max_context_tokens: 200_000,
             budget_limit: 180_000,
-            truncation_occurred: false,
-            segments_removed: 0,
-            context_pressure: None,
             prompt_cached_tool_outputs: 1,
             prompt_cached_tool_tokens_saved: 42,
             thinking_tokens: 7,
             cache_read_input_tokens: 12_000,
-            provider_prompt_usage: None,
+            ..Default::default()
         };
         let record = TokenUsageRecord::new(
             "2026-06-15T00:00:00Z".to_string(),

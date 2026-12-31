@@ -365,6 +365,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::TestApp as _;
     use actix_web::http::StatusCode as HttpStatusCode;
     use actix_web::{test, web, App, HttpResponse as Resp};
     use governor::clock::FakeRelativeClock;
@@ -620,13 +621,12 @@ mod tests {
 
         // The first 3 requests (burst_size) pass.
         for _ in 0..3 {
-            let res =
-                test::call_service(&app, test::TestRequest::get().uri("/").to_request()).await;
+            let res = app.get("/").await;
             assert_eq!(res.status(), HttpStatusCode::OK);
         }
 
         // The 4th is throttled, with a Retry-After header.
-        let res = test::call_service(&app, test::TestRequest::get().uri("/").to_request()).await;
+        let res = app.get("/").await;
         assert_eq!(res.status(), HttpStatusCode::TOO_MANY_REQUESTS);
         assert!(
             res.headers().contains_key("retry-after"),
@@ -655,10 +655,10 @@ mod tests {
         )
         .await;
 
-        let res = test::call_service(&app, test::TestRequest::get().uri("/").to_request()).await;
+        let res = app.get("/").await;
         assert_eq!(res.status(), HttpStatusCode::OK);
 
-        let res = test::call_service(&app, test::TestRequest::get().uri("/").to_request()).await;
+        let res = app.get("/").await;
         assert_eq!(
             res.status(),
             HttpStatusCode::TOO_MANY_REQUESTS,
@@ -667,7 +667,7 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(60)).await;
 
-        let res = test::call_service(&app, test::TestRequest::get().uri("/").to_request()).await;
+        let res = app.get("/").await;
         assert_eq!(
             res.status(),
             HttpStatusCode::OK,
@@ -706,7 +706,7 @@ mod tests {
         // stack (in the H1/H2 dispatcher), so exercise that conversion directly
         // here via `try_call_service` + `ResponseError::error_response()` instead
         // of `call_service` (which panics on `Err`, since it bypasses that layer).
-        let err = test::try_call_service(&app, test::TestRequest::get().uri("/").to_request())
+        let err = test::try_call_service(&app, crate::test_http::get("/"))
             .await
             .expect_err("extraction failure must reach the caller as an Err");
         let response = err.error_response();

@@ -30,7 +30,7 @@ fn tool_result(messages: &Value, id: &str) -> Value {
 
 fn controlled(body: &Value, probe: &Probe) -> Option<(Value, &'static str)> {
     let tools = body["tools"].as_array()?;
-    if tools.len() == 1 && tools[0]["function"]["name"] == "Task" {
+    if probe.worker_tools(body, &["Task"]) {
         probe.calls.fetch_add(1, Ordering::SeqCst);
         let messages = &body["messages"];
         assert!(messages.to_string().contains(TITLE));
@@ -334,7 +334,7 @@ async fn run_round(f: &Fixture, round: u64, message: String) -> (Value, Value) {
         "message":message,"model":"ticket-model","provider":"openai",
         "model_ref":{"provider":"openai","model":"ticket-model"}});
     let admitted = post(&f.client, &f.base, "/chat", &human).await;
-    let store = SessionStoreV2::new(f.data.clone()).await.unwrap();
+    let store = SessionStoreV2::for_test(f.data.clone()).await;
     let marker = [
         "DISPATCHED:",
         "REWORK_DISPATCHED:",
@@ -343,11 +343,7 @@ async fn run_round(f: &Fixture, round: u64, message: String) -> (Value, Value) {
     ][round as usize];
     tokio::time::timeout(Duration::from_secs(45), async {
         loop {
-            let root = store
-                .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-                .await
-                .unwrap()
-                .unwrap();
+            let root = store.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
             assert_ne!(
                 root.last_run_status().as_deref(),
                 Some("error"),
@@ -551,12 +547,8 @@ async fn actual_supervisor_rejects_reworks_verifies_and_waits_for_exact_user_acc
 async fn standard_supervisor_keeps_plain_chat_separate_and_replays_explicit_work_ingress() {
     let mut f = Fixture::new().await;
     select_mode(&f, "standard").await;
-    let store = SessionStoreV2::new(f.data.clone()).await.unwrap();
-    let mut before = store
-        .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let store = SessionStoreV2::for_test(f.data.clone()).await;
+    let mut before = store.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
     // This fixture isolates durable admission from execution. A Root parked
     // for a managed update still accepts Inbox deliveries, but no Host may
     // take its activation before the planned resume.
@@ -629,11 +621,7 @@ async fn standard_supervisor_keeps_plain_chat_separate_and_replays_explicit_work
         "an exact referenced retry cannot publish another Human or Ticket commit"
     );
 
-    let after = store
-        .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let after = store.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
     assert_eq!(
         after.supervisor_incarnation_id(),
         before.supervisor_incarnation_id()

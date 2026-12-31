@@ -2395,11 +2395,7 @@ mod tests {
     }
 
     fn binding(path: &Path) -> WorkspaceBinding {
-        WorkspaceBinding {
-            path: path.to_string_lossy().into_owned(),
-            label: None,
-            git_common_dir: None,
-        }
+        WorkspaceBinding::path_only(path.to_string_lossy().into_owned())
     }
 
     fn retired_memory_key_field() -> String {
@@ -3147,22 +3143,14 @@ mod tests {
             .bind_workspace(
                 &project_a.id,
                 project_a.revision,
-                WorkspaceBinding {
-                    path: workspace_a.to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                },
+                WorkspaceBinding::path_only(workspace_a.to_string_lossy().into_owned()),
             )
             .unwrap();
         store
             .bind_workspace(
                 &project_b.id,
                 project_b.revision,
-                WorkspaceBinding {
-                    path: workspace_b.to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                },
+                WorkspaceBinding::path_only(workspace_b.to_string_lossy().into_owned()),
             )
             .unwrap();
 

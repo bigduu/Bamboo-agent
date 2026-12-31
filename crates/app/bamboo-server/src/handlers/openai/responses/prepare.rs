@@ -4,29 +4,17 @@ use crate::{app_state::AppState, error::AppError};
 
 use super::super::helpers::{
     convert_messages, convert_responses_tools, has_responses_prompt_cache_breakpoint,
-    parse_parallel_tool_calls, parse_reasoning_effort, parse_responses_request_options,
-    responses_input_to_chat_messages,
+    parse_responses_request_options, responses_input_to_chat_messages,
 };
 use super::super::types::ResponsesCreateRequest;
-use super::PreparedResponsesRequest;
 use crate::handlers::llm_compat::usage::{estimate_prompt_tokens, estimate_text_tokens};
+use crate::handlers::openai::forward::{self, Endpoint, PreparedRequest};
 
 pub(super) async fn prepare_request(
     app_state: &web::Data<AppState>,
     request: ResponsesCreateRequest,
-) -> Result<PreparedResponsesRequest, AppError> {
-    let requested_model = request.model.trim().to_string();
-    if requested_model.is_empty() || requested_model == "default" {
-        return Err(AppError::BadRequest(
-            "model is required (do not use 'default')".to_string(),
-        ));
-    }
-
-    // Parse "provider/model" format for cross-provider routing.
-    let (provider_name, resolved_model) = match requested_model.split_once('/') {
-        Some((p, m)) if !p.is_empty() && !m.is_empty() => (Some(p.to_string()), m.to_string()),
-        _ => (None, requested_model),
-    };
+) -> Result<PreparedRequest, AppError> {
+    let (provider_name, resolved_model) = forward::parse_model(&request.model)?;
 
     let instructions = request
         .instructions
@@ -39,8 +27,8 @@ pub(super) async fn prepare_request(
     let input_messages = responses_input_to_chat_messages(request.input)?;
 
     if input_messages.is_empty() && instructions.is_none() {
-        return Err(AppError::BadRequest(
-            "Missing `input`: at least one message is required".to_string(),
+        return Err(AppError::bad_request(
+            "Missing `input`: at least one message is required",
         ));
     }
 
@@ -50,19 +38,13 @@ pub(super) async fn prepare_request(
         .as_ref()
         .map(|_| internal_messages.clone());
     let config_snapshot = app_state.config.read().await.clone();
-    bamboo_engine::message_hooks::apply_message_preflight_hooks(
-        Some(app_state.session_store.as_ref() as &dyn bamboo_agent_core::storage::AttachmentReader),
+    forward::preflight(
+        app_state,
         &config_snapshot,
-        resolved_model.as_str(),
+        &resolved_model,
         &mut internal_messages,
     )
-    .await
-    .map_err(|error| match error {
-        bamboo_engine::message_hooks::HookError::Unsupported(msg) => AppError::BadRequest(msg),
-        bamboo_engine::message_hooks::HookError::InvalidConfig(msg) => {
-            AppError::InternalError(anyhow::anyhow!(msg))
-        }
-    })?;
+    .await?;
     let raw_input_with_cache_breakpoints = match (
         raw_input_with_cache_breakpoints,
         internal_messages_before_preflight,
@@ -82,10 +64,8 @@ pub(super) async fn prepare_request(
             .and_then(|value| value.as_u64())
             .map(|value| value as u32)
     });
-    let reasoning_effort = parse_reasoning_effort(&request.parameters);
-    let parallel_tool_calls = parse_parallel_tool_calls(&request.parameters);
+    let mut options = forward::request_options(&request.parameters);
     let mut responses_options = parse_responses_request_options(&request.parameters);
-    responses_options.instructions = instructions.clone();
     responses_options.raw_input_with_cache_breakpoints = raw_input_with_cache_breakpoints;
 
     let estimated_prompt_tokens = estimate_prompt_tokens(&internal_messages).saturating_add(
@@ -95,17 +75,17 @@ pub(super) async fn prepare_request(
             .unwrap_or(0),
     );
 
-    Ok(PreparedResponsesRequest {
+    responses_options.instructions = instructions;
+    options.responses = Some(responses_options);
+    Ok(PreparedRequest {
+        endpoint: Endpoint::Responses,
         resolved_model,
         provider_name,
         internal_messages,
         internal_tools,
         max_tokens,
-        reasoning_effort,
-        parallel_tool_calls,
-        responses_options,
+        options,
         estimated_prompt_tokens,
-        request_session_id: None,
     })
 }
 

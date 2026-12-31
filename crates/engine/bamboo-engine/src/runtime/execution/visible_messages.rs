@@ -850,11 +850,7 @@ mod tests {
         }
         assert_eq!(
             complete.selected_live_output().unwrap().provider_usage,
-            Some(TokenUsage {
-                prompt_tokens: 24,
-                completion_tokens: 0,
-                total_tokens: 24
-            })
+            Some(TokenUsage::from_counts(24, 0))
         );
         assert!(incomplete
             .selected_live_output()

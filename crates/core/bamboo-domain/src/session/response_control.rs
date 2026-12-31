@@ -88,9 +88,7 @@ impl ResponseOccurrence {
                 session.messages.iter().rev().any(|message| {
                     self.matches_permission_result(message, generation)
                         && message
-                            .metadata
-                            .as_ref()
-                            .and_then(|metadata| metadata.get(PERMISSION_CONTINUATION_CLAIM_KEY))
+                            .metadata_value(PERMISSION_CONTINUATION_CLAIM_KEY)
                             .and_then(serde_json::Value::as_str)
                             == Some(generation)
                 })
@@ -105,23 +103,17 @@ impl ResponseOccurrence {
 /// metadata before replacing that content with the selected response.
 pub fn permission_request_generation(message: &Message) -> Option<String> {
     message
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("permission_request"))
+        .metadata_value("permission_request")
         .and_then(|request| request.get("request_generation"))
         .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|generation| !generation.is_empty())
-        .map(ToOwned::to_owned)
+        .and_then(crate::trim_nonempty_owned)
         .or_else(|| {
             serde_json::from_str::<serde_json::Value>(&message.content)
                 .ok()?
                 .get("permission_request")?
                 .get("request_generation")?
                 .as_str()
-                .map(str::trim)
-                .filter(|generation| !generation.is_empty())
-                .map(ToOwned::to_owned)
+                .and_then(crate::trim_nonempty_owned)
         })
 }
 

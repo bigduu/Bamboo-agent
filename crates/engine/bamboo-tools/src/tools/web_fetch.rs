@@ -5,7 +5,7 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::json;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 const MAX_RESPONSE_BYTES: usize = 1_000_000;
@@ -15,10 +15,14 @@ const MAX_REDIRECTS: usize = 10;
 
 // Static, compile-time-constant patterns: compile each exactly once and reuse.
 // `expect` is safe here because the patterns are hardcoded and verified valid.
-static SCRIPT_RE: OnceLock<Regex> = OnceLock::new();
-static STYLE_RE: OnceLock<Regex> = OnceLock::new();
-static TAG_RE: OnceLock<Regex> = OnceLock::new();
-static WHITESPACE_RE: OnceLock<Regex> = OnceLock::new();
+static SCRIPT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<script[^>]*>.*?</script>").expect("valid static regex"));
+static STYLE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<style[^>]*>.*?</style>").expect("valid static regex"));
+static TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<[^>]+>").expect("valid static regex"));
+static WHITESPACE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[ \t\n\r]+").expect("valid static regex"));
 
 #[derive(Debug, Deserialize)]
 struct WebFetchArgs {
@@ -34,21 +38,10 @@ impl WebFetchTool {
     }
 
     fn strip_html(input: &str) -> Result<String, ToolError> {
-        let script_re = SCRIPT_RE.get_or_init(|| {
-            Regex::new(r"(?is)<script[^>]*>.*?</script>").expect("valid static regex")
-        });
-        let style_re = STYLE_RE.get_or_init(|| {
-            Regex::new(r"(?is)<style[^>]*>.*?</style>").expect("valid static regex")
-        });
-        let tag_re =
-            TAG_RE.get_or_init(|| Regex::new(r"(?is)<[^>]+>").expect("valid static regex"));
-        let whitespace_re =
-            WHITESPACE_RE.get_or_init(|| Regex::new(r"[ \t\n\r]+").expect("valid static regex"));
-
-        let without_scripts = script_re.replace_all(input, " ");
-        let without_styles = style_re.replace_all(&without_scripts, " ");
-        let without_tags = tag_re.replace_all(&without_styles, " ");
-        Ok(whitespace_re
+        let without_scripts = SCRIPT_RE.replace_all(input, " ");
+        let without_styles = STYLE_RE.replace_all(&without_scripts, " ");
+        let without_tags = TAG_RE.replace_all(&without_styles, " ");
+        Ok(WHITESPACE_RE
             .replace_all(&without_tags, " ")
             .trim()
             .to_string())
@@ -131,7 +124,7 @@ impl WebFetchTool {
     async fn validate_and_resolve(url: &url::Url) -> Result<(String, Vec<SocketAddr>), ToolError> {
         let host = url
             .host_str()
-            .ok_or_else(|| ToolError::InvalidArguments("URL must include a host".to_string()))?;
+            .ok_or_else(|| ToolError::invalid_arguments("URL must include a host"))?;
         if Self::is_disallowed_host(host) {
             return Err(ToolError::Execution(format!(
                 "Refusing to fetch restricted host: {}",
@@ -248,8 +241,8 @@ impl Tool for WebFetchTool {
             loop {
                 let scheme = current_url.scheme();
                 if scheme != "http" && scheme != "https" {
-                    return Err(ToolError::InvalidArguments(
-                        "Only http/https URLs are allowed".to_string(),
+                    return Err(ToolError::invalid_arguments(
+                        "Only http/https URLs are allowed",
                     ));
                 }
 
@@ -301,7 +294,7 @@ impl Tool for WebFetchTool {
         };
         let response = tokio::time::timeout(Duration::from_secs(30), fetch)
             .await
-            .map_err(|_| ToolError::Execution("WebFetch timed out after 30s".to_string()))??;
+            .map_err(|_| ToolError::execution("WebFetch timed out after 30s"))??;
 
         let status = response.status().as_u16();
         let mut stream = response.bytes_stream();
@@ -327,19 +320,20 @@ impl Tool for WebFetchTool {
         let text = Self::strip_html(&body)?;
         let excerpt: String = text.chars().take(20_000).collect();
 
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result: json!({
-                "url": parsed.url,
-                "status": status,
-                "prompt": parsed.prompt,
-                "content": excerpt,
-                "response_truncated": response_truncated,
-            })
-            .to_string(),
-            display_preference: Some("Collapsible".to_string()),
-            images: Vec::new(),
-        }))
+        Ok(ToolOutcome::Completed(
+            ToolResult::text(
+                true,
+                json!({
+                    "url": parsed.url,
+                    "status": status,
+                    "prompt": parsed.prompt,
+                    "content": excerpt,
+                    "response_truncated": response_truncated,
+                })
+                .to_string(),
+            )
+            .with_display_preference("Collapsible"),
+        ))
     }
 }
 

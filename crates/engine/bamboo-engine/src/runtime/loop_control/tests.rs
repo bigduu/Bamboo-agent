@@ -1,7 +1,7 @@
 use super::*;
 use async_trait::async_trait;
 use bamboo_agent_core::storage::Storage;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+use bamboo_agent_core::tools::ToolCall;
 use bamboo_domain::{Role, RuntimeSessionPersistence};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -20,11 +20,8 @@ impl Harness {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let session = Session::new("self-control-service", "synthetic-only");
-        let storage: Arc<dyn Storage> = Arc::new(
-            bamboo_storage::SessionStoreV2::new(dir.path().into())
-                .await
-                .unwrap(),
-        );
+        let storage: Arc<dyn Storage> =
+            bamboo_storage::SessionStoreV2::shared_for_test(dir.path()).await;
         storage.save_session(&session).await.unwrap();
         let router = crate::session_activation::SessionActivationRouter::new();
         let registration = router
@@ -112,14 +109,11 @@ impl Harness {
         let call_id = format!("self-control-{}", self.next_call);
         self.session.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: call_id.clone(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "loop_control".into(),
-                    arguments: json,
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                call_id.clone(),
+                "loop_control",
+                json,
+            )]),
         ));
         apply_current(
             &mut self.session,
@@ -210,12 +204,7 @@ async fn self_control_starts_only_on_command_and_charges_all_previous_rounds() {
     let state = h.state();
     assert_eq!((state.iterations_started, state.rounds_started), (1, 6));
     assert_eq!(state.control.unwrap().applied_revision, 1);
-    let durable = h
-        .storage
-        .load_session(&h.session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = h.storage.expect_session(&h.session.id).await;
     assert!(durable
         .messages
         .iter()
@@ -425,12 +414,7 @@ async fn self_control_escaped_objective_update_rejects_before_corrupting_state()
         before,
         "failed edit must leave a readable active state"
     );
-    let durable = h
-        .storage
-        .load_session(&h.session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = h.storage.expect_session(&h.session.id).await;
     assert_eq!(
         counted_loop::read_loop_state(&durable).unwrap().unwrap(),
         before
@@ -568,23 +552,13 @@ async fn self_control_missing_expired_replaced_and_child_owners_fail_before_chec
             }
             _ => unreachable!(),
         }
-        let durable_before = h
-            .storage
-            .load_session(&h.session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable_before = h.storage.expect_session(&h.session.id).await;
         assert!(h
             .command_with_flags(&start("A", 1, 3), 0, false, false)
             .await
             .is_err());
         assert!(counted_loop::read_loop_state(&h.session).unwrap().is_none());
-        let durable_after = h
-            .storage
-            .load_session(&h.session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable_after = h.storage.expect_session(&h.session.id).await;
         assert_eq!(
             serde_json::to_value(durable_after).unwrap(),
             serde_json::to_value(durable_before).unwrap()
@@ -651,12 +625,7 @@ async fn self_control_uncertain_command_checkpoint_retains_pair_and_fences_the_g
             .await
             .unwrap();
         assert_eq!(h.state().status, LoopStatus::Failed);
-        let durable = h
-            .storage
-            .load_session(&h.session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = h.storage.expect_session(&h.session.id).await;
         assert_eq!(
             counted_loop::read_loop_state(&durable)
                 .unwrap()
@@ -780,12 +749,7 @@ async fn self_control_pending_objective_allows_bound_only_tightening_without_ear
         );
         assert_eq!(control.operations.len(), 3);
         assert_eq!(control.operations.last().unwrap().receipt, receipt);
-        let durable = h
-            .storage
-            .load_session(&h.session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = h.storage.expect_session(&h.session.id).await;
         assert_eq!(
             counted_loop::read_loop_state(&durable).unwrap().unwrap(),
             tightened
@@ -923,12 +887,7 @@ async fn self_control_bound_only_tightening_cannot_strand_an_existing_pending_ob
             pending_b,
             "no ledger or receipt change on a rejected tightening"
         );
-        let durable = h
-            .storage
-            .load_session(&h.session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = h.storage.expect_session(&h.session.id).await;
         assert_eq!(
             counted_loop::read_loop_state(&durable).unwrap().unwrap(),
             pending_b

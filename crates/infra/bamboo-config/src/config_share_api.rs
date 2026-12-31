@@ -4,6 +4,7 @@
 //! presence check closes the automatic-authentication boundary; its value is
 //! never exported, retained, or logged.
 
+use crate::config_store::invalid_config;
 use std::path::Path;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -287,7 +288,7 @@ pub fn apply_config_share(
         expected,
         |snapshot| {
             if preview_token(share_string, snapshot) != token {
-                return Err(ConfigStoreError::Validation("share preview changed".into()));
+                return Err(invalid_config("share preview changed"));
             }
             prepare_import(&bundle, choices, snapshot).map_err(|error| {
                 ConfigStoreError::Validation(
@@ -730,19 +731,7 @@ fn merge_scenarios(current: &mut Config, plan: &ShareBundle) -> Result<(), Share
             .scenarios
             .get(&ShareScenario::Chat)
             .ok_or(ShareApiError::Invalid)?;
-        current.defaults = Some(DefaultsConfig {
-            chat: model_ref(chat, None),
-            fast: None,
-            task_summary: None,
-            vision: None,
-            memory_background: None,
-            planning: None,
-            search: None,
-            code_review: None,
-            work_review: None,
-            sub_agent: None,
-            subagent_models: Default::default(),
-        });
+        current.defaults = Some(DefaultsConfig::for_chat(model_ref(chat, None)));
     }
     let defaults = current.defaults.as_mut().ok_or(ShareApiError::Invalid)?;
     for (scenario, reference) in &plan.scenarios {

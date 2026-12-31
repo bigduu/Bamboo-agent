@@ -18,7 +18,7 @@ impl Fixture {
         let temp = tempfile::tempdir().unwrap();
         // macOS /var is a symlink; the configured capability root is canonical.
         let home = temp.path().canonicalize().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.clone()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.clone()).await;
         let root = Session::new("snapshot-root", "model");
         store.save_session(&root).await.unwrap();
         Self {
@@ -462,7 +462,7 @@ async fn unavailable_runtime_does_not_hide_known_authority_corruption_or_other_b
 /// those older rows as current execution authority.
 async fn advance_model_metadata(f: &Fixture) {
     for model in ["second-model", "third-model"] {
-        let mut root = f.store.load_session(&f.root.id).await.unwrap().unwrap();
+        let mut root = f.store.expect_session(&f.root.id).await;
         root.model = model.into();
         root.metadata_version += 1;
         root.updated_at = Utc::now();
@@ -480,12 +480,7 @@ async fn historical_metadata_observations_keep_host_topology_without_runtime_cla
                 .get_or_create_default_supervisor("model")
                 .await
                 .unwrap();
-            f.root = f
-                .store
-                .load_session(&receipt.session_id)
-                .await
-                .unwrap()
-                .unwrap();
+            f.root = f.store.expect_session(&receipt.session_id).await;
         }
         // Include an initialized Root: both own and ancestor observations can
         // lag after a normal model write. Historical completed/cancelled Children
@@ -516,7 +511,7 @@ async fn historical_metadata_observations_keep_host_topology_without_runtime_cla
         }
         let root_row_revision = title_row(&f, &f.root.id).await.revision;
         advance_model_metadata(&f).await;
-        let latest = f.store.load_session(&f.root.id).await.unwrap().unwrap();
+        let latest = f.store.expect_session(&f.root.id).await;
         let fresh = f.child("current-child", &latest).await;
         f.store.ensure_actor(&fresh.id).await.unwrap();
         let before = durable_tree(&f.home);
@@ -550,7 +545,7 @@ async fn historical_metadata_observations_keep_host_topology_without_runtime_cla
                 }
             );
         }
-        let reopened = SessionStoreV2::new(f.home.clone()).await.unwrap();
+        let reopened = SessionStoreV2::for_test(f.home.clone()).await;
         let restored = reopened
             .actor_subtree_snapshot(
                 ActorSnapshotPrincipal::host_owner(),
@@ -673,7 +668,7 @@ async fn title_save_keeps_initialized_child_ancestor_observation_coherent() {
     f.snapshot(&f.root.id, ActorSnapshotLimits::default())
         .await
         .unwrap();
-    let mut renamed = f.store.load_session(&f.root.id).await.unwrap().unwrap();
+    let mut renamed = f.store.expect_session(&f.root.id).await;
     renamed.title = "Renamed root".into();
     renamed.title_generated = true;
     renamed.title_version += 1;
@@ -770,10 +765,7 @@ async fn presentation_observations_preserve_live_fences(mutation: SessionPresent
     for id in ids {
         before.push(title_row(&f, id).await);
     }
-    let renamed = change_presentation(
-        f.store.load_session(&parent.id).await.unwrap().unwrap(),
-        mutation,
-    );
+    let renamed = change_presentation(f.store.expect_session(&parent.id).await, mutation);
     f.store
         .save_presentation_metadata_committed(&renamed, mutation)
         .await
@@ -844,7 +836,7 @@ async fn presentation_observations_reject_preexisting_damage(
             })
             .await;
         }
-        let current = f.store.load_session(&f.root.id).await.unwrap().unwrap();
+        let current = f.store.expect_session(&f.root.id).await;
         let before = durable_tree(&f.home);
         assert!(
             f.store.validate_title_observations(&current).await.is_err(),
@@ -896,7 +888,7 @@ async fn presentation_observations_reject_counter_gaps(mutation: SessionPresenta
     f.activate(&f.root.id).await;
     // Two unseen metadata revisions may hide Project A→B→A. A title
     // operation must not bless that already-stale observation as harmless.
-    let mut previous = f.store.load_session(&f.root.id).await.unwrap().unwrap();
+    let mut previous = f.store.expect_session(&f.root.id).await;
     previous.metadata_version += 2;
     f.store.save_session(&previous).await.unwrap();
     let before = durable_tree(&f.home);
@@ -971,6 +963,59 @@ async fn presentation_commits_reject_unrelated_changes_without_publication() {
 }
 
 #[tokio::test]
+async fn pin_retry_after_reopening_with_a_failed_search_rebuild() -> io::Result<()> {
+    let f = Fixture::new().await;
+    let mut cases = Vec::new();
+    for id in ["first-pin", "second-pin"] {
+        let mut root = Session::new(id, "model");
+        root.add_message(bamboo_domain::Message::user("Retainedneedle"));
+        f.store.save_session(&root).await?;
+        f.store.flush_search_index().await;
+        let marker = f
+            .home
+            .join("sessions")
+            .join(id)
+            .join(SEARCH_INDEX_REVISION_FILE);
+        let backup = marker.with_extension("previous");
+        let previous = fs::read(&marker).await?;
+        fs::rename(&marker, &backup).await?;
+        fs::create_dir(&marker).await?;
+        let pin = SessionPresentationMutation::Pinned;
+        let candidate = change_presentation(f.store.load_session(id).await?.unwrap(), pin);
+        assert!(f
+            .store
+            .save_presentation_metadata_committed(&candidate, pin)
+            .await
+            .is_err());
+        cases.push((id, marker, backup, previous));
+    }
+    let hits = f.store.search_index().search("Retainedneedle", 10).await?;
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().all(|hit| !hit.pinned));
+    drop(f.store);
+
+    let store = SessionStoreV2::new(f.home.clone()).await?;
+    assert!(store.rebuild_search_index().await.is_err());
+    for (id, marker, backup, previous) in cases {
+        let saved = store.load_session(id).await?.unwrap();
+        assert!(saved.pinned && store.get_index_entry(id).await.unwrap().pinned);
+        assert!(store.confirm_unchanged_pin(&saved).await.is_err(), "{id}");
+        fs::remove_dir(&marker).await?;
+        fs::rename(&backup, &marker).await?;
+        store.confirm_unchanged_pin(&saved).await?;
+        store.flush_search_index().await;
+        let hits = store.search_index().search("Retainedneedle", 10).await?;
+        assert!(hits.iter().any(|hit| hit.session_id == id && hit.pinned));
+        let repaired = fs::read(&marker).await?;
+        assert_ne!(repaired, previous);
+        store.confirm_unchanged_pin(&saved).await?;
+        assert_eq!(fs::read(&marker).await?, repaired);
+        assert_eq!(store.load_session(id).await?.unwrap().metadata_version, 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn pinned_observations_report_partial_io_and_reject_incomplete_noop() {
     use super::default_actor_context_tests::DefaultWriteHook;
 
@@ -990,7 +1035,7 @@ async fn pinned_observations_report_partial_io_and_reject_incomplete_noop() {
         .await
         .is_err());
     *f.store.default_write_hook.lock().unwrap() = None;
-    let current = f.store.load_session(&f.root.id).await.unwrap().unwrap();
+    let current = f.store.expect_session(&f.root.id).await;
     assert!(current.pinned);
     assert_eq!(current.metadata_version, 1);
     assert_eq!(title_row(&f, &f.root.id).await, before);
@@ -1000,6 +1045,7 @@ async fn pinned_observations_report_partial_io_and_reject_incomplete_noop() {
         .validate_presentation_metadata_observations(&current)
         .await
         .is_err());
+    assert!(f.store.confirm_unchanged_pin(&current).await.is_err());
     assert_eq!(durable_tree(&f.home), durable);
 }
 
@@ -1022,7 +1068,7 @@ async fn title_observations_preserve_absence_and_legacy_root_spelling() {
             .await;
     }
     f.store.ensure_actor(&f.root.id).await.unwrap();
-    let legacy = f.store.load_session(&f.root.id).await.unwrap().unwrap();
+    let legacy = f.store.expect_session(&f.root.id).await;
     assert!(legacy.root_session_id.is_empty());
     f.store.validate_title_observations(&legacy).await.unwrap();
     let mut next = rename_title(legacy);
@@ -1037,7 +1083,7 @@ async fn title_observations_preserve_absence_and_legacy_root_spelling() {
 async fn title_observations_noop_reloads_instead_of_trusting_caller_snapshot() {
     let f = Fixture::new().await;
     f.store.ensure_actor(&f.root.id).await.unwrap();
-    let old = f.store.load_session(&f.root.id).await.unwrap().unwrap();
+    let old = f.store.expect_session(&f.root.id).await;
     let next = rename_title(old.clone());
     f.store.save_manual_title(&next).await.unwrap();
     let before = durable_tree(&f.home);
@@ -1086,7 +1132,7 @@ async fn title_observations_report_partial_io_and_validate_noop_truthfully() {
         f.store.ensure_actor(&f.root.id).await.unwrap();
         let activation = f.activate(&child.id).await;
         let child_row_before = title_row(&f, &child.id).await;
-        let old = f.store.load_session(&f.root.id).await.unwrap().unwrap();
+        let old = f.store.expect_session(&f.root.id).await;
         let mut next = rename_title(old.clone());
         next.title = "Next requested title".into();
         let hook = DefaultWriteHook::install(&f.store, file, phase, true);
@@ -1095,7 +1141,7 @@ async fn title_observations_report_partial_io_and_validate_noop_truthfully() {
             f.store.save_manual_title(&next).await.is_err(),
             "{file}: must report write failure"
         );
-        let current = f.store.load_session(&f.root.id).await.unwrap().unwrap();
+        let current = f.store.expect_session(&f.root.id).await;
         assert_eq!(current.title == next.title, new_title_visible);
         let before_validation = durable_tree(&f.home);
         let validation = f.store.validate_title_observations(&current).await;
@@ -1171,7 +1217,7 @@ async fn title_failed_refresh_cannot_hide_later_project_aba_from_live_fences() {
             fences.push(f.activate(&f.root.id).await.fence());
         }
         fences.push(f.activate(&child.id).await.fence());
-        let next = rename_title(f.store.load_session(&f.root.id).await.unwrap().unwrap());
+        let next = rename_title(f.store.expect_session(&f.root.id).await);
         let hook = DefaultWriteHook::install(
             &f.store,
             "actor-authority.json",
@@ -1180,7 +1226,7 @@ async fn title_failed_refresh_cannot_hide_later_project_aba_from_live_fences() {
         );
         hook.release();
         assert!(f.store.save_manual_title(&next).await.is_err());
-        let mut current = f.store.load_session(&f.root.id).await.unwrap().unwrap();
+        let mut current = f.store.expect_session(&f.root.id).await;
         for project in [Some("project-b"), None] {
             match project {
                 Some(project) => current.set_project_id_meta(project),
@@ -1209,7 +1255,7 @@ async fn title_commit_rejects_non_title_change_in_loaded_snapshot_window() {
     let f = Fixture::new().await;
     let child = f.child("title-concurrent-child", &f.root).await;
     f.store.ensure_actor(&child.id).await.unwrap();
-    let old = f.store.load_session(&f.root.id).await.unwrap().unwrap();
+    let old = f.store.expect_session(&f.root.id).await;
     let mut concurrent = old.clone();
     concurrent.model = "new concurrent model".into();
     f.store.save_runtime_state(&concurrent).await.unwrap();
@@ -1217,12 +1263,7 @@ async fn title_commit_rejects_non_title_change_in_loaded_snapshot_window() {
     assert!(f.store.save_manual_title(&rename_title(old)).await.is_err());
     assert_eq!(durable_tree(&f.home), before);
     assert_eq!(
-        f.store
-            .load_session(&f.root.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .model,
+        f.store.expect_session(&f.root.id).await.model,
         concurrent.model
     );
     f.snapshot(&f.root.id, ActorSnapshotLimits::default())
@@ -1234,7 +1275,7 @@ async fn title_commit_rejects_non_title_change_in_loaded_snapshot_window() {
 async fn title_commit_rejects_equal_nonzero_version_from_another_title_writer() {
     let f = Fixture::new().await;
     f.store.ensure_actor(&f.root.id).await.unwrap();
-    let old = f.store.load_session(&f.root.id).await.unwrap().unwrap();
+    let old = f.store.expect_session(&f.root.id).await;
     let mut committed = rename_title(old.clone());
     committed.title = "Other title writer".into();
     f.store.save_manual_title(&committed).await.unwrap();
@@ -1273,7 +1314,7 @@ async fn title_commit_checks_newer_runtime_even_when_stale_main_matches() {
         // Generic saves still publish the two canonical files in order.
         // Interrupt that path to retain the newer runtime on disk.
         assert!(f.store.save_session(&second).await.is_err());
-        let current = f.store.load_session(&first.id).await.unwrap().unwrap();
+        let current = f.store.expect_session(&first.id).await;
         assert_eq!(current.metadata_version, second.metadata_version);
         let before = durable_tree(&f.home);
         // This stale caller exactly matches Main, but must not roll newer
@@ -1304,7 +1345,7 @@ async fn title_manual_intent_does_not_reclassify_generic_full_frame_saves() {
     assert!(f.store.save_manual_title(&frame).await.is_err());
     assert_eq!(durable_tree(&f.home), before);
     f.store.save_session(&frame).await.unwrap();
-    let current = f.store.load_session(&frame.id).await.unwrap().unwrap();
+    let current = f.store.expect_session(&frame.id).await;
     assert_eq!(current.title, frame.title);
     assert_eq!(
         current.messages.last().unwrap().content,
@@ -1351,7 +1392,7 @@ async fn complete_134_actor_tree_survives_restart_and_leaves_cold_authority_unkn
         .directory("node-000")
         .join("actor-authority.initialized.json")
         .exists());
-    let reopened = SessionStoreV2::new(f.home.clone()).await.unwrap();
+    let reopened = SessionStoreV2::for_test(f.home.clone()).await;
     let restarted = reopened
         .actor_subtree_snapshot(
             ActorSnapshotPrincipal::host_owner(),
@@ -1380,7 +1421,7 @@ async fn complete_134_actor_tree_survives_restart_and_leaves_cold_authority_unkn
     ));
     let mut hooks = Vec::new();
     for node in &first.nodes {
-        let mut session = f.store.load_session(&node.actor_id).await.unwrap().unwrap();
+        let mut session = f.store.expect_session(&node.actor_id).await;
         add_private_history(&mut session);
         f.store.save_session(&session).await.unwrap();
         let path = f.directory(&node.actor_id).join("session.json");
@@ -1402,7 +1443,7 @@ async fn complete_134_actor_tree_survives_restart_and_leaves_cold_authority_unkn
     assert_eq!(selected.snapshot_id, selected_later.snapshot_id);
     assert_eq!(selected.nodes, selected_later.nodes);
     assert_eq!(large.stream_cursor, selected_later.stream_cursor);
-    let reopened = SessionStoreV2::new(f.home.clone()).await.unwrap();
+    let reopened = SessionStoreV2::for_test(f.home.clone()).await;
     assert_eq!(
         large,
         reopened
@@ -2044,7 +2085,7 @@ async fn cancelled_child_writer_retains_root_lock_until_physical_commit() {
     first.metadata_version += 1;
     second.title = "second committed".into();
     second.metadata_version += 1;
-    let other = Arc::new(SessionStoreV2::new(f.home.clone()).await.unwrap());
+    let other = SessionStoreV2::shared_for_test(f.home.clone()).await;
     let hook = DefaultWriteHook::install(
         &f.store,
         "session.json",
@@ -2621,7 +2662,7 @@ fn competing_snapshot_writer(
 #[tokio::test]
 async fn compact_started_reader_keeps_actual_guards_after_caller_abort_then_writer_reopens() {
     let f = Fixture::new().await;
-    let second = Arc::new(SessionStoreV2::new(f.home.clone()).await.unwrap());
+    let second = SessionStoreV2::shared_for_test(f.home.clone()).await;
     let hook = MainReadHook::install(&f.directory(&f.root.id).join("session.json"), true);
     let _release = ReleaseMain(hook.clone());
     let (store, root) = (f.store.clone(), f.root.id.clone());
@@ -2651,8 +2692,8 @@ async fn compact_started_reader_keeps_actual_guards_after_caller_abort_then_writ
     done.recv_timeout(MAIN_DEADLINE).unwrap();
     writer.join().unwrap();
     hook.completed();
-    let reopened = SessionStoreV2::new(f.home.clone()).await.unwrap();
-    let saved = reopened.load_session(&f.root.id).await.unwrap().unwrap();
+    let reopened = SessionStoreV2::for_test(f.home.clone()).await;
+    let saved = reopened.expect_session(&f.root.id).await;
     assert_eq!(
         saved.messages.last().unwrap().content,
         "after actual reader finished"
@@ -2713,8 +2754,8 @@ fn compact_started_reader_keeps_guards_after_whole_runtime_shutdown() {
         .unwrap();
     independent.block_on(async {
         assert!(request.await.unwrap_err().is_cancelled());
-        let reopened = SessionStoreV2::new(f.home.clone()).await.unwrap();
-        let saved = reopened.load_session(&f.root.id).await.unwrap().unwrap();
+        let reopened = SessionStoreV2::for_test(f.home.clone()).await;
+        let saved = reopened.expect_session(&f.root.id).await;
         assert_eq!(
             saved.messages.last().unwrap().content,
             "after actual reader finished"
@@ -2732,7 +2773,7 @@ async fn compact_large_root_mode_and_supervisor_keep_existing_committed_proof_ch
         .await
         .unwrap();
     for id in [&f.root.id, &supervisor.session_id] {
-        let mut session = f.store.load_session(id).await.unwrap().unwrap();
+        let mut session = f.store.expect_session(id).await;
         add_private_history(&mut session);
         f.store.save_session(&session).await.unwrap();
         let operation = RootModeOperationRequest {
@@ -2747,7 +2788,7 @@ async fn compact_large_root_mode_and_supervisor_keep_existing_committed_proof_ch
             f.store.root_mode_operation(&operation).await.unwrap(),
             RootModeOperationDecision::Terminal(_)
         ));
-        let saved = f.store.load_session(id).await.unwrap().unwrap();
+        let saved = f.store.expect_session(id).await;
         assert!(saved.root_orchestration_only);
         assert_eq!(saved.root_mode_transition_epoch, 1);
         assert_eq!(saved.root_mode_operations.len(), 1);
@@ -2832,15 +2873,13 @@ impl Fixture {
         let now = Utc::now();
         let activation = self
             .store
-            .claim_activation(&ActorActivationClaim {
-                actor_id: child.id.clone(),
-                run_id: "PRIVATE-NATIVE-RUN".into(),
-                lease_owner: "PRIVATE-NATIVE-HOST".into(),
-                lease_expires_at: now + lifetime,
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                child.id.clone(),
+                "PRIVATE-NATIVE-RUN".into(),
+                "PRIVATE-NATIVE-HOST".into(),
                 now,
-            })
+                lifetime,
+            ))
             .await
             .unwrap();
         self.store

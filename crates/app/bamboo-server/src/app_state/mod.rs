@@ -225,6 +225,7 @@ pub struct AppState {
 
     /// Owned runtime for embedded and external broker services.
     cluster_runtime: Arc<tokio::sync::Mutex<cluster_runtime::ClusterRuntime>>,
+    pub(crate) pairing: crate::pairing::Pairing,
 
     /// Hot-reloadable LLM provider with direct access
     ///

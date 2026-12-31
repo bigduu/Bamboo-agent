@@ -1,13 +1,13 @@
-const SKILL_CONTEXT_START_MARKER: &str = "<!-- BAMBOO_SKILL_CONTEXT_START -->";
-const SKILL_CONTEXT_END_MARKER: &str = "<!-- BAMBOO_SKILL_CONTEXT_END -->";
-const TOOL_GUIDE_START_MARKER: &str = "<!-- BAMBOO_TOOL_GUIDE_START -->";
-const TOOL_GUIDE_END_MARKER: &str = "<!-- BAMBOO_TOOL_GUIDE_END -->";
-const ENV_CONTEXT_START_MARKER: &str = "<!-- BAMBOO_ENV_CONTEXT_START -->";
-const ENV_CONTEXT_END_MARKER: &str = "<!-- BAMBOO_ENV_CONTEXT_END -->";
+use crate::runtime::context::{
+    strip_wrapped_sections, ENV_CONTEXT_END_MARKER, ENV_CONTEXT_START_MARKER,
+    SKILL_CONTEXT_END_MARKER, SKILL_CONTEXT_START_MARKER, TOOL_GUIDE_END_MARKER,
+    TOOL_GUIDE_START_MARKER,
+};
+
 const CORE_DIRECTIVES_START_MARKER: &str = "<!-- BAMBOO_CORE_DIRECTIVES_START -->";
 const CORE_DIRECTIVES_END_MARKER: &str = "<!-- BAMBOO_CORE_DIRECTIVES_END -->";
 
-pub(super) fn merge_system_prompt_with_contexts(
+pub(in crate::runtime::runner) fn merge_system_prompt_with_contexts(
     base_prompt: &str,
     skill_context: &str,
     tool_guide_context: &str,
@@ -46,12 +46,12 @@ pub(super) fn merge_system_prompt_with_contexts(
     merged
 }
 
-pub(super) fn strip_existing_skill_context(prompt: &str) -> String {
-    strip_existing_prompt_block(prompt, SKILL_CONTEXT_START_MARKER, SKILL_CONTEXT_END_MARKER)
+pub(in crate::runtime::runner) fn strip_existing_skill_context(prompt: &str) -> String {
+    strip_wrapped_sections(prompt, SKILL_CONTEXT_START_MARKER, SKILL_CONTEXT_END_MARKER)
 }
 
-pub(super) fn strip_existing_core_directives(prompt: &str) -> String {
-    strip_existing_prompt_block(
+pub(in crate::runtime::runner) fn strip_existing_core_directives(prompt: &str) -> String {
+    strip_wrapped_sections(
         prompt,
         CORE_DIRECTIVES_START_MARKER,
         CORE_DIRECTIVES_END_MARKER,
@@ -64,7 +64,10 @@ pub(super) fn strip_existing_core_directives(prompt: &str) -> String {
 /// stripped first, so this is idempotent across rounds and the directives survive
 /// even when the user fully replaces the base prompt. Returns the (stripped) base
 /// unchanged when `directives` is empty.
-pub(super) fn append_core_agent_directives(base_prompt: &str, directives: &str) -> String {
+pub(in crate::runtime::runner) fn append_core_agent_directives(
+    base_prompt: &str,
+    directives: &str,
+) -> String {
     let stripped = strip_existing_core_directives(base_prompt);
     let directives = directives.trim();
     if directives.is_empty() {
@@ -80,12 +83,12 @@ pub(super) fn append_core_agent_directives(base_prompt: &str, directives: &str) 
     }
 }
 
-pub(super) fn strip_existing_tool_guide_context(prompt: &str) -> String {
-    strip_existing_prompt_block(prompt, TOOL_GUIDE_START_MARKER, TOOL_GUIDE_END_MARKER)
+pub(in crate::runtime::runner) fn strip_existing_tool_guide_context(prompt: &str) -> String {
+    strip_wrapped_sections(prompt, TOOL_GUIDE_START_MARKER, TOOL_GUIDE_END_MARKER)
 }
 
-pub(super) fn strip_existing_env_context(prompt: &str) -> String {
-    strip_existing_prompt_block(prompt, ENV_CONTEXT_START_MARKER, ENV_CONTEXT_END_MARKER)
+pub(in crate::runtime::runner) fn strip_existing_env_context(prompt: &str) -> String {
+    strip_wrapped_sections(prompt, ENV_CONTEXT_START_MARKER, ENV_CONTEXT_END_MARKER)
 }
 
 fn wrap_generated_section(section: &str, start_marker: &str, end_marker: &str) -> Option<String> {
@@ -94,34 +97,6 @@ fn wrap_generated_section(section: &str, start_marker: &str, end_marker: &str) -
         return None;
     }
     Some(format!("{start_marker}\n{section}\n{end_marker}"))
-}
-
-pub(super) fn strip_existing_prompt_block(
-    prompt: &str,
-    start_marker: &str,
-    end_marker: &str,
-) -> String {
-    let mut current = prompt.to_string();
-
-    while let Some(start_idx) = current.find(start_marker) {
-        let search_from = start_idx + start_marker.len();
-        let Some(end_rel_idx) = current[search_from..].find(end_marker) else {
-            break;
-        };
-        let end_idx = search_from + end_rel_idx + end_marker.len();
-
-        let before = current[..start_idx].trim_end();
-        let after = current[end_idx..].trim_start();
-
-        current = match (before.is_empty(), after.is_empty()) {
-            (true, true) => String::new(),
-            (true, false) => after.to_string(),
-            (false, true) => before.to_string(),
-            (false, false) => format!("{before}\n\n{after}"),
-        };
-    }
-
-    current
 }
 
 #[cfg(test)]

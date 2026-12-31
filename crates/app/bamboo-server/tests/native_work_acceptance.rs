@@ -1,9 +1,10 @@
 //! Actual assembled Host execution, followed by an explicit owner HTTP decision.
 //! The only model is an in-process gate. No Runtime receipt or Submission is seeded.
 use actix_web::{http::StatusCode, test, web, App};
-use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+use bamboo_agent_core::tools::ToolCall;
 use bamboo_domain::{Role, WorkspaceBinding};
 use bamboo_engine::ticket_runtime;
+use bamboo_infrastructure::test_support::await_within;
 use bamboo_llm::LLMChunk;
 use bamboo_tickets::{
     canonical_bytes, content_hash, Contract, Operation, Principal, ProjectContextSnapshot,
@@ -77,10 +78,8 @@ async fn native_task_submission_requires_owner_accept_and_survives_host_restart(
         let binding = service.published().unwrap().1.binding;
         let supervisor = state
             .storage
-            .load_root_authority(&binding.supervisor_session_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_root_authority(&binding.supervisor_session_id)
+            .await;
         assert!(supervisor.supervisor_incarnation_id().is_some());
         assert!(
             supervisor.supervisor_orchestration_revision().is_some(),
@@ -95,11 +94,7 @@ async fn native_task_submission_requires_owner_accept_and_survives_host_restart(
             .bind_workspace(
                 &manifest.id,
                 manifest.revision,
-                WorkspaceBinding {
-                    path: workspace.repo.clone(),
-                    label: None,
-                    git_common_dir: None,
-                },
+                WorkspaceBinding::path_only(workspace.repo.clone()),
             )
             .unwrap();
         let app = test::init_service(
@@ -122,13 +117,7 @@ async fn native_task_submission_requires_owner_accept_and_survives_host_restart(
                 &owner,
                 "native-create",
                 vec![
-                    Operation::Create {
-                        temp_id: "work".into(),
-                        kind: TicketKind::Work,
-                        parent: None,
-                        contract: contract.clone(),
-                        depends_on: BTreeSet::new(),
-                    },
+                    Operation::create_work("work".into(), contract.clone()),
                     Operation::AssociateProject {
                         ticket_id: "work".into(),
                         project_id: manifest.id.clone(),
@@ -181,10 +170,7 @@ async fn native_task_submission_requires_owner_accept_and_survives_host_restart(
         let dispatched = owner_post!(app, "/api/v1/tickets/dispatch", &start, StatusCode::OK);
         assert_eq!(dispatched["status"], "accepted_for_dispatch");
         assert_eq!(dispatched["errors"], json!([]));
-        let first = tokio::time::timeout(WAIT, requests.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let first = await_within(WAIT, requests.recv()).await.unwrap();
         assert!(first.tools.iter().any(|tool| tool.function.name == "Task"));
         assert!(!first
             .tools
@@ -200,12 +186,7 @@ async fn native_task_submission_requires_owner_accept_and_survives_host_restart(
         let child_id = receipt.session_id.clone();
         assert_eq!(running.tickets[&work_id].state, WorkState::Active);
         assert!(!assignment.process_stopped);
-        let child = state
-            .storage
-            .load_session(&child_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let child = state.storage.expect_session(&child_id).await;
         let dispatch = ticket_runtime::read_dispatch(&child).unwrap().unwrap();
         assert_eq!(dispatch.receipt.as_ref(), Some(receipt));
         assert_eq!(
@@ -229,15 +210,8 @@ async fn native_task_submission_requires_owner_accept_and_survives_host_restart(
         )
         .await;
         let empty_task: Value = test::read_body_json(response).await;
-        first.reply.send(LLMChunk::ToolCalls(vec![ToolCall {
-            id: CALL.into(), tool_type: "function".into(), function: FunctionCall {
-                name: "Task".into(), arguments: json!({"tasks":[{"id":"native-step","content":"Complete the bounded plan","status":"completed"}]}).to_string(),
-            },
-        }])).unwrap();
-        let second = tokio::time::timeout(WAIT, requests.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        first.reply.send(LLMChunk::ToolCalls(vec![ToolCall::function(CALL, "Task", json!({"tasks":[{"id":"native-step","content":"Complete the bounded plan","status":"completed"}]}).to_string())])).unwrap();
+        let second = await_within(WAIT, requests.recv()).await.unwrap();
         assert!(
             second
                 .messages
@@ -314,12 +288,7 @@ async fn native_task_submission_requires_owner_accept_and_survives_host_restart(
             submitted.tickets[&work_id].generation
         );
         assert!(!submission.stale);
-        let child = state
-            .storage
-            .load_session(&child_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let child = state.storage.expect_session(&child_id).await;
         let stop: Value =
             serde_json::from_str(&child.metadata["ticket.runtime.owned_stop.v1"]).unwrap();
         assert_eq!(stop["receipt"], json!(receipt));

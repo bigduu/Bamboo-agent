@@ -6,6 +6,7 @@ mod background_outcomes {
     use super::*;
     use crate::runtime::runner::state_bridge::refresh_turn_boundary_with_inbox_for_run;
     use bamboo_domain::RuntimeSessionPersistence;
+    include!("child_peer_completion_tests.rs");
 
     async fn active_parent(
         store: &bamboo_storage::SessionStoreV2,
@@ -17,11 +18,7 @@ mod background_outcomes {
                 .get_or_create_default_supervisor("model")
                 .await
                 .unwrap();
-            store
-                .load_session(&reference.session_id)
-                .await
-                .unwrap()
-                .unwrap()
+            store.expect_session(&reference.session_id).await
         } else {
             Session::new("background-parent", "model")
         };
@@ -145,7 +142,7 @@ mod background_outcomes {
                     assert_eq!(inbox.inspect(&parent.id).await.unwrap().pending, 0);
                     assert_eq!(reservations.load(Ordering::SeqCst), 0);
                     assert_eq!(launches.load(Ordering::SeqCst), 0);
-                    let saved = store.load_session(&parent.id).await.unwrap().unwrap();
+                    let saved = store.expect_session(&parent.id).await;
                     assert_eq!(
                         saved
                             .messages
@@ -182,11 +179,7 @@ mod background_outcomes {
             .unwrap();
         coordinator.on_child_completed(completion.clone()).await;
 
-        let reopened_store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let reopened_store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
         let reopened: Arc<dyn SessionInboxPort> = Arc::new(bamboo_storage::FileSessionInbox::new(
             reopened_store,
             Default::default(),
@@ -263,7 +256,7 @@ mod background_outcomes {
             let completion =
                 save_completion_test_child(&store, parent_id, "background-child", "completed")
                     .await;
-            let before = store.load_session(parent_id).await.unwrap().unwrap();
+            let before = store.expect_session(parent_id).await;
             let router = coordinator.agent.activation_router().unwrap();
             router.set_inbox(inbox.clone());
             let mut owner = router.register_run(parent_id, "parent-turn").await.unwrap();
@@ -274,7 +267,7 @@ mod background_outcomes {
                 .await
                 .unwrap()
                 .is_empty());
-            let after = store.load_session(parent_id).await.unwrap().unwrap();
+            let after = store.expect_session(parent_id).await;
             assert_eq!(read_runtime_state(&before), read_runtime_state(&after));
             assert_eq!(after.updated_at, before.updated_at);
             owner.begin_finalization().await;
@@ -288,7 +281,7 @@ mod background_outcomes {
                 .unwrap();
             assert_eq!(claims.len(), 1);
             assert_eq!(
-                read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap()),
+                read_runtime_state(&store.expect_session(parent_id).await),
                 read_runtime_state(&before)
             );
         }
@@ -312,7 +305,7 @@ mod background_outcomes {
             let id = "followup-parent";
             let target = "reused-child";
             save_waiting_test_parent(&store, id, vec![target.into()], ChildWaitPolicy::All).await;
-            let mut parent = store.load_session(id).await.unwrap().unwrap();
+            let mut parent = store.expect_session(id).await;
             parent.add_message(Message::user("First assignment"));
             store.save_session(&parent).await.unwrap();
             let router = coordinator.agent.activation_router().unwrap();
@@ -358,7 +351,7 @@ mod background_outcomes {
             }
             child.set_last_run_status(if mode == "next" { "pending" } else { "running" });
             store.save_session(&child).await.unwrap();
-            let mut parent = store.load_session(id).await.unwrap().unwrap();
+            let mut parent = store.expect_session(id).await;
             let mut runtime = read_runtime_state(&parent);
             assert!(runtime.waiting_for_children.is_none());
             let mut wait = WaitingForChildrenState::for_children(
@@ -425,8 +418,7 @@ mod background_outcomes {
             assert!(router.current_run_id(id).await.is_none());
             assert_eq!(inbox.inspect(id).await.unwrap(), backlog);
             assert_eq!(
-                read_runtime_state(&store.load_session(id).await.unwrap().unwrap())
-                    .waiting_for_children,
+                read_runtime_state(&store.expect_session(id).await).waiting_for_children,
                 Some(wait)
             );
 
@@ -451,7 +443,7 @@ mod background_outcomes {
             assert_eq!(pending.len(), 2);
             assert_eq!(pending[0].id, prior[0].id);
             assert_ne!(pending[1].id, prior[0].id);
-            let mut resumed = store.load_session(id).await.unwrap().unwrap();
+            let mut resumed = store.expect_session(id).await;
             assert!(read_runtime_state(&resumed).waiting_for_children.is_none());
             let successor = router.current_run_id(id).await.unwrap();
             let refresh = refresh_turn_boundary_with_inbox_for_run(
@@ -499,7 +491,7 @@ mod background_outcomes {
                 ChildWaitPolicy::All,
             )
             .await;
-            let mut parent = store.load_session(id).await.unwrap().unwrap();
+            let mut parent = store.expect_session(id).await;
             let router = coordinator.agent.activation_router().unwrap();
             router.set_inbox(inbox.clone());
             let mut owner = router
@@ -516,11 +508,9 @@ mod background_outcomes {
             let pending = inbox.pending_child_outcomes(id, "second").await.unwrap();
             assert_eq!(pending.len(), 1);
             assert!(!pending[0].child_outcome_waits_for_run("root-turn"));
-            assert!(
-                read_runtime_state(&store.load_session(id).await.unwrap().unwrap())
-                    .waiting_for_children
-                    .is_none()
-            );
+            assert!(read_runtime_state(&store.expect_session(id).await)
+                .waiting_for_children
+                .is_none());
             if consume {
                 generation =
                     admit_at_safe_point(&coordinator, &inbox, &mut parent, "root-turn").await;
@@ -538,7 +528,7 @@ mod background_outcomes {
                 admit_at_safe_point(&coordinator, &inbox, &mut parent, &successor).await;
             }
             assert_eq!(inbox.inspect(id).await.unwrap().pending, 0);
-            let saved = store.load_session(id).await.unwrap().unwrap();
+            let saved = store.expect_session(id).await;
             assert_eq!(
                 saved
                     .messages
@@ -566,7 +556,7 @@ mod background_outcomes {
                 ChildWaitPolicy::All,
             )
             .await;
-            let mut parent = store.load_session(id).await.unwrap().unwrap();
+            let mut parent = store.expect_session(id).await;
             let storage = Arc::new(CountingCompletionStorage::new(store.clone()));
             Arc::get_mut(&mut coordinator).unwrap().storage = storage.clone();
             let router = coordinator.agent.activation_router().unwrap();
@@ -578,11 +568,11 @@ mod background_outcomes {
             save_completion_test_child(&store, id, "second", "running").await;
             let first = save_completion_test_child(&store, id, "first", "completed").await;
             coordinator.on_child_completed(first).await;
-            let before_ack = store.load_session(id).await.unwrap().unwrap();
+            let before_ack = store.expect_session(id).await;
             let mut generation =
                 admit_at_safe_point(&coordinator, &inbox, &mut parent, "root-turn").await;
             if rearmed {
-                let mut current = store.load_session(id).await.unwrap().unwrap();
+                let mut current = store.expect_session(id).await;
                 let mut state = read_runtime_state(&current);
                 state.waiting_for_children.as_mut().unwrap().registered_at = Utc::now();
                 write_runtime_state(&mut current, &state);
@@ -627,14 +617,14 @@ mod background_outcomes {
             .await;
             save_completion_test_child(&store, id, "second", "running").await;
             let storage = Arc::new(CountingCompletionStorage::new(store.clone()));
-            storage.return_once(store.load_session("second").await.unwrap().unwrap(), false);
+            storage.return_once(store.expect_session("second").await, false);
             Arc::get_mut(&mut coordinator).unwrap().storage = storage.clone();
             let first = save_completion_test_child(&store, id, "first", "completed").await;
             let second = save_completion_test_child(&store, id, "second", "completed").await;
             if relaunched {
                 // The callback initially sees its sealed generation. A retry must
                 // re-read the same ID and reject that source after a relaunch.
-                let mut new_run = store.load_session("first").await.unwrap().unwrap();
+                let mut new_run = store.expect_session("first").await;
                 storage.return_once(new_run.clone(), false);
                 storage.return_once(new_run.clone(), true);
                 new_run.advance_child_launch_generation().unwrap();
@@ -642,7 +632,7 @@ mod background_outcomes {
                 store.save_session(&new_run).await.unwrap();
             }
             coordinator.on_child_completed(first).await;
-            let parent = store.load_session(id).await.unwrap().unwrap();
+            let parent = store.expect_session(id).await;
             if relaunched {
                 assert!(read_runtime_state(&parent).waiting_for_children.is_some());
                 assert_eq!(inbox.inspect(id).await.unwrap().pending, 0);
@@ -694,20 +684,19 @@ mod background_outcomes {
     }
 
     fn named_wait_pair(parent: &mut Session, runtime: &mut AgentRuntimeState, targets: [&str; 2]) {
-        use bamboo_agent_core::{FunctionCall, ToolCall};
+        use bamboo_agent_core::ToolCall;
         use serde_json::json;
 
         let ids = ["wait-a", "wait-b"];
         let calls = ids
             .into_iter()
             .zip(targets)
-            .map(|(id, target)| ToolCall {
-                id: id.into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "SubAgent".into(),
-                    arguments: json!({"intent":"wait","target":target}).to_string(),
-                },
+            .map(|(id, target)| {
+                ToolCall::function(
+                    id,
+                    "SubAgent",
+                    json!({"intent":"wait","target":target}).to_string(),
+                )
             })
             .collect();
         parent.add_message(Message::assistant("", Some(calls)));
@@ -815,7 +804,7 @@ mod background_outcomes {
             ChildWaitPolicy::All,
         )
         .await;
-        let mut parent = store.load_session(id).await.unwrap().unwrap();
+        let mut parent = store.expect_session(id).await;
         let mut runtime = read_runtime_state(&parent);
         let joins = matches!(case, "pair" | "named" | "reversed");
         parent.set_root_orchestration_prompt_enabled(true);
@@ -1088,7 +1077,7 @@ mod background_outcomes {
             round_lifecycle::execute_llm_round,
             round_prelude::refresh_round_boundary_with_observation,
         };
-        use bamboo_agent_core::{FunctionCall, ToolCall};
+        use bamboo_agent_core::ToolCall;
         use SecondPublication::*;
 
         let (_home, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
@@ -1100,19 +1089,16 @@ mod background_outcomes {
             ChildWaitPolicy::All,
         )
         .await;
-        let mut parent = store.load_session(id).await.unwrap().unwrap();
+        let mut parent = store.expect_session(id).await;
         parent.set_root_orchestration_prompt_enabled(true);
         parent.add_message(Message::user("Summarize both reports."));
         parent.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "wait".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "SubAgent".into(),
-                    arguments: r#"{"intent":"wait"}"#.into(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "wait",
+                "SubAgent",
+                r#"{"intent":"wait"}"#,
+            )]),
         ));
         let mut receipt = Message::tool_result("wait", r#"{"status":"waiting"}"#);
         receipt.metadata = Some(serde_json::json!({
@@ -1219,10 +1205,10 @@ mod background_outcomes {
         assert_eq!(launches.load(Ordering::SeqCst), usize::from(!together));
         if !together {
             let next = router.current_run_id(id).await.unwrap();
-            parent = store.load_session(id).await.unwrap().unwrap();
+            parent = store.expect_session(id).await;
             admit_at_safe_point(&coordinator, &inbox, &mut parent, &next).await;
         }
-        let saved = store.load_session(id).await.unwrap().unwrap();
+        let saved = store.expect_session(id).await;
         let cursor = saved.session_inbox_admission().unwrap();
         for (outcome, generation) in [(first, 1), (second, 2)] {
             let receipt = cursor.receipt_for(outcome.id.as_str()).unwrap();
@@ -1254,7 +1240,7 @@ mod background_outcomes {
                 ChildWaitPolicy::All,
             )
             .await;
-            let mut parent = store.load_session(id).await.unwrap().unwrap();
+            let mut parent = store.expect_session(id).await;
             let router = coordinator.agent.activation_router().unwrap();
             router.set_inbox(inbox.clone());
             let mut owner = router
@@ -1291,7 +1277,7 @@ mod background_outcomes {
                 let next = router.current_run_id(id).await.unwrap();
                 let (reopened, inbox, coordinator, _, _) =
                     open_completion_inbox_fixture(home.path(), Default::default()).await;
-                parent = reopened.load_session(id).await.unwrap().unwrap();
+                parent = reopened.expect_session(id).await;
                 admit_outcomes_at_safe_point(&coordinator, &inbox, &mut parent, &next, 2).await;
             }
             assert_eq!(inbox.inspect(id).await.unwrap().pending, 0);
@@ -1334,7 +1320,7 @@ mod background_outcomes {
             let (_home, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
             let id = "targeted-parent";
             save_waiting_test_parent(&store, id, vec!["target".into()], ChildWaitPolicy::All).await;
-            let mut parent = store.load_session(id).await.unwrap().unwrap();
+            let mut parent = store.expect_session(id).await;
             parent.add_message(Message::user("Compare both reports"));
             let mut state = read_runtime_state(&parent);
             state
@@ -1381,7 +1367,7 @@ mod background_outcomes {
             store.save_session(&parent).await.unwrap();
             let mut generation = admit_at_safe_point(&coordinator, &inbox, &mut parent, &run).await;
             if status == AgentStatusState::Initializing {
-                let saved = store.load_session(id).await.unwrap().unwrap();
+                let saved = store.expect_session(id).await;
                 let runtime = read_runtime_state(&saved);
                 assert_eq!(runtime.status, status);
                 assert!(runtime.suspension.is_none() && runtime.waiting_for_children.is_some());
@@ -1480,7 +1466,7 @@ mod background_outcomes {
                 ChildWaitPolicy::All,
             )
             .await;
-            let mut parent = store.load_session(id).await.unwrap().unwrap();
+            let mut parent = store.expect_session(id).await;
             let router = coordinator.agent.activation_router().unwrap();
             router.set_inbox(inbox.clone());
             let mut owner = router
@@ -1509,7 +1495,7 @@ mod background_outcomes {
                 coordinator.on_child_completed(first).await;
             }
             if mode == "rearmed" {
-                let mut current = store.load_session(id).await.unwrap().unwrap();
+                let mut current = store.expect_session(id).await;
                 let mut state = read_runtime_state(&current);
                 state.waiting_for_children.as_mut().unwrap().registered_at = Utc::now();
                 write_runtime_state(&mut current, &state);
@@ -1564,11 +1550,9 @@ mod background_outcomes {
             // Retrying after the wait was cleared reuses the original durable
             // envelope; the new no-wait observation cannot remove its fence.
             coordinator.on_child_completed(completion).await;
-            assert!(
-                read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap())
-                    .waiting_for_children
-                    .is_none()
-            );
+            assert!(read_runtime_state(&store.expect_session(parent_id).await)
+                .waiting_for_children
+                .is_none());
             assert!(inbox
                 .claim_for_turn(parent_id, 8, Some("parent-turn"))
                 .await
@@ -1614,11 +1598,9 @@ mod background_outcomes {
             let mut owner = router.register_run(parent_id, "parent-turn").await.unwrap();
 
             coordinator.on_child_completed(first).await;
-            assert!(
-                read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap())
-                    .waiting_for_children
-                    .is_none()
-            );
+            assert!(read_runtime_state(&store.expect_session(parent_id).await)
+                .waiting_for_children
+                .is_none());
             // The durable wait is gone, but the current reasoning owner still
             // predates its release. A later sibling must not overtake the first
             // outcome merely because a fresh control-plane read now says None.
@@ -1677,12 +1659,10 @@ mod background_outcomes {
             .unwrap();
 
         coordinator.on_child_completed(completion).await;
-        assert!(
-            read_guardian_state(&store.load_session(&parent.id).await.unwrap().unwrap())
-                .unwrap()
-                .phase
-                .is_reviewed()
-        );
+        assert!(read_guardian_state(&store.expect_session(&parent.id).await)
+            .unwrap()
+            .phase
+            .is_reviewed());
         assert!(inbox
             .claim_for_turn(&parent.id, 8, Some("parent-turn"))
             .await
@@ -1794,7 +1774,7 @@ mod background_outcomes {
                     .await;
             completion.parent_session_id = parent.id.clone();
             if !foreign {
-                let mut successor = store.load_session("rejected-child").await.unwrap().unwrap();
+                let mut successor = store.expect_session("rejected-child").await;
                 successor.add_message(Message::assistant("Newer child result", None));
                 ChildCompletionSource::prepare(
                     &mut successor,
@@ -1803,9 +1783,7 @@ mod background_outcomes {
                 );
                 store.save_session(&successor).await.unwrap();
             }
-            let before =
-                serde_json::to_value(store.load_session(&parent.id).await.unwrap().unwrap())
-                    .unwrap();
+            let before = serde_json::to_value(store.expect_session(&parent.id).await).unwrap();
             let router = coordinator.agent.activation_router().unwrap();
             router.set_inbox(inbox.clone());
             let mut owner = router
@@ -1816,8 +1794,7 @@ mod background_outcomes {
             coordinator.on_child_completed(completion).await;
             assert_eq!(inbox.inspect(&parent.id).await.unwrap().pending, 0);
             assert_eq!(
-                serde_json::to_value(store.load_session(&parent.id).await.unwrap().unwrap())
-                    .unwrap(),
+                serde_json::to_value(store.expect_session(&parent.id).await).unwrap(),
                 before
             );
             owner.begin_finalization().await;

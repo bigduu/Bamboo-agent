@@ -47,8 +47,8 @@ pub trait SupervisedRootRunPort: Send + Sync {
         _target: &SupervisorCurrentUserTarget,
         _expected_run_id: &str,
     ) -> Result<ToolResult, ToolError> {
-        Err(ToolError::Execution(
-            "managed_delivery_verification_unavailable".into(),
+        Err(ToolError::execution(
+            "managed_delivery_verification_unavailable",
         ))
     }
 
@@ -64,9 +64,7 @@ pub trait SupervisedRootRunPort: Send + Sync {
         _target: &SupervisorCurrentUserTarget,
         _receipt: &SessionInboxReceipt,
     ) -> Result<ToolResult, ToolError> {
-        Err(ToolError::Execution(
-            "managed_root_admission_unavailable".into(),
-        ))
+        Err(ToolError::execution("managed_root_admission_unavailable"))
     }
 
     async fn wait_run(
@@ -75,7 +73,7 @@ pub trait SupervisedRootRunPort: Send + Sync {
         _target: &SupervisorCurrentUserTarget,
         _expected_run_id: &str,
     ) -> Result<ToolResult, ToolError> {
-        Err(ToolError::Execution("managed_root_wait_unavailable".into()))
+        Err(ToolError::execution("managed_root_wait_unavailable"))
     }
 
     async fn wait_outcomes(
@@ -83,8 +81,8 @@ pub trait SupervisedRootRunPort: Send + Sync {
         _caller: &SessionCallerReference,
         _targets: &[ManagedOutcomeTarget],
     ) -> Result<ToolResult, ToolError> {
-        Err(ToolError::Execution(
-            "managed_root_outcome_wait_unavailable".into(),
+        Err(ToolError::execution(
+            "managed_root_outcome_wait_unavailable",
         ))
     }
 
@@ -95,9 +93,7 @@ pub trait SupervisedRootRunPort: Send + Sync {
         _reference: &str,
         _decision: bamboo_tools::permission::PermissionDecisionKind,
     ) -> Result<ToolResult, ToolError> {
-        Err(ToolError::Execution(
-            "managed_approval_handoff_unavailable".into(),
-        ))
+        Err(ToolError::execution("managed_approval_handoff_unavailable"))
     }
 
     async fn cancel_run(

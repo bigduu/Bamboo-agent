@@ -1,6 +1,6 @@
 use super::super::shadow::tests::fixture;
 use super::*;
-use actix_web::{test, App};
+use actix_web::test;
 use bamboo_domain::{Message, ProjectId};
 use bamboo_memory::memory_store::{
     Feedback, LessonCheck, LessonExamples, MemoryScope::Project, MemoryStore, OutputComparison,
@@ -38,12 +38,7 @@ async fn only_owner_can_list_or_select_and_only_a_revision_is_accepted() {
     let root = tempfile::tempdir().unwrap();
     let store = MemoryStore::new(root.path().join("data"));
     let (state, mut session) = fixture(root.path(), store).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     for request in [get(), post(json!({"revision":"bogus"}))] {
         let worker = request
             .insert_header(("Authorization", "Bearer bcx1_worker"))
@@ -86,12 +81,7 @@ async fn signed_skill_draft() {
     let (state, mut session) = fixture(root.path(), store.clone()).await;
     session.add_message(Message::user(QUERY));
     state.storage.save_session(&session).await.unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let project = ProjectId::parse(session.project_id_meta().unwrap()).unwrap();
     let store = store.for_project(&project);
     let pending = store

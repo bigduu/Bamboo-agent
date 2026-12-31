@@ -1,7 +1,8 @@
 use super::{managed_shutdown::ManagedShutdown, planned_update_handoff};
 use crate::app_state::AppState;
+use crate::test_http::TestApp as _;
 use actix_web::{App, HttpServer};
-use bamboo_agent_core::{FunctionCall, Message, Session, ToolCall, ToolSchema};
+use bamboo_agent_core::{Message, Session, ToolCall, ToolSchema};
 use bamboo_domain::{
     new_root_planned_update_lease_owner, ActorActivationClaim, ActorActivationFence,
     ActorActivationFinish, ActorActivationStatus, ActorDirectoryPort, AgentRuntimeState,
@@ -41,14 +42,11 @@ impl LLMProvider for LiveRoundProbe {
         self.in_model.add_permits(1);
         self.finish_round.acquire().await.unwrap().forget();
         Ok(Box::pin(futures::stream::iter([
-            Ok(LLMChunk::ToolCalls(vec![ToolCall {
-                id: "planned-update-read".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "Read".into(),
-                    arguments: serde_json::json!({"file_path": self.path}).to_string(),
-                },
-            }])),
+            Ok(LLMChunk::ToolCalls(vec![ToolCall::function(
+                "planned-update-read",
+                "Read",
+                serde_json::json!({"file_path": self.path}).to_string(),
+            )])),
             Ok(LLMChunk::Done),
         ])))
     }
@@ -68,12 +66,7 @@ async fn planned_update_parks_concurrent_live_roots_after_their_real_tool_calls(
         path,
     });
     let state = fixture_openai_host(&workspace, probe.clone(), None, false).await;
-    let app = test::init_service(
-        actix_web::App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
 
     let ids = ["planned-live-first", "planned-live-second"];
     for id in ids {
@@ -89,14 +82,12 @@ async fn planned_update_parks_concurrent_live_roots_after_their_real_tool_calls(
         crate::handlers::agent::events::mark_pending_turn(&mut session);
         assert!(session.host_run_id().is_none());
         state.storage.save_session(&session).await.unwrap();
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model": MODEL}}))
-                .to_request(),
-        )
-        .await;
+        let response = app
+            .post_json(
+                "/api/v1/chat",
+                serde_json::json!({"action":"resume","session_id":id,"execution":{"model": MODEL}}),
+            )
+            .await;
         let code = response.status();
         let response: serde_json::Value = test::read_body_json(response).await;
         assert!(code.is_success(), "{id}: {response}");
@@ -127,12 +118,7 @@ async fn planned_update_parks_concurrent_live_roots_after_their_real_tool_calls(
     .expect("each Root reached a persisted model-round boundary");
 
     for root in &parked {
-        let saved = state
-            .storage
-            .load_session(&root.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = state.storage.expect_session(&root.session_id).await;
         assert!(
             bamboo_storage::SessionStoreV2::root_runtime_matches_activation(&saved, &root.fence)
                 .unwrap()
@@ -169,12 +155,7 @@ async fn planned_update_parks_concurrent_live_roots_after_their_real_tool_calls(
         })
         .await
         .expect("the old Actor closed cleanly after the update commit");
-        let saved = state
-            .storage
-            .load_session(&root.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = state.storage.expect_session(&root.session_id).await;
         assert_eq!(saved.last_run_status().as_deref(), Some("suspended"));
     }
     assert_eq!(probe.in_model.available_permits(), 0);
@@ -209,19 +190,15 @@ impl LLMProvider for InterruptedStreamProbe {
 
         assert_eq!(model, MODEL);
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
-        let tool = ToolCall {
-            id: if call == 0 {
+        let tool = ToolCall::function(
+            if call == 0 {
                 "original-call"
             } else {
                 "discarded-tool"
-            }
-            .into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Read".into(),
-                arguments: serde_json::json!({"file_path": self.path}).to_string(),
             },
-        };
+            "Read",
+            serde_json::json!({"file_path": self.path}).to_string(),
+        );
         if call == 0 {
             return Ok(Box::pin(futures::stream::iter([
                 Ok(LLMChunk::ToolCalls(vec![tool])),
@@ -325,12 +302,7 @@ async fn fixture_streaming_root(
         managed_update,
     )
     .await;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let mut session = Session::new("immediate-update-live-root", MODEL);
     session.title_generated = true;
     session.set_workspace_path_meta(workspace.to_string_lossy());
@@ -342,13 +314,7 @@ async fn fixture_streaming_root(
     session.add_message(Message::user("Read the fixture and report what you found."));
     crate::handlers::agent::events::mark_pending_turn(&mut session);
     state.storage.save_session(&session).await.unwrap();
-    let response = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/api/v1/chat")
-            .set_json(serde_json::json!({"action":"resume","session_id":session.id,"execution":{"model":MODEL}}))
-            .to_request(),
-    )
+    let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":session.id,"execution":{"model":MODEL}}))
     .await;
     let code = response.status();
     let response: serde_json::Value = test::read_body_json(response).await;
@@ -561,12 +527,7 @@ async fn immediate_update_discards_partial_reply_and_resumes_from_saved_tool_his
                 .unwrap();
             if owner.status == ActorActivationStatus::Succeeded {
                 assert_eq!(owner.fence(), checkpoint.fence);
-                return state
-                    .session_store
-                    .load_session(&session.id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                return state.session_store.expect_session(&session.id).await;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -596,12 +557,7 @@ async fn immediate_update_discards_partial_reply_and_resumes_from_saved_tool_his
         .unwrap();
     let resumed = tokio::time::timeout(Duration::from_secs(12), async {
         loop {
-            let saved = successor
-                .session_store
-                .load_session(&session.id)
-                .await
-                .unwrap()
-                .unwrap();
+            let saved = successor.session_store.expect_session(&session.id).await;
             if bamboo_storage::SessionStoreV2::root_completed_planned_update(
                 &saved,
                 &checkpoint.fence,
@@ -636,12 +592,7 @@ async fn aborted_immediate_update_reuses_the_original_provider_stream() {
     let workspace = dir.path().canonicalize().unwrap();
     let (state, session, probe) = fixture_streaming_root(&workspace, false, Some(3), false).await;
     let (admission, checkpoint) = park_streaming_root(&state, &session).await;
-    let saved = state
-        .session_store
-        .load_session(&session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = state.session_store.expect_session(&session.id).await;
     assert!(checkpoint.matches_checkpoint(&saved));
     assert!(!serde_json::to_string(&saved).unwrap().contains("discarded"));
 
@@ -653,12 +604,7 @@ async fn aborted_immediate_update_reuses_the_original_provider_stream() {
     probe.finish_stream.add_permits(1);
     let completed = tokio::time::timeout(Duration::from_secs(12), async {
         loop {
-            let saved = state
-                .session_store
-                .load_session(&session.id)
-                .await
-                .unwrap()
-                .unwrap();
+            let saved = state.session_store.expect_session(&session.id).await;
             if saved.last_run_status().as_deref() == Some("completed") {
                 return saved;
             }
@@ -760,29 +706,24 @@ async fn persist_parked_session(
     session.add_message(Message::user("Read the fixture and report what you found."));
     session.add_message(Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "original-call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Read".into(),
-                arguments: r#"{"file_path":"fixture.txt"}"#.into(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "original-call",
+            "Read",
+            r#"{"file_path":"fixture.txt"}"#,
+        )]),
     ));
     session.add_message(Message::tool_result("original-call", "already finished"));
     store.save_session(&session).await.unwrap();
 
     let now = Utc::now();
     let owner = store
-        .claim_activation(&ActorActivationClaim {
-            actor_id: session.id.as_str().into(),
-            run_id: "previous-root".into(),
-            lease_owner: "predecessor-host".into(),
-            lease_expires_at: now + chrono::Duration::minutes(1),
-            inbox_generation: 0,
-            placement_ref: None,
+        .claim_activation(&ActorActivationClaim::local_for(
+            session.id.as_str().into(),
+            "previous-root".into(),
+            "predecessor-host".into(),
             now,
-        })
+            chrono::Duration::minutes(1),
+        ))
         .await
         .unwrap();
     store.start_activation(&owner.fence(), now).await.unwrap();
@@ -896,9 +837,7 @@ async fn planned_update_retires_a_legacy_manager_only_with_its_proof_and_waits_f
         manager.id.clone(),
     );
     manager.set_project_id_meta(project.id.to_string());
-    let store = bamboo_storage::SessionStoreV2::new(workspace.clone())
-        .await
-        .unwrap();
+    let store = bamboo_storage::SessionStoreV2::for_test(workspace.clone()).await;
     let (manager, checkpoint) = persist_parked_session(&store, &workspace, manager).await;
     drop(store);
     drop(projects);
@@ -932,12 +871,7 @@ async fn planned_update_retires_a_legacy_manager_only_with_its_proof_and_waits_f
                 "resumed": 0, "advanced": 0, "pending_sessions": [&manager.id]
             })
         );
-        let saved = state
-            .session_store
-            .load_session(&manager.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = state.session_store.expect_session(&manager.id).await;
         assert!(saved.is_parked_for_planned_update());
         assert!(
             !bamboo_storage::SessionStoreV2::root_completed_planned_update(
@@ -962,12 +896,7 @@ async fn planned_update_retires_a_legacy_manager_only_with_its_proof_and_waits_f
             })
         );
     }
-    let saved = state
-        .session_store
-        .load_session(&manager.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = state.session_store.expect_session(&manager.id).await;
     assert_eq!(saved.last_run_status().as_deref(), Some("cancelled"));
     assert!(!saved.has_runtime_wait());
     assert!(checkpoint.matches_checkpoint(&saved));
@@ -976,19 +905,8 @@ async fn planned_update_retires_a_legacy_manager_only_with_its_proof_and_waits_f
     );
     assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
 
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
-    let detail: serde_json::Value = test::call_and_read_body_json(
-        &app,
-        test::TestRequest::get()
-            .uri(&format!("/api/v1/sessions/{id}"))
-            .to_request(),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
+    let detail: serde_json::Value = app.get_json(&format!("/api/v1/sessions/{id}")).await;
     assert_eq!(detail["session"]["resume_interrupted"], true, "{detail}");
     probe.continue_model.add_permits(1);
     let response = test::call_service(
@@ -1004,12 +922,7 @@ async fn planned_update_retires_a_legacy_manager_only_with_its_proof_and_waits_f
     assert_eq!(status, actix_web::http::StatusCode::ACCEPTED, "{receipt}");
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
-            let saved = state
-                .session_store
-                .load_session(&manager.id)
-                .await
-                .unwrap()
-                .unwrap();
+            let saved = state.session_store.expect_session(&manager.id).await;
             if saved.last_run_status().as_deref() == Some("completed") {
                 break;
             }
@@ -1043,9 +956,7 @@ async fn planned_update_desktop_retries_an_expired_startup_before_dispatch() {
 async fn assert_planned_update_desktop_retries_expired_claim(startup_saved: bool) {
     let dir = tempfile::tempdir().unwrap();
     let workspace = std::fs::canonicalize(dir.path()).unwrap();
-    let store = bamboo_storage::SessionStoreV2::new(workspace.clone())
-        .await
-        .unwrap();
+    let store = bamboo_storage::SessionStoreV2::for_test(workspace.clone()).await;
     let (session, checkpoint) =
         persist_parked_root(&store, &workspace, "planned-update-root").await;
 
@@ -1082,12 +993,7 @@ async fn assert_planned_update_desktop_retries_expired_claim(startup_saved: bool
 
     let probe = Arc::new(ProviderProbe::new());
     let state = fixture_successor(workspace, probe.clone()).await;
-    let mut before = state
-        .session_store
-        .load_session(&session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut before = state.session_store.expect_session(&session.id).await;
     assert_eq!(before.last_run_status().as_deref(), Some("suspended"));
     assert!(
         bamboo_storage::SessionStoreV2::root_runtime_matches_activation(&before, &checkpoint.fence)
@@ -1150,12 +1056,7 @@ async fn assert_planned_update_desktop_retries_expired_claim(startup_saved: bool
     assert_eq!(abandoned.lease_epoch, checkpoint.fence.lease_epoch + 1);
     if startup_saved {
         persist_initializing_projection(&state.session_store, &mut before, abandoned.fence()).await;
-        let saved = state
-            .session_store
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = state.session_store.expect_session(&session.id).await;
         assert!(
             bamboo_storage::SessionStoreV2::root_has_unstarted_planned_update_projection(
                 &saved, &abandoned,
@@ -1175,12 +1076,7 @@ async fn assert_planned_update_desktop_retries_expired_claim(startup_saved: bool
                 .is_err(),
             "an ordinary pre-claim Inbox write must not clear the reserved startup"
         );
-        let saved = state
-            .session_store
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = state.session_store.expect_session(&session.id).await;
         assert!(
             bamboo_storage::SessionStoreV2::root_has_unstarted_planned_update_projection(
                 &saved, &abandoned,
@@ -1192,15 +1088,13 @@ async fn assert_planned_update_desktop_retries_expired_claim(startup_saved: bool
             state
                 .session_store
                 .claim_root_activation_observed_after(
-                    &ActorActivationClaim {
-                        actor_id: session.id.clone(),
-                        run_id: "ordinary-wake".into(),
-                        lease_owner: "unrelated".into(),
-                        lease_expires_at: now + chrono::Duration::minutes(1),
-                        inbox_generation: 0,
-                        placement_ref: None,
+                    &ActorActivationClaim::local_for(
+                        session.id.clone(),
+                        "ordinary-wake".into(),
+                        "unrelated".into(),
                         now,
-                    },
+                        chrono::Duration::minutes(1)
+                    ),
                     &saved,
                     None,
                 )
@@ -1226,7 +1120,7 @@ async fn assert_planned_update_desktop_retries_expired_claim(startup_saved: bool
     let read_marker = |name: &str| {
         let path = control.path().join(name);
         async move {
-            tokio::time::timeout(Duration::from_secs(12), async {
+            bamboo_infrastructure::test_support::within_secs(12, async {
                 loop {
                     match std::fs::read(&path) {
                         Ok(value) => return value,
@@ -1237,7 +1131,6 @@ async fn assert_planned_update_desktop_retries_expired_claim(startup_saved: bool
                 }
             })
             .await
-            .unwrap()
         }
     };
     assert!(read_marker("ready").await.is_empty());
@@ -1269,12 +1162,7 @@ async fn assert_planned_update_desktop_retries_expired_claim(startup_saved: bool
     probe.continue_model.add_permits(1);
     let saved = tokio::time::timeout(Duration::from_secs(12), async {
         loop {
-            let saved = state
-                .session_store
-                .load_session(&session.id)
-                .await
-                .unwrap()
-                .unwrap();
+            let saved = state.session_store.expect_session(&session.id).await;
             if saved.last_run_status().as_deref() == Some("completed") {
                 return saved;
             }
@@ -1318,12 +1206,7 @@ async fn assert_planned_update_desktop_retries_expired_claim(startup_saved: bool
                 .activation
                 .unwrap();
             if owner.status == ActorActivationStatus::Succeeded {
-                let saved = state
-                    .session_store
-                    .load_session(&session.id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let saved = state.session_store.expect_session(&session.id).await;
                 assert!(
                     bamboo_storage::SessionStoreV2::root_completed_planned_update(
                         &saved,
@@ -1341,15 +1224,13 @@ async fn assert_planned_update_desktop_retries_expired_claim(startup_saved: bool
     let ordinary = state
         .session_store
         .claim_root_activation_observed_after(
-            &ActorActivationClaim {
-                actor_id: session.id.clone(),
-                run_id: "ordinary-next-run".into(),
-                lease_owner: "ordinary-next-owner".into(),
-                lease_expires_at: now + chrono::Duration::minutes(1),
-                inbox_generation: 0,
-                placement_ref: None,
+            &ActorActivationClaim::local_for(
+                session.id.clone(),
+                "ordinary-next-run".into(),
+                "ordinary-next-owner".into(),
                 now,
-            },
+                chrono::Duration::minutes(1),
+            ),
             &completed,
             None,
         )
@@ -1378,12 +1259,7 @@ async fn assert_planned_update_desktop_retries_expired_claim(startup_saved: bool
         serde_json::to_value(report).unwrap(),
         serde_json::json!({"resumed": 0, "advanced": 1, "pending_sessions": []})
     );
-    let still_waiting = state
-        .session_store
-        .load_session(&waiting.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let still_waiting = state.session_store.expect_session(&waiting.id).await;
     assert_eq!(still_waiting.pending_question, Some(question));
     assert!(still_waiting.has_runtime_wait());
     assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
@@ -1397,9 +1273,7 @@ async fn assert_planned_update_desktop_retries_expired_claim(startup_saved: bool
 async fn planned_update_keeps_uncertain_dispatch_and_unrelated_newer_progress_pending() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().canonicalize().unwrap();
-    let store = bamboo_storage::SessionStoreV2::new(workspace.clone())
-        .await
-        .unwrap();
+    let store = bamboo_storage::SessionStoreV2::for_test(workspace.clone()).await;
     let (session, checkpoint) = persist_parked_root(&store, &workspace, "resume-attribution").await;
     drop(store);
     let request = uuid::Uuid::new_v4();
@@ -1410,17 +1284,15 @@ async fn planned_update_keeps_uncertain_dispatch_and_unrelated_newer_progress_pe
     let probe = Arc::new(ProviderProbe::new());
     let state = fixture_successor(workspace, probe.clone()).await;
     let store = &state.session_store;
-    let mut saved = store.load_session(&session.id).await.unwrap().unwrap();
+    let mut saved = store.expect_session(&session.id).await;
     let now = Utc::now();
-    let mut claim = ActorActivationClaim {
-        actor_id: session.id.clone(),
-        run_id: "startup-without-dispatch".into(),
-        lease_owner: new_root_planned_update_lease_owner(&checkpoint.fence),
-        lease_expires_at: now + chrono::Duration::minutes(1),
-        inbox_generation: 0,
-        placement_ref: None,
+    let mut claim = ActorActivationClaim::local_for(
+        session.id.clone(),
+        "startup-without-dispatch".into(),
+        new_root_planned_update_lease_owner(&checkpoint.fence),
         now,
-    };
+        chrono::Duration::minutes(1),
+    );
     let owner = store
         .claim_root_activation_observed_after(&claim, &saved, Some(&checkpoint.fence))
         .await
@@ -1476,6 +1348,14 @@ async fn planned_update_keeps_uncertain_dispatch_and_unrelated_newer_progress_pe
         .unwrap();
     assert_eq!(serde_json::to_value(report).unwrap(), expected);
     assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
+    assert!(!planned_update_handoff::updates_settled(&state, None)
+        .await
+        .unwrap());
+    assert!(!state
+        .app_data_dir
+        .join("managed-update")
+        .join(format!("{request}.settled"))
+        .exists());
     state.shutdown().await;
 }
 
@@ -1483,9 +1363,7 @@ async fn planned_update_keeps_uncertain_dispatch_and_unrelated_newer_progress_pe
 async fn planned_update_recognizes_a_durable_provider_rejection_without_replay() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().canonicalize().unwrap();
-    let store = bamboo_storage::SessionStoreV2::new(workspace.clone())
-        .await
-        .unwrap();
+    let store = bamboo_storage::SessionStoreV2::for_test(workspace.clone()).await;
     let (session, checkpoint) = persist_parked_root(&store, &workspace, "resume-rejected").await;
     drop(store);
     let request = uuid::Uuid::new_v4();
@@ -1513,12 +1391,7 @@ async fn planned_update_recognizes_a_durable_provider_rejection_without_replay()
             if activation.status == ActorActivationStatus::Failed {
                 assert_eq!(activation.lease_epoch, checkpoint.fence.lease_epoch + 1);
                 assert_eq!(activation.checkpoint_revision, 1);
-                return state
-                    .session_store
-                    .load_session(&session.id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                return state.session_store.expect_session(&session.id).await;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -1529,6 +1402,20 @@ async fn planned_update_recognizes_a_durable_provider_rejection_without_replay()
     assert!(
         bamboo_storage::SessionStoreV2::root_completed_planned_update(&saved, &checkpoint.fence)
     );
+    // Simulate an older authorized record for this completed Root without
+    // a settlement receipt and an unrelated, still-incomplete update. The
+    // desktop must preserve all available evidence before standalone startup.
+    let previous = uuid::Uuid::new_v4();
+    planned_update_handoff::publish(
+        &state.app_data_dir,
+        previous,
+        std::slice::from_ref(&checkpoint),
+    )
+    .unwrap()
+    .authorize()
+    .unwrap();
+    let unrelated =
+        planned_update_handoff::publish(&state.app_data_dir, uuid::Uuid::new_v4(), &[]).unwrap();
     let report = planned_update_handoff::resume(&state, request)
         .await
         .unwrap();
@@ -1536,6 +1423,27 @@ async fn planned_update_recognizes_a_durable_provider_rejection_without_replay()
         serde_json::to_value(report).unwrap(),
         serde_json::json!({"resumed": 0, "advanced": 1, "pending_sessions": []})
     );
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+    assert!(state
+        .app_data_dir
+        .join("managed-update")
+        .join(format!("{previous}.settled"))
+        .is_file());
+    unrelated.authorize().unwrap();
+    // A later update can replace the predecessor digest, or the owner may
+    // delete the Root altogether. A settled request must survive either.
+    assert!(state.storage.delete_session(&session.id).await.unwrap());
+    assert!(planned_update_handoff::updates_settled(&state, None)
+        .await
+        .unwrap());
+    let next = uuid::Uuid::new_v4();
+    planned_update_handoff::publish(&state.app_data_dir, next, &[checkpoint])
+        .unwrap()
+        .authorize()
+        .unwrap();
+    assert!(!planned_update_handoff::updates_settled(&state, None)
+        .await
+        .unwrap());
     assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
     state.shutdown().await;
 }

@@ -57,8 +57,7 @@ pub(super) async fn apply_image_fallback_to_llm_messages(
         let vision_model = fallback
             .vision_model
             .as_deref()
-            .map(str::trim)
-            .filter(|model| !model.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
             .ok_or_else(|| AgentError::LLM(super::VISION_CONFIGURATION_ERROR.into()))?;
         if !llm.supports_vision(vision_model).await {
             return Err(AgentError::LLM(format!(
@@ -151,8 +150,7 @@ async fn apply_fallback_to_message(
         }
         ImageFallbackMode::Vision => {
             let llm = llm.ok_or_else(|| AgentError::LLM(super::VISION_CONFIGURATION_ERROR.into()))?;
-            let vision_model = fallback.vision_model.as_deref().map(str::trim)
-                .filter(|model| !model.is_empty())
+            let vision_model = fallback.vision_model.as_deref().and_then(bamboo_domain::trim_nonempty)
                 .ok_or_else(|| AgentError::LLM(super::VISION_CONFIGURATION_ERROR.into()))?;
 
             let rewritten = rewrite_parts_via_vision(llm, vision_model, parts, options, budget).await?;

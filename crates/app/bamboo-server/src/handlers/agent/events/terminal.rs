@@ -850,11 +850,7 @@ mod tests {
 
     async fn state_with_session(mut session: Session) -> (tempfile::TempDir, web::Data<AppState>) {
         let dir = tempdir().expect("temporary app data");
-        let state = web::Data::new(
-            AppState::new(dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(dir.path()).await;
         state.save_session(&mut session).await;
         (dir, state)
     }

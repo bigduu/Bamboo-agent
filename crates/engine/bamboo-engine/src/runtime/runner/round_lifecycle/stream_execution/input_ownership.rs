@@ -5,10 +5,21 @@ use super::{
     CapabilityLoadingMode, MessagePhase, PreparedContext, Role, Session, ToolSchema,
 };
 use crate::runtime::runner::session_setup::capabilities;
+use crate::session_app::child_session::result_projection::unique_json;
+use std::collections::HashSet;
 
-// Separate entry points may still fit into the same local Read batches.
-// Only the model can compare the branches before looking at their contents.
-const READ_ALLOCATION: &str = "Follow user limits and assignments. Otherwise batch parallel Reads locally. Use authorized SubAgent chat within budget if an independent branch needs expertise or saves more time or context than handoff costs. Reuse suitable members.";
+// Only the model can tell whether the inputs are independent or how
+// many serial lookups they need. A list of entry points grants no scope.
+const READ_ALLOCATION: &str = concat!(
+    "Follow user limits and assignments. Keep one-batch Reads local. ",
+    "Use authorized SubAgent chat within budget only when savings exceed handoff and recheck costs. ",
+    "Choose one independent chain you can use without retracing. ",
+    "Reuse a suitable member. Give its entry and exact reply fields.",
+);
+const LOCAL_ALLOCATION: &str = concat!(
+    "Follow user limits and assignments. If you need every entry again, batch parallel Reads locally. ",
+    "Only split work that saves more than handoff and rechecking cost.",
+);
 
 pub(super) fn advisory(
     session: &Session,
@@ -83,37 +94,102 @@ pub(super) fn advisory(
         }
     }
 
-    let multiple_inputs = separate_entries(&input.content);
-    if !initial && !multiple_inputs {
+    let entries = separate_entries(&input.content);
+    if !initial && entries.is_none() {
         return None;
     }
     // Reuse the same live capability and wire checks on every refit.
     let generic = capabilities::input_ownership_advisory(session, config, eligible, wire, mode)?;
-    Some(if multiple_inputs {
-        READ_ALLOCATION.into()
-    } else {
-        generic
+    Some(match entries {
+        None => generic,
+        Some(paths) if !initial && covered_locally(session, before, paths.len()) => {
+            LOCAL_ALLOCATION.into()
+        }
+        Some(_) => READ_ALLOCATION.into(),
     })
 }
 
-// Separate lines with a single file reference each are candidate entry
-// points. A flat list of known inputs can be read together. The model has
-// to decide independence, cost and scope. Never echo a path or inspect it.
-fn separate_entries(text: &str) -> bool {
-    if text.len() > 8192 {
+// Only the immediately preceding, comparable request can temper the
+// recommendation. Reading all of its entries locally (including after
+// dispatch) suggests a split may duplicate work. It says nothing about
+// permissions, content freshness or the cost of today's task.
+pub(super) fn covered_locally(session: &Session, before: &[super::Message], width: usize) -> bool {
+    let tail = &before[before.len().saturating_sub(96)..];
+    let Some(start) = tail.iter().rposition(bamboo_domain::is_new_user_request) else {
+        return false;
+    };
+    let rows = &tail[start..];
+    let input = &rows[0];
+    let Some(mut needed) = separate_entries(&input.content) else {
+        return false;
+    };
+    if needed.len() != width
+        || rows.iter().any(|m| {
+            !super::team_timing::bounded(m)
+                || m.compressed
+                || m.compression_level != 0
+                || m.compressed_by_event_id.is_some()
+        })
+        || !super::super::continuity::admitted_user(session, input)
+        || session
+            .session_inbox_admission()
+            .and_then(|inbox| inbox.receipt_for(&input.id))
+            .is_none()
+    {
         return false;
     }
-    let mut first = None;
-    let mut distinct = false;
+    let mut ids = HashSet::new();
+    for (i, row) in rows.iter().enumerate() {
+        if row.role != Role::Assistant {
+            continue;
+        }
+        for (n, call) in row.tool_calls.iter().flatten().enumerate() {
+            if !ids.insert(&call.id) {
+                return false;
+            }
+            if call.function.name != "Read" || call.id.is_empty() || call.tool_type != "function" {
+                continue;
+            }
+            let Some(receipt) = rows.get(i + 1 + n) else {
+                continue;
+            };
+            if receipt.role != Role::Tool
+                || receipt.tool_call_id.as_deref() != Some(&call.id)
+                || receipt.tool_success != Some(true)
+                || !receipt
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|m| m["tool_name"] == "Read" && m["success"] == true)
+            {
+                continue;
+            }
+            let Ok(args) = unique_json(&call.function.arguments) else {
+                continue;
+            };
+            if let Some(path) = args["file_path"].as_str() {
+                needed.remove(path);
+            }
+        }
+    }
+    needed.is_empty()
+}
+
+// Separate lines with a single file reference each are candidate entry
+// points. Compare exact strings in memory only. Never echo or resolve them.
+fn separate_entries(text: &str) -> Option<HashSet<&str>> {
+    if text.len() > 8192 {
+        return None;
+    }
+    let mut entries = HashSet::new();
     for line in text.lines() {
         let mut files = line.split_whitespace().filter_map(file_reference);
         let Some(file) = files.next() else { continue };
         if files.next().is_some() {
-            return false;
+            return None;
         }
-        distinct |= *first.get_or_insert(file) != file;
+        entries.insert(file);
     }
-    distinct
+    (entries.len() >= 2).then_some(entries)
 }
 
 fn file_reference(word: &str) -> Option<&str> {

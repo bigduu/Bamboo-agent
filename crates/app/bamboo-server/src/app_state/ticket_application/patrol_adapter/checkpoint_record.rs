@@ -172,7 +172,7 @@ mod tests {
         Incident, IncidentId, OperationKind, Phase, Reason, Scope, SupervisorReason,
     };
     use bamboo_tickets::{
-        Authority, Contract, Operation, Principal, ScopeBinding, TicketKind, WorkTokenLimits,
+        Authority, Contract, Operation, Principal, ScopeBinding, WorkTokenLimits,
     };
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -195,11 +195,9 @@ mod tests {
             .prepare_command(
                 &user,
                 "create",
-                vec![Operation::Create {
-                    temp_id: "work".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: Contract {
+                vec![Operation::create_work(
+                    "work".into(),
+                    Contract {
                         title: "Budget fixture".into(),
                         objective: "One bounded result".into(),
                         constraints: vec![],
@@ -207,8 +205,7 @@ mod tests {
                         user_acceptance_required: true,
                         allowed_tools: BTreeSet::from(["Task".into()]),
                     },
-                    depends_on: BTreeSet::new(),
-                }],
+                )],
             )
             .unwrap();
         let work = service.execute(&user, &command).unwrap().ids["work"].clone();

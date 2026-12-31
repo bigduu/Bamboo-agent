@@ -205,6 +205,13 @@ Preparing or aborting the update leaves those checks enabled. Closing a browser
 tab leaves a separate server running. On restart choose **Resume project** for each
 project you want to continue. Individually paused goals and disabled scans
 remain inactive. Time offline does not count toward the stall threshold.
+
+On a standalone `bamboo serve` Host you can also use the owner API to allow
+read-only checks to resume until a deadline. The permission belongs to the
+current project goal. The Host verifies the Manager, owner, work and remaining
+budget before a check. It keeps dispatch, scans and queued Manager messages
+on hold. You can inspect the last check and revoke automatic monitoring from
+another paired device. A project pause takes precedence.
 The [owner API](guides/API.md#project-manager-goals) uses a fresh revision
 after every restart.
 

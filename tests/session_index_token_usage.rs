@@ -25,12 +25,7 @@ async fn session_index_persists_token_usage() {
         budget_limit: 1000,
         truncation_occurred: true,
         segments_removed: 3,
-        context_pressure: None,
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-        thinking_tokens: 0,
-        cache_read_input_tokens: 0,
-        provider_prompt_usage: None,
+        ..Default::default()
     });
 
     store.save_session(&session).await.expect("save session");

@@ -1,5 +1,5 @@
 use super::*;
-use actix_web::{test, App};
+use actix_web::test;
 use bamboo_domain::{Message, Session, SessionMessageEnvelope};
 use bamboo_memory::memory_store::MemoryStore;
 use serde_json::Value;
@@ -78,12 +78,7 @@ async fn review_uses_the_saved_exchange_and_rejects_stale_or_supplied_content() 
     let root = tempfile::tempdir().unwrap();
     let store = MemoryStore::new(root.path().join("data"));
     let (state, mut session) = fixture(root.path(), store).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
 
     for request in [get(), post(json!({"revision":"bogus"}))] {
         let worker = request
@@ -155,12 +150,7 @@ async fn signed_shadow_proposes_once_without_confirming_or_grading() {
     let (state, mut session) = fixture(root.path(), store.clone()).await;
     exchange(&mut session, &"x".repeat(513), "Unrelated later answer");
     state.storage.save_session(&session).await.unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let view: Value = test::call_and_read_body_json(&app, get().to_request()).await;
     let request = || post(json!({"revision":view["revision"]})).to_request();
     let response = test::call_service(&app, request()).await;

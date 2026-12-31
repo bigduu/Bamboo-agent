@@ -221,6 +221,26 @@ impl RoundOutputPlan {
         self.requested
             .map(|limit| self.window_limit.unwrap_or(limit))
     }
+
+    /// Charge the larger prompt when refitting a retry. A provider-selected
+    /// output has no finite upper bound for this check.
+    pub(super) fn retry_exceeds_run_budget(
+        &self,
+        policy: Option<super::RoundRecoveryPolicy<'_>>,
+        resuming: bool,
+        input_tokens: u32,
+    ) -> bool {
+        let Some(policy) = policy.filter(|p| resuming || p.retry.is_some()) else {
+            return false;
+        };
+        let Some(remaining) = policy.remaining_run_tokens else {
+            return false;
+        };
+        u64::from(input_tokens)
+            .max(policy.previous_prompt_tokens)
+            .saturating_add(self.output_limit().map_or(u64::MAX, u64::from))
+            > remaining
+    }
 }
 
 /// Resolve the same model window as an ordinary chat round, before any
@@ -628,6 +648,30 @@ mod tests {
         assert_eq!(fallback.source, OutputSource::RunFallback);
         assert_eq!(fallback.output_limit(), Some(u32::MAX));
         assert_eq!(fallback.input_limit, 0);
+    }
+
+    #[test]
+    fn retry_charges_the_larger_prompt_and_only_the_effective_output_limit() {
+        let mut budget = TokenBudget::new(20_000, u32::MAX, Default::default());
+        budget.output_reserve_tokens = Some(1_000);
+        let capped = RoundOutputPlan::resolve(&budget, 7_000, Some(18_000), None);
+        let cap = u64::from(capped.output_limit().unwrap());
+        assert!(cap < 18_000);
+        let policy = |remaining| {
+            Some(super::super::RoundRecoveryPolicy {
+                remaining_run_tokens: Some(remaining),
+                previous_prompt_tokens: 7_500,
+                ..Default::default()
+            })
+        };
+        assert!(!capped.retry_exceeds_run_budget(policy(1), false, 7_000));
+        assert!(!capped.retry_exceeds_run_budget(None, true, 7_000));
+        assert!(!capped.retry_exceeds_run_budget(policy(7_500 + cap), true, 7_000));
+        assert!(capped.retry_exceeds_run_budget(policy(7_500 + cap - 1), true, 7_000));
+        assert!(capped.retry_exceeds_run_budget(policy(7_500 + cap), true, 7_501));
+        let omitted = RoundOutputPlan::resolve(&budget, 7_000, None, None);
+        assert!(omitted.retry_exceeds_run_budget(policy(u64::MAX - 1), true, 7_000));
+        assert!(!omitted.retry_exceeds_run_budget(policy(u64::MAX), true, 7_000));
     }
 
     #[test]

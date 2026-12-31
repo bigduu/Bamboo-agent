@@ -8,20 +8,12 @@ use std::sync::Arc;
 #[tokio::test]
 async fn supervisor_history_reads_current_user_root_without_attachment() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let receipt = store
         .get_or_create_default_supervisor("model")
         .await
         .unwrap();
-    let supervisor = store
-        .load_session(&receipt.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let supervisor = store.expect_session(&receipt.session_id).await;
     let mut target = Session::new("unattached-root", "model");
     target.set_project_id_meta("outside-project");
     target.add_message(Message::user(
@@ -55,21 +47,13 @@ async fn supervisor_history_current_user_readback_survives_modes_restart_and_leg
     };
     for ultra in [false, true] {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let receipt = store
             .get_or_create_default_supervisor("model")
             .await
             .unwrap();
         let reference: SupervisorReference = (&receipt).into();
-        let mut supervisor = store
-            .load_session(&receipt.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let mut supervisor = store.expect_session(&receipt.session_id).await;
         supervisor.set_root_orchestration_only(ultra).unwrap();
         store.save_session(&supervisor).await.unwrap();
         let mut target = Session::new("managed-root", "model");
@@ -98,16 +82,8 @@ async fn supervisor_history_current_user_readback_survives_modes_restart_and_leg
             .await
             .unwrap();
         drop(store);
-        let store = Arc::new(
-            SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
-        let supervisor = store
-            .load_session(&reference.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
+        let supervisor = store.expect_session(&reference.session_id).await;
         let tool = SessionInspectorTool::new(store.clone(), store.clone());
         let context = || {
             let mut ctx = ToolCtx::none("scoped-history");
@@ -201,21 +177,13 @@ async fn supervisor_history_default_domain_observes_current_target_but_rejects_i
         "caller",
     ] {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            SessionStoreV2::new(home.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let receipt = store
             .get_or_create_default_supervisor("model")
             .await
             .unwrap();
         let reference: SupervisorReference = (&receipt).into();
-        let supervisor = store
-            .load_session(&receipt.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let supervisor = store.expect_session(&receipt.session_id).await;
         let mut target = Session::new("managed-root", "model");
         target.set_project_id_meta("project-a");
         target.add_message(Message::user("explicitly attached history"));
@@ -335,11 +303,7 @@ async fn supervisor_history_default_domain_observes_current_target_but_rejects_i
 #[tokio::test]
 async fn ordinary_standard_history_viewer_preserves_existing_read_surface() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        SessionStoreV2::new(home.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let mut target = Session::new("ordinary-target", "model");
     target.add_message(Message::user("existing Standard viewer"));
     store.save_session(&target).await.unwrap();

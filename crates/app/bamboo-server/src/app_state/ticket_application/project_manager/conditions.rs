@@ -21,6 +21,15 @@ impl HostConditions for TicketApplication {
         Some(self.ticket_changes.subscribe())
     }
 
+    async fn coding_handoff(
+        &self,
+        session: &mut Session,
+        run_id: &str,
+        room: bool,
+    ) -> Option<String> {
+        correction::handoff(self, session, run_id, room).await
+    }
+
     async fn objective_decision(
         &self,
         session: &mut Session,

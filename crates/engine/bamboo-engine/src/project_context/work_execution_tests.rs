@@ -87,11 +87,7 @@ impl ProjectContextSource for Source {
 
 fn fixture(workspace: PathBuf) -> (Arc<Plan>, Arc<Source>, Session) {
     let project_id = ProjectId::parse("adopted-work-project").unwrap();
-    let binding = WorkspaceBinding {
-        path: workspace.to_string_lossy().into_owned(),
-        label: None,
-        git_common_dir: None,
-    };
+    let binding = WorkspaceBinding::path_only(workspace.to_string_lossy().into_owned());
     let plan = Arc::new(Plan {
         context: ProjectContextSnapshot {
             project_id: project_id.clone(),

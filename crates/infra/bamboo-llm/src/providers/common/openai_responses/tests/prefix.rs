@@ -1,6 +1,6 @@
 use super::super::{build_responses_body, ResponsesWirePrefixRelation, ResponsesWirePrefixTracker};
 use crate::provider::ResponsesRequestOptions;
-use bamboo_domain::{FunctionCall, Message, ToolCall};
+use bamboo_domain::{Message, ToolCall};
 use serde_json::json;
 use std::collections::HashMap;
 
@@ -38,14 +38,7 @@ fn four_final_responses_bodies_preserve_exact_prefix_through_tool_loop_override_
             enabled: true,
         }],
     };
-    let tool_call = ToolCall {
-        id: "call_ledger".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "lookup".to_string(),
-            arguments: r#"{"query":"wire-secret"}"#.to_string(),
-        },
-    };
+    let tool_call = ToolCall::function("call_ledger", "lookup", r#"{"query":"wire-secret"}"#);
     let rounds = [
         vec![
             Message::user("initial host context"),

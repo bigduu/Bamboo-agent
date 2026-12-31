@@ -6,8 +6,9 @@ use crate::runtime::task_context::TaskLoopContext;
 use bamboo_agent_core::{AgentEvent, Session};
 use bamboo_domain::SessionCallerReference;
 
-pub(super) async fn finalize_task_context(
+pub(in crate::runtime::runner) async fn finalize_task_context(
     task_context: Option<TaskLoopContext>,
+    completed_version_at_start: Option<u64>,
     session: &mut Session,
     event_tx: &mpsc::Sender<AgentEvent>,
     session_id: &str,
@@ -18,13 +19,23 @@ pub(super) async fn finalize_task_context(
     };
 
     if SessionCallerReference::from(&*session).is_ordinary_root() {
-        if let Some(version) = commit_ordinary_task_context(&ctx, session, event_tx, config).await {
+        if let Some(version) = commit_ordinary_task_context(
+            &ctx,
+            completed_version_at_start,
+            session,
+            event_tx,
+            config,
+        )
+        .await
+        {
             send_task_completed(&ctx, event_tx, session_id, version).await;
         }
         return;
     }
 
-    send_task_completed(&ctx, event_tx, session_id, ctx.version).await;
+    if completed_version_at_start != Some(ctx.version) {
+        send_task_completed(&ctx, event_tx, session_id, ctx.version).await;
+    }
 
     let version = ctx.version;
     let task_list_title = session
@@ -59,6 +70,7 @@ pub(super) async fn finalize_task_context(
 
 async fn commit_ordinary_task_context(
     context: &TaskLoopContext,
+    completed_version_at_start: Option<u64>,
     session: &mut Session,
     event_tx: &mpsc::Sender<AgentEvent>,
     config: &AgentLoopConfig,
@@ -89,7 +101,9 @@ async fn commit_ordinary_task_context(
     let needs_version_migration = !has_task_version && base_version > 0;
     if !advanced && !needs_version_migration {
         session.set_task_list_version_meta(base_version.to_string());
-        return Some(base_version);
+        // Writes committed during this run already match the durable version.
+        // Only a completion inherited unchanged from startup is a replay.
+        return (completed_version_at_start != Some(base_version)).then_some(base_version);
     }
 
     let task_list = context.to_task_list_with_title(&session.task_list.as_ref()?.title);

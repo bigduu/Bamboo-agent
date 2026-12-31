@@ -239,13 +239,23 @@ impl Presets {
                     };
                     emit(m.start()..end)?;
                 }
-                for folder in &self.folder_names {
-                    for (at, _) in text.match_indices(folder) {
-                        let end = at + folder.len();
-                        if text[..at].ends_with(['/', '\\'])
-                            && (end == text.len() || text[end..].starts_with(['/', '\\']))
-                        {
-                            emit(at..end)?;
+                if self.folder_names.is_empty() {
+                    return Ok(());
+                }
+                // Check each boundary independently. A folder name can itself
+                // contain " @", overlapping an earlier match in the prose.
+                for (at, marker) in text.match_indices(['/', '\\', '@']) {
+                    let mention = marker == "@";
+                    if mention && at != 0 && !text[..at].ends_with(char::is_whitespace) {
+                        continue;
+                    }
+                    let start = at + marker.len();
+                    for folder in &self.folder_names {
+                        if let Some(rest) = text[start..].strip_prefix(folder) {
+                            // Lotus emits @folder/file. A bare @name is not a path.
+                            if rest.starts_with(['/', '\\']) || (!mention && rest.is_empty()) {
+                                emit(start..start + folder.len())?;
+                            }
                         }
                     }
                 }

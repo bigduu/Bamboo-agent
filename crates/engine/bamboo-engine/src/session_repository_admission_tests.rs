@@ -34,8 +34,8 @@ async fn finish(binding: &mut RootActorExecutionBinding) {
 #[tokio::test]
 async fn bound_root_admission_reads_full_canonical_history_with_stale_index() {
     let home = tempfile::tempdir().unwrap();
-    let stale = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
-    let publisher = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let stale = SessionStoreV2::shared_for_test(home.path()).await;
+    let publisher = SessionStoreV2::shared_for_test(home.path()).await;
     let mut root = Session::new("bound-root-admission-stale-index", "model");
     root.add_message(Message::assistant("completed iteration", None));
     root.add_message(Message::user("pending repeat input"));
@@ -160,9 +160,18 @@ impl Storage for PausedRootAdmissionStorage {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bound_root_admission_rechecks_fence_after_snapshot_materialization() {
+    assert_replaced_owner_rejected(RuntimeRead::Admission).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bound_root_runtime_rechecks_fence_after_snapshot_materialization() {
+    assert_replaced_owner_rejected(RuntimeRead::Session).await;
+}
+
+async fn assert_replaced_owner_rejected(read: RuntimeRead) {
     for rebirth in [false, true] {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let mut root = Session::new("bound-root-admission-race", "model");
         root.add_message(Message::user("original Root history"));
         store.save_session(&root).await.unwrap();
@@ -179,11 +188,15 @@ async fn bound_root_admission_rechecks_fence_after_snapshot_materialization() {
             .unwrap();
         let reader = binding.persistence.clone();
         let id = root.id.clone();
-        let reading =
-            tokio::spawn(async move { reader.load_runtime_admission_snapshot(&id).await });
+        let reading = tokio::spawn(async move {
+            match read {
+                RuntimeRead::Admission => reader.load_runtime_admission_snapshot(&id).await,
+                RuntimeRead::Session => reader.load_runtime_session(&id).await,
+            }
+        });
         tokio::time::timeout(WAIT, paused.reached.wait())
             .await
-            .expect("actual bound admission reached its materialized snapshot");
+            .expect("actual bound read reached its materialized snapshot");
         store
             .finish_activation(
                 &binding.owner.fence,
@@ -223,7 +236,7 @@ async fn bound_root_admission_rechecks_fence_after_snapshot_materialization() {
         ];
         paused.release.wait().await;
         let result = tokio::time::timeout(WAIT, reading).await.unwrap().unwrap();
-        let error = result.expect_err("superseded Root admission cannot release a snapshot");
+        let error = result.expect_err("superseded Root reader cannot release a snapshot");
         assert!(error
             .get_ref()
             .is_some_and(|cause| cause.is::<SessionAuthorityConflict>()));
@@ -327,7 +340,7 @@ impl Storage for FaultyRootAdmissionStorage {
 async fn bound_root_admission_rejects_changed_identity_and_read_failures() {
     for fault in ["id", "birth", "kind", "generation", "absent", "io"] {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let root = Session::new("bound-root-admission-fault", "model");
         store.save_session(&root).await.unwrap();
         let storage = Arc::new(FaultyRootAdmissionStorage {
@@ -385,4 +398,209 @@ async fn bound_root_admission_rejects_changed_identity_and_read_failures() {
         );
         finish(&mut binding).await;
     }
+}
+
+#[tokio::test]
+async fn work_root_admits_exact_dispatch_before_current_user_peer_at_running_safe_point() {
+    use crate::ticket_runtime::{TicketDispatchBinding, TICKET_DISPATCH_KEY};
+    use crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY;
+    use bamboo_domain::session::inbox::SupervisorInput;
+    use bamboo_domain::{
+        SessionActivationPolicy, SessionCallerReference, SessionInboxPort,
+        SessionMessageDeliveryIntent, SessionMessageEnvelope, SessionMessageKind,
+        SessionMessageSource, SupervisorReference,
+    };
+    use bamboo_storage::FileSessionInbox;
+
+    let home = tempfile::tempdir().unwrap();
+    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let inbox = Arc::new(FileSessionInbox::new(store.clone(), Default::default()));
+    let supervisor: SupervisorReference = (&store
+        .get_or_create_default_supervisor("model")
+        .await
+        .unwrap())
+        .into();
+    let manager = store
+        .load_session(&supervisor.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let dispatch = serde_json::to_string(&TicketDispatchBinding {
+        dispatch_key: "dispatch".into(),
+        spec_hash: "spec".into(),
+        assignment_id: "work".into(),
+        binding: bamboo_tickets::ScopeBinding {
+            scope_id: "scope".into(),
+            supervisor_session_id: manager.id.clone(),
+            binding_revision: 1,
+        },
+        max_rounds: None,
+        highest_reasoning: false,
+        receipt: None,
+        receipt_created_at: None,
+    })
+    .unwrap();
+    let mut worker = Session::new("work-root", "model");
+    worker.set_project_id_meta("work-project");
+    worker
+        .set_pending_injected_messages(vec![serde_json::json!({"content":"ignored legacy input"})]);
+    worker
+        .metadata
+        .insert(TICKET_DISPATCH_KEY.into(), dispatch.clone());
+    let peer = Session::new("peer", "model");
+    store.save_session(&worker).await.unwrap();
+    store.save_session(&peer).await.unwrap();
+
+    let mut note = SessionMessageEnvelope::user_input(&worker.id, "peer observation");
+    note.kind = SessionMessageKind::PeerMessage;
+    note.source = SessionMessageSource::Session {
+        session_id: peer.id.clone(),
+    };
+    note.id = bamboo_domain::session_peer_message_id(
+        &peer.id,
+        peer.created_at,
+        &worker.id,
+        worker.created_at,
+        "note",
+    );
+    note.correlation_id = Some("note".into());
+    note.thread_id = Some(note.id.to_string());
+    inbox
+        .deliver_current_user_peer_message(
+            &note,
+            &SessionCallerReference::from(&peer),
+            &worker,
+            None,
+            SessionMessageDeliveryIntent::QueueOnly,
+        )
+        .await
+        .unwrap();
+    let unrelated = SessionMessageEnvelope::user_input(&worker.id, "separate user instruction");
+    inbox
+        .deliver_with_activation_intent(
+            &unrelated,
+            SessionActivationPolicy::RespectSpecificWait,
+            None,
+        )
+        .await
+        .unwrap();
+    let target = store
+        .inspect_supervisor_current_user_target(&supervisor, &worker.id)
+        .await
+        .unwrap();
+    let mut first = SessionMessageEnvelope::user_input(&worker.id, "reserved Work instruction");
+    first.kind = SessionMessageKind::PeerMessage;
+    first.source = SessionMessageSource::Session {
+        session_id: manager.id.clone(),
+    };
+    first.id = bamboo_domain::supervisor_current_user_message_id(&supervisor, &target, "dispatch");
+    first.correlation_id = Some("dispatch".into());
+    inbox
+        .deliver_supervisor_input(
+            &SessionCallerReference::from(&manager),
+            &supervisor,
+            &target,
+            &first,
+            SupervisorInput::BoundTicket {
+                expected_dispatch: &dispatch,
+            },
+        )
+        .await
+        .unwrap();
+
+    let run = "work-run";
+    let mut binding = repository(store.clone(), store.clone())
+        .bind_root_actor_execution(&worker, run)
+        .await
+        .unwrap()
+        .unwrap();
+    let owner = &binding.persistence;
+    let initial = owner
+        .admit_root_inbox(&mut worker, inbox.clone(), Some(run))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial.merged, 0);
+    let work = owner
+        .admit_managed_work_input(&mut worker, inbox.clone(), run, &first.id)
+        .await
+        .unwrap();
+    assert_eq!(work.admission_error, None);
+    assert_eq!(work.merged, 1);
+    assert_eq!(work.committed_messages[0].id, first.id.as_str());
+    // A running Actor alone cannot consume peer input until Work admission
+    // has installed the assignment's local plan and cleared any waits.
+    worker.agent_runtime_state = Some(bamboo_domain::AgentRuntimeState::new(run));
+    for blocked in ["before-plan", "waiting"] {
+        if blocked == "waiting" {
+            worker
+                .metadata
+                .insert(TICKET_LOCAL_PLAN_KEY.into(), "work".into());
+            worker
+                .metadata
+                .insert("runtime.suspend_reason".into(), "human".into());
+        }
+        let turn = owner
+            .admit_root_inbox_for_turn(&mut worker, inbox.clone(), Some(run))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.merged, 0);
+        assert!(!inbox.was_admitted(&worker.id, &note.id).await.unwrap());
+    }
+    worker.metadata.remove("runtime.suspend_reason");
+    let mut full = worker.clone();
+    let inputs = &mut full
+        .runtime_metadata
+        .as_mut()
+        .unwrap()
+        .supervised_root_outcomes
+        .as_mut()
+        .unwrap()
+        .facts
+        .last_mut()
+        .unwrap()
+        .inputs;
+    assert_eq!(inputs.len(), 1);
+    inputs.resize(
+        bamboo_domain::session::MAX_SUPERVISED_ROOT_OUTCOME_INPUTS,
+        inputs[0].clone(),
+    );
+    let capped = owner
+        .admit_root_inbox_for_turn(&mut full, inbox.clone(), Some(run))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(capped.merged, 0);
+    assert!(capped.admission_error.is_none());
+
+    let config = crate::runtime::config::AgentLoopConfig {
+        storage: Some(store.clone()),
+        persistence: Some(owner.clone()),
+        guidance_active_run_id: Some(run.into()),
+        work_peer_inbox: Some(inbox.clone()),
+        ..Default::default()
+    };
+    let mut state = worker.agent_runtime_state.clone().unwrap();
+    let (_, _, messages) =
+        crate::runtime::runner::round_prelude::refresh_round_boundary_with_observation(
+            &mut worker,
+            &mut state,
+            &config,
+            None,
+            &tokio_util::sync::CancellationToken::new(),
+            None,
+            run,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].id, note.id.as_str());
+    assert!(worker.has_pending_injected_messages());
+    assert!(inbox.was_admitted(&worker.id, &note.id).await.unwrap());
+    assert!(!inbox.was_admitted(&worker.id, &unrelated.id).await.unwrap());
+    assert_eq!(inbox.inspect(&worker.id).await.unwrap().pending, 1);
+    assert_eq!(worker.metadata[TICKET_DISPATCH_KEY], dispatch);
+    finish(&mut binding).await;
 }

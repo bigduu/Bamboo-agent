@@ -1,5 +1,6 @@
 use super::*;
 use bamboo_subagent::{ActorEventBatcher, RunSpec};
+use chrono::Utc;
 use futures_util::poll;
 use serde_json::json;
 
@@ -10,10 +11,7 @@ async fn selected_history_waits_for_capacity_and_broker_receipt() {
     let uplink = ActorBrokerUplink {
         control,
         events,
-        source: AgentRef {
-            session_id: "child".into(),
-            role: None,
-        },
+        source: AgentRef::session("child"),
     };
     let correlation_id = MsgId::new();
     let spec: RunSpec =
@@ -80,10 +78,7 @@ async fn legacy_live_batches_still_drop_at_full_uplink() {
     let uplink = ActorBrokerUplink {
         control,
         events,
-        source: AgentRef {
-            session_id: "child".into(),
-            role: None,
-        },
+        source: AgentRef::session("child"),
     };
     let correlation_id = MsgId::new();
     for event in [json!({"type":"token"}), json!({"type":"runner_progress"})] {
@@ -119,10 +114,7 @@ async fn blocked_history_uplink_stops_when_queue_or_receipt_closes() {
         let uplink = ActorBrokerUplink {
             control,
             events,
-            source: AgentRef {
-                session_id: "child".into(),
-                role: None,
-            },
+            source: AgentRef::session("child"),
         };
         let correlation_id = MsgId::new();
         let spec =
@@ -234,28 +226,20 @@ async fn assert_run_watermark(
 ) {
     let (control, _control_rx) = tokio::sync::mpsc::channel(1);
     let (events, mut rx) = tokio::sync::mpsc::channel(1);
-    let me = AgentRef {
-        session_id: "child".into(),
-        role: None,
-    };
+    let me = AgentRef::session("child");
     let uplink = ActorBrokerUplink {
         control,
         events,
         source: me.clone(),
     };
     let run_id = MsgId::new();
-    let message = InboxMessage {
-        id: run_id.clone(),
-        from: AgentRef {
-            session_id: "parent".into(),
-            role: None,
-        },
-        kind: InboxKind::Run,
-        body: json!({"assignment":"read", "execution_epoch":epoch, "activation_run_id":"current",
+    let message = InboxMessage::new(
+        run_id.clone(),
+        AgentRef::session("parent"),
+        InboxKind::Run,
+        json!({"assignment":"read", "execution_epoch":epoch, "activation_run_id":"current",
             "logical_session":{"session_id":"logical-child", "parent_session_id":"logical-parent", "root_session_id":"root", "creation":{"created_at":Utc::now(), "spawn_depth":1}}}),
-        created_at: Utc::now(),
-        correlation_id: None,
-    };
+    );
     let expected_run: RunSpec = serde_json::from_value(message.body.clone()).unwrap();
     let coords = Arc::new(std::sync::Mutex::new(HashMap::new()));
     let waiters = Arc::new(std::sync::Mutex::new(HashMap::new()));
@@ -275,6 +259,7 @@ async fn assert_run_watermark(
             CancellationToken::new(),
             CancellationToken::new(),
             false,
+            None,
         );
         let receive = async {
             let mut next_seq = 1;

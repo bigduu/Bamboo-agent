@@ -11,9 +11,8 @@ fn message_start_uses_chunk_model_when_state_model_is_empty() {
         "chunk-1",
         Some("model-from-chunk"),
         StreamDelta {
-            role: None,
             content: Some("hello".to_string()),
-            tool_calls: None,
+            ..Default::default()
         },
         None,
     );
@@ -29,8 +28,6 @@ fn tool_block_start_waits_for_id_and_name() {
         "chunk-1",
         Some("gpt-4.1"),
         StreamDelta {
-            role: None,
-            content: None,
             tool_calls: Some(vec![StreamToolCall {
                 index: 0,
                 id: Some("tool-1".to_string()),
@@ -40,6 +37,7 @@ fn tool_block_start_waits_for_id_and_name() {
                     arguments: Some("{".to_string()),
                 }),
             }]),
+            ..Default::default()
         },
         None,
     );
@@ -51,8 +49,6 @@ fn tool_block_start_waits_for_id_and_name() {
         "chunk-2",
         Some("gpt-4.1"),
         StreamDelta {
-            role: None,
-            content: None,
             tool_calls: Some(vec![StreamToolCall {
                 index: 0,
                 id: None,
@@ -62,6 +58,7 @@ fn tool_block_start_waits_for_id_and_name() {
                     arguments: Some("\"query\":\"rust\"}".to_string()),
                 }),
             }]),
+            ..Default::default()
         },
         None,
     );

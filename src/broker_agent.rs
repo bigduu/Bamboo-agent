@@ -15,6 +15,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::subagent_worker::BambooRuntimeExecutor;
 
+mod paired;
+
 /// Install a graceful-stop signal handler and return the [`CancellationToken`]
 /// it trips: SIGTERM (or ctrl_c, if SIGTERM can't be installed / on non-unix)
 /// wired into [`bamboo_broker::serve_executor_with_shutdown`] so the worker
@@ -130,6 +132,16 @@ fn resolve_bus(
 /// Connect to the broker and serve until the connection drops or a graceful
 /// stop signal (SIGTERM/ctrl_c) has been received and in-flight work drained.
 pub async fn run(args: BrokerAgentArgs) -> Result<(), String> {
+    run_with_admission(args, None).await
+}
+
+pub async fn run_with_admission(
+    args: BrokerAgentArgs,
+    mode: Option<bamboo_domain::PermissionMode>,
+) -> Result<(), String> {
+    if mode.is_some() && !args.scoped_worker {
+        return Err("paired execution requires a scoped worker".into());
+    }
     if args.scoped_worker
         && (!args.broker.starts_with("wss://")
             || args.role.as_deref().is_none_or(|r| r.trim().is_empty())
@@ -203,129 +215,14 @@ pub async fn run(args: BrokerAgentArgs) -> Result<(), String> {
         let token = bus.token.clone();
         spec.bus = Some(bus);
         tracing::info!(id = %me.session_id, broker = %endpoint, "broker-agent serving from piped spec");
-        let executor: Arc<dyn bamboo_subagent::ChildExecutor> = match spec.executor {
-            ExecutorSpec::Echo => Arc::new(EchoExecutor),
-            ExecutorSpec::ClaudeCode {
-                ref binary,
-                ref model,
-                ref permission_mode,
-                ref inherit_user_config,
-                ref forward_env,
-            } => Arc::new(
-                crate::acp_worker::ClaudeProfile::new(
-                    binary.clone(),
-                    model.clone(),
-                    permission_mode.clone(),
-                    spec.workspace.clone(),
-                    Some(crate::acp_worker::resolve_claude_code_state_dir(
-                        &spec.storage_dir,
-                        &spec.identity.child_id,
-                    )),
-                    inherit_user_config.unwrap_or(false),
-                    forward_env.clone().unwrap_or_default(),
-                )
-                .with_provisioned_permission_resolution(provisioned_permission)
-                .with_provisioned_tool_policy(
-                    spec.disabled_tools.clone().unwrap_or_default(),
-                    spec.capabilities.read_only_enforced(),
-                ),
-            ),
-            ExecutorSpec::Codex {
-                ref binary,
-                ref model,
-                ref mode,
-                ref sandbox,
-                ref inherit_user_config,
-                ref auth_mode,
-                ref base_url,
-                ref wire_api,
-                ref provider_key_ref,
-                ref forward_env,
-                ref approval_policy,
-                ref network_access,
-                ref allow_danger_bypass,
-                ref permission_profile,
-                ref workspace_owned,
-            } => {
-                let forward_env = forward_env.clone().unwrap_or_default();
-                let auth = crate::acp_worker::codex::resolve_codex_auth_config(
-                    auth_mode.as_deref(),
-                    inherit_user_config.unwrap_or(false),
-                    base_url.clone(),
-                    wire_api.clone(),
-                    provider_key_ref.as_deref(),
-                    &spec.secrets.provider_credentials,
-                    &forward_env,
-                )?;
-                let state_dir = Some(crate::acp_worker::codex::resolve_codex_state_dir(
-                    &spec.storage_dir,
-                    &spec.identity.child_id,
-                ));
-                match mode.as_deref().unwrap_or("exec") {
-                    "exec" => {
-                        let permissions =
-                            crate::acp_worker::codex::resolve_codex_permission_config(
-                                sandbox.as_deref(),
-                                approval_policy.as_deref(),
-                                network_access.unwrap_or(false),
-                                allow_danger_bypass.unwrap_or(false),
-                                permission_profile.clone(),
-                                provisioned_permission.bypass_permissions(),
-                                workspace_owned.unwrap_or(false),
-                            )?
-                            .with_provisioned_permission_resolution(
-                                provisioned_permission,
-                                spec.identity.child_id.clone(),
-                            );
-                        Arc::new(
-                            crate::acp_worker::codex::CodexProfile::new(
-                                binary.clone(),
-                                model.clone(),
-                                spec.workspace.clone(),
-                                state_dir,
-                                forward_env,
-                                auth,
-                                permissions,
-                            )
-                            .await?,
-                        )
-                    }
-                    "app_server" => {
-                        let permissions =
-                            crate::acp_worker::codex::resolve_codex_app_server_permission_config(
-                                sandbox.as_deref(),
-                                approval_policy.as_deref(),
-                                network_access.unwrap_or(false),
-                                allow_danger_bypass.unwrap_or(false),
-                                permission_profile.clone(),
-                                provisioned_permission.bypass_permissions(),
-                                workspace_owned.unwrap_or(false),
-                            )?
-                            .with_provisioned_permission_resolution(
-                                provisioned_permission,
-                                spec.identity.child_id.clone(),
-                            );
-                        Arc::new(
-                            crate::acp_worker::codex::CodexProfile::new(
-                                binary.clone(),
-                                model.clone(),
-                                spec.workspace.clone(),
-                                state_dir,
-                                forward_env,
-                                auth,
-                                permissions,
-                            )
-                            .await?,
-                        )
-                    }
-                    other => {
-                        return Err(format!(
-                            "unknown Codex mode '{other}'; expected exec or app_server"
-                        ))
-                    }
-                }
+        let executor: Arc<dyn bamboo_subagent::ChildExecutor> = match &spec.executor {
+            // The original broker treats CLI adapters as Bamboo runtimes.
+            // The standalone worker rejects that variant instead.
+            ExecutorSpec::CliAdapter { .. } => Arc::new(BambooRuntimeExecutor::build(&spec).await?),
+            _ => {
+                crate::subagent_worker::build_provisioned_executor(&spec, provisioned_permission)
+                    .await?
             }
-            _ => Arc::new(BambooRuntimeExecutor::build(&spec).await?),
         };
         return bamboo_broker::serve_executor_full(
             &endpoint, me, &token, executor, shutdown, tls_config,
@@ -360,16 +257,19 @@ pub async fn run(args: BrokerAgentArgs) -> Result<(), String> {
         .scoped_worker
         .then(|| std::env::var_os("BAMBOO_WORKER_ISOLATED_CHECKOUT"))
         .flatten();
-    let executor: Arc<dyn bamboo_subagent::ChildExecutor> = match isolated
+    let isolated = isolated
         .as_deref()
         .map(|mode| {
             mode.to_str()
                 .ok_or("invalid BAMBOO_WORKER_ISOLATED_CHECKOUT")
         })
-        .transpose()?
-    {
-        Some("1") => Arc::new(BambooRuntimeExecutor::build_with_checkout_cache(spec).await?),
-        Some("projects") => {
+        .transpose()?;
+    let executor: Arc<dyn bamboo_subagent::ChildExecutor> = match (mode, isolated) {
+        (Some(mode), None) => Arc::new(paired::build(spec, mode).await?),
+        (None, Some("1")) => {
+            Arc::new(BambooRuntimeExecutor::build_with_checkout_cache(spec).await?)
+        }
+        (None, Some("projects")) => {
             let unscoped = BambooRuntimeExecutor::build(&spec).await?;
             let mut project = spec;
             project.storage_dir = Some(
@@ -383,18 +283,30 @@ pub async fn run(args: BrokerAgentArgs) -> Result<(), String> {
                 isolated: BambooRuntimeExecutor::build_with_checkout_cache(project).await?,
             })
         }
-        None | Some("0") => Arc::new(BambooRuntimeExecutor::build(&spec).await?),
+        (None, None | Some("0")) => Arc::new(BambooRuntimeExecutor::build(&spec).await?),
         _ => return Err("unsupported BAMBOO_WORKER_ISOLATED_CHECKOUT".into()),
     };
-    bamboo_broker::serve_executor_full(
+    let admission = mode.map(|mode| {
+        let (subscribed, ready) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if ready.await.is_ok() {
+                println!("BAMBOO_PAIRED_SUBSCRIBED");
+            }
+        });
+        bamboo_broker::PairedAdmission { mode, subscribed }
+    });
+    bamboo_broker::serve_with_admission(
         &args.broker,
         me,
         &args.token,
         executor,
         shutdown,
         tls_config,
+        None,
+        admission,
     )
     .await
+    .map(|_| ())
     .map_err(|e| format!("broker-agent failed: {e}"))
 }
 

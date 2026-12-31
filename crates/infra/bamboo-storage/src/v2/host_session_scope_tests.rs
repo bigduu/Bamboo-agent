@@ -9,9 +9,7 @@ use std::collections::BTreeMap;
 
 async fn fixture() -> (tempfile::TempDir, SessionStoreV2, Session, Session) {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().to_path_buf())
-        .await
-        .unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let mut caller = Session::new("caller", "model");
     caller.set_project_id_meta("caller-project");
     store.save_session(&caller).await.unwrap();
@@ -94,11 +92,7 @@ async fn explicit_scope_reads_work_for_root_child_and_supervisor_without_role_im
         .get_or_create_default_supervisor("model")
         .await
         .unwrap();
-    let supervisor = store
-        .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let supervisor = store.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
     let ancestor = ActorAncestorObservation {
         actor_id: caller.id.clone(),
         session_created_at: caller.created_at,

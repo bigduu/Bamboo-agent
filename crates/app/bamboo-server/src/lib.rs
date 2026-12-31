@@ -104,6 +104,9 @@
 //!
 //! Google Gemini API compatible endpoints.
 
+// The native Work fixtures are shared by the in-process Host and API tests.
+#[cfg(test)]
+extern crate self as bamboo_server;
 #[cfg(test)]
 mod background_live_consumer_tests;
 #[cfg(all(test, unix))]
@@ -124,6 +127,7 @@ mod lifecycle_hooks;
 mod local_child_skills;
 pub mod logging;
 pub mod notify_sinks;
+mod pairing;
 mod permission_audit;
 pub mod plugin_installer;
 pub mod plugin_source;
@@ -137,6 +141,8 @@ pub mod service_manager;
 pub mod services;
 pub mod session_app;
 mod skill_runtime;
+#[cfg(test)]
+mod test_http;
 #[cfg(all(test, target_os = "macos"))]
 mod test_unwinding;
 pub mod tool_event_policy;

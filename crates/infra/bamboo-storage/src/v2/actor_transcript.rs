@@ -645,50 +645,134 @@ fn patched_main(
     Ok((output, retention))
 }
 
+/// Recheck authority at the last reversible phase. After replacement even
+/// a hook failure is ambiguous. Claim diagnostics also need the replace bit.
+pub(super) fn publish_checkpoint<E: From<io::Error>, T>(
+    path: &Path,
+    bytes: &[u8],
+    mut verify: impl FnMut() -> std::result::Result<T, E>,
+    rejection_message: &'static str,
+    unconfirmed: fn(io::Error) -> E,
+    #[cfg(test)] hook: Option<&super::actor_transcript_tests::TranscriptWriteHook>,
+) -> (bool, std::result::Result<(), E>) {
+    let mut replaced = false;
+    let mut rejection = None;
+    let write = durable_atomic_write_blocking(path, bytes, |phase| {
+        if phase == DurableWritePhase::AfterReplace {
+            replaced = true;
+        }
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook.visit(phase)?;
+        }
+        if phase == DurableWritePhase::BeforeReplace {
+            if let Err(error) = verify() {
+                rejection = Some(error);
+                return Err(io::Error::other(rejection_message));
+            }
+        }
+        Ok(())
+    });
+    let result = write.map_err(|error| {
+        if replaced {
+            unconfirmed(error)
+        } else {
+            rejection.unwrap_or_else(|| error.into())
+        }
+    });
+    (replaced, result)
+}
+
+pub(super) struct CheckpointRead {
+    pub(super) guards: Arc<DefaultWriterGuards>,
+    pub(super) directory: PathBuf,
+    pub(super) kind: SessionKind,
+    pub(super) root: String,
+    pub(super) source: Source,
+    pub(super) ancestors: actor_checkpoint_lineage::Witness,
+}
+
 impl SessionStoreV2 {
-    /// V2-only, caller opt-in append. Rejection never initializes or repairs
-    /// authority. Success confirms the physical main replacement and readback.
-    /// An unconfirmed outcome must be reloaded, never automatically replayed.
-    pub async fn append_actor_transcript(&self, request: ActorTranscriptAppend) -> Result<Session> {
+    // Keep the writer guards across the blocking read and return them to the
+    // writer. IO and directory errors must retain the caller's error variants.
+    pub(super) async fn read_checkpoint<E>(
+        &self,
+        id: &str,
+        preflight: fn(&str, &[u8]) -> Result<()>,
+        check_generation: impl FnOnce(&Source) -> std::result::Result<(), E>,
+        check_identity: impl FnOnce(&Source) -> std::result::Result<(), E>,
+    ) -> std::result::Result<CheckpointRead, E>
+    where
+        E: From<io::Error> + From<ActorDirectoryError> + From<ActorTranscriptAppendError>,
+    {
         let lifecycle = self.lock_session_lifecycle_shared().await?;
         let task = self.lock_runtime_task_sidecar_shared().await?;
-        let writer = self
-            .acquire_session_maintenance_lock(&request.fence.actor_id)
-            .await?;
+        let writer = self.acquire_session_maintenance_lock(id).await?;
         let guards = DefaultWriterGuards::shared(lifecycle, task, writer);
-        let (rel, _) = self
-            .actor_authority_location(&request.fence.actor_id)
-            .await?;
+        let (rel, _) = self.actor_authority_location(id).await?;
         let directory = self.abs_path_from_rel(&rel);
-        let (kind, root) = Self::copy_source_identity_from_rel(&request.fence.actor_id, &rel)?;
-        let id = request.fence.actor_id.clone();
-        let source_dir = directory.clone();
-        let source_id = id.clone();
-        let source_root = root.clone();
+        let (kind, root) = Self::copy_source_identity_from_rel(id, &rel)?;
         let home = self.sessions_dir.clone();
-        let read_home = home.clone();
-        let (source, ancestors) = Self::default_writer_job(&guards, move || {
+        let read_id = id.to_owned();
+        let (directory, root, source, ancestors) = Self::default_writer_job(&guards, move || {
             Ok((|| -> Result<_> {
-                let source = Source::read(&source_dir, &source_id, kind, &source_root)?;
-                let ancestors = actor_checkpoint_lineage::capture(&read_home, &source.entry.actor)?;
-                Ok((source, ancestors))
+                let source = Source::read_checked(&directory, &read_id, kind, &root, preflight)?;
+                let ancestors = actor_checkpoint_lineage::capture(&home, &source.entry.actor)?;
+                Ok((directory, root, source, ancestors))
             })())
         })
         .await??;
-        source.require_conversation_generation(&request.expected_conversation_generation)?;
+        check_generation(&source)?;
         let lineage = self.validate_actor_lineage(&source.entry.actor).await?;
         actor_checkpoint_lineage::validate_recorded_observations(
             &source.entry.actor.ancestor_observations,
             &lineage,
         )?;
-        if source.main.created_at != request.expected_created_at {
-            return Err(ActorDirectoryError::InvalidIdentity.into());
-        }
+        check_identity(&source)?;
         if !self.session_lifetime_is_live(&source.main).await? {
             return Err(ActorDirectoryError::InvalidIdentity.into());
         }
-        self.validate_root_tool_authority_overlay(&id, &source.main, Some(&source.side))
+        self.validate_root_tool_authority_overlay(id, &source.main, Some(&source.side))
             .await?;
+        Ok(CheckpointRead {
+            guards,
+            directory,
+            kind,
+            root,
+            source,
+            ancestors,
+        })
+    }
+
+    /// V2-only, caller opt-in append. Rejection never initializes or repairs
+    /// authority. Success confirms the physical main replacement and readback.
+    /// An unconfirmed outcome must be reloaded, never automatically replayed.
+    pub async fn append_actor_transcript(&self, request: ActorTranscriptAppend) -> Result<Session> {
+        let CheckpointRead {
+            guards,
+            directory,
+            kind,
+            root,
+            source,
+            ancestors,
+        } = self
+            .read_checkpoint::<ActorTranscriptAppendError>(
+                &request.fence.actor_id,
+                |_, _| Ok(()),
+                |source| {
+                    source
+                        .require_conversation_generation(&request.expected_conversation_generation)
+                },
+                |source| {
+                    if source.main.created_at != request.expected_created_at {
+                        return Err(ActorDirectoryError::InvalidIdentity.into());
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+        let home = self.sessions_dir.clone();
+        let id = request.fence.actor_id.clone();
         actor_directory::current_live(&source.entry, &request.fence, Utc::now())?;
         let mut candidate = validate_suffix(&request, &source.main)?;
         let (output, retention) = patched_main(
@@ -700,7 +784,7 @@ impl SessionStoreV2 {
         #[cfg(test)]
         let hook = self.transcript_write_hook.lock().unwrap().clone();
         let committed = Self::default_writer_job(&guards, move || {
-            let initial = (|| -> Result<()> {
+            let verify = || -> Result<()> {
                 let initial = Source::read(&directory, &id, kind, &root)?;
                 if !source.unchanged(&initial) {
                     return Err(ActorTranscriptAppendError::InvalidSource);
@@ -712,50 +796,23 @@ impl SessionStoreV2 {
                 }
                 actor_directory::current_live(&initial.entry, &request.fence, Utc::now())?;
                 Ok(())
-            })();
-            if let Err(error) = initial {
+            };
+            // The second call uses a fresh host clock after the publication barrier.
+            if let Err(error) = verify() {
                 return Ok(Err(error));
             }
-            let mut replaced = false;
-            let mut rejection = None;
             let path = directory.join("session.json");
-            let write = durable_atomic_write_blocking(&path, output.as_bytes(), |phase| {
-                // Set before faults: after rename, failure is always ambiguous.
-                if phase == DurableWritePhase::AfterReplace {
-                    replaced = true;
-                }
+            let (_, write) = publish_checkpoint(
+                &path,
+                output.as_bytes(),
+                verify,
+                "Actor transcript final authority rejected",
+                ActorTranscriptAppendError::OutcomeUnconfirmed,
                 #[cfg(test)]
-                if let Some(hook) = &hook {
-                    hook.visit(phase)?;
-                }
-                if phase == DurableWritePhase::BeforeReplace {
-                    let check = (|| {
-                        let current = Source::read(&directory, &id, kind, &root)?;
-                        if !source.unchanged(&current) {
-                            return Err(ActorTranscriptAppendError::InvalidSource);
-                        }
-                        if !ancestors.matches_current(&home, &current.entry.actor)? {
-                            return Err(ActorTranscriptAppendError::PrefixConflict);
-                        }
-                        // This fresh host clock is deliberately AFTER the publication barrier.
-                        actor_directory::current_live(&current.entry, &request.fence, Utc::now())?;
-                        Ok(())
-                    })();
-                    if let Err(error) = check {
-                        rejection = Some(error);
-                        return Err(io::Error::other(
-                            "Actor transcript final authority rejected",
-                        ));
-                    }
-                }
-                Ok(())
-            });
+                hook.as_deref(),
+            );
             if let Err(error) = write {
-                return Ok(Err(if replaced {
-                    ActorTranscriptAppendError::OutcomeUnconfirmed(error)
-                } else {
-                    rejection.unwrap_or(ActorTranscriptAppendError::BeforePublication(error))
-                }));
+                return Ok(Err(error));
             }
             let readback = (|| {
                 #[cfg(test)]

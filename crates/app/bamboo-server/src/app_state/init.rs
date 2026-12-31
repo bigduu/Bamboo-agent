@@ -22,7 +22,7 @@ use bamboo_skills::{SkillManager, SkillStoreConfig};
 use bamboo_storage::{LockedSessionStore, RootChildBudget, SessionStoreV2};
 
 use crate::error::AppError;
-use crate::schedule_app::manager::{build_schedule_context, ScheduleContext};
+use crate::schedule_app::manager::{ScheduleContext, ScheduleRuntime};
 use crate::schedule_app::ScheduleManager;
 use crate::schedule_app::ScheduleStore;
 use bamboo_engine::execution::spawn::{SpawnContext, SpawnScheduler};
@@ -603,57 +603,11 @@ pub fn build_schedule_manager(
     workspace_resolver: bamboo_agent_core::workspace_state::WorkspaceResolver,
     workflow_runs: crate::workflow::WorkflowRunAccess,
 ) -> Arc<ScheduleManager> {
-    build_schedule_manager_with_shutdown(
-        schedule_store,
-        agent,
-        tools_for_schedules,
-        permission_config,
-        sessions,
-        agent_runners,
-        session_event_senders,
-        persistence,
-        config,
-        provider_registry,
-        app_data_dir,
-        account_feed_inbox,
-        root_account_sink,
-        notification_relay,
-        project_store,
-        workspace_resolver,
-        workflow_runs,
-        None,
-        tokio_util::sync::CancellationToken::new(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_schedule_manager_with_shutdown(
-    schedule_store: Arc<ScheduleStore>,
-    agent: Arc<Agent>,
-    tools_for_schedules: Arc<dyn bamboo_agent_core::tools::ToolExecutor>,
-    permission_config: Option<Arc<bamboo_tools::permission::PermissionConfig>>,
-    sessions: bamboo_engine::SessionCache,
-    agent_runners: Arc<RwLock<HashMap<String, AgentRunner>>>,
-    session_event_senders: Arc<RwLock<HashMap<String, broadcast::Sender<AgentEvent>>>>,
-    persistence: Arc<LockedSessionStore>,
-    config: Arc<RwLock<Config>>,
-    provider_registry: Arc<bamboo_llm::ProviderRegistry>,
-    app_data_dir: Option<std::path::PathBuf>,
-    account_feed_inbox: Option<bamboo_engine::execution::AccountFeedInbox>,
-    root_account_sink: Option<Arc<bamboo_engine::events::AccountEventSink>>,
-    notification_relay: crate::app_state::session_events::NotificationRelayDeps,
-    project_store: Arc<bamboo_projects::ProjectStore>,
-    workspace_resolver: bamboo_agent_core::workspace_state::WorkspaceResolver,
-    workflow_runs: crate::workflow::WorkflowRunAccess,
-    shell_coordinator: Option<
-        Arc<bamboo_engine::session_app::child_completion_coordinator::ChildCompletionCoordinator>,
-    >,
-    shutdown: tokio_util::sync::CancellationToken,
-) -> Arc<ScheduleManager> {
-    let base_ctx = ScheduleContext {
+    let runtime = ScheduleRuntime::new(agent, config, provider_registry);
+    Arc::new(ScheduleManager::new(ScheduleContext {
         schedule_store,
         workflow_runs: Some(workflow_runs),
-        agent,
+        agent: runtime.agent,
         tools: tools_for_schedules,
         permission_config,
         sessions_cache: sessions,
@@ -667,13 +621,8 @@ pub(crate) fn build_schedule_manager_with_shutdown(
         project_store,
         workspace_resolver,
         notification_relay,
-        resolve_run_config: Arc::new(|_| unimplemented!("replaced by build_schedule_context")),
-    };
-    Arc::new(ScheduleManager::new_with_shutdown(
-        build_schedule_context(base_ctx, config.clone(), provider_registry.clone()),
-        shutdown,
-        shell_coordinator.map(|coordinator| (coordinator, config, provider_registry)),
-    ))
+        resolve_run_config: runtime.resolve_run_config,
+    }))
 }
 
 /// Build (and start) the bamboo-connect manager (#452 / epic #447).
@@ -776,21 +725,10 @@ mod connect_project_mapping_tests {
         project_id: bamboo_domain::ProjectId,
     ) -> bamboo_config::ConnectPlatformConfig {
         bamboo_config::ConnectPlatformConfig {
-            id: None,
             project_id: Some(project_id),
-            platform_type: "telegram".to_string(),
             token: Some(token.to_string()),
-            token_encrypted: None,
-            token_credential_ref: None,
-            token_configured: false,
-            app_id: None,
-            app_secret: None,
-            app_secret_encrypted: None,
-            app_secret_credential_ref: None,
-            app_secret_configured: false,
-            domain: None,
             allow_from: vec!["allowed".to_string()],
-            admin_from: Vec::new(),
+            ..bamboo_config::ConnectPlatformConfig::for_test("telegram".to_string())
         }
     }
 
@@ -853,8 +791,7 @@ mod eviction_tests {
     #[tokio::test]
     async fn sweep_releases_cold_reads_without_runners_or_channels_only() {
         let dir = tempfile::tempdir().unwrap();
-        let storage: Arc<dyn Storage> =
-            Arc::new(SessionStoreV2::new(dir.path().into()).await.unwrap());
+        let storage: Arc<dyn Storage> = SessionStoreV2::shared_for_test(dir.path()).await;
         let cache = bamboo_engine::SessionCache::default();
         let repo = bamboo_engine::SessionRepository::new(
             cache.clone(),

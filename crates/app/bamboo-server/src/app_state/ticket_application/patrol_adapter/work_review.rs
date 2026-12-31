@@ -207,9 +207,7 @@ fn verify_supervisor(service: &TicketService, supervisor: &SupervisorReference) 
     if binding.supervisor_session_id != supervisor.session_id
         || binding.scope_id != format!("supervisor/{}", supervisor.incarnation_id)
     {
-        return Err(Error::ScopeDenied(
-            "Work Review Supervisor lifetime changed".into(),
-        ));
+        return Err(Error::denied("Work Review Supervisor lifetime changed"));
     }
     Ok(())
 }
@@ -228,9 +226,7 @@ impl TicketApplication {
         let (service, authority) = self.authority(Principal::Runtime).await?;
         verify_supervisor(&service, &supervisor)?;
         if original.session_id != supervisor.session_id {
-            return Err(Error::ScopeDenied(
-                "Work Review caller differs from Supervisor".into(),
-            ));
+            return Err(Error::denied("Work Review caller differs from Supervisor"));
         }
         self.verify_review_caller(&original).await?;
         let mut evidence = WorkReviewEvidence::capture_for(
@@ -312,7 +308,7 @@ impl TicketApplication {
         let now = chrono::Utc::now()
             .timestamp_millis()
             .try_into()
-            .map_err(|_| Error::AuthorityUnavailable("Work Review clock unavailable".into()))?;
+            .map_err(|_| Error::unavailable("Work Review clock unavailable"))?;
         let evidence = serde_json::to_value(&prepared.evidence)?;
         self.record_update_dispatch().await?;
         let result = self
@@ -333,7 +329,7 @@ impl TicketApplication {
             .as_ref()
             .is_some_and(|session| original.matches_session(session))
         {
-            return Err(Error::ScopeDenied("Work Review caller changed".into()));
+            return Err(Error::denied("Work Review caller changed"));
         }
         Ok(())
     }

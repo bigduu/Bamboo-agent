@@ -32,22 +32,16 @@ impl LLMProvider for UltraProvider {
             self.release.notified().await;
             vec![
                 LLMChunk::ToolCalls(vec![
-                    ToolCall {
-                        id: "ultra-real-read".into(),
-                        tool_type: "function".into(),
-                        function: FunctionCall {
-                            name: "Read".into(),
-                            arguments: json!({"file_path":self.task}).to_string(),
-                        },
-                    },
-                    ToolCall {
-                        id: "ultra-jiandu-recall".into(),
-                        tool_type: "function".into(),
-                        function: FunctionCall {
-                            name: "memory".into(),
-                            arguments: json!({"action":"session_read"}).to_string(),
-                        },
-                    },
+                    ToolCall::function(
+                        "ultra-real-read",
+                        "Read",
+                        json!({"file_path":self.task}).to_string(),
+                    ),
+                    ToolCall::function(
+                        "ultra-jiandu-recall",
+                        "memory",
+                        json!({"action":"session_read"}).to_string(),
+                    ),
                 ]),
                 LLMChunk::Done,
             ]
@@ -98,15 +92,10 @@ async fn reserve_root(
     }
     let (status, body) = http(state, "/api/v1/chat", request).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let root = state.storage.load_session(id).await.unwrap().unwrap();
+    let root = state.storage.expect_session(id).await;
     assert!(registered_main(&root));
     assert_eq!(body["status"], "started", "{body}");
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        provider.entered.notified(),
-    )
-    .await
-    .unwrap();
+    bamboo_infrastructure::test_support::within_secs(30, provider.entered.notified()).await;
     let executor = bindings()
         .lock()
         .unwrap()
@@ -153,14 +142,7 @@ async fn native_skill_tools_explain_missing_current_user() {
         ("skills_list", json!({})),
         ("skills_read", json!({"package":"native-proof"})),
     ] {
-        let call = ToolCall {
-            id: format!("missing-user-{name}"),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: args.to_string(),
-            },
-        };
+        let call = ToolCall::function(format!("missing-user-{name}"), name, args.to_string());
         let result = executor
             .execute_with_context(
                 &call,
@@ -242,7 +224,7 @@ async fn native_http_ultra_shares_standard_inventory_and_executes_jiandu_recall(
         provider.release.notify_one();
         assert!(matches!(done(&state, id).await, AgentStatus::Completed));
         assert!(!executor.run.live.load(Ordering::Acquire));
-        let finished = state.storage.load_session(id).await.unwrap().unwrap();
+        let finished = state.storage.expect_session(id).await;
         assert!(finished.messages.iter().any(|message| {
             message.tool_call_id.as_deref() == Some("ultra-jiandu-recall")
                 && message.tool_success == Some(true)
@@ -281,7 +263,7 @@ async fn native_http_ultra_executes_the_selected_skill() {
         .await
         .unwrap()
         .activation_pending());
-    let current = state.storage.load_session(id).await.unwrap().unwrap();
+    let current = state.storage.expect_session(id).await;
     assert!(current
         .messages
         .iter()
@@ -334,7 +316,7 @@ async fn native_http_ultra_fences_durable_mode_changes_and_inerts_old_instructio
     }
     state.storage.save_session(&root).await.unwrap();
     let executor = reserve_root(&state, &provider, id).await;
-    let durable = state.storage.load_session(id).await.unwrap().unwrap();
+    let durable = state.storage.expect_session(id).await;
     assert_eq!(
         durable.metadata["skill_runtime_selection_source"],
         "explicit"

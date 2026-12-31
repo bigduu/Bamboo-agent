@@ -1,16 +1,13 @@
 use super::*;
-use bamboo_domain::FunctionSchema;
+
 use serde_json::json;
 
 fn schema(name: &str, description: &str, parameters: Value) -> ClassifiedToolSchema {
-    ClassifiedToolSchema::new(ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: name.to_string(),
-            description: description.to_string(),
-            parameters,
-        },
-    })
+    ClassifiedToolSchema::new(ToolSchema::function(
+        name.to_string(),
+        description.to_string(),
+        parameters,
+    ))
     .unwrap()
 }
 

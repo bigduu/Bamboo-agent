@@ -6,11 +6,11 @@ use std::sync::{
 };
 use std::task::Poll;
 
-use eventsource_stream::Eventsource;
 use futures::stream;
 use futures::{Stream, StreamExt};
 use reqwest::Response;
 use serde_json::Value;
+use sse_stream::{Error as SseError, SseByteStream};
 
 use crate::provider::{current_completion_diagnostics, LLMError, LLMStream, Result};
 use crate::types::LLMChunk;
@@ -82,7 +82,7 @@ where
     H: FnMut(&str, &str) -> Result<Vec<LLMChunk>> + Send + 'static,
 {
     let completion = current_completion_diagnostics();
-    // `eventsource-stream` intentionally discards SSE comments and buffers
+    // The SSE decoder ignores comments and buffers
     // incomplete event fragments. Observe the raw body first so those bytes
     // can still refresh the independent transport watchdog (#787). A boolean
     // coalesces any number of synchronously consumed fragments into at most
@@ -110,12 +110,25 @@ where
     });
 
     let mut parsed = Box::pin(
-        observed_body
-            .eventsource()
+        SseByteStream::new(observed_body)
+            // Ignore metadata-only blocks but dispatch explicit empty data fields.
+            .filter_map(|frame| async move {
+                match frame {
+                    Ok(event) => Some(Ok((event.event, event.data?))),
+                    Err(error) => Some(Err(LLMError::Stream(match error {
+                        SseError::Body(e) => format!("Transport error: {e}"),
+                        SseError::Utf8Parse(e) => format!("UTF8 error: {e}"),
+                        other => other.to_string(),
+                    }))),
+                }
+            })
             .map(move |event| {
-                let event = event.map_err(|e| LLMError::Stream(e.to_string()))?;
-                let mut chunks =
-                    handler(event.event.as_str(), event.data.as_str()).map_err(to_stream_error)?;
+                let (name, data) = event?;
+                let name = name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("message");
+                let mut chunks = handler(name, &data).map_err(to_stream_error)?;
                 if let Some(completion) = &completion {
                     // The caller can Stop after the first content chunk or
                     // hit a watchdog before consuming a ready usage chunk.
@@ -253,6 +266,28 @@ mod tests {
                 .body(body)
                 .expect("http response"),
         )
+    }
+
+    #[tokio::test]
+    async fn fragmented_sse_keeps_bom_multiline_data_and_event_defaults_distinct() {
+        let response = chunked_sse_response(vec![
+            Bytes::from_static(b"\xef"),
+            Bytes::from_static(b"\xbb\xbfdata: hello\r"),
+            Bytes::from_static(b"\nevent: token\r\ndata: \xe4"),
+            Bytes::from_static(b"\xb8\x96\r\n\r\nid: 1\n\n: ping\n\nevent:\ndata:\n\n"),
+        ]);
+        let mut stream = llm_stream_from_sse(response, |name, data| {
+            Ok(Some(LLMChunk::Token(format!("{name}:{data}"))))
+        });
+        let mut tokens = Vec::new();
+        while let Some(item) = stream.next().await {
+            match item.unwrap() {
+                LLMChunk::Token(text) => tokens.push(text),
+                LLMChunk::TransportActivity => {}
+                other => panic!("unexpected chunk {other:?}"),
+            }
+        }
+        assert_eq!(tokens, ["token:hello\n世", "message:"]);
     }
 
     #[tokio::test]

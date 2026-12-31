@@ -1,7 +1,7 @@
 use super::*;
 use crate::AgentStatus;
 use actix_web::{http::StatusCode, test, App};
-use bamboo_agent_core::tools::{FunctionCall, ToolSchema};
+use bamboo_agent_core::tools::ToolSchema;
 use bamboo_agent_core::{Message, Role};
 use bamboo_llm::{LLMChunk, LLMError, LLMProvider, LLMStream};
 use bamboo_llm::{ProviderModelRouter, ProviderRegistry};
@@ -45,14 +45,11 @@ impl SkillsProvider {
             NEXT_PROVIDER_CALL.fetch_add(1, Ordering::Relaxed)
         );
         trace.pending = Some((id.clone(), name.to_owned()));
-        LLMChunk::ToolCalls(vec![ToolCall {
+        LLMChunk::ToolCalls(vec![ToolCall::function(
             id,
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.to_owned(),
-                arguments: args.to_string(),
-            },
-        }])
+            name.to_owned(),
+            args.to_string(),
+        )])
     }
     pub(crate) fn has_warm_page(&self, messages: &[Message]) -> bool {
         let trace = self.trace.lock().unwrap();
@@ -386,7 +383,7 @@ async fn native_http_typed_main_reads_complete_pages_reference_then_actual_task(
     .await;
     assert_eq!(status, StatusCode::CREATED, "{receipt}");
     let input_id = receipt["message_id"].as_str().unwrap();
-    let before = state.storage.load_session(id).await.unwrap().unwrap();
+    let before = state.storage.expect_session(id).await;
     assert!(!before.messages.iter().any(|m| m.id == input_id));
     assert!(state
         .session_inbox
@@ -402,7 +399,7 @@ async fn native_http_typed_main_reads_complete_pages_reference_then_actual_task(
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{response}");
     assert!(matches!(done(&state, id).await, AgentStatus::Completed));
-    let stored = state.storage.load_session(id).await.unwrap().unwrap();
+    let stored = state.storage.expect_session(id).await;
     let user = stored.messages.iter().find(|m| m.id == input_id).unwrap();
     assert_eq!(
         stored.messages.iter().filter(|m| m.id == input_id).count(),
@@ -513,14 +510,11 @@ async fn native_http_goal_skill_discovery_on_kickoff_and_first_continuation() {
     struct GoalProvider(Mutex<Vec<Vec<String>>>);
 
     fn call(name: &str, args: Value) -> LLMChunk {
-        LLMChunk::ToolCalls(vec![ToolCall {
-            id: format!("goal-{name}"),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: args.to_string(),
-            },
-        }])
+        LLMChunk::ToolCalls(vec![ToolCall::function(
+            format!("goal-{name}"),
+            name,
+            args.to_string(),
+        )])
     }
 
     #[async_trait]
@@ -627,7 +621,7 @@ async fn native_http_goal_skill_discovery_on_kickoff_and_first_continuation() {
         assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
         assert_eq!(receipt["status"], "started", "{receipt}");
         assert!(matches!(done(&state, id).await, AgentStatus::Completed));
-        let saved = state.storage.load_session(id).await.unwrap().unwrap();
+        let saved = state.storage.expect_session(id).await;
         let goal = read_goal_state(&saved).unwrap();
         assert_eq!(goal.status, GoalRuntimeStatus::Complete);
         assert_eq!(goal.continuation_count, 1);
@@ -884,10 +878,7 @@ async fn native_http_ordinary_root_continues_when_pinned_workspaces_exhaust_snap
     let provider = Arc::new(SkillPressureProvider::default());
     let mut state = app_state(&root, provider.clone()).await;
     state.skill_manager = Arc::new(bamboo_skills::SkillManager::with_snapshot_budget_for_test(
-        bamboo_skills::SkillStoreConfig {
-            skills_dir: root.join("skills"),
-            ..Default::default()
-        },
+        bamboo_skills::SkillStoreConfig::for_directory(root.join("skills")),
         3 * 1024 * 1024,
     ));
     state.skill_manager.initialize().await.unwrap();
@@ -934,7 +925,7 @@ async fn native_http_ordinary_root_continues_when_pinned_workspaces_exhaust_snap
         let (status, receipt) = http(&state, "/api/v1/chat", request).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
         if selected {
-            let saved = state.storage.load_session(id).await.unwrap().unwrap();
+            let saved = state.storage.expect_session(id).await;
             assert_eq!(saved.selected_skill_ids(), Some(vec!["cold-skill".into()]));
         }
         assert_eq!(receipt["status"], "started", "{receipt}");
@@ -1014,10 +1005,7 @@ async fn assert_root_mode_pressure(warm_mode: bool) {
     let provider = Arc::new(SkillPressureProvider::default());
     let mut state = app_state(&root, provider.clone()).await;
     state.skill_manager = Arc::new(bamboo_skills::SkillManager::with_snapshot_budget_for_test(
-        bamboo_skills::SkillStoreConfig {
-            skills_dir: root.join("skills"),
-            ..Default::default()
-        },
+        bamboo_skills::SkillStoreConfig::for_directory(root.join("skills")),
         4 * 1024 * 1024,
     ));
     state.skill_manager.initialize().await.unwrap();
@@ -1097,7 +1085,7 @@ async fn assert_root_mode_pressure(warm_mode: bool) {
         assert_eq!(status, StatusCode::ACCEPTED, "{response}");
         assert_eq!(response["status"], "started", "{response}");
         let terminal = done(&state, id).await;
-        let saved = state.storage.load_session(id).await.unwrap().unwrap();
+        let saved = state.storage.expect_session(id).await;
         assert_eq!(super::mode(&saved).as_deref(), Some("code"));
         if selected {
             assert_eq!(saved.selected_skill_ids(), Some(vec!["mode-skill".into()]));
@@ -1306,14 +1294,11 @@ async fn native_http_actual_stop_and_provider_unwind_revoke_retained_executor() 
             .upgrade()
             .unwrap();
         assert!(executor.run.live.load(Ordering::Acquire));
-        let spoof = ToolCall {
-            id: "live-spoofed-context".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "skills_list".into(),
-                arguments: json!({"limit":1}).to_string(),
-            },
-        };
+        let spoof = ToolCall::function(
+            "live-spoofed-context",
+            "skills_list",
+            json!({"limit":1}).to_string(),
+        );
         assert!(
             executor
                 .execute_with_context(
@@ -1347,14 +1332,11 @@ async fn native_http_actual_stop_and_provider_unwind_revoke_retained_executor() 
         .await
         .expect("actual runtime drop/unwind must finish its host");
         assert!(executor.run.check_live().is_err());
-        let call = ToolCall {
-            id: "retained-native-call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "skills_read".into(),
-                arguments: json!({"package":"spoof","resource":"SKILL.md"}).to_string(),
-            },
-        };
+        let call = ToolCall::function(
+            "retained-native-call",
+            "skills_read",
+            json!({"package":"spoof","resource":"SKILL.md"}).to_string(),
+        );
         assert!(executor
             .execute_with_context(
                 &call,
@@ -1538,14 +1520,14 @@ async fn native_http_existing_root_second_typed_input_uses_canonical_f_with_hook
             bamboo_config::LifecycleHookHandler::command(format!("printf 'hit\\n' >> '{}'; printf '%s' '{{\"additional_context\":\"HTTP_HOOK_ACCEPTED\"}}'",count.display()),bamboo_config::DEFAULT_LIFECYCLE_HOOK_TIMEOUT_MS)
         ]}],..Default::default()};
     let selection = selection(&state, "native-proof").await;
-    let old = state.storage.load_session(id).await.unwrap().unwrap();
+    let old = state.storage.expect_session(id).await;
     let (status, body) = http(
         &state,
         "/api/v1/chat",
         json!({"session_id":id,"message":"new real User", "workflow_selection":selection}),
     )
     .await;
-    let checkpoint = state.storage.load_session(id).await.unwrap().unwrap();
+    let checkpoint = state.storage.expect_session(id).await;
     for message in old.messages.iter().filter(|m| m.role != Role::System) {
         assert!(checkpoint.messages.iter().any(|m| m.id == message.id));
     }
@@ -1667,7 +1649,7 @@ async fn native_http_warm_reader_rejects_actual_canonical_scope_and_policy_chang
             assert!(trace.eof.is_empty() && !trace.task_started && !trace.task_completed);
         }
         if change == 0 {
-            let durable = state.storage.load_session(&id).await.unwrap().unwrap();
+            let durable = state.storage.expect_session(&id).await;
             assert_eq!(
                 workspace_identity(&durable).unwrap().unwrap(),
                 provider.workspace.canonicalize().unwrap()
@@ -1700,14 +1682,7 @@ async fn native_http_stale_and_oversized_selection_reject_before_inbox_or_user_a
         )
         .await;
         assert!(status.is_client_error(), "{status} {body}");
-        assert!(state
-            .storage
-            .load_session(id)
-            .await
-            .unwrap()
-            .unwrap()
-            .messages
-            .is_empty());
+        assert!(state.storage.expect_session(id).await.messages.is_empty());
         assert_eq!(state.session_inbox.inspect(id).await.unwrap().pending, 0);
         assert!(provider.trace.lock().unwrap().requests.is_empty());
     }
@@ -1814,18 +1789,13 @@ async fn patch_reader_fixture_permission(
     expected: SessionPermissionMode,
     mode: SessionPermissionMode,
 ) {
-    let canonical = state.storage.load_session(id).await.unwrap().unwrap();
+    let canonical = state.storage.expect_session(id).await;
     assert_eq!(
         permission_mode(&canonical),
         expected,
         "actual initial permission posture"
     );
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::configure_routes).await;
     let request = test::TestRequest::patch()
         .uri(&format!("/api/v1/sessions/{id}"))
         .peer_addr("127.0.0.1:5700".parse().unwrap())
@@ -1836,7 +1806,7 @@ async fn patch_reader_fixture_permission(
     let status = response.status();
     let body: Value = test::read_body_json(response).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let saved = state.storage.load_session(id).await.unwrap().unwrap();
+    let saved = state.storage.expect_session(id).await;
     assert_eq!(
         permission_mode(&saved),
         mode,
@@ -2019,7 +1989,7 @@ async fn native_http_permission_tightening_revokes_warm_reader_without_revival()
         assert_eq!(trace.main_pages, 1);
         assert!(trace.eof.is_empty() && !trace.task_started && !trace.task_completed);
     }
-    let canonical = state.storage.load_session(id).await.unwrap().unwrap();
+    let canonical = state.storage.expect_session(id).await;
     assert_eq!(
         canonical
             .messages
@@ -2073,14 +2043,11 @@ async fn goal_continuation_lists_and_reads_added_and_edited_skills() {
             let mut rounds = self.rounds.lock().unwrap();
             let round = rounds.len();
             let call = |name: &str, args: Value| {
-                LLMChunk::ToolCalls(vec![ToolCall {
-                    id: format!("goal-skill-{round}-{name}"),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: name.into(),
-                        arguments: args.to_string(),
-                    },
-                }])
+                LLMChunk::ToolCalls(vec![ToolCall::function(
+                    format!("goal-skill-{round}-{name}"),
+                    name,
+                    args.to_string(),
+                )])
             };
             let chunk = if tools
                 .iter()
@@ -2141,7 +2108,7 @@ async fn goal_continuation_lists_and_reads_added_and_edited_skills() {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
     assert!(matches!(done(&state, id).await, AgentStatus::Completed));
-    let saved = state.storage.load_session(id).await.unwrap().unwrap();
+    let saved = state.storage.expect_session(id).await;
     let goal = read_goal_state(&saved).unwrap();
     assert_eq!(goal.continuation_count, 1);
     assert_eq!(goal.status, GoalRuntimeStatus::Complete);

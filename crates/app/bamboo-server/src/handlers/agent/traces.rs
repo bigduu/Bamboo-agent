@@ -154,7 +154,7 @@ pub async fn detail(
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
-    use actix_web::{test, App};
+    use actix_web::test;
     use bamboo_agent_core::{Tool, ToolCtx, ToolOutcome};
     use bamboo_domain::{ModelTokenUsage, Session, Storage};
     use bamboo_infrastructure::telemetry::{test_support::LocalTraceTest, Observation, Outcome};
@@ -166,11 +166,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let grep_input = temp.path().join("trace-input.txt");
         std::fs::write(&grep_input, "search needle\n").unwrap();
-        let state = web::Data::new(
-            AppState::new(temp.path().canonicalize().unwrap())
-                .await
-                .unwrap(),
-        );
+        let state = AppState::test_data(temp.path().canonicalize().unwrap()).await;
         let one = Session::new("trace-api-one", "synthetic-model");
         let two = Session::new("trace-api-two", "synthetic-model");
         let unicode = Session::new("用户 会话", "synthetic-model");
@@ -178,11 +174,7 @@ mod tests {
         state.session_store.save_session(&two).await.unwrap();
         state.session_store.save_session(&unicode).await.unwrap();
         let other_temp = tempfile::tempdir().unwrap();
-        let other_state = web::Data::new(
-            AppState::new(other_temp.path().canonicalize().unwrap())
-                .await
-                .unwrap(),
-        );
+        let other_state = AppState::test_data(other_temp.path().canonicalize().unwrap()).await;
         // Even an identical session id and birth under a different data
         // authority must never expose this server's observations.
         other_state.session_store.save_session(&one).await.unwrap();
@@ -230,12 +222,7 @@ mod tests {
                     .finish(Outcome::Success);
             })
             .await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::agent_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::agent_routes).await;
         let uri = "/api/v1/sessions/trace-api-one/traces?limit=1";
         let request = |uri: &str| {
             test::TestRequest::get()
@@ -305,12 +292,7 @@ mod tests {
         )
         .await;
         assert_ne!(second["traces"][0]["trace_id"], trace_id);
-        let other_app = test::init_service(
-            App::new()
-                .app_data(other_state)
-                .configure(crate::agent_routes),
-        )
-        .await;
+        let other_app = crate::test_http::app(other_state, crate::agent_routes).await;
         let other_page: serde_json::Value = test::read_body_json(
             test::call_service(&other_app, request("/api/v1/sessions/trace-api-one/traces")).await,
         )

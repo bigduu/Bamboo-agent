@@ -6,6 +6,7 @@ use tokio::sync::mpsc;
 use crate::runtime::config::AgentLoopConfig;
 use crate::runtime::counted_loop::{self, TestShellReceipt};
 use crate::runtime::task_context::TaskLoopContext;
+use bamboo_agent_core::tools::result_handler::format_log_preview;
 use bamboo_agent_core::tools::{
     parse_tool_args_best_effort, tool_start_arguments_for_display, ExecutingSupervisorObservation,
     RunningCompletion, ToolCall, ToolError, ToolExecutionContext, ToolExecutionSessionFlags,
@@ -24,21 +25,6 @@ use super::loop_state::RoundExecutionState;
 use super::policy;
 use crate::session_app::approval_replay::PermissionReplayOrigin;
 
-fn preview_for_log(value: &str, max_chars: usize) -> String {
-    let mut iter = value.chars();
-    let mut preview = String::new();
-    for _ in 0..max_chars {
-        match iter.next() {
-            Some(ch) => preview.push(ch),
-            None => break,
-        }
-    }
-    if iter.next().is_some() {
-        preview.push_str("...");
-    }
-    preview.replace('\n', "\\n").replace('\r', "\\r")
-}
-
 fn parse_warning_log_details<'a>(
     execution_name: &str,
     raw_arguments: &str,
@@ -47,7 +33,7 @@ fn parse_warning_log_details<'a>(
     if bamboo_tools::executor::private_tool_arguments(execution_name) {
         ("[redacted]".to_string(), "[redacted]")
     } else {
-        (preview_for_log(raw_arguments, 180), warning)
+        (format_log_preview(raw_arguments, 180), warning)
     }
 }
 
@@ -99,6 +85,41 @@ pub(super) struct ToolExecutionOnlyContext<'a> {
     pub session_flags: ToolExecutionSessionFlags,
     /// One immutable executor inventory shared by all siblings and owned invocations.
     pub available_tool_schemas: &'a Arc<[ToolSchema]>,
+}
+
+#[cfg(test)]
+impl<'a> ToolExecutionOnlyContext<'a> {
+    fn for_test(
+        tool_call: &'a ToolCall,
+        event_tx: &'a mpsc::Sender<AgentEvent>,
+        session_id: &'a str,
+        tools: &'a Arc<dyn ToolExecutor>,
+        config: &'a AgentLoopConfig,
+        session_flags: ToolExecutionSessionFlags,
+        available_tool_schemas: &'a Arc<[ToolSchema]>,
+    ) -> Self {
+        Self {
+            vision_support: true,
+            session_behavior_version: None,
+            tool_call,
+            event_tx,
+            metrics_collector: None,
+            tool_start_emitted: None,
+            session_id,
+            output_cap: None,
+            root_session_id: session_id,
+            executing_supervisor: None,
+            executing_caller: None,
+            round_id: "round-1",
+            round: 0,
+            tools,
+            config,
+            hook_session: None,
+            hook_runtime_state: None,
+            session_flags,
+            available_tool_schemas,
+        }
+    }
 }
 
 pub(super) struct ToolExecutionApplyContext<'a> {
@@ -215,17 +236,34 @@ pub(super) struct ToolExecutionOutcome {
 }
 
 impl ToolExecutionOutcome {
-    pub(super) fn rejected_before_dispatch(error: String) -> Self {
+    // A result by itself does not authorize a post-tool hook. In particular,
+    // preflight refusals and failures during approval must not run one.
+    pub(super) fn without_post_hook(result: Result<ToolResult, String>) -> Self {
         Self {
+            result,
             output_cap: None,
-            permission_replay_origin: None,
-            result: Err(error),
-            needs_human: None,
             portable_tool: None,
+            permission_replay_origin: None,
+            needs_human: None,
             post_tool_hook_eligible: false,
             managed_running_violation: false,
-            rejected_before_dispatch: true,
+            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::ZERO,
+        }
+    }
+
+    pub(super) fn rejected_before_dispatch(error: String) -> Self {
+        Self {
+            rejected_before_dispatch: true,
+            ..Self::without_post_hook(Err(error))
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_post_hook(result: Result<ToolResult, String>) -> Self {
+        Self {
+            post_tool_hook_eligible: true,
+            ..Self::without_post_hook(result)
         }
     }
 }
@@ -393,7 +431,7 @@ pub async fn execute_approved_tool<'a>(
         }
         if let Some(raw) = session.metadata.get("disabled_tools") {
             let blocked = serde_json::from_str::<Vec<String>>(raw)
-                .map_err(|_| ToolError::Execution("Cannot verify disabled tools".into()))?;
+                .map_err(|_| ToolError::execution("Cannot verify disabled tools"))?;
             config.disabled_tools.extend(blocked);
         }
         Ok::<_, ToolError>(config)
@@ -440,7 +478,7 @@ async fn dispatch_mcp_skill(
     use super::super::session_setup::tool_schemas::authorized_catalog;
     use bamboo_mcp::skill::Action;
 
-    let denied = || ToolError::Execution("MCP Skill unavailable in this session".into());
+    let denied = || ToolError::execution("MCP Skill unavailable in this session");
     if tool_ctx.plan_read_only || tool_ctx.executing_supervisor.is_some() {
         return Err(denied());
     }
@@ -690,15 +728,8 @@ async fn execute_tool_call_only_with_execution_name_inner(
             ctx.tool_call.function.name,
             execution_name,
         );
-        return Ok(ToolExecutionOutcome {
-            output_cap: None,
-            permission_replay_origin: None,
-            needs_human: None,
-            portable_tool: None,
-            post_tool_hook_eligible: false,
-            managed_running_violation: false,
-            rejected_before_dispatch: false,
-            result: Err(if outside_evaluation {
+        return Ok(ToolExecutionOutcome::without_post_hook(Err(
+            if outside_evaluation {
                 "Tool is outside the isolated execution and current-history surface".into()
             } else if framework_unavailable {
                 let code = if execution_name == "spawn_session" {
@@ -713,9 +744,8 @@ async fn execute_tool_call_only_with_execution_name_inner(
                 "Work tools require a trusted Supervisor session".into()
             } else {
                 format!("supervisor_delegation_required: Tool '{}' is outside Supervisor orchestration authority. Delegate execution to an authorized worker. If unavailable or denied, report the actual recoverable blocker; do not self-execute or retry unchanged delegation indefinitely.", ctx.tool_call.function.name)
-            }),
-            tool_duration: std::time::Duration::ZERO,
-        });
+            },
+        )));
     }
 
     if let Err(policy_error) =
@@ -1068,7 +1098,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
             // instance across the permission await. Never resolve aliases here.
             let reader =
                 bamboo_tools::tools::exec_command::evaluation::current_reader(ctx.tools.as_ref())
-                    .ok_or_else(|| ToolError::Execution("Current history unavailable".into()))?;
+                    .ok_or_else(|| ToolError::execution("Current history unavailable"))?;
             if let Some(outcome) = reader
                 .check_permissions(ctx.tool_call, &args, &tool_ctx)
                 .await?
@@ -1084,9 +1114,10 @@ async fn execute_tool_call_only_with_execution_name_inner(
             return reader.invoke_after_checks(args.clone(), checked).await;
         }
         if let Some(command) = cli {
-            let session = ctx.hook_session.as_deref().ok_or_else(|| {
-                ToolError::Execution("MCP Skill unavailable in this session".into())
-            })?;
+            let session = ctx
+                .hook_session
+                .as_deref()
+                .ok_or_else(|| ToolError::execution("MCP Skill unavailable in this session"))?;
             return dispatch_mcp_skill(
                 command?,
                 ctx.tools.as_ref(),
@@ -1207,13 +1238,11 @@ async fn execute_tool_call_only_with_execution_name_inner(
                         ) {
                             Ok(handle.ack)
                         } else {
-                            Err(ToolError::Execution(
-                                "MCP completion owner disappeared".into(),
-                            ))
+                            Err(ToolError::execution("MCP completion owner disappeared"))
                         }
                     }
-                    _ => Err(ToolError::Execution(
-                        "MCP completion could not be registered".into(),
+                    _ => Err(ToolError::execution(
+                        "MCP completion could not be registered",
                     )),
                 },
                 _ => Ok(handle.ack),
@@ -1341,16 +1370,7 @@ async fn hook_ask_outcome(
     args: &serde_json::Value,
 ) -> Option<ToolExecutionOutcome> {
     if !bamboo_agent_core::tools::suspension_allowed() {
-        return Some(ToolExecutionOutcome {
-            output_cap: None,
-            permission_replay_origin: None,
-            result: Err("managed loop cannot wait for hook approval; finish the loop before requesting interactive work".into()),
-            needs_human: None,
-            portable_tool: None,
-            post_tool_hook_eligible: false, managed_running_violation: false,
-            rejected_before_dispatch: false,
-            tool_duration: std::time::Duration::ZERO,
-        });
+        return Some(ToolExecutionOutcome::without_post_hook(Err("managed loop cannot wait for hook approval; finish the loop before requesting interactive work".into())));
     }
     let tool_name = tool_call.function.name.trim().to_string();
     let browser_execution = execution_name.trim().eq_ignore_ascii_case("browser");
@@ -1400,32 +1420,16 @@ async fn hook_ask_outcome(
             ));
         }
         Err(_) if browser_execution || private_browser_approval => {
-            return Some(ToolExecutionOutcome {
-                output_cap: None,
-                permission_replay_origin: None,
-                result: Err(private_check_error.to_string()),
-                needs_human: None,
-                portable_tool: None,
-                post_tool_hook_eligible: false,
-                managed_running_violation: false,
-                rejected_before_dispatch: false,
-                tool_duration: std::time::Duration::ZERO,
-            });
+            return Some(ToolExecutionOutcome::without_post_hook(Err(
+                private_check_error.to_string(),
+            )));
         }
         Err(_) => None,
     };
     if private_browser_approval && permission_context.is_none() {
-        return Some(ToolExecutionOutcome {
-            output_cap: None,
-            permission_replay_origin: None,
-            result: Err(private_check_error.to_string()),
-            needs_human: None,
-            portable_tool: None,
-            post_tool_hook_eligible: false,
-            managed_running_violation: false,
-            rejected_before_dispatch: false,
-            tool_duration: std::time::Duration::ZERO,
-        });
+        return Some(ToolExecutionOutcome::without_post_hook(Err(
+            private_check_error.to_string(),
+        )));
     }
     // Read-only browser actions can legitimately have no permission context.
     // A hook Ask for those actions still reaches the parent, but arbitrary
@@ -1504,33 +1508,16 @@ async fn hook_ask_outcome(
                 permission_request: Some(request),
             })
             .await;
-        return (!approved).then(|| ToolExecutionOutcome {
-            output_cap: None,
-            permission_replay_origin: None,
-            result: Err("Tool execution denied by parent agent review".to_string()),
-            needs_human: None,
-            portable_tool: None,
-            post_tool_hook_eligible: false,
-            managed_running_violation: false,
-            rejected_before_dispatch: false,
-            tool_duration: std::time::Duration::ZERO,
+        return (!approved).then(|| {
+            ToolExecutionOutcome::without_post_hook(Err(
+                "Tool execution denied by parent agent review".to_string(),
+            ))
         });
     }
 
-    Some(ToolExecutionOutcome {
-        output_cap: None,
-        permission_replay_origin: None,
-        result: Err(
-            "Hook requested approval, but no parent-agent reviewer is available; denied"
-                .to_string(),
-        ),
-        needs_human: None,
-        portable_tool: None,
-        post_tool_hook_eligible: false,
-        managed_running_violation: false,
-        rejected_before_dispatch: false,
-        tool_duration: std::time::Duration::ZERO,
-    })
+    Some(ToolExecutionOutcome::without_post_hook(Err(
+        "Hook requested approval, but no parent-agent reviewer is available; denied".to_string(),
+    )))
 }
 
 fn append_post_tool_feedback(
@@ -2156,12 +2143,9 @@ async fn apply_completed_tool_execution_outcome(
     // returned PendingQuestion — no marker sniff. Its rich display result is the
     // `Ok` value in `outcome.result`.
     let result = if let Some(pending_question) = outcome.needs_human {
-        let display_result = outcome.result.unwrap_or_else(|_| ToolResult {
-            success: true,
-            result: String::new(),
-            display_preference: None,
-            images: Vec::new(),
-        });
+        let display_result = outcome
+            .result
+            .unwrap_or_else(|_| ToolResult::text(true, String::new()));
         // Preserve the per-tool task-progress accounting that the success path
         // runs for every tool. An interactive tool that suspends (e.g.
         // conclusion_with_options) must still record its call against the active
@@ -2371,7 +2355,6 @@ async fn apply_completed_tool_execution_outcome(
 mod task_progress_tests {
     use super::*;
     use crate::runtime::task_context::{TaskLoopItem, ToolCallRecord};
-    use bamboo_agent_core::tools::FunctionCall;
     use bamboo_domain::TaskItemStatus;
     use chrono::Utc;
 
@@ -2421,29 +2404,23 @@ mod task_progress_tests {
         } else {
             serde_json::json!({})
         };
-        let call = ToolCall {
-            id: format!("shell-progress-{round}"),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: requested_name.into(),
-                arguments: input.to_string(),
-            },
-        };
+        let call = ToolCall::function(
+            format!("shell-progress-{round}"),
+            requested_name,
+            input.to_string(),
+        );
         let result = ToolResult::text(
             true,
             serde_json::json!({"status":status,"output":"","exit_code":exit_code}).to_string(),
         );
         let expected_result = result.result.clone();
         let outcome = ToolExecutionOutcome {
-            output_cap: None,
             portable_tool: Some(PortableToolExecution {
                 name: execution_name.into(),
                 input,
                 test_shell_receipt: None,
                 validation: None,
             }),
-            permission_replay_origin: None,
-            result: Ok(result),
             needs_human: needs_human.then(|| bamboo_agent_core::PendingQuestion {
                 tool_call_id: call.id.clone(),
                 tool_name: requested_name.into(),
@@ -2452,10 +2429,7 @@ mod task_progress_tests {
                 allow_custom: false,
                 source: bamboo_agent_core::PendingQuestionSource::PauseTool,
             }),
-            post_tool_hook_eligible: true,
-            managed_running_violation: false,
-            rejected_before_dispatch: false,
-            tool_duration: std::time::Duration::ZERO,
+            ..ToolExecutionOutcome::with_post_hook(Ok(result))
         };
         let mut session = Session::new("shell-progress", "model");
         let flags = ToolExecutionSessionFlags::from_session(&session);
@@ -2608,29 +2582,19 @@ mod task_progress_tests {
 
     #[test]
     fn retained_log_page_counts_as_a_read_of_an_existing_shell_result() {
-        let outcome = ToolExecutionOutcome {
-            output_cap: None,
-            portable_tool: Some(PortableToolExecution {
+        let outcome = ToolExecutionOutcome { portable_tool: Some(PortableToolExecution {
                 name: "write_stdin".into(),
                 input: serde_json::json!({"session_id":"log", "output_offset":0}),
                 test_shell_receipt: None,
                 validation: None,
-            }),
-            permission_replay_origin: None,
-            result: Ok(ToolResult::text(
+            }), ..ToolExecutionOutcome::with_post_hook(Ok(ToolResult::text(
                 true,
                 serde_json::json!({
                     "status":"completed", "exit_code":7, "output":"details",
                     "output_log":{"session_id":"log","start_offset":0,"end_offset":7,"next_offset":7},
                 })
                 .to_string(),
-            )),
-            needs_human: None,
-            post_tool_hook_eligible: true,
-            managed_running_violation: false,
-            rejected_before_dispatch: false,
-            tool_duration: std::time::Duration::ZERO,
-        };
+            ))) };
         assert!(matches!(
             shell_accounting_outcome(&outcome, None),
             ShellAccountingOutcome::Ordinary
@@ -2663,14 +2627,11 @@ mod task_progress_tests {
                     serde_json::json!({"session_id":"00000000-0000-0000-0000-000000000000", "chars":""})
                 }
             };
-            let call = ToolCall {
-                id: format!("real-pending-{cap}-{requested}"),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: requested.into(),
-                    arguments: args.to_string(),
-                },
-            };
+            let call = ToolCall::function(
+                format!("real-pending-{cap}-{requested}"),
+                requested,
+                args.to_string(),
+            );
             let mut session = Session::new("shell-progress", "model");
             session.token_budget = Some(bamboo_domain::TokenBudget {
                 max_tool_output_tokens: cap,
@@ -2688,25 +2649,18 @@ mod task_progress_tests {
                 execute_tool_call_only_with_execution_name(
                     execution_name,
                     ToolExecutionOnlyContext {
-                        tool_start_emitted: None,
-                        session_behavior_version: None,
-                        vision_support: true,
-                        output_cap: None,
-                        executing_caller: None,
-                        executing_supervisor: None,
-                        tool_call: &call,
-                        event_tx: &event_tx,
-                        metrics_collector: None,
-                        session_id: "shell-progress",
-                        root_session_id: "shell-progress",
                         round_id: "round",
-                        round: 0,
-                        tools: &tools,
-                        config: &config,
                         hook_session: Some(&mut session),
                         hook_runtime_state: Some(&mut runtime),
-                        session_flags: flags,
-                        available_tool_schemas: &schemas,
+                        ..ToolExecutionOnlyContext::for_test(
+                            &call,
+                            &event_tx,
+                            "shell-progress",
+                            &tools,
+                            &config,
+                            flags,
+                            &schemas,
+                        )
                     },
                 ),
             )
@@ -2872,9 +2826,7 @@ mod task_progress_tests {
 mod hook_tests {
     use super::*;
     use async_trait::async_trait;
-    use bamboo_agent_core::tools::{
-        AsyncWaitKind, FunctionCall, FunctionSchema, RunningCompletion, RunningHandle, ToolError,
-    };
+    use bamboo_agent_core::tools::{AsyncWaitKind, RunningCompletion, RunningHandle, ToolError};
     use bamboo_agent_core::AgentHook;
     use bamboo_config::{LifecycleHookGroup, LifecycleHookHandler, LifecycleHooksConfig};
     use bamboo_domain::{CapabilityLoadingMode, ClassifiedToolSchema};
@@ -3097,12 +3049,7 @@ mod hook_tests {
     impl ToolExecutor for RecordingExecutor {
         async fn execute(&self, _call: &ToolCall) -> Result<ToolResult, ToolError> {
             self.0.store(true, Ordering::SeqCst);
-            Ok(ToolResult {
-                success: true,
-                result: "executed".to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            })
+            Ok(ToolResult::text(true, "executed"))
         }
 
         fn list_tools(&self) -> Vec<ToolSchema> {
@@ -3291,14 +3238,11 @@ mod hook_tests {
     }
 
     fn probe_call(name: &str) -> ToolCall {
-        ToolCall {
-            id: format!("call-{name}"),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: serde_json::json!({"value": 7}).to_string(),
-            },
-        }
+        ToolCall::function(
+            format!("call-{name}"),
+            name.to_string(),
+            serde_json::json!({"value": 7}).to_string(),
+        )
     }
 
     struct ToolFeedbackHook(String);
@@ -3350,13 +3294,10 @@ mod hook_tests {
                             test_shell_receipt: None,
                             validation: None,
                         }),
-                        permission_replay_origin: None,
-                        result: Ok(ToolResult::text(true, payload.to_string())),
-                        needs_human: None,
-                        post_tool_hook_eligible: true,
-                        managed_running_violation: false,
-                        rejected_before_dispatch: false,
-                        tool_duration: std::time::Duration::ZERO,
+                        ..ToolExecutionOutcome::with_post_hook(Ok(ToolResult::text(
+                            true,
+                            payload.to_string(),
+                        )))
                     };
                     let (event_tx, _event_rx) = mpsc::channel(64);
                     let mut session = Session::new("shell-feedback", "model");
@@ -3431,7 +3372,7 @@ mod hook_tests {
 
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("approval-gated.txt");
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let permission = Arc::new(bamboo_tools::permission::PermissionConfig::new());
         permission.set_ask_rules(["Write".into()]);
         let checker = Arc::new(bamboo_tools::permission::ConfigPermissionChecker::new(
@@ -3508,8 +3449,8 @@ mod hook_tests {
             event, AgentEvent::NeedClarification { tool_call_id: Some(id), .. } if id == &call.id
         )));
 
-        let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
-        let saved = reopened.load_session(&session_id).await.unwrap().unwrap();
+        let reopened = SessionStoreV2::for_test(home.path()).await;
+        let saved = reopened.expect_session(&session_id).await;
         let pending = saved.pending_question.as_ref().unwrap();
         assert_eq!(pending.tool_call_id, call.id);
         assert_eq!(pending.tool_name, "Write");
@@ -3547,14 +3488,11 @@ mod hook_tests {
     }
 
     fn tool_schema(name: &str) -> ToolSchema {
-        ToolSchema {
-            schema_type: "function".to_string(),
-            function: FunctionSchema {
-                name: name.to_string(),
-                description: format!("{name} capability gate probe"),
-                parameters: serde_json::json!({"type": "object"}),
-            },
-        }
+        ToolSchema::function(
+            name.to_string(),
+            format!("{name} capability gate probe"),
+            serde_json::json!({"type": "object"}),
+        )
     }
 
     fn effective_callable_set(
@@ -3738,14 +3676,8 @@ mod hook_tests {
         let callable = super::super::legacy_effective_callable_set(&schemas);
         let (tx, _rx) = mpsc::channel(128);
         let run = async |config: &AgentLoopConfig, cmd: &str| {
-            let call = ToolCall {
-                id: "mcp-skill".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "exec_command".into(),
-                    arguments: json!({"cmd":cmd}).to_string(),
-                },
-            };
+            let call =
+                ToolCall::function("mcp-skill", "exec_command", json!({"cmd":cmd}).to_string());
             execute_portable_alias_call(config, &tools, &callable, &call, &tx)
                 .await
                 .0
@@ -3781,14 +3713,11 @@ mod hook_tests {
         let response = run(&config, command).await.unwrap();
         assert!(response.result.contains("verified reply"));
         let replay = async |config: &AgentLoopConfig| {
-            let call = ToolCall {
-                id: "mcp-approved".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "exec_command".into(),
-                    arguments: json!({"cmd":command}).to_string(),
-                },
-            };
+            let call = ToolCall::function(
+                "mcp-approved",
+                "exec_command",
+                json!({"cmd":command}).to_string(),
+            );
             let ctx = bamboo_agent_core::tools::ToolExecutionContext::for_dispatch(
                 &session.id,
                 &session.id,
@@ -3852,25 +3781,17 @@ mod hook_tests {
         let outcome = execute_model_requested_tool_call_only(
             callable,
             ToolExecutionOnlyContext {
-                tool_start_emitted: None,
-                session_behavior_version: None,
-                vision_support: true,
-                output_cap: None,
-                executing_caller: None,
-                executing_supervisor: None,
-                tool_call: call,
-                event_tx,
-                metrics_collector: None,
-                session_id: "portable-alias",
-                root_session_id: "portable-alias",
-                round_id: "round-1",
-                round: 0,
-                tools,
-                config,
                 hook_session: Some(&mut session),
                 hook_runtime_state: Some(&mut runtime),
-                session_flags: flags,
-                available_tool_schemas: &std::sync::Arc::default(),
+                ..ToolExecutionOnlyContext::for_test(
+                    call,
+                    event_tx,
+                    "portable-alias",
+                    tools,
+                    config,
+                    flags,
+                    &std::sync::Arc::default(),
+                )
             },
         )
         .await
@@ -4042,25 +3963,18 @@ mod hook_tests {
             let execution = execute_model_requested_tool_call_only(
                 &callable,
                 ToolExecutionOnlyContext {
-                    tool_start_emitted: None,
-                    session_behavior_version: None,
-                    vision_support: true,
                     output_cap: cap,
-                    executing_caller: None,
-                    executing_supervisor: None,
-                    tool_call: &call,
-                    event_tx: &event_tx,
-                    metrics_collector: None,
-                    session_id: "live-hook-review",
-                    root_session_id: "live-hook-review",
-                    round_id: "round-1",
-                    round: 0,
-                    tools: &tools,
-                    config: &config,
                     hook_session: sequential.then_some(&mut session),
                     hook_runtime_state: sequential.then_some(&mut runtime),
-                    session_flags: flags,
-                    available_tool_schemas: &inventory,
+                    ..ToolExecutionOnlyContext::for_test(
+                        &call,
+                        &event_tx,
+                        "live-hook-review",
+                        &tools,
+                        &config,
+                        flags,
+                        &inventory,
+                    )
                 },
             );
             tokio::pin!(execution);
@@ -4171,27 +4085,15 @@ mod hook_tests {
         let session = Session::new("capability-gate-session", "model");
         execute_model_requested_tool_call_only(
             effective_callable_set,
-            ToolExecutionOnlyContext {
-                tool_start_emitted: None,
-                session_behavior_version: None,
-                vision_support: true,
-                output_cap: None,
-                executing_caller: None,
-                executing_supervisor: None,
+            ToolExecutionOnlyContext::for_test(
                 tool_call,
                 event_tx,
-                metrics_collector: None,
-                session_id: "capability-gate-session",
-                root_session_id: "capability-gate-session",
-                round_id: "round-1",
-                round: 0,
+                "capability-gate-session",
                 tools,
-                config: &AgentLoopConfig::default(),
-                hook_session: None,
-                hook_runtime_state: None,
-                session_flags: ToolExecutionSessionFlags::from_session(&session),
-                available_tool_schemas: &std::sync::Arc::default(),
-            },
+                &AgentLoopConfig::default(),
+                ToolExecutionSessionFlags::from_session(&session),
+                &std::sync::Arc::default(),
+            ),
         )
         .await
         .expect("capability admission is a per-call outcome")
@@ -4333,14 +4235,7 @@ mod hook_tests {
                 json!({"action":"propose","goal":"Check","source":{"kind":"agenda"}}),
             ),
         ] {
-            let call = ToolCall {
-                id: "personal-approved".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: name.into(),
-                    arguments: args.to_string(),
-                },
-            };
+            let call = ToolCall::function("personal-approved", name, args.to_string());
             session
                 .metadata
                 .insert("disabled_tools".into(), json!([disabled]).to_string());
@@ -4380,25 +4275,17 @@ mod hook_tests {
                 let outcome = execute_model_requested_tool_call_only(
                     &callable,
                     ToolExecutionOnlyContext {
-                        tool_start_emitted: None,
-                        session_behavior_version: None,
-                        vision_support: true,
-                        output_cap: None,
-                        executing_caller: None,
-                        executing_supervisor: None,
-                        tool_call: &call,
-                        event_tx: &tx,
-                        metrics_collector: None,
-                        session_id: &session.id,
                         root_session_id: &session.root_session_id,
                         round_id: "work-role-scope",
-                        round: 0,
-                        tools: &tools,
-                        config: &AgentLoopConfig::default(),
-                        hook_session: None,
-                        hook_runtime_state: None,
-                        session_flags: ToolExecutionSessionFlags::from_session(&session),
-                        available_tool_schemas: &std::sync::Arc::default(),
+                        ..ToolExecutionOnlyContext::for_test(
+                            &call,
+                            &tx,
+                            &session.id,
+                            &tools,
+                            &AgentLoopConfig::default(),
+                            ToolExecutionSessionFlags::from_session(&session),
+                            &std::sync::Arc::default(),
+                        )
                     },
                 )
                 .await
@@ -4455,25 +4342,18 @@ mod hook_tests {
                 let outcome = execute_model_requested_tool_call_only(
                     &callable,
                     ToolExecutionOnlyContext {
-                        tool_start_emitted: None,
-                        session_behavior_version: None,
-                        vision_support: true,
-                        output_cap: None,
-                        executing_caller: None,
                         executing_supervisor: observation,
-                        tool_call: &call,
-                        event_tx: &tx,
-                        metrics_collector: None,
-                        session_id: &supervisor.id,
                         root_session_id: &supervisor.root_session_id,
                         round_id: "delegation-first",
-                        round: 0,
-                        tools: &tools,
-                        config: &AgentLoopConfig::default(),
-                        hook_session: None,
-                        hook_runtime_state: None,
-                        session_flags: ToolExecutionSessionFlags::from_session(&supervisor),
-                        available_tool_schemas: &std::sync::Arc::default(),
+                        ..ToolExecutionOnlyContext::for_test(
+                            &call,
+                            &tx,
+                            &supervisor.id,
+                            &tools,
+                            &AgentLoopConfig::default(),
+                            ToolExecutionSessionFlags::from_session(&supervisor),
+                            &std::sync::Arc::default(),
+                        )
                     },
                 )
                 .await
@@ -4543,25 +4423,16 @@ mod hook_tests {
                     let outcome = execute_model_requested_tool_call_only(
                         &callable,
                         ToolExecutionOnlyContext {
-                            tool_start_emitted: None,
-                            session_behavior_version: None,
-                            vision_support: true,
-                            output_cap: None,
-                            executing_caller: None,
                             executing_supervisor: observation,
-                            tool_call: &call,
-                            event_tx: &tx,
-                            metrics_collector: None,
-                            session_id: caller,
-                            root_session_id: caller,
-                            round_id: "round-1",
-                            round: 0,
-                            tools: &tools,
-                            config: &AgentLoopConfig::default(),
-                            hook_session: None,
-                            hook_runtime_state: None,
-                            session_flags: ToolExecutionSessionFlags::from_session(&supervisor),
-                            available_tool_schemas: &std::sync::Arc::default(),
+                            ..ToolExecutionOnlyContext::for_test(
+                                &call,
+                                &tx,
+                                caller,
+                                &tools,
+                                &AgentLoopConfig::default(),
+                                ToolExecutionSessionFlags::from_session(&supervisor),
+                                &std::sync::Arc::default(),
+                            )
                         },
                     )
                     .await
@@ -4698,25 +4569,17 @@ mod hook_tests {
             let outcome = execute_model_requested_tool_call_only(
                 &callable,
                 ToolExecutionOnlyContext {
-                    tool_start_emitted: None,
-                    session_behavior_version: None,
                     vision_support: false,
-                    output_cap: None,
-                    executing_caller: None,
-                    executing_supervisor: None,
-                    tool_call: &call,
-                    event_tx: &event_tx,
-                    metrics_collector: None,
-                    session_id: &session.id,
-                    root_session_id: &session.id,
                     round_id: "vision-arguments",
-                    round: 0,
-                    tools: &tools,
-                    config: &config,
-                    hook_session: None,
-                    hook_runtime_state: None,
-                    session_flags: ToolExecutionSessionFlags::from_session(&session),
-                    available_tool_schemas: &std::sync::Arc::default(),
+                    ..ToolExecutionOnlyContext::for_test(
+                        &call,
+                        &event_tx,
+                        &session.id,
+                        &tools,
+                        &config,
+                        ToolExecutionSessionFlags::from_session(&session),
+                        &std::sync::Arc::default(),
+                    )
                 },
             )
             .await
@@ -4803,25 +4666,17 @@ mod hook_tests {
         let unloaded = execute_model_requested_tool_call_only(
             &effective_callable_set,
             ToolExecutionOnlyContext {
-                tool_start_emitted: None,
-                session_behavior_version: None,
-                vision_support: true,
-                output_cap: None,
-                executing_caller: None,
-                executing_supervisor: None,
-                tool_call: &unloaded_call,
-                event_tx: &event_tx,
-                metrics_collector: None,
-                session_id: "capability-gate-hook-session",
-                root_session_id: "capability-gate-hook-session",
-                round_id: "round-1",
-                round: 0,
-                tools: &tools,
-                config: &config,
                 hook_session: Some(&mut session),
                 hook_runtime_state: Some(&mut runtime_state),
-                session_flags,
-                available_tool_schemas: &std::sync::Arc::default(),
+                ..ToolExecutionOnlyContext::for_test(
+                    &unloaded_call,
+                    &event_tx,
+                    "capability-gate-hook-session",
+                    &tools,
+                    &config,
+                    session_flags,
+                    &std::sync::Arc::default(),
+                )
             },
         )
         .await
@@ -5093,20 +4948,13 @@ mod hook_tests {
         let mut observed_completions = Vec::new();
         let mut verified_question = None;
         let completed_task = |result| ToolExecutionOutcome {
-            output_cap: None,
             portable_tool: Some(PortableToolExecution {
                 name: "Task".into(),
                 input: args.clone(),
                 test_shell_receipt: None,
                 validation: None,
             }),
-            permission_replay_origin: None,
-            result: Ok(result),
-            needs_human: None,
-            post_tool_hook_eligible: true,
-            managed_running_violation: false,
-            rejected_before_dispatch: false,
-            tool_duration: std::time::Duration::ZERO,
+            ..ToolExecutionOutcome::with_post_hook(Ok(result))
         };
 
         for (call_id, success) in calls {
@@ -5115,14 +4963,7 @@ mod hook_tests {
                 plan.bind_session(&mut fixture.session).unwrap();
                 config.bind_ticket_worker_plan(Arc::new(plan));
             }
-            let call = ToolCall {
-                id: call_id.into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "Task".into(),
-                    arguments: args.to_string(),
-                },
-            };
+            let call = ToolCall::function(call_id, "Task", args.to_string());
             fixture
                 .session
                 .add_message(Message::assistant("", Some(vec![call.clone()])));
@@ -5200,15 +5041,9 @@ mod hook_tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let storage = bamboo_storage::SessionStoreV2::new(dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let storage = bamboo_storage::SessionStoreV2::for_test(dir.path()).await;
         storage.save_session(&fixture.session).await.unwrap();
-        let stored = storage
-            .load_session(&fixture.session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let stored = storage.expect_session(&fixture.session.id).await;
         let mut flags = Vec::new();
         for (call_id, result) in results {
             let messages: Vec<_> = stored
@@ -5249,14 +5084,7 @@ mod hook_tests {
         )
         .await;
 
-        let ordinary_call = ToolCall {
-            id: "plain-failure".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Task".into(),
-                arguments: args.to_string(),
-            },
-        };
+        let ordinary_call = ToolCall::function("plain-failure", "Task", args.to_string());
         let mut ordinary = Session::new("ordinary-tool-result", "fixture-model");
         ordinary.add_message(Message::assistant("", Some(vec![ordinary_call.clone()])));
         let should_yield = apply_test_outcome(
@@ -5288,9 +5116,6 @@ mod hook_tests {
         let tool_call = probe_call("canonical-tool");
         let (event_tx, mut event_rx) = mpsc::channel(16);
         let outcome = ToolExecutionOutcome {
-            output_cap: None,
-            permission_replay_origin: None,
-            result: Ok(ToolResult::text(false, "decision pending")),
             needs_human: Some(bamboo_agent_core::PendingQuestion {
                 tool_call_id: "stale-call".to_string(),
                 tool_name: "stale-tool".to_string(),
@@ -5299,11 +5124,11 @@ mod hook_tests {
                 allow_custom: false,
                 source: bamboo_agent_core::PendingQuestionSource::PauseTool,
             }),
-            portable_tool: None,
-            post_tool_hook_eligible: false,
-            managed_running_violation: false,
-            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::from_millis(1),
+            ..ToolExecutionOutcome::without_post_hook(Ok(ToolResult::text(
+                false,
+                "decision pending",
+            )))
         };
 
         let apply = tokio::spawn(async move {
@@ -5455,14 +5280,11 @@ mod hook_tests {
         };
         let tools = Arc::new(RecordingExecutor(AtomicBool::new(false)));
         let (event_tx, mut event_rx) = mpsc::channel(16);
-        let tool_call = ToolCall {
-            id: "call-probe".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "probe".to_string(),
-                arguments: serde_json::json!({"value": 7}).to_string(),
-            },
-        };
+        let tool_call = ToolCall::function(
+            "call-probe",
+            "probe",
+            serde_json::json!({"value": 7}).to_string(),
+        );
         let mut session = Session::new("hook-deny-session", "model");
         let session_flags = ToolExecutionSessionFlags::from_session(&session);
         let mut runtime_state = AgentRuntimeState::new(&session.id);
@@ -5470,25 +5292,17 @@ mod hook_tests {
         let trace = bamboo_infrastructure::telemetry::test_support::TraceTest::default();
         let outcome = trace
             .scope(execute_tool_call_only(ToolExecutionOnlyContext {
-                tool_start_emitted: None,
-                session_behavior_version: None,
-                vision_support: true,
-                output_cap: None,
-                executing_caller: None,
-                executing_supervisor: None,
-                tool_call: &tool_call,
-                event_tx: &event_tx,
-                metrics_collector: None,
-                session_id: "hook-deny-session",
-                root_session_id: "hook-deny-session",
-                round_id: "round-1",
-                round: 0,
-                tools: &(tools.clone() as Arc<dyn ToolExecutor>),
-                config: &config,
                 hook_session: Some(&mut session),
                 hook_runtime_state: Some(&mut runtime_state),
-                session_flags,
-                available_tool_schemas: &std::sync::Arc::default(),
+                ..ToolExecutionOnlyContext::for_test(
+                    &tool_call,
+                    &event_tx,
+                    "hook-deny-session",
+                    &(tools.clone() as Arc<dyn ToolExecutor>),
+                    &config,
+                    session_flags,
+                    &std::sync::Arc::default(),
+                )
             }))
             .await
             .expect("deny is a tool outcome, not a runner error");
@@ -5539,25 +5353,17 @@ mod hook_tests {
         let mut runtime_state = AgentRuntimeState::new(&session.id);
 
         let outcome = execute_tool_call_only(ToolExecutionOnlyContext {
-            tool_start_emitted: None,
-            session_behavior_version: None,
-            vision_support: true,
-            output_cap: None,
-            executing_caller: None,
-            executing_supervisor: None,
-            tool_call: &tool_call,
-            event_tx: &event_tx,
-            metrics_collector: None,
-            session_id: "configured-hook-deny",
-            root_session_id: "configured-hook-deny",
-            round_id: "round-1",
-            round: 0,
-            tools: &tools,
-            config: &config,
             hook_session: Some(&mut session),
             hook_runtime_state: Some(&mut runtime_state),
-            session_flags,
-            available_tool_schemas: &std::sync::Arc::default(),
+            ..ToolExecutionOnlyContext::for_test(
+                &tool_call,
+                &event_tx,
+                "configured-hook-deny",
+                &tools,
+                &config,
+                session_flags,
+                &std::sync::Arc::default(),
+            )
         })
         .await
         .expect("hook denial is represented as a synthetic tool error");
@@ -5605,43 +5411,32 @@ mod hook_tests {
                 .build(),
         );
         let (event_tx, _event_rx) = mpsc::channel(16);
-        let tool_call = ToolCall {
-            id: "call-write-allow".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "Write".to_string(),
-                arguments: serde_json::json!({
-                    "file_path": path.to_string_lossy(),
-                    "content": "allowed"
-                })
-                .to_string(),
-            },
-        };
+        let tool_call = ToolCall::function(
+            "call-write-allow",
+            "Write",
+            serde_json::json!({
+                "file_path": path.to_string_lossy(),
+                "content": "allowed"
+            })
+            .to_string(),
+        );
         let mut session = Session::new("hook-allow-engine", "model");
         session.workspace = Some(workspace.path().to_string_lossy().into_owned());
         let session_flags = ToolExecutionSessionFlags::from_session(&session);
         let mut runtime_state = AgentRuntimeState::new(&session.id);
 
         let outcome = execute_tool_call_only(ToolExecutionOnlyContext {
-            tool_start_emitted: None,
-            session_behavior_version: None,
-            vision_support: true,
-            output_cap: None,
-            executing_caller: None,
-            executing_supervisor: None,
-            tool_call: &tool_call,
-            event_tx: &event_tx,
-            metrics_collector: None,
-            session_id: "hook-allow-engine",
-            root_session_id: "hook-allow-engine",
-            round_id: "round-1",
-            round: 0,
-            tools: &tools,
-            config: &config,
             hook_session: Some(&mut session),
             hook_runtime_state: Some(&mut runtime_state),
-            session_flags,
-            available_tool_schemas: &std::sync::Arc::default(),
+            ..ToolExecutionOnlyContext::for_test(
+                &tool_call,
+                &event_tx,
+                "hook-allow-engine",
+                &tools,
+                &config,
+                session_flags,
+                &std::sync::Arc::default(),
+            )
         })
         .await
         .unwrap();
@@ -5665,14 +5460,7 @@ mod hook_tests {
         let tools = Arc::new(RecordingExecutor(AtomicBool::new(false)));
         let tool_executor: Arc<dyn ToolExecutor> = tools.clone();
         let (event_tx, _event_rx) = mpsc::channel(16);
-        let tool_call = ToolCall {
-            id: "call-probe".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: args.to_string(),
-            },
-        };
+        let tool_call = ToolCall::function("call-probe", name.to_string(), args.to_string());
         let mut session = Session::new("hook-ask-session", "model");
         let mut runtime_state = AgentRuntimeState::new(&session.id);
         runtime_state.bypass_permissions = bypass;
@@ -5682,25 +5470,17 @@ mod hook_tests {
         let outcome = bamboo_tools::with_approval_proxy(
             reviewer,
             execute_tool_call_only(ToolExecutionOnlyContext {
-                tool_start_emitted: None,
-                session_behavior_version: None,
-                vision_support: true,
-                output_cap: None,
-                executing_caller: None,
-                executing_supervisor: None,
-                tool_call: &tool_call,
-                event_tx: &event_tx,
-                metrics_collector: None,
-                session_id: "hook-ask-session",
-                root_session_id: "hook-ask-session",
-                round_id: "round-1",
-                round: 0,
-                tools: &tool_executor,
-                config: &config,
                 hook_session: Some(&mut session),
                 hook_runtime_state: Some(&mut runtime_state),
-                session_flags,
-                available_tool_schemas: &std::sync::Arc::default(),
+                ..ToolExecutionOnlyContext::for_test(
+                    &tool_call,
+                    &event_tx,
+                    "hook-ask-session",
+                    &tool_executor,
+                    &config,
+                    session_flags,
+                    &std::sync::Arc::default(),
+                )
             }),
         )
         .await
@@ -5786,14 +5566,7 @@ mod hook_tests {
             "key":"private-key",
             "expected_epoch":17,
         });
-        let key_call = ToolCall {
-            id: "focused-key".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "browser".to_string(),
-                arguments: key_args.to_string(),
-            },
-        };
+        let key_call = ToolCall::function("focused-key", "browser", key_args.to_string());
         let outcome = bamboo_tools::with_approval_proxy(
             Some(reviewer_proxy.clone()),
             hook_ask_outcome(
@@ -5826,14 +5599,7 @@ mod hook_tests {
             "expected_url":"https://example.com/?token=private-query",
             "expected_epoch":17,
         });
-        let eval_call = ToolCall {
-            id: "browser-eval".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "browser_eval".to_string(),
-                arguments: eval_args.to_string(),
-            },
-        };
+        let eval_call = ToolCall::function("browser-eval", "browser_eval", eval_args.to_string());
         let outcome = bamboo_tools::with_approval_proxy(
             Some(reviewer_proxy.clone()),
             hook_ask_outcome(
@@ -5865,14 +5631,11 @@ mod hook_tests {
             "text":"private browser input",
             "expected_epoch":"invalid",
         });
-        let invalid_type_call = ToolCall {
-            id: "focused-type-invalid".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "browser".to_string(),
-                arguments: invalid_type_args.to_string(),
-            },
-        };
+        let invalid_type_call = ToolCall::function(
+            "focused-type-invalid",
+            "browser",
+            invalid_type_args.to_string(),
+        );
         let outcome = bamboo_tools::with_approval_proxy(
             Some(reviewer_proxy.clone()),
             hook_ask_outcome(
@@ -5914,14 +5677,11 @@ mod hook_tests {
                 "values":["private-option-value"],
             }),
         ] {
-            let malformed_call = ToolCall {
-                id: "select-hook-ask-malformed".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "default::browser".to_string(),
-                    arguments: malformed_args.to_string(),
-                },
-            };
+            let malformed_call = ToolCall::function(
+                "select-hook-ask-malformed",
+                "default::browser",
+                malformed_args.to_string(),
+            );
             let outcome = bamboo_tools::with_approval_proxy(
                 Some(reviewer_proxy.clone()),
                 hook_ask_outcome(
@@ -5954,14 +5714,11 @@ mod hook_tests {
             "selector":"select[data-private='account']",
             "values":["private-option-value"],
         });
-        let read_only_call = ToolCall {
-            id: "browser-hook-ask-read-only".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "default::browser".to_string(),
-                arguments: read_only_args.to_string(),
-            },
-        };
+        let read_only_call = ToolCall::function(
+            "browser-hook-ask-read-only",
+            "default::browser",
+            read_only_args.to_string(),
+        );
         let outcome = bamboo_tools::with_approval_proxy(
             Some(reviewer_proxy),
             hook_ask_outcome(
@@ -6037,14 +5794,11 @@ mod hook_tests {
             let args = serde_json::json!({
                 "action":"download", "selector":secret, "expected_epoch":17,
             });
-            let call = ToolCall {
-                id: format!("download-hook-ask-{index}"),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: name.to_string(),
-                    arguments: args.to_string(),
-                },
-            };
+            let call = ToolCall::function(
+                format!("download-hook-ask-{index}"),
+                name.to_string(),
+                args.to_string(),
+            );
             let execution_name = if name == "private-namespace::browser" {
                 // Model aliases normally resolve before hook Ask; exercise a
                 // private namespace reaching the same canonical execution.
@@ -6096,14 +5850,11 @@ mod hook_tests {
             "action":"download", "selector":secret, "expected_epoch":17,
             "url":"https://example.test/private-query",
         });
-        let call = ToolCall {
-            id: "download-hook-ask-malformed".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "default::browser".to_string(),
-                arguments: malformed.to_string(),
-            },
-        };
+        let call = ToolCall::function(
+            "download-hook-ask-malformed",
+            "default::browser",
+            malformed.to_string(),
+        );
         let outcome = bamboo_tools::with_approval_proxy(
             Some(reviewer_proxy),
             hook_ask_outcome(
@@ -6145,14 +5896,7 @@ mod hook_tests {
             "values":["private-option-value"],
             "expected_epoch":17,
         });
-        let call = ToolCall {
-            id: "select-hook-ask".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "default::browser".to_string(),
-                arguments: args.to_string(),
-            },
-        };
+        let call = ToolCall::function("select-hook-ask", "default::browser", args.to_string());
         let callable_set =
             effective_callable_set(&["browser"], CapabilityLoadingMode::LegacyFullCatalog, &[]);
         let execution_name = callable_set
@@ -6200,14 +5944,11 @@ mod hook_tests {
             "values":["private-option-value"],
             "expected_epoch":"invalid",
         });
-        let invalid_call = ToolCall {
-            id: "select-hook-ask-invalid".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "default::browser".to_string(),
-                arguments: invalid_args.to_string(),
-            },
-        };
+        let invalid_call = ToolCall::function(
+            "select-hook-ask-invalid",
+            "default::browser",
+            invalid_args.to_string(),
+        );
         let outcome = bamboo_tools::with_approval_proxy(
             Some(reviewer_proxy),
             hook_ask_outcome(
@@ -6317,28 +6058,22 @@ mod hook_tests {
                     execute_model_requested_tool_call_only(
                         &callable,
                         ToolExecutionOnlyContext {
-                            tool_start_emitted: None,
                             session_behavior_version: Some(2),
-                            vision_support: true,
-                            output_cap: None,
-                            executing_caller: None,
                             executing_supervisor:
                                 ExecutingSupervisorObservation::capture_from_executing_session(
                                     &session,
                                 ),
-                            tool_call: &call,
-                            event_tx: &tx,
-                            metrics_collector: None,
-                            session_id: &session.id,
                             root_session_id: &session.root_session_id,
                             round_id: "private-Root-parse",
-                            round: 0,
-                            tools: &tools,
-                            config: &AgentLoopConfig::default(),
-                            hook_session: None,
-                            hook_runtime_state: None,
-                            session_flags: ToolExecutionSessionFlags::from_session(&session),
-                            available_tool_schemas: &std::sync::Arc::default(),
+                            ..ToolExecutionOnlyContext::for_test(
+                                &call,
+                                &tx,
+                                &session.id,
+                                &tools,
+                                &AgentLoopConfig::default(),
+                                ToolExecutionSessionFlags::from_session(&session),
+                                &std::sync::Arc::default(),
+                            )
                         },
                     )
                     .with_subscriber(subscriber)
@@ -6543,15 +6278,8 @@ mod hook_tests {
         let tool_call = probe_call("probe");
         let mut session = Session::new("post-feedback", "model");
         let outcome = ToolExecutionOutcome {
-            output_cap: None,
-            permission_replay_origin: None,
-            result: Ok(ToolResult::text(true, "raw output")),
-            needs_human: None,
-            portable_tool: None,
-            post_tool_hook_eligible: true,
-            managed_running_violation: false,
-            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::from_millis(7),
+            ..ToolExecutionOutcome::with_post_hook(Ok(ToolResult::text(true, "raw output")))
         };
 
         apply_test_outcome(
@@ -6591,15 +6319,8 @@ mod hook_tests {
         let tool_call = probe_call("probe");
         let mut session = Session::new("post-error-feedback", "model");
         let outcome = ToolExecutionOutcome {
-            output_cap: None,
-            permission_replay_origin: None,
-            result: Err("executor exploded".to_string()),
-            needs_human: None,
-            portable_tool: None,
-            post_tool_hook_eligible: true,
-            managed_running_violation: false,
-            rejected_before_dispatch: false,
             tool_duration: std::time::Duration::from_millis(3),
+            ..ToolExecutionOutcome::with_post_hook(Err("executor exploded".to_string()))
         };
 
         apply_test_outcome(
@@ -6648,25 +6369,16 @@ mod hook_tests {
             let mut session = Session::new(session_id, "model");
             let session_flags = ToolExecutionSessionFlags::from_session(&session);
             let outcome = execute_tool_call_only(ToolExecutionOnlyContext {
-                tool_start_emitted: None,
-                session_behavior_version: None,
-                vision_support: true,
                 output_cap: Some(97),
-                executing_caller: None,
-                executing_supervisor: None,
-                tool_call: &tool_call,
-                event_tx: &event_tx,
-                metrics_collector: None,
-                session_id,
-                root_session_id: session_id,
-                round_id: "round-1",
-                round: 0,
-                tools: &tools,
-                config: &config,
-                hook_session: None,
-                hook_runtime_state: None,
-                session_flags,
-                available_tool_schemas: &std::sync::Arc::default(),
+                ..ToolExecutionOnlyContext::for_test(
+                    &tool_call,
+                    &event_tx,
+                    session_id,
+                    &tools,
+                    &config,
+                    session_flags,
+                    &std::sync::Arc::default(),
+                )
             })
             .await
             .unwrap();
@@ -6699,39 +6411,28 @@ mod hook_tests {
         let tools = Arc::new(RecordingExecutor(AtomicBool::new(false)));
         let tool_executor: Arc<dyn ToolExecutor> = tools.clone();
         let (event_tx, mut event_rx) = mpsc::channel(16);
-        let tool_call = ToolCall {
-            id: "call-probe".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "probe".to_string(),
-                arguments: serde_json::json!({"value": 7}).to_string(),
-            },
-        };
+        let tool_call = ToolCall::function(
+            "call-probe",
+            "probe",
+            serde_json::json!({"value": 7}).to_string(),
+        );
         let mut session = Session::new("hook-ask-no-parent", "model");
         session.parent_session_id = Some("parent-with-legacy-delegate".to_string());
         let session_flags = ToolExecutionSessionFlags::from_session(&session);
         let mut runtime_state = AgentRuntimeState::new(&session.id);
 
         let outcome = execute_tool_call_only(ToolExecutionOnlyContext {
-            tool_start_emitted: None,
-            session_behavior_version: None,
-            vision_support: true,
-            output_cap: None,
-            executing_caller: None,
-            executing_supervisor: None,
-            tool_call: &tool_call,
-            event_tx: &event_tx,
-            metrics_collector: None,
-            session_id: "hook-ask-no-parent",
-            root_session_id: "hook-ask-no-parent",
-            round_id: "round-1",
-            round: 0,
-            tools: &tool_executor,
-            config: &config,
             hook_session: Some(&mut session),
             hook_runtime_state: Some(&mut runtime_state),
-            session_flags,
-            available_tool_schemas: &std::sync::Arc::default(),
+            ..ToolExecutionOnlyContext::for_test(
+                &tool_call,
+                &event_tx,
+                "hook-ask-no-parent",
+                &tool_executor,
+                &config,
+                session_flags,
+                &std::sync::Arc::default(),
+            )
         })
         .await
         .expect("missing parent is represented as a denied tool outcome");
@@ -6802,25 +6503,18 @@ mod hook_tests {
         execute_model_requested_tool_call_only(
             &callable,
             ToolExecutionOnlyContext {
-                tool_start_emitted: None,
-                session_behavior_version: None,
-                vision_support: true,
-                output_cap: None,
-                executing_caller: None,
-                executing_supervisor: None,
-                tool_call: call,
-                event_tx: &event_tx,
-                metrics_collector: None,
-                session_id: &sid,
-                root_session_id: &sid,
                 round_id: "cap-hook",
-                round: 0,
-                tools,
-                config,
                 hook_session: Some(session),
                 hook_runtime_state: Some(&mut runtime),
-                session_flags: flags,
-                available_tool_schemas: &std::sync::Arc::default(),
+                ..ToolExecutionOnlyContext::for_test(
+                    call,
+                    &event_tx,
+                    &sid,
+                    tools,
+                    config,
+                    flags,
+                    &std::sync::Arc::default(),
+                )
             },
         )
         .await
@@ -7083,28 +6777,22 @@ mod hook_tests {
                         let outcome = execute_model_requested_tool_call_only(
                             &callable,
                             ToolExecutionOnlyContext {
-                                tool_start_emitted: None,
                                 session_behavior_version: version,
-                                vision_support: true,
-                                output_cap: None,
-                                executing_caller: None,
                                 executing_supervisor:
                                     ExecutingSupervisorObservation::capture_from_executing_session(
                                         &session,
                                     ),
-                                tool_call: &call,
-                                event_tx: &tx,
-                                metrics_collector: None,
-                                session_id: &session.id,
                                 root_session_id: &session.root_session_id,
                                 round_id: "versioned-root",
-                                round: 0,
-                                tools: &tools,
-                                config: &AgentLoopConfig::default(),
-                                hook_session: None,
-                                hook_runtime_state: None,
-                                session_flags: ToolExecutionSessionFlags::from_session(&session),
-                                available_tool_schemas: &std::sync::Arc::default(),
+                                ..ToolExecutionOnlyContext::for_test(
+                                    &call,
+                                    &tx,
+                                    &session.id,
+                                    &tools,
+                                    &AgentLoopConfig::default(),
+                                    ToolExecutionSessionFlags::from_session(&session),
+                                    &std::sync::Arc::default(),
+                                )
                             },
                         )
                         .await
@@ -7165,25 +6853,18 @@ mod hook_tests {
                 let outcome = execute_model_requested_tool_call_only(
                     &callable,
                     ToolExecutionOnlyContext {
-                        tool_start_emitted: None,
-                        session_behavior_version: None,
-                        vision_support: true,
-                        output_cap: None,
                         executing_caller: original_caller.then_some(&caller),
-                        executing_supervisor: None,
-                        tool_call: &call,
-                        event_tx: &tx,
-                        metrics_collector: None,
-                        session_id: &session.id,
                         root_session_id: &session.root_session_id,
                         round_id: "legacy-empty-root",
-                        round: 0,
-                        tools: &tools,
-                        config: &AgentLoopConfig::default(),
-                        hook_session: None,
-                        hook_runtime_state: None,
-                        session_flags: ToolExecutionSessionFlags::from_session(&session),
-                        available_tool_schemas: &std::sync::Arc::default(),
+                        ..ToolExecutionOnlyContext::for_test(
+                            &call,
+                            &tx,
+                            &session.id,
+                            &tools,
+                            &AgentLoopConfig::default(),
+                            ToolExecutionSessionFlags::from_session(&session),
+                            &std::sync::Arc::default(),
+                        )
                     },
                 )
                 .await
@@ -7245,26 +6926,20 @@ mod hook_tests {
             let outcome = execute_model_requested_tool_call_only(
                 &callable,
                 ToolExecutionOnlyContext {
-                    tool_start_emitted: None,
                     session_behavior_version: Some(2),
-                    vision_support: true,
-                    output_cap: None,
-                    executing_caller: None,
                     executing_supervisor:
                         ExecutingSupervisorObservation::capture_from_executing_session(&session),
-                    tool_call: &call,
-                    event_tx: &tx,
-                    metrics_collector: None,
-                    session_id: &session.id,
                     root_session_id: &session.root_session_id,
                     round_id: "versioned-missing",
-                    round: 0,
-                    tools: &tools,
-                    config: &AgentLoopConfig::default(),
-                    hook_session: None,
-                    hook_runtime_state: None,
-                    session_flags: ToolExecutionSessionFlags::from_session(&session),
-                    available_tool_schemas: &std::sync::Arc::default(),
+                    ..ToolExecutionOnlyContext::for_test(
+                        &call,
+                        &tx,
+                        &session.id,
+                        &tools,
+                        &AgentLoopConfig::default(),
+                        ToolExecutionSessionFlags::from_session(&session),
+                        &std::sync::Arc::default(),
+                    )
                 },
             )
             .await

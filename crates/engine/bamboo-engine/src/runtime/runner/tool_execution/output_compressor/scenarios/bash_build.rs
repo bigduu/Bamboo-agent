@@ -12,8 +12,9 @@ use crate::runtime::runner::tool_execution::output_compressor::filters;
 use crate::runtime::runner::tool_execution::output_compressor::CompressionResult;
 use crate::runtime::runner::tool_execution::output_compressor::CompressionTier;
 
-/// Minimum result length (chars) before compression kicks in.
-const MIN_COMPRESS_LEN: usize = 1500;
+#[cfg(test)]
+use super::bash::MIN_COMPRESS_LEN;
+use super::bash::{self, BashOutput, Streams};
 
 /// Max lines to keep after compression.
 const MAX_COMPRESSED_LINES: usize = 150;
@@ -231,92 +232,52 @@ static TF_ACTIONS_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 // ── Public Entry Point ─────────────────────────────────────────────────────
 
-pub(crate) fn compress(raw_result: &str, tier: CompressionTier) -> CompressionResult {
-    if raw_result.len() < MIN_COMPRESS_LEN {
-        return CompressionResult {
-            compressed: raw_result.to_string(),
-            was_compressed: false,
-        };
-    }
+pub(crate) fn compress(raw_result: &str, _tier: CompressionTier) -> CompressionResult {
+    bash::compress(raw_result, compress_plain_build_text, compress_json)
+}
 
-    // Parse the Bash JSON envelope
-    let parsed: serde_json::Value = match serde_json::from_str(raw_result) {
-        Ok(v) => v,
-        Err(_) => return compress_plain_build_text(raw_result),
-    };
-
-    let stdout = parsed.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
-    let stderr = parsed.get("stderr").and_then(|v| v.as_str()).unwrap_or("");
-    let exit_code = parsed
-        .get("exit_code")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(-1);
-
-    let clean_stdout = filters::strip_ansi(stdout);
-    let clean_stderr = filters::strip_ansi(stderr);
-    let command = parsed.get("command").and_then(|v| v.as_str()).unwrap_or("");
-
-    // Detect which build tool we're dealing with.
-    // Maven must be checked before Rust because both contain "Compiling" text.
-    if command.contains("mvn") {
-        if let Some(result) = try_maven_compress(&clean_stdout, &clean_stderr, exit_code, &parsed) {
-            return result;
+fn compress_json(output: BashOutput<'_>) -> CompressionResult {
+    let combined = output.combined();
+    let exit = output.exit_code();
+    let maven = output.original("command").contains("mvn");
+    // Prefer Maven for mvn commands. Otherwise try it after the compiler diagnostics.
+    type Handler = fn(&str, i64) -> Option<Streams>;
+    let handlers: [(bool, Handler); 9] = [
+        (maven, try_maven_compress),
+        (true, try_rust_build_compress),
+        (true, try_tsc_compress),
+        (true, try_eslint_compress),
+        (!maven, try_maven_compress),
+        (true, try_gradle_compress),
+        (true, try_docker_compress),
+        (true, try_dotnet_compress),
+        (true, try_terraform_compress),
+    ];
+    for (_, handler) in handlers.into_iter().filter(|(enabled, _)| *enabled) {
+        if let Some(streams) = handler(&combined, exit) {
+            return output.replace(streams);
         }
     }
-    if let Some(result) = try_rust_build_compress(&clean_stdout, &clean_stderr, exit_code, &parsed)
-    {
-        return result;
-    }
-    if let Some(result) = try_tsc_compress(&clean_stdout, &clean_stderr, exit_code, &parsed) {
-        return result;
-    }
-    if let Some(result) = try_eslint_compress(&clean_stdout, &clean_stderr, exit_code, &parsed) {
-        return result;
-    }
-    // Also try Maven for auto-detected (non-mvn command) Maven output
-    if let Some(result) = try_maven_compress(&clean_stdout, &clean_stderr, exit_code, &parsed) {
-        return result;
-    }
-    if let Some(result) = try_gradle_compress(&clean_stdout, &clean_stderr, exit_code, &parsed) {
-        return result;
-    }
-    if let Some(result) = try_docker_compress(&clean_stdout, &clean_stderr, exit_code, &parsed) {
-        return result;
-    }
-    if let Some(result) = try_dotnet_compress(&clean_stdout, &clean_stderr, exit_code, &parsed) {
-        return result;
-    }
-    if let Some(result) = try_terraform_compress(&clean_stdout, &clean_stderr, exit_code, &parsed) {
-        return result;
-    }
-
-    // Fallback: use generic compression
-    super::bash_generic::compress(raw_result, tier)
+    super::bash_generic::compress_json(output)
 }
 
 // ── Rust Build (cargo check / clippy) ───────────────────────────────────────
 
-fn try_rust_build_compress(
-    stdout: &str,
-    stderr: &str,
-    exit_code: i64,
-    original: &serde_json::Value,
-) -> Option<CompressionResult> {
+fn try_rust_build_compress(combined: &str, exit_code: i64) -> Option<Streams> {
     // Detect Rust output: look for "error[E" or "warning:" or "Compiling" in stderr
-    let combined = format!("{}\n{}", stdout, stderr);
     if !combined.contains("Compiling")
         && !combined.contains("Checking")
-        && !RUST_DIAG_RE.is_match(&combined)
+        && !RUST_DIAG_RE.is_match(combined)
     {
         return None;
     }
 
     let error_count = RUST_DIAG_RE
-        .captures_iter(&combined)
+        .captures_iter(combined)
         .filter(|c| &c[1] == "error")
         .count();
     let warning_count = RUST_DIAG_RE
-        .captures_iter(&combined)
+        .captures_iter(combined)
         .filter(|c| &c[1] == "warning")
         .count();
 
@@ -326,20 +287,20 @@ fn try_rust_build_compress(
         if warning_count > 0 {
             summary = format!("⚠️ Build succeeded with {} warnings", warning_count);
             // Keep warning lines
-            let warnings = extract_rust_diagnostics(&combined, "warning");
+            let warnings = extract_rust_diagnostics(combined, "warning");
             let new_stderr = if warnings.is_empty() {
                 String::new()
             } else {
                 warnings
             };
-            return Some(rebuild_json(original, &summary, &new_stderr));
+            return Some((summary, new_stderr));
         }
-        return Some(rebuild_json(original, &summary, ""));
+        return Some((summary, String::new()));
     }
 
     // Errors present → keep errors (full context), drop noise
-    let errors = extract_rust_diagnostics(&combined, "error");
-    let warnings_brief = count_rust_warnings(&combined);
+    let errors = extract_rust_diagnostics(combined, "error");
+    let warnings_brief = count_rust_warnings(combined);
 
     let mut new_stderr = format!("❌ {} errors", error_count);
     if warning_count > 0 {
@@ -353,7 +314,7 @@ fn try_rust_build_compress(
     }
 
     let (capped, _) = filters::cap_lines(&new_stderr, MAX_COMPRESSED_LINES);
-    Some(rebuild_json(original, "", &capped))
+    Some((String::new(), capped))
 }
 
 /// Extract diagnostic blocks (error or warning) with their location context.
@@ -430,22 +391,15 @@ fn count_rust_warnings(text: &str) -> String {
 
 // ── TypeScript (tsc) ────────────────────────────────────────────────────────
 
-fn try_tsc_compress(
-    stdout: &str,
-    stderr: &str,
-    exit_code: i64,
-    original: &serde_json::Value,
-) -> Option<CompressionResult> {
-    let combined = format!("{}\n{}", stdout, stderr);
-
+fn try_tsc_compress(combined: &str, exit_code: i64) -> Option<Streams> {
     // Detect tsc output
-    if !TSC_ERROR_RE.is_match(&combined) && !TSC_SUMMARY_RE.is_match(&combined) {
+    if !TSC_ERROR_RE.is_match(combined) && !TSC_SUMMARY_RE.is_match(combined) {
         return None;
     }
 
     // Collect errors grouped by file
     let errors: Vec<String> = TSC_ERROR_RE
-        .captures_iter(&combined)
+        .captures_iter(combined)
         .map(|cap| {
             format!(
                 "{}({}:{}): {} {}: {}",
@@ -455,7 +409,7 @@ fn try_tsc_compress(
         .collect();
 
     if errors.is_empty() && exit_code == 0 {
-        return Some(rebuild_json(original, "✅ tsc: no errors", ""));
+        return Some(("✅ tsc: no errors".into(), String::new()));
     }
 
     let mut compressed = format!("❌ tsc: {} errors\n\n", errors.len());
@@ -474,26 +428,19 @@ fn try_tsc_compress(
     }
 
     let (capped, _) = filters::cap_lines(&compressed, MAX_COMPRESSED_LINES);
-    Some(rebuild_json(original, &capped, ""))
+    Some((capped, String::new()))
 }
 
 // ── ESLint ──────────────────────────────────────────────────────────────────
 
-fn try_eslint_compress(
-    stdout: &str,
-    stderr: &str,
-    exit_code: i64,
-    original: &serde_json::Value,
-) -> Option<CompressionResult> {
-    let combined = format!("{}\n{}", stdout, stderr);
-
+fn try_eslint_compress(combined: &str, exit_code: i64) -> Option<Streams> {
     // Detect eslint output
-    if !ESLINT_PROBLEM_RE.is_match(&combined) && !ESLINT_SUMMARY_RE.is_match(&combined) {
+    if !ESLINT_PROBLEM_RE.is_match(combined) && !ESLINT_SUMMARY_RE.is_match(combined) {
         return None;
     }
 
-    if exit_code == 0 && !ESLINT_PROBLEM_RE.is_match(&combined) {
-        return Some(rebuild_json(original, "✅ eslint: no problems", ""));
+    if exit_code == 0 && !ESLINT_PROBLEM_RE.is_match(combined) {
+        return Some(("✅ eslint: no problems".into(), String::new()));
     }
 
     // Keep file headers + problem lines + summary
@@ -529,57 +476,50 @@ fn try_eslint_compress(
     }
 
     let (capped, _) = filters::cap_lines(&result, MAX_COMPRESSED_LINES);
-    Some(rebuild_json(original, &capped, ""))
+    Some((capped, String::new()))
 }
 
 // ── Maven (mvn compile / package / install / verify) ────────────────────────
 
-fn try_maven_compress(
-    stdout: &str,
-    stderr: &str,
-    exit_code: i64,
-    original: &serde_json::Value,
-) -> Option<CompressionResult> {
-    let combined = format!("{}\n{}", stdout, stderr);
-
+fn try_maven_compress(combined: &str, exit_code: i64) -> Option<Streams> {
     // Detect Maven output
-    if !MVN_BUILD_RESULT_RE.is_match(&combined)
-        && !MVN_DOWNLOAD_RE.is_match(&combined)
-        && !MVN_MODULE_RE.is_match(&combined)
+    if !MVN_BUILD_RESULT_RE.is_match(combined)
+        && !MVN_DOWNLOAD_RE.is_match(combined)
+        && !MVN_MODULE_RE.is_match(combined)
     {
         return None;
     }
 
     // Count download noise lines
-    let download_count = MVN_DOWNLOAD_RE.captures_iter(&combined).count();
+    let download_count = MVN_DOWNLOAD_RE.captures_iter(combined).count();
 
     // Extract build result
     let build_result = MVN_BUILD_RESULT_RE
-        .captures(&combined)
+        .captures(combined)
         .map(|c| c[1].to_string())
         .unwrap_or_else(|| "UNKNOWN".to_string());
 
     // Extract timing
     let timing = MVN_TIME_RE
-        .captures(&combined)
+        .captures(combined)
         .map(|c| c[1].trim().to_string())
         .unwrap_or_default();
 
     // Extract error lines
     let errors: Vec<String> = MVN_ERROR_RE
-        .captures_iter(&combined)
+        .captures_iter(combined)
         .map(|c| c[1].to_string())
         .collect();
 
     // Extract warning lines
     let warnings: Vec<String> = MVN_WARNING_RE
-        .captures_iter(&combined)
+        .captures_iter(combined)
         .map(|c| c[1].to_string())
         .collect();
 
     // Extract test summaries (from surefire/failsafe)
     let test_summaries: Vec<MavenTestSummary> = MVN_TEST_SUMMARY_RE
-        .captures_iter(&combined)
+        .captures_iter(combined)
         .filter_map(|c| {
             Some(MavenTestSummary {
                 run: c.get(1)?.as_str().parse().ok()?,
@@ -627,7 +567,7 @@ fn try_maven_compress(
 
     // Compilation info
     let compile_lines: Vec<String> = MVN_COMPILE_RE
-        .captures_iter(&combined)
+        .captures_iter(combined)
         .map(|c| c[1].to_string())
         .collect();
     if !compile_lines.is_empty() {
@@ -658,7 +598,7 @@ fn try_maven_compress(
     }
 
     let (capped, _) = filters::cap_lines(&result, MAX_COMPRESSED_LINES);
-    Some(rebuild_json(original, &capped, ""))
+    Some((capped, String::new()))
 }
 
 struct MavenTestSummary {
@@ -670,26 +610,19 @@ struct MavenTestSummary {
 
 // ── Gradle Build ────────────────────────────────────────────────────────────
 
-fn try_gradle_compress(
-    stdout: &str,
-    stderr: &str,
-    exit_code: i64,
-    original: &serde_json::Value,
-) -> Option<CompressionResult> {
-    let combined = format!("{}\n{}", stdout, stderr);
-
+fn try_gradle_compress(combined: &str, exit_code: i64) -> Option<Streams> {
     // Detect Gradle output
-    if !GRADLE_RESULT_RE.is_match(&combined) && !GRADLE_TASK_RE.is_match(&combined) {
+    if !GRADLE_RESULT_RE.is_match(combined) && !GRADLE_TASK_RE.is_match(combined) {
         return None;
     }
 
     // Count task and download lines
-    let task_count = GRADLE_TASK_RE.captures_iter(&combined).count();
-    let download_count = GRADLE_DOWNLOAD_RE.captures_iter(&combined).count();
+    let task_count = GRADLE_TASK_RE.captures_iter(combined).count();
+    let download_count = GRADLE_DOWNLOAD_RE.captures_iter(combined).count();
 
     // Extract build result
     let (build_result, timing) = GRADLE_RESULT_RE
-        .captures(&combined)
+        .captures(combined)
         .map(|c| {
             (
                 c.get(1).map(|m| m.as_str().to_string()).unwrap_or_default(),
@@ -699,7 +632,7 @@ fn try_gradle_compress(
         .unwrap_or_default();
 
     // Extract actionable tasks summary
-    let actionable = GRADLE_ACTIONABLE_RE.captures(&combined).map(|c| {
+    let actionable = GRADLE_ACTIONABLE_RE.captures(combined).map(|c| {
         format!(
             "{} actionable tasks: {}",
             c.get(1).map(|m| m.as_str()).unwrap_or("?"),
@@ -709,7 +642,7 @@ fn try_gradle_compress(
 
     // Extract error lines
     let errors: Vec<String> = GRADLE_ERROR_RE
-        .captures_iter(&combined)
+        .captures_iter(combined)
         .map(|c| c[0].to_string())
         .collect();
 
@@ -754,27 +687,20 @@ fn try_gradle_compress(
     }
 
     let (capped, _) = filters::cap_lines(&result, MAX_COMPRESSED_LINES);
-    Some(rebuild_json(original, &capped, ""))
+    Some((capped, String::new()))
 }
 
 // ── Docker Build ────────────────────────────────────────────────────────────
 
-fn try_docker_compress(
-    stdout: &str,
-    stderr: &str,
-    exit_code: i64,
-    original: &serde_json::Value,
-) -> Option<CompressionResult> {
-    let combined = format!("{}\n{}", stdout, stderr);
-
+fn try_docker_compress(combined: &str, exit_code: i64) -> Option<Streams> {
     // Detect Docker build output
-    if !DOCKER_STEP_RE.is_match(&combined) && !DOCKER_SUCCESS_RE.is_match(&combined) {
+    if !DOCKER_STEP_RE.is_match(combined) && !DOCKER_SUCCESS_RE.is_match(combined) {
         return None;
     }
 
     // Extract steps: collect (step_num, total, instruction)
     let steps: Vec<(String, String)> = DOCKER_STEP_RE
-        .captures_iter(&combined)
+        .captures_iter(combined)
         .map(|c| {
             let step = c
                 .get(1)
@@ -793,13 +719,13 @@ fn try_docker_compress(
     let total_steps = steps.first().map(|(_, t)| t.as_str()).unwrap_or("?");
 
     // Count noise lines
-    let cache_count = DOCKER_CACHE_RE.captures_iter(&combined).count();
-    let hash_count = DOCKER_HASH_RE.captures_iter(&combined).count();
-    let progress_count = DOCKER_PROGRESS_RE.captures_iter(&combined).count();
+    let cache_count = DOCKER_CACHE_RE.captures_iter(combined).count();
+    let hash_count = DOCKER_HASH_RE.captures_iter(combined).count();
+    let progress_count = DOCKER_PROGRESS_RE.captures_iter(combined).count();
     let noise_count = cache_count + hash_count + progress_count;
 
     // Check success
-    let is_success = DOCKER_SUCCESS_RE.is_match(&combined);
+    let is_success = DOCKER_SUCCESS_RE.is_match(combined);
 
     // Build compressed output
     let mut result = String::new();
@@ -880,38 +806,31 @@ fn try_docker_compress(
     }
 
     let (capped, _) = filters::cap_lines(&result, MAX_COMPRESSED_LINES);
-    Some(rebuild_json(original, &capped, ""))
+    Some((capped, String::new()))
 }
 
 // ── .NET (dotnet build) ─────────────────────────────────────────────────────
 
-fn try_dotnet_compress(
-    stdout: &str,
-    stderr: &str,
-    exit_code: i64,
-    original: &serde_json::Value,
-) -> Option<CompressionResult> {
-    let combined = format!("{}\n{}", stdout, stderr);
-
+fn try_dotnet_compress(combined: &str, exit_code: i64) -> Option<Streams> {
     // Detect dotnet output
-    if !DOTNET_RESULT_RE.is_match(&combined) {
+    if !DOTNET_RESULT_RE.is_match(combined) {
         return None;
     }
 
     let build_result = DOTNET_RESULT_RE
-        .captures(&combined)
+        .captures(combined)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())
         .unwrap_or_default();
 
     // Count restore/noise lines
-    let restore_count = DOTNET_RESTORE_RE.captures_iter(&combined).count();
-    let determining_count = DOTNET_DETERMINING_RE.captures_iter(&combined).count();
+    let restore_count = DOTNET_RESTORE_RE.captures_iter(combined).count();
+    let determining_count = DOTNET_DETERMINING_RE.captures_iter(combined).count();
 
     // Extract warning/error counts
     let mut warnings: u32 = 0;
     let mut errors: u32 = 0;
-    for cap in DOTNET_COUNTS_RE.captures_iter(&combined) {
+    for cap in DOTNET_COUNTS_RE.captures_iter(combined) {
         let count: u32 = cap
             .get(1)
             .and_then(|m| m.as_str().parse().ok())
@@ -955,23 +874,16 @@ fn try_dotnet_compress(
     }
 
     let (capped, _) = filters::cap_lines(&result, MAX_COMPRESSED_LINES);
-    Some(rebuild_json(original, &capped, ""))
+    Some((capped, String::new()))
 }
 
 // ── Terraform ───────────────────────────────────────────────────────────────
 
-fn try_terraform_compress(
-    stdout: &str,
-    stderr: &str,
-    exit_code: i64,
-    original: &serde_json::Value,
-) -> Option<CompressionResult> {
-    let combined = format!("{}\n{}", stdout, stderr);
-
+fn try_terraform_compress(combined: &str, exit_code: i64) -> Option<Streams> {
     // Detect Terraform output by summary or actions header
-    let has_plan = TF_PLAN_SUMMARY_RE.is_match(&combined);
-    let has_apply = TF_APPLY_SUMMARY_RE.is_match(&combined);
-    let has_actions = TF_ACTIONS_HEADER_RE.is_match(&combined);
+    let has_plan = TF_PLAN_SUMMARY_RE.is_match(combined);
+    let has_apply = TF_APPLY_SUMMARY_RE.is_match(combined);
+    let has_actions = TF_ACTIONS_HEADER_RE.is_match(combined);
 
     if !has_plan && !has_apply && !has_actions {
         return None;
@@ -980,7 +892,7 @@ fn try_terraform_compress(
     let mut result = String::new();
 
     // Extract plan summary
-    if let Some(cap) = TF_PLAN_SUMMARY_RE.captures(&combined) {
+    if let Some(cap) = TF_PLAN_SUMMARY_RE.captures(combined) {
         let add: u32 = cap
             .get(1)
             .and_then(|m| m.as_str().parse().ok())
@@ -1005,7 +917,7 @@ fn try_terraform_compress(
     }
 
     // Extract apply summary
-    if let Some(cap) = TF_APPLY_SUMMARY_RE.captures(&combined) {
+    if let Some(cap) = TF_APPLY_SUMMARY_RE.captures(combined) {
         let add: u32 = cap
             .get(1)
             .and_then(|m| m.as_str().parse().ok())
@@ -1026,7 +938,7 @@ fn try_terraform_compress(
 
     // Keep resource action lines (compact)
     let resources: Vec<String> = TF_RESOURCE_RE
-        .captures_iter(&combined)
+        .captures_iter(combined)
         .map(|c| {
             format!(
                 "  {} will be {}",
@@ -1045,7 +957,7 @@ fn try_terraform_compress(
     }
 
     // Count stripped detail lines
-    let detail_count = TF_DETAIL_RE.captures_iter(&combined).count();
+    let detail_count = TF_DETAIL_RE.captures_iter(combined).count();
     if detail_count > 0 {
         result.push_str(&format!(
             "\n[{} resource detail lines stripped]\n",
@@ -1071,49 +983,14 @@ fn try_terraform_compress(
     }
 
     let (capped, _) = filters::cap_lines(&result, MAX_COMPRESSED_LINES);
-    Some(rebuild_json(original, &capped, ""))
-}
-
-// ── JSON Rebuild Helper ─────────────────────────────────────────────────────
-
-fn rebuild_json(
-    original: &serde_json::Value,
-    new_stdout: &str,
-    new_stderr: &str,
-) -> CompressionResult {
-    let mut obj = original.clone();
-    if let Some(map) = obj.as_object_mut() {
-        map.insert(
-            "stdout".to_string(),
-            serde_json::Value::String(new_stdout.to_string()),
-        );
-        map.insert(
-            "stderr".to_string(),
-            serde_json::Value::String(new_stderr.to_string()),
-        );
-    }
-
-    let compressed = serde_json::to_string(&obj).unwrap_or_else(|_| new_stdout.to_string());
-
-    CompressionResult {
-        compressed,
-        was_compressed: true,
-    }
+    Some((capped, String::new()))
 }
 
 /// Fallback for non-JSON build output.
 fn compress_plain_build_text(text: &str) -> CompressionResult {
     let clean = filters::strip_ansi(text);
     let collapsed = filters::collapse_blank_lines(&clean);
-    let (capped, was_capped) = filters::cap_lines(&collapsed, MAX_COMPRESSED_LINES);
-    let (final_text, was_byte_capped) = filters::cap_bytes(&capped, filters::DEFAULT_MAX_BYTES);
-
-    let any_change = was_capped || was_byte_capped || final_text.len() != text.len();
-
-    CompressionResult {
-        compressed: final_text,
-        was_compressed: any_change,
-    }
+    bash::cap_text(text, &collapsed, MAX_COMPRESSED_LINES)
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────

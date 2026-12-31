@@ -19,6 +19,7 @@ pub mod dispatch_schema;
 mod helpers;
 mod inspection;
 pub mod named_profile;
+mod opening;
 pub mod owned_tree;
 pub mod planner_artifact;
 pub(crate) mod result_projection;
@@ -49,6 +50,7 @@ pub use helpers::{
 pub use inspection::{
     inspect_child_action, inspect_child_message_page, inspect_child_report_action,
 };
+pub use opening::{chat_title, CHAT_RESPONSIBILITY};
 pub use result_projection::{
     unavailable_child_result, MAX_CHILD_RESULT_BYTES, MAX_RECOVERABLE_RESULT_BYTES,
 };
@@ -335,9 +337,7 @@ pub trait ChildSessionPort: Send + Sync {
                 )));
             }
         };
-        let explicit_workspace = explicit_workspace
-            .map(str::trim)
-            .filter(|path| !path.is_empty());
+        let explicit_workspace = explicit_workspace.and_then(bamboo_domain::trim_nonempty);
         let (requested, source) = if let Some(path) = explicit_workspace {
             (path.to_owned(), WorkspaceSource::Explicit)
         } else if parent
@@ -672,11 +672,7 @@ pub trait ChildSessionPort: Send + Sync {
         permission_audit: bamboo_domain::PermissionAuditSeed,
         no_human_approver: bool,
     ) -> Result<(), ChildSessionError> {
-        let previous_mode = child
-            .agent_runtime_state
-            .as_ref()
-            .map(|state| state.effective_permission_mode())
-            .unwrap_or_default();
+        let previous_mode = child.runtime_permission_mode();
         let previous_resolution =
             bamboo_domain::PermissionAuditSnapshot::from_metadata(&child.metadata)
                 .map(|snapshot| snapshot.resolution);

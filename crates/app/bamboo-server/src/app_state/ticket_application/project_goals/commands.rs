@@ -27,10 +27,23 @@ enum Action {
         mode: Mode,
         language: String,
     },
+    ApprovePlan {
+        id: Uuid,
+    },
+    RejectPlan {
+        id: Uuid,
+    },
     Pause {
         id: Uuid,
     },
     Resume {
+        id: Uuid,
+    },
+    AllowMonitoringResume {
+        id: Uuid,
+        expires_at: DateTime<Utc>,
+    },
+    RevokeMonitoringResume {
         id: Uuid,
     },
     Complete {
@@ -116,7 +129,7 @@ impl TicketApplication {
         match action {
             Ack { ids } => return book.ack(&ids, &view.reports.iter().collect::<Vec<_>>()),
             PauseActivity {} => {
-                if view.activity.paused {
+                if view.activity.paused && !book.entry(project).is_some_and(|e| e.monitor_only) {
                     return Err(Error::Conflict);
                 }
                 self.pause_project_activity(project)
@@ -184,7 +197,42 @@ impl TicketApplication {
         }
         let current = view.goal.as_ref().ok_or(Error::Conflict)?;
         let entry = book.projects.get_mut(key).ok_or(Error::Conflict)?;
+        match action {
+            AllowMonitoringResume { id, expires_at } if current.id == id => {
+                if view.activity.paused
+                    || entry.monitor_only
+                    || !entry.running()
+                    || entry.identity.is_none()
+                    || !current.proposed_plan.is_empty()
+                {
+                    return Err(Error::Conflict);
+                }
+                self.authorize_goal(project, entry).await?;
+                if expires_at <= Utc::now() || current.expires_at.is_none_or(|end| expires_at > end)
+                {
+                    return Err(Error::Invalid);
+                }
+                entry.resume_until = Some(expires_at);
+                entry.policy_revision = Uuid::new_v4();
+                return Ok(());
+            }
+            RevokeMonitoringResume { id } if current.id == id && entry.resume_until.is_some() => {
+                entry.resume_until = None;
+                entry.policy_revision = Uuid::new_v4();
+                if entry.monitor_only {
+                    entry.revoke();
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
         entry.revision = Uuid::new_v4();
+        if matches!(
+            action,
+            Pause { .. } | RejectPlan { .. } | Complete { .. } | Stop { .. }
+        ) {
+            entry.resume_until = None;
+        }
         match action {
             Approve { id, mode, language }
                 if id == current.id
@@ -194,6 +242,17 @@ impl TicketApplication {
                 entry.goal.mode = mode;
                 entry.goal.language = language;
                 self.enable_goal(project, entry).await?;
+            }
+            ApprovePlan { id } if id == current.id && !view.activity.paused => {
+                self.approve_plan(project, entry).await?;
+            }
+            RejectPlan { id }
+                if id == current.id && !current.terminal() && !current.proposed_plan.is_empty() =>
+            {
+                entry.goal.proposed_plan.clear();
+                entry.goal.blocker = None;
+                entry.revoke();
+                entry.goal.hold(Status::Paused, Some(Reason::Owner));
             }
             Pause { id }
                 if id == current.id

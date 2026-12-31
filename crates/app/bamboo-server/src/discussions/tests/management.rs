@@ -50,13 +50,7 @@ async fn exercise_management() {
             Ok(())
         })
         .unwrap();
-    let mut session = host
-        .state
-        .storage
-        .load_session("first")
-        .await
-        .unwrap()
-        .unwrap();
+    let mut session = host.state.storage.expect_session("first").await;
     session.set_project_id_meta(project.id.as_str());
     session.metadata_version += 1;
     host.state.storage.save_session(&session).await.unwrap();
@@ -224,13 +218,7 @@ async fn exercise_management() {
     expect_status(create(id, "first"), StatusCode::BAD_REQUEST).await;
     assert_eq!(response_json(get("")).await, json!([neighbour]));
     assert_eq!(response_json(get("/archived")).await, json!([]));
-    let root = host
-        .state
-        .storage
-        .load_session("first")
-        .await
-        .unwrap()
-        .unwrap();
+    let root = host.state.storage.expect_session("first").await;
     assert_eq!(root.created_at, session.created_at);
     assert_eq!(root.messages[0].content, "private notes");
     host.server.stop(false).await;

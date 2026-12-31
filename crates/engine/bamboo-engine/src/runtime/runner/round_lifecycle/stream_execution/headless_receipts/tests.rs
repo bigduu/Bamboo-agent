@@ -1,17 +1,10 @@
 use super::super::{project_tool_history, SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY};
 use super::*;
-use bamboo_agent_core::tools::{FunctionCall, FunctionSchema, ToolCall};
+use bamboo_agent_core::tools::ToolCall;
 use serde_json::json;
 
 fn call(id: &str, name: &str) -> ToolCall {
-    ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: name.into(),
-            arguments: r#"{"cmd":"cat data"}"#.into(),
-        },
-    }
+    ToolCall::function(id, name, r#"{"cmd":"cat data"}"#)
 }
 
 fn receipt(id: u64) -> Value {
@@ -272,18 +265,15 @@ fn never_shortens_evidence_polls_partial_output_or_unavailable_logs() {
 #[test]
 fn requires_declared_log_reader_in_an_ordinary_stateless_root() {
     let mut session = Session::new("ordinary", "model");
-    let reader = ToolSchema {
-        schema_type: "function".into(),
-        function: FunctionSchema {
-            name: "write_stdin".into(),
-            description: String::new(),
-            parameters: json!({"properties":{
-                "session_id":{"type":"string"},
-                "command_id":{"type":"integer"},
-                "output_offset":{"type":"integer"}
-            }}),
-        },
-    };
+    let reader = ToolSchema::function(
+        "write_stdin",
+        String::new(),
+        json!({"properties":{
+            "session_id":{"type":"string"},
+            "command_id":{"type":"integer"},
+            "output_offset":{"type":"integer"}
+        }}),
+    );
     let wire = std::slice::from_ref(&reader);
     assert!(can_read_receipts(&session, wire, None, false));
     assert!(for_request(

@@ -4,7 +4,7 @@
 //! API key before forwarding to the actual provider.  This keeps raw provider
 //! credentials off the client.
 
-use super::{Inference, ProviderCore};
+use super::{Inference, ModelCatalog, ModelListFormat, ProviderCore};
 use crate::providers::common::{llm_error_kind, log_identity};
 use async_trait::async_trait;
 use reqwest::{
@@ -20,7 +20,6 @@ use crate::provider::{
     ProviderVisibleToolFootprint, ProviderVisibleToolSegment, ProviderVisibleToolSegmentKind,
     Result,
 };
-use crate::providers::common::model_fetcher;
 use crate::providers::common::openai_compat::tools_to_openai_compat_json;
 use crate::providers::common::request_overrides;
 use bamboo_config::{KeywordMaskingConfig, RequestOverridesConfig};
@@ -95,6 +94,15 @@ impl BodhiProvider {
         self
     }
 
+    fn catalog(&self) -> Result<ModelCatalog<'_>> {
+        Ok(ModelCatalog {
+            core: &self.core,
+            name: "Bodhi",
+            headers: self.build_headers(request_overrides::ENDPOINT_MODELS, None, None)?,
+            url: self.proxy_url("v1/models"),
+        })
+    }
+
     fn build_headers(
         &self,
         endpoint: &str,
@@ -112,13 +120,8 @@ impl BodhiProvider {
                 HeaderValue::from_static(super::anthropic::ANTHROPIC_API_VERSION),
             );
         }
-        request_overrides::apply_overrides_to_session_headers(
-            &mut headers,
-            self.core.request_overrides.as_ref(),
-            endpoint,
-            model,
-            session_id,
-        );
+        self.core
+            .apply_header_overrides(&mut headers, endpoint, model, session_id);
         // This hop authenticates to Bodhi. The gateway selects the upstream credential.
         for name in [
             "x-api-key",
@@ -255,67 +258,35 @@ impl LLMProvider for BodhiProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<String>> {
-        let url = self.proxy_url("v1/models");
-        let headers = self.build_headers(request_overrides::ENDPOINT_MODELS, None, None)?;
-
-        // Try to fetch models through the bodhi proxy.
-        // If the bodhi server doesn't support this endpoint, return empty gracefully.
-        match model_fetcher::fetch_model_list(&self.core.client, &url, headers, "Bodhi").await {
-            Ok(models) => Ok(models),
-            Err(error @ LLMError::ModelDiscovery(ModelDiscoveryError::InvalidResponse)) => {
-                Err(error)
-            }
-            Err(e) => {
-                tracing::debug!(
-                    error_kind = llm_error_kind(&e),
-                    "Bodhi proxy models endpoint not available"
-                );
-                Ok(vec![])
-            }
-        }
+        optional_catalog(
+            self.catalog()?.ids().await,
+            "Bodhi proxy models endpoint not available",
+        )
     }
 
     async fn list_model_info(&self) -> Result<Vec<crate::provider::ProviderModelInfo>> {
-        use model_fetcher::ModelListFormat;
-        let headers = self.build_headers(request_overrides::ENDPOINT_MODELS, None, None)?;
-        let url = self.proxy_url("v1/models");
-        let (format, generation_endpoints): (_, &'static [_]) = match self.target_provider.as_str()
-        {
-            "anthropic" => (
-                ModelListFormat::Messages,
-                &[request_overrides::ENDPOINT_MESSAGES],
-            ),
-            "gemini" => (
-                ModelListFormat::Gemini,
-                &[request_overrides::ENDPOINT_STREAM_GENERATE_CONTENT],
-            ),
-            _ => (
-                ModelListFormat::Compatible,
-                &[request_overrides::ENDPOINT_CHAT_COMPLETIONS],
-            ),
+        let format = match self.target_provider.as_str() {
+            "anthropic" => ModelListFormat::Messages,
+            "gemini" => ModelListFormat::Gemini,
+            _ => ModelListFormat::Compatible,
         };
-        match self
-            .core
-            .model_info_cache
-            .get(&self.core.client, &url, headers, "Bodhi", format)
-            .await
-        {
-            Ok(models) => Ok(request_overrides::bind_catalog_limits(
-                models,
-                self.core.request_overrides.as_ref(),
-                |_| generation_endpoints,
-            )),
-            Err(error @ LLMError::ModelDiscovery(ModelDiscoveryError::InvalidResponse)) => {
-                Err(error)
-            }
-            Err(error) => {
-                tracing::debug!(
-                    error_kind = llm_error_kind(&error),
-                    "Bodhi proxy model metadata not available"
-                );
-                Ok(Vec::new())
-            }
+        optional_catalog(
+            self.catalog()?.info(format).await,
+            "Bodhi proxy model metadata not available",
+        )
+    }
+}
+
+// Older gateways may omit discovery. Never mask an invalid response or an
+// error constructing the authenticated request.
+fn optional_catalog<T>(result: Result<Vec<T>>, unavailable: &'static str) -> Result<Vec<T>> {
+    match result {
+        Err(error @ LLMError::ModelDiscovery(ModelDiscoveryError::InvalidResponse)) => Err(error),
+        Err(error) => {
+            tracing::debug!(error_kind = llm_error_kind(&error), "{}", unavailable);
+            Ok(Vec::new())
         }
+        ok => ok,
     }
 }
 

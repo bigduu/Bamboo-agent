@@ -11,8 +11,8 @@ use crate::runtime::runner::tool_execution::output_compressor::filters;
 use crate::runtime::runner::tool_execution::output_compressor::CompressionResult;
 use crate::runtime::runner::tool_execution::output_compressor::CompressionTier;
 
-/// Minimum result length (chars) before compression kicks in.
-const MIN_COMPRESS_LEN: usize = 1500;
+use super::bash::MIN_COMPRESS_LEN;
+use super::bash::{self, BashOutput};
 
 /// Max lines for stdout in generic mode.
 const MAX_STDOUT_LINES: usize = 200;
@@ -20,34 +20,15 @@ const MAX_STDOUT_LINES: usize = 200;
 /// Max lines for stderr in generic mode.
 const MAX_STDERR_LINES: usize = 80;
 
-pub(crate) fn compress(raw_result: &str, tier: CompressionTier) -> CompressionResult {
-    let _ = tier;
-    if raw_result.len() < MIN_COMPRESS_LEN {
-        return CompressionResult {
-            compressed: raw_result.to_string(),
-            was_compressed: false,
-        };
-    }
+pub(crate) fn compress(raw_result: &str, _tier: CompressionTier) -> CompressionResult {
+    bash::compress(raw_result, compress_plain_text, compress_json)
+}
 
-    // Parse the Bash JSON envelope
-    let parsed: serde_json::Value = match serde_json::from_str(raw_result) {
-        Ok(v) => v,
-        Err(_) => {
-            // Not valid JSON — apply text-level compression
-            return compress_plain_text(raw_result);
-        }
-    };
-
-    let stdout = parsed.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
-    let stderr = parsed.get("stderr").and_then(|v| v.as_str()).unwrap_or("");
-
-    // Stage 1: Strip ANSI
-    let clean_stdout = filters::strip_ansi(stdout);
-    let clean_stderr = filters::strip_ansi(stderr);
-
-    // Stage 2: Collapse blank lines
-    let collapsed_stdout = filters::collapse_blank_lines(&clean_stdout);
-    let collapsed_stderr = filters::collapse_blank_lines(&clean_stderr);
+pub(super) fn compress_json(output: BashOutput<'_>) -> CompressionResult {
+    let stdout = output.original("stdout");
+    let stderr = output.original("stderr");
+    let collapsed_stdout = filters::collapse_blank_lines(&output.stdout);
+    let collapsed_stderr = filters::collapse_blank_lines(&output.stderr);
 
     // JSON rows retain their scalar spelling and multiplicity. Only the text
     // fallback collapses duplicate lines (stack frames, repeated log lines).
@@ -78,34 +59,12 @@ pub(crate) fn compress(raw_result: &str, tier: CompressionTier) -> CompressionRe
         || final_stderr.len() != stderr.len();
 
     if !any_change {
-        return CompressionResult {
-            compressed: raw_result.to_string(),
-            was_compressed: false,
-        };
+        return bash::unchanged(output.raw);
     }
-
-    // Rebuild JSON with compressed fields
-    let mut obj = parsed.clone();
-    if let Some(map) = obj.as_object_mut() {
-        map.insert(
-            "stdout".to_string(),
-            serde_json::Value::String(final_stdout),
-        );
-        map.insert(
-            "stderr".to_string(),
-            serde_json::Value::String(final_stderr),
-        );
-    }
-
-    let compressed = serde_json::to_string(&obj).unwrap_or_else(|_| raw_result.to_string());
-
-    CompressionResult {
-        compressed,
-        was_compressed: true,
-    }
+    let raw = output.raw;
+    output.replace_with((final_stdout, final_stderr), |_, _| raw.to_owned())
 }
 
-/// Fallback for non-JSON Bash-like output (e.g. from BashOutput).
 fn compress_plain_text(text: &str) -> CompressionResult {
     let clean = filters::strip_ansi(text);
     let collapsed = filters::collapse_blank_lines(&clean);

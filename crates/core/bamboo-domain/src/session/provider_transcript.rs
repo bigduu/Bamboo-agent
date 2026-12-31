@@ -6,6 +6,7 @@
 //! state. Raw JSON is admitted only through the validators below, so persisted
 //! data cannot become an unrestricted request-injection channel.
 
+use crate::is_lowercase_hex_64 as is_sha256_hex;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -89,12 +90,8 @@ pub fn provider_transcript_boundary_sha256(
     provider_name: Option<&str>,
     provider_type: Option<&str>,
 ) -> Option<String> {
-    let provider_name = provider_name
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let provider_type = provider_type
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
+    let provider_name = provider_name.and_then(crate::trim_nonempty);
+    let provider_type = provider_type.and_then(crate::trim_nonempty);
     if provider_name.is_none() && provider_type.is_none() {
         return None;
     }
@@ -109,13 +106,6 @@ pub fn provider_transcript_boundary_sha256(
 
 fn unbound_provider_boundary_sha256() -> String {
     hash_bytes(PROVIDER_BOUNDARY_HASH_DOMAIN, b"unbound")
-}
-
-fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

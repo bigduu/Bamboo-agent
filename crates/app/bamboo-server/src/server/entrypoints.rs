@@ -315,11 +315,15 @@ pub async fn run_with_bind_and_static_tls(
     static_dir: Option<PathBuf>,
     tls: Option<TlsConfig>,
 ) -> Result<(), String> {
-    let mode = ServeMode::Standalone {
-        startup_password: None,
-        on_listening: None,
-    };
-    serve(bamboo_home_dir, port, bind, static_dir, tls, mode).await
+    serve(
+        bamboo_home_dir,
+        port,
+        bind,
+        static_dir,
+        tls,
+        ServeMode::Embedded,
+    )
+    .await
 }
 
 /// Start the standalone CLI listener with its access-password input policy.
@@ -380,6 +384,7 @@ pub async fn run_with_managed_shutdown(
 }
 
 enum ServeMode {
+    Embedded,
     Standalone {
         startup_password: Option<StartupPassword>,
         on_listening: Option<ServeReadyNotifier>,
@@ -432,6 +437,7 @@ async fn serve(
             startup_password, ..
         } => (false, startup_password.take()),
         ServeMode::Native => (true, None),
+        ServeMode::Embedded => (false, None),
         ServeMode::Managed { native_scope, .. } => (*native_scope, None),
     };
     if let Some(startup) = startup_password {
@@ -539,18 +545,24 @@ async fn serve(
                 .run(server, &app_state_for_shutdown, &mut committed_update)
                 .await
         }
-        ServeMode::Standalone {
-            on_listening: Some(notify),
-            ..
-        } => {
+        ServeMode::Standalone { on_listening, .. } => {
             let mut server = server;
             // The first poll starts the Actix workers and accept loop. An
             // immediate startup error wins over the readiness notification.
             tokio::select! {
                 biased;
                 result = &mut server => result,
-                ready = async { notify(scheme, &addresses) } => match ready {
-                    Ok(()) => server.await,
+                ready = async { on_listening.map_or(Ok(()), |notify| notify(scheme, &addresses)) } => match ready {
+                    Ok(()) => {
+                        // Keep the HTTP server responsive during inspection. A
+                        // failed bind, failed notification, short-lived CLI or
+                        // desktop replacement must never trigger this recovery.
+                        tokio::select! {
+                            biased;
+                            result = &mut server => result,
+                            _ = app_state_for_shutdown.resume_standalone_monitoring() => server.await,
+                        }
+                    },
                     Err(error) => Err(error),
                 },
             }
@@ -588,6 +600,7 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::TestApp as _;
     use tempfile::tempdir;
 
     #[tokio::test]
@@ -688,7 +701,7 @@ mod tests {
         )
         .await;
         let uri = "/assets/app-abcdef.js";
-        let resp = test::call_service(&app, test::TestRequest::get().uri(uri).to_request()).await;
+        let resp = app.get(uri).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
             resp.headers().get(header::CACHE_CONTROL).unwrap(),
@@ -752,7 +765,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.headers().get(header::ETAG), Some(&etag_for_head));
 
-        let req = test::TestRequest::get().uri("/chat/deep-link").to_request();
+        let req = crate::test_http::get("/chat/deep-link");
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(resp.headers().get(header::CACHE_CONTROL).is_none());
@@ -767,7 +780,7 @@ mod tests {
         let static_dir = tempdir().unwrap();
         let app = test::init_service(App::new().service(frontend_files(static_dir.path()))).await;
         for uri in ["/", "/chat/deep-link", "/api/v1/missing", "/v2/missing"] {
-            let req = test::TestRequest::get().uri(uri).to_request();
+            let req = crate::test_http::get(uri);
             let resp = test::call_service(&app, req).await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri}");
             assert!(test::read_body(resp).await.is_empty(), "{uri}");
@@ -818,13 +831,9 @@ mod tests {
 
         // The two flat/nested session-history aliases must resolve to the SAME
         // handler (both "session not found", not one 404-route/one 404-session).
-        let flat = test::TestRequest::get()
-            .uri("/api/v1/history/does-not-exist")
-            .to_request();
+        let flat = crate::test_http::get("/api/v1/history/does-not-exist");
         let flat_status = test::call_service(&app, flat).await.status();
-        let nested = test::TestRequest::get()
-            .uri("/api/v1/sessions/does-not-exist/history")
-            .to_request();
+        let nested = crate::test_http::get("/api/v1/sessions/does-not-exist/history");
         let nested_status = test::call_service(&app, nested).await.status();
         assert_eq!(
             flat_status, nested_status,
@@ -835,7 +844,7 @@ mod tests {
         // NOT fall through to index.html just because Files is mounted at "/".
         for prefix in ["/api", "/v1", "/v2", "/openai", "/anthropic", "/gemini"] {
             let uri = format!("{prefix}/totally-not-a-real-route");
-            let req = test::TestRequest::get().uri(&uri).to_request();
+            let req = crate::test_http::get(&uri);
             let resp = test::call_service(&app, req).await;
             assert_eq!(
                 resp.status(),
@@ -847,9 +856,7 @@ mod tests {
         // A genuine frontend deep-link (not under any API prefix) must serve
         // index.html via the SPA fallback, proving the fallback still works
         // once every API scope above it has had its shot at matching first.
-        let spa_req = test::TestRequest::get()
-            .uri("/chat/some-deep-route")
-            .to_request();
+        let spa_req = crate::test_http::get("/chat/some-deep-route");
         let spa_resp = test::call_service(&app, spa_req).await;
         assert_eq!(spa_resp.status(), StatusCode::OK);
         let body = actix_web::body::to_bytes(spa_resp.into_body())

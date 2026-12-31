@@ -76,7 +76,7 @@ async fn ticket_completed_checkpoint_recovers_unpublished_stop_and_submission_af
 
 #[tokio::test]
 async fn exact_handoff_keeps_plan_and_scoped_reads_separate_from_artifact_claims() {
-    use bamboo_domain::{FunctionCall, Message, ToolCall};
+    use bamboo_domain::{Message, ToolCall};
     use bamboo_orchestration::handoff::project;
     use bamboo_tickets::{LocalStep, StepStatus};
     use serde_json::json;
@@ -124,14 +124,11 @@ async fn exact_handoff_keeps_plan_and_scoped_reads_separate_from_artifact_claims
         let wrong_hash = content_hash(b"different source");
         f.child.messages.push(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "read-source".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "Read".into(),
-                    arguments: json!({"file_path":"src/example.rs"}).to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "read-source",
+                "Read",
+                json!({"file_path":"src/example.rs"}).to_string(),
+            )]),
         ));
         let read = Message::tool_result(
             "read-source",
@@ -499,16 +496,14 @@ impl Fixture {
         } else {
             None
         };
-        let storage = Arc::new(SessionStoreV2::new(dir.path().join("host")).await.unwrap());
+        let storage = SessionStoreV2::shared_for_test(dir.path().join("host")).await;
         storage
             .get_or_create_default_supervisor("fixture-model")
             .await
             .unwrap();
         let mut supervisor = storage
-            .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+            .await;
         supervisor.set_root_orchestration_only(true).unwrap();
         storage.save_session(&supervisor).await.unwrap();
         let (binding, supervisor) = verified_scope_binding(storage.as_ref(), &supervisor.id)
@@ -551,11 +546,9 @@ impl Fixture {
                     project_id: "budget-fixture-project".parse().unwrap(),
                     project_revision: 1,
                     resource_revision: 1,
-                    workspace_binding: bamboo_domain::WorkspaceBinding {
-                        path: workspace.as_ref().unwrap().repo.clone(),
-                        label: None,
-                        git_common_dir: None,
-                    },
+                    workspace_binding: bamboo_domain::WorkspaceBinding::path_only(
+                        workspace.as_ref().unwrap().repo.clone(),
+                    ),
                     contract_revision: 1,
                     contract,
                     sources: Default::default(),
@@ -982,12 +975,7 @@ async fn prepared_receipt_survives_ticket_publication_failure_and_no_run_is_auth
         read_dispatch(&f.child).unwrap(),
         read_dispatch(&old).unwrap()
     );
-    let root = f
-        .storage
-        .load_root_authority(&f.supervisor.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let root = f.storage.expect_root_authority(&f.supervisor.id).await;
     assert!(root.task_list.is_none());
     assert!(root.messages.is_empty());
 }

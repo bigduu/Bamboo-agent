@@ -38,14 +38,11 @@ impl MessagesProvider {
 }
 
 fn tool_call(name: &str, arguments: Value) -> LLMChunk {
-    LLMChunk::ToolCalls(vec![bamboo_agent_core::tools::ToolCall {
-        id: TOOL_CALL_ID.into(),
-        tool_type: "function".into(),
-        function: bamboo_agent_core::tools::FunctionCall {
-            name: name.into(),
-            arguments: arguments.to_string(),
-        },
-    }])
+    LLMChunk::ToolCalls(vec![bamboo_agent_core::tools::ToolCall::function(
+        TOOL_CALL_ID,
+        name,
+        arguments.to_string(),
+    )])
 }
 
 fn measured(input: u64, output: u64) -> LLMChunk {
@@ -223,7 +220,9 @@ async fn selected_anthropic_messages_live_text_and_usage_survive_native_read_and
     let read_path = workspace.join("proof.txt");
     std::fs::write(&read_path, READ_RESULT).unwrap();
     let provider = MessagesProvider::new(Reply::Read(read_path));
-    let state = anthropic_state(home.path(), provider.clone()).await;
+    let state = ReceiptApi::Messages
+        .state(home.path(), provider.clone())
+        .await;
     let id = "selected-anthropic-replay";
     seed_workspace(&state, id, &workspace).await;
     let sibling = chat(&state, id, "UNSELECTED_SIBLING_INPUT").await;
@@ -321,7 +320,9 @@ async fn selected_anthropic_messages_reports_unknown_usage_and_rejects_request_o
     let _proof = HTTP_PROOF.lock().await;
     let home = tempfile::tempdir().unwrap();
     let provider = MessagesProvider::new(Reply::Text);
-    let state = anthropic_state(home.path(), provider.clone()).await;
+    let state = ReceiptApi::Messages
+        .state(home.path(), provider.clone())
+        .await;
     let id = "selected-anthropic-validation";
     seed(&state, id).await;
     let input = chat(&state, id, "An actual input").await;
@@ -365,12 +366,7 @@ async fn selected_anthropic_messages_reports_unknown_usage_and_rejects_request_o
         .await
         .unwrap());
 
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::configure_routes).await;
     let token = state
         .codex_run_tokens
         .issue("anthropic-selected-worker")
@@ -438,7 +434,7 @@ async fn selected_anthropic_messages_cancellation_and_failure_send_error_events(
     let _proof = HTTP_PROOF.lock().await;
     let home = tempfile::tempdir().unwrap();
     let provider = MessagesProvider::new(Reply::Text);
-    let state = anthropic_state(home.path(), provider).await;
+    let state = ReceiptApi::Messages.state(home.path(), provider).await;
     let id = "selected-anthropic-cancel";
     seed(&state, id).await;
     let input = chat(&state, id, "Cancel this run").await;
@@ -467,7 +463,9 @@ async fn selected_anthropic_messages_cancellation_and_failure_send_error_events(
 
     let failure_home = tempfile::tempdir().unwrap();
     let provider = MessagesProvider::new(Reply::Failure);
-    let state = anthropic_state(failure_home.path(), provider.clone()).await;
+    let state = ReceiptApi::Messages
+        .state(failure_home.path(), provider.clone())
+        .await;
     let id = "selected-anthropic-failure";
     seed(&state, id).await;
     let input = chat(&state, id, "The provider returns an error").await;
@@ -508,7 +506,9 @@ async fn selected_anthropic_messages_keeps_native_approval_outside_the_vendor_to
     std::fs::create_dir(&workspace).unwrap();
     let path = workspace.join("draft.txt");
     let provider = MessagesProvider::new(Reply::AskWrite(path.clone()));
-    let state = anthropic_state(home.path(), provider.clone()).await;
+    let state = ReceiptApi::Messages
+        .state(home.path(), provider.clone())
+        .await;
     state
         .permission_checker
         .permission_config()
@@ -522,7 +522,7 @@ async fn selected_anthropic_messages_keeps_native_approval_outside_the_vendor_to
         request_headers(&state, MESSAGES, completion_body(false), &headers).await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     assert_eq!(reply["error"]["code"], "selected_run_suspended");
-    let stored = state.storage.load_session(id).await.unwrap().unwrap();
+    let stored = state.storage.expect_session(id).await;
     assert!(stored.has_runtime_wait());
     assert_eq!(stored.pending_question.unwrap().tool_name, "Write");
     assert!(!path.exists());

@@ -257,64 +257,18 @@ pub(super) async fn send_message(
         "content": content,
     });
 
-    let mut token_retried = false;
-    let mut rate_limit_attempts = 0u32;
-    loop {
-        let token = tokens.get(base_url, app_id, app_secret).await?;
-        let response = http_client()
-            .post(&url)
-            .bearer_auth(&token)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|error| {
-                PlatformError::other(format!(
-                    "im/v1/messages send failed: {}",
-                    sanitize_reqwest_error(error, &[app_secret, &token])
-                ))
-            })?;
-
-        let status = response.status();
-        let headers = response.headers().clone();
-        let parsed: FeishuEnvelope<SendMessageData> = response.json().await.map_err(|error| {
-            PlatformError::other(format!(
-                "im/v1/messages response parse failed: {}",
-                sanitize_reqwest_error(error, &[app_secret, &token])
-            ))
-        })?;
-
-        if parsed.code == 0 {
-            return parsed
-                .data
-                .and_then(|d| d.message_id)
-                .ok_or_else(|| PlatformError::other("im/v1/messages response missing message_id"));
-        }
-
-        if !token_retried && TOKEN_INVALID_CODES.contains(&parsed.code) {
-            token_retried = true;
-            tokens.invalidate().await;
-            continue;
-        }
-
-        if (status.as_u16() == 429 || RATE_LIMIT_CODES.contains(&parsed.code))
-            && rate_limit_attempts < MAX_RATE_LIMIT_RETRIES
-        {
-            rate_limit_attempts += 1;
-            let wait = rate_limit_wait_from_headers(&headers);
-            tracing::warn!(
-                "connect: feishu send rate-limited (code={}), waiting {wait:?} before retry {rate_limit_attempts}/{MAX_RATE_LIMIT_RETRIES}",
-                parsed.code
-            );
-            tokio::time::sleep(wait).await;
-            continue;
-        }
-
-        return Err(PlatformError::other(format!(
-            "im/v1/messages send failed (code={}): {}",
-            parsed.code,
-            parsed.msg.unwrap_or_default()
-        )));
-    }
+    message_request::<SendMessageData>(
+        tokens,
+        base_url,
+        app_id,
+        app_secret,
+        reqwest::Method::POST,
+        &url,
+        &body,
+    )
+    .await?
+    .and_then(|data| data.message_id)
+    .ok_or_else(|| PlatformError::other("im/v1/messages response missing message_id"))
 }
 
 /// `PATCH /open-apis/im/v1/messages/:message_id` — updates an interactive
@@ -334,34 +288,61 @@ pub(super) async fn update_card(
     );
     let body = serde_json::json!({ "content": content });
 
+    message_request::<serde_json::Value>(
+        tokens,
+        base_url,
+        app_id,
+        app_secret,
+        reqwest::Method::PATCH,
+        &url,
+        &body,
+    )
+    .await?;
+    Ok(())
+}
+
+// A token refresh and a rate-limit retry have independent budgets.
+// Keep both on the same path for new messages and edits.
+async fn message_request<T: serde::de::DeserializeOwned + Default>(
+    tokens: &TokenCache,
+    base_url: &str,
+    app_id: &str,
+    app_secret: &str,
+    method: reqwest::Method,
+    url: &str,
+    body: &serde_json::Value,
+) -> PlatformResult<Option<T>> {
+    let patch = method == reqwest::Method::PATCH;
+    let action = if patch { "patch" } else { "send" };
+    let parse_suffix = if patch { " patch" } else { "" };
     let mut token_retried = false;
     let mut rate_limit_attempts = 0u32;
     loop {
         let token = tokens.get(base_url, app_id, app_secret).await?;
         let response = http_client()
-            .patch(&url)
+            .request(method.clone(), url)
             .bearer_auth(&token)
-            .json(&body)
+            .json(body)
             .send()
             .await
             .map_err(|error| {
                 PlatformError::other(format!(
-                    "im/v1/messages patch failed: {}",
+                    "im/v1/messages {action} failed: {}",
                     sanitize_reqwest_error(error, &[app_secret, &token])
                 ))
             })?;
 
         let status = response.status();
         let headers = response.headers().clone();
-        let parsed: FeishuEnvelope<serde_json::Value> = response.json().await.map_err(|error| {
+        let parsed: FeishuEnvelope<T> = response.json().await.map_err(|error| {
             PlatformError::other(format!(
-                "im/v1/messages patch response parse failed: {}",
+                "im/v1/messages{parse_suffix} response parse failed: {}",
                 sanitize_reqwest_error(error, &[app_secret, &token])
             ))
         })?;
 
         if parsed.code == 0 {
-            return Ok(());
+            return Ok(parsed.data);
         }
 
         if !token_retried && TOKEN_INVALID_CODES.contains(&parsed.code) {
@@ -375,12 +356,18 @@ pub(super) async fn update_card(
         {
             rate_limit_attempts += 1;
             let wait = rate_limit_wait_from_headers(&headers);
+            if !patch {
+                tracing::warn!(
+                    "connect: feishu send rate-limited (code={}), waiting {wait:?} before retry {rate_limit_attempts}/{MAX_RATE_LIMIT_RETRIES}",
+                    parsed.code
+                );
+            }
             tokio::time::sleep(wait).await;
             continue;
         }
 
         return Err(PlatformError::other(format!(
-            "im/v1/messages patch failed (code={}): {}",
+            "im/v1/messages {action} failed (code={}): {}",
             parsed.code,
             parsed.msg.unwrap_or_default()
         )));

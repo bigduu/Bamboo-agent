@@ -1,14 +1,14 @@
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 
+use super::catalog::visible_window;
 use crate::app::{App, FenceCopyEntry, FenceSourcePreview};
 use crate::keymap::{ActionContext, ActionId};
 use crate::text::{clip_cells, code_source_line, display_width, slice_cells};
 use crate::theme::colors;
-use crate::ui::sessions::visible_window;
 
 pub(super) fn render(frame: &mut Frame, app: &App) {
     let Some(picker) = &app.fence_copy_picker else {
@@ -46,9 +46,7 @@ pub(super) fn render(frame: &mut Frame, app: &App) {
                 .unwrap_or("(empty fence)");
             let preview = clip_preview(first_line, preview_width);
             let row = if is_selected {
-                Style::default()
-                    .fg(colors::brand())
-                    .add_modifier(Modifier::BOLD)
+                crate::theme::bold(colors::brand())
             } else {
                 Style::default().fg(colors::inactive())
             };
@@ -164,12 +162,7 @@ fn centered_area(screen: Rect, width: u16, height: u16) -> Rect {
 fn render_dialog(frame: &mut Frame, area: Rect, title: &str, lines: Vec<Line<'_>>) {
     frame.render_widget(Clear, area);
     frame.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(colors::brand()))
-                .title(title),
-        ),
+        Paragraph::new(lines).block(crate::theme::bordered(colors::brand()).title(title)),
         area,
     );
 }

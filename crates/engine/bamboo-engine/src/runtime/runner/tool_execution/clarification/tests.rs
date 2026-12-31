@@ -4,7 +4,7 @@ use tokio::sync::mpsc;
 
 use super::{maybe_handle_user_question_tool, UserQuestionToolContext};
 use crate::runtime::config::AgentLoopConfig;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolResult};
+use bamboo_agent_core::tools::{ToolCall, ToolResult};
 use bamboo_agent_core::{AgentEvent, Role, Session};
 use bamboo_domain::session::runtime_state::{AgentRuntimeState, PlanModeState, PlanModeStatus};
 use bamboo_memory::plan_store::PlanStore;
@@ -23,25 +23,17 @@ impl bamboo_domain::RuntimeSessionPersistence for FailingClarificationPersistenc
 
 #[tokio::test]
 async fn maybe_handle_user_question_tool_sets_pending_question_and_emits_events() {
-    let tool_call = ToolCall {
-        id: "ask-1".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "request_permissions".to_string(),
-            arguments: "{}".to_string(),
-        },
-    };
-    let result = ToolResult {
-        success: true,
-        result: serde_json::json!({
+    let tool_call = ToolCall::function("ask-1", "request_permissions", "{}");
+    let result = ToolResult::text(
+        true,
+        serde_json::json!({
             "question": "Continue?",
             "options": ["Yes", "No"],
             "allow_custom": false
         })
         .to_string(),
-        display_preference: Some("request_permissions".to_string()),
-        images: Vec::new(),
-    };
+    )
+    .with_display_preference("request_permissions");
 
     let (tx, mut rx) = mpsc::channel(8);
     let mut session = Session::new("session-1", "model");
@@ -120,25 +112,17 @@ async fn maybe_handle_user_question_tool_sets_pending_question_and_emits_events(
 
 #[tokio::test]
 async fn legacy_pending_question_persistence_failure_never_publishes_clarification() {
-    let tool_call = ToolCall {
-        id: "ask-failed-save".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "request_permissions".to_string(),
-            arguments: "{}".to_string(),
-        },
-    };
-    let result = ToolResult {
-        success: true,
-        result: serde_json::json!({
+    let tool_call = ToolCall::function("ask-failed-save", "request_permissions", "{}");
+    let result = ToolResult::text(
+        true,
+        serde_json::json!({
             "question": "Continue?",
             "options": ["Yes", "No"],
             "allow_custom": false
         })
         .to_string(),
-        display_preference: Some("request_permissions".to_string()),
-        images: Vec::new(),
-    };
+    )
+    .with_display_preference("request_permissions");
     let persistence: Arc<dyn bamboo_domain::RuntimeSessionPersistence> =
         Arc::new(FailingClarificationPersistence);
     let config = AgentLoopConfig {
@@ -175,17 +159,8 @@ async fn legacy_pending_question_persistence_failure_never_publishes_clarificati
 
 #[tokio::test]
 async fn maybe_handle_user_question_tool_handles_request_permissions() {
-    let tool_call = ToolCall {
-        id: "perm-1".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "request_permissions".to_string(),
-            arguments: "{}".to_string(),
-        },
-    };
-    let result = ToolResult {
-        success: true,
-        result: serde_json::json!({
+    let tool_call = ToolCall::function("perm-1", "request_permissions", "{}");
+    let result = ToolResult::text(true, serde_json::json!({
             "status": "awaiting_permission_approval",
             "question": "**Permission Request**\n\nNeed write access\n\n**Requested permissions:**\n- write_file `/tmp/deploy`\n",
             "reason": "Need write access",
@@ -193,10 +168,7 @@ async fn maybe_handle_user_question_tool_handles_request_permissions() {
             "options": ["Approve", "Deny"],
             "allow_custom": false
         })
-        .to_string(),
-        display_preference: Some("request_permissions".to_string()),
-        images: Vec::new(),
-    };
+        .to_string()).with_display_preference("request_permissions");
 
     let (tx, mut rx) = mpsc::channel(8);
     let mut session = Session::new("session-perm", "model");
@@ -271,18 +243,11 @@ async fn maybe_handle_user_question_tool_handles_request_permissions() {
 
 #[tokio::test]
 async fn maybe_handle_user_question_tool_persists_exit_plan_file_and_emits_update() {
-    let tool_call = ToolCall {
-        id: "exit-1".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "ExitPlanMode".to_string(),
-            arguments: "{}".to_string(),
-        },
-    };
+    let tool_call = ToolCall::function("exit-1", "ExitPlanMode", "{}");
     let plan_body = "# Plan\n\n## investigate\n- task_id: investigate\n- Investigate\n\n## implement\n- task_id: implement\n- Implement\n\n## verify\n- task_id: verify\n- Verify";
-    let result = ToolResult {
-        success: true,
-        result: serde_json::json!({
+    let result = ToolResult::text(
+        true,
+        serde_json::json!({
             "status": "awaiting_user_input",
             "question": "Review?",
             "options": ["Approve (Default mode)", "Stay in plan mode"],
@@ -291,9 +256,8 @@ async fn maybe_handle_user_question_tool_persists_exit_plan_file_and_emits_updat
             "exit_mode": "default"
         })
         .to_string(),
-        display_preference: Some("conclusion_with_options".to_string()),
-        images: Vec::new(),
-    };
+    )
+    .with_display_preference("conclusion_with_options");
 
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let config = AgentLoopConfig {
@@ -321,32 +285,27 @@ async fn maybe_handle_user_question_tool_persists_exit_plan_file_and_emits_updat
         plan_file_path: None,
         status: PlanModeStatus::Designing,
     });
-    session.task_list = Some(bamboo_domain::TaskList {
-        session_id: "session-exit-plan".to_string(),
-        title: "Plan Tasks".to_string(),
-        items: vec![
-            bamboo_domain::TaskItem {
-                id: "discovery".to_string(),
-                description: "Discovery".to_string(),
-                status: bamboo_domain::TaskItemStatus::Completed,
-                ..bamboo_domain::TaskItem::default()
-            },
-            bamboo_domain::TaskItem {
-                id: "investigate".to_string(),
-                description: "Investigate".to_string(),
-                status: bamboo_domain::TaskItemStatus::InProgress,
-                ..bamboo_domain::TaskItem::default()
-            },
-            bamboo_domain::TaskItem {
-                id: "implement".to_string(),
-                description: "Implement".to_string(),
-                status: bamboo_domain::TaskItemStatus::Pending,
-                ..bamboo_domain::TaskItem::default()
-            },
+    session.task_list = Some(bamboo_domain::TaskList::for_test(
+        "session-exit-plan".to_string(),
+        "Plan Tasks".to_string(),
+        vec![
+            bamboo_domain::TaskItem::new(
+                "discovery".to_string(),
+                "Discovery".to_string(),
+                bamboo_domain::TaskItemStatus::Completed,
+            ),
+            bamboo_domain::TaskItem::new(
+                "investigate".to_string(),
+                "Investigate".to_string(),
+                bamboo_domain::TaskItemStatus::InProgress,
+            ),
+            bamboo_domain::TaskItem::new(
+                "implement".to_string(),
+                "Implement".to_string(),
+                bamboo_domain::TaskItemStatus::Pending,
+            ),
         ],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    });
+    ));
 
     let handled = maybe_handle_user_question_tool(UserQuestionToolContext {
         defer_question: false,
@@ -443,20 +402,8 @@ async fn maybe_handle_user_question_tool_persists_exit_plan_file_and_emits_updat
 
 #[tokio::test]
 async fn maybe_handle_user_question_tool_ignores_unrelated_tool_calls() {
-    let tool_call = ToolCall {
-        id: "read-1".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: "Read".to_string(),
-            arguments: "{}".to_string(),
-        },
-    };
-    let result = ToolResult {
-        success: true,
-        result: "{}".to_string(),
-        display_preference: None,
-        images: Vec::new(),
-    };
+    let tool_call = ToolCall::function("read-1", "Read", "{}");
+    let result = ToolResult::text(true, "{}");
 
     let (tx, mut rx) = mpsc::channel(4);
     let mut session = Session::new("session-1", "model");

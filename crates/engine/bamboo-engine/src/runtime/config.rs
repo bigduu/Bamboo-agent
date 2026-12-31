@@ -204,8 +204,7 @@ impl GoldConfig {
         self.goal
             .as_deref()
             .or(self.evaluation_prompt.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
     }
 }
 
@@ -891,11 +890,7 @@ impl UntrustedExecutionInputs {
             if message.role != bamboo_agent_core::Role::User {
                 continue;
             }
-            let Some(proof) = message
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("session_message"))
-            else {
+            let Some(proof) = message.metadata_value("session_message") else {
                 continue;
             };
             if proof.get("id")?.as_str()? != message.id {
@@ -1061,6 +1056,8 @@ pub struct AgentLoopConfig {
     pub(crate) guidance_active_run_id: Option<String>,
     /// Durable logical-session inbox admitted at safe round boundaries.
     pub(crate) session_inbox: Option<Arc<dyn bamboo_domain::SessionInboxPort>>,
+    /// Restricted to the continuing Work owner at provider boundaries.
+    pub(crate) work_peer_inbox: Option<Arc<dyn bamboo_domain::SessionInboxPort>>,
     pub(crate) mcp_task_messenger: Option<Arc<crate::SessionMessenger>>,
     pub(crate) live_bootstrap_host: Option<Arc<dyn LiveBootstrapHost>>,
     pub(crate) interrupted_resume_context: bool,
@@ -1342,6 +1339,7 @@ impl Default for AgentLoopConfig {
             persistence: None,
             guidance_active_run_id: None,
             session_inbox: None,
+            work_peer_inbox: None,
             mcp_task_messenger: None,
             live_bootstrap_host: None,
             interrupted_resume_context: false,
@@ -1830,13 +1828,7 @@ mod sdk_acceptance_tests {
             skip_initial_user_message: true,
             model_name: Some("synthetic-seal-model".into()),
             hook_runner: Arc::new(hooks),
-            prompt_memory_flags: PromptMemoryFlags {
-                project_prompt_injection: false,
-                relevant_recall: false,
-                relevant_recall_rerank: false,
-                project_first_dream: false,
-                ledger_agenda: false,
-            },
+            prompt_memory_flags: PromptMemoryFlags::default(),
             ..Default::default()
         }
     }

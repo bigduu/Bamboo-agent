@@ -21,9 +21,7 @@ fn execution_tool_surface_selects_root_for_root_sessions_and_child_for_child_ses
 #[tokio::test]
 async fn execution_tools_expose_sub_agent_only_for_root_sessions() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let state = AppState::new(temp_dir.path().to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(temp_dir.path()).await;
 
     let root_names: std::collections::HashSet<String> = tools_for_execution(&state, false)
         .list_tools()

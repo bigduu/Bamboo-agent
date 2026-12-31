@@ -5,7 +5,7 @@ use std::io::Write;
 #[actix_web::test]
 async fn compression_sweep_uses_the_metrics_route_and_coalesces_overlapping_reads() {
     let home = tempdir().unwrap();
-    let state = web::Data::new(AppState::new(home.path().to_owned()).await.unwrap());
+    let state = AppState::test_data(home.path()).await;
     let dir = home.path().join("sessions/root");
     std::fs::create_dir_all(&dir).unwrap();
     let mut file = std::fs::File::create(dir.join("token-usage.jsonl")).unwrap();
@@ -24,16 +24,11 @@ async fn compression_sweep_uses_the_metrics_route_and_coalesces_overlapping_read
     writeln!(file, r#"{{"ts":"2026-12-02T02:00:00Z","session_id":"root","model":"sparse","provider":"p","model_context_epoch":0,"max_context_tokens":100000}}"#).unwrap();
     write!(file, "{{unfinished").unwrap();
     drop(file);
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), configure_routes).await;
     let base = "/api/v1/agent/metrics/compression-threshold-sweep";
     let query = format!("{base}?startDate=2026-12-01&endDate=2026-12-01&candidates=0.8,0.559,0.55");
-    let first = test::TestRequest::get().uri(&query).to_request();
-    let concurrent = test::TestRequest::get().uri(&query).to_request();
+    let first = crate::test_http::get(&query);
+    let concurrent = crate::test_http::get(&query);
     let (a, b) = tokio::join!(
         test::call_service(&app, first),
         test::call_service(&app, concurrent)
@@ -47,9 +42,7 @@ async fn compression_sweep_uses_the_metrics_route_and_coalesces_overlapping_read
         bamboo_engine::token_usage_log::COLLECTION_ENABLED
     );
     let alias = query.replace("/agent/metrics/", "/metrics/");
-    let same: Value =
-        test::call_and_read_body_json(&app, test::TestRequest::get().uri(&alias).to_request())
-            .await;
+    let same: Value = app.get_json(&alias).await;
     assert_eq!(same["cached"], true);
     assert_eq!(same["scannedAt"], a["scannedAt"]);
     assert_eq!(a["scannedAt"], b["scannedAt"]);
@@ -78,16 +71,12 @@ async fn compression_sweep_uses_the_metrics_route_and_coalesces_overlapping_read
         .await
         .context_management
         .trigger_usage_ratio = 0.7;
-    let changed: Value =
-        test::call_and_read_body_json(&app, test::TestRequest::get().uri(&query).to_request())
-            .await;
+    let changed: Value = app.get_json(&query).await;
     assert_eq!(changed["cached"], false);
     assert_eq!(changed["groups"][0]["currentTriggerRatio"], 0.7);
     for (day, expected_len) in [("02", 2), ("03", 0)] {
         let uri = format!("{base}?startDate=2026-12-{day}&endDate=2026-12-{day}");
-        let data: Value =
-            test::call_and_read_body_json(&app, test::TestRequest::get().uri(&uri).to_request())
-                .await;
+        let data: Value = app.get_json(&uri).await;
         assert_eq!(data["groups"].as_array().unwrap().len(), expected_len);
         for group in data["groups"].as_array().unwrap() {
             assert_eq!(group["recommendation"]["kind"], "insufficient_sample");
@@ -102,9 +91,7 @@ async fn compression_sweep_uses_the_metrics_route_and_coalesces_overlapping_read
         "candidates=NaN".into(),
         format!("candidates={}", ["0.5"; 21].join(",")),
     ] {
-        let req = test::TestRequest::get()
-            .uri(&format!("{base}?{invalid}"))
-            .to_request();
+        let req = crate::test_http::get(&format!("{base}?{invalid}"));
         assert_eq!(
             test::call_service(&app, req).await.status(),
             StatusCode::BAD_REQUEST

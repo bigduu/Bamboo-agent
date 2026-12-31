@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 mod actions;
 mod conditions;
+mod correction;
 mod followups;
 pub(super) mod goal_dispatch;
 mod links;
@@ -66,9 +67,7 @@ pub(in crate::app_state) async fn ensure_manager(
                 if manager_matches(&project, &session) {
                     return Ok(session);
                 }
-                return Err(Error::ScopeDenied(
-                    "Project Manager lifetime changed".into(),
-                ));
+                return Err(Error::denied("Project Manager lifetime changed"));
             }
             // An absent canonical Root may be an interrupted reservation or a
             // deleted lifetime. In either case the old ID is never restored.
@@ -94,21 +93,16 @@ pub(in crate::app_state) async fn ensure_manager(
         let config = config.read().await;
         let mut session = build_new_session(
             &CreateSessionInput {
-                id: id.clone(),
                 project_id: Some(project_id.clone()),
-                category: None,
                 title: Some("Project Manager".into()),
                 title_generated: Some(true),
                 system_prompt: Some(MANAGER_PROMPT.into()),
-                model: None,
                 model_ref: config
                     .defaults
                     .as_ref()
                     .map(|defaults| defaults.chat.clone()),
-                reasoning_effort: None,
-                gold_config_json: None,
                 workspace_path: project.project_path.clone(),
-                permission_mode: None,
+                ..CreateSessionInput::new(id.clone())
             },
             &CreateSessionConfig {
                 default_model: config.get_model(),
@@ -141,11 +135,9 @@ pub(super) fn active_project(
     store: &bamboo_projects::ProjectStore,
     id: &ProjectId,
 ) -> Result<ProjectManifest> {
-    let project = store
-        .get(id)
-        .map_err(|error| Error::ScopeDenied(error.to_string()))?;
+    let project = store.get(id).map_err(Error::denied)?;
     if project.status != ProjectStatus::Active {
-        return Err(Error::ScopeDenied("Project is archived".into()));
+        return Err(Error::denied("Project is archived"));
     }
     Ok(project)
 }
@@ -248,6 +240,12 @@ pub(crate) enum SupervisorProjectRequest {
         ticket_ids: Vec<String>,
         operation_id: uuid::Uuid,
     },
+    AllocateWorktree {
+        project_id: ProjectId,
+        work_id: String,
+        repo: String,
+        expected_record_revision: u64,
+    },
     PrepareWorktree {
         project_id: ProjectId,
         work_id: String,
@@ -299,9 +297,7 @@ pub(super) fn operation_key(
     id: uuid::Uuid,
 ) -> Result<String> {
     if id.is_nil() {
-        return Err(Error::InvalidTransition(
-            "operation_id must be a non-nil UUID".into(),
-        ));
+        return Err(Error::invalid("operation_id must be a non-nil UUID"));
     }
     Ok(SessionMessageId::stable(
         kind,
@@ -319,10 +315,8 @@ pub(super) fn coordinator() -> Principal {
 fn require_project_work(snapshot: &Snapshot, work_id: &str, project: &ProjectId) -> Result<()> {
     match snapshot.project.links.get(work_id) {
         Some(id) if id == project => Ok(()),
-        None if snapshot.tickets.contains_key(work_id) => Err(Error::ScopeDenied(
-            "Ticket is not associated with a Project. Ask the Supervisor to prepare its worktree first.".into(),
-        )),
-        _ => Err(Error::ScopeDenied("Ticket is outside this Project".into())),
+        None if snapshot.tickets.contains_key(work_id) => Err(Error::denied("Ticket is not associated with a Project. Ask the Supervisor to prepare its worktree first.")),
+        _ => Err(Error::denied("Ticket is outside this Project")),
     }
 }
 
@@ -337,12 +331,12 @@ impl TicketApplication {
             .creator
             .check_original_caller(caller)
             .await
-            .map_err(|error| Error::ScopeDenied(error.to_string()))?;
+            .map_err(Error::denied)?;
         let supervisor = bamboo_domain::SupervisorReference {
             session_id: current.id.clone(),
             incarnation_id: current
                 .supervisor_incarnation_id()
-                .ok_or_else(|| Error::ScopeDenied("Verified Supervisor required".into()))?,
+                .ok_or_else(|| Error::denied("Verified Supervisor required"))?,
         };
         let work_scope = || {
             self.authority(Principal::Supervisor {
@@ -377,6 +371,22 @@ impl TicketApplication {
                 )
                 .await
             }
+            SupervisorProjectRequest::AllocateWorktree {
+                project_id,
+                work_id,
+                repo,
+                expected_record_revision,
+            } => {
+                work_scope().await?;
+                self.prepare_worktree(
+                    caller,
+                    project_id,
+                    work_id,
+                    repo,
+                    prepare::Checkout::Allocate(expected_record_revision),
+                )
+                .await
+            }
             SupervisorProjectRequest::PrepareWorktree {
                 project_id,
                 work_id,
@@ -384,8 +394,14 @@ impl TicketApplication {
                 worktree,
             } => {
                 work_scope().await?;
-                self.prepare_worktree(caller, project_id, work_id, repo, worktree)
-                    .await
+                self.prepare_worktree(
+                    caller,
+                    project_id,
+                    work_id,
+                    repo,
+                    prepare::Checkout::Existing(worktree),
+                )
+                .await
             }
             SupervisorProjectRequest::Projects { query, offset } => {
                 if self.service.get().is_some() {
@@ -395,13 +411,9 @@ impl TicketApplication {
                     // a fresh Host, without opening or granting Ticket scope.
                     self.verify_personal_bot(&current)
                         .await
-                        .map_err(|_| Error::ScopeDenied("Current Personal Bot required".into()))?;
+                        .map_err(|_| Error::denied("Current Personal Bot required"))?;
                 }
-                let projects = host
-                    .creator
-                    .projects
-                    .list()
-                    .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+                let projects = host.creator.projects.list().map_err(Error::unavailable)?;
                 let query = query.as_deref().map(|value| value.trim().to_lowercase());
                 let offset = offset.unwrap_or(0);
                 let mut matching = projects
@@ -434,8 +446,8 @@ impl TicketApplication {
                 let project = active_project(&host.creator.projects, &project_id)?;
                 if let Some(id) = work_id {
                     if cursor.is_some() || fixed_commit.is_some() {
-                        return Err(Error::InvalidTransition(
-                            "Ticket inspection cannot use a board cursor or fixed_commit".into(),
+                        return Err(Error::invalid(
+                            "Ticket inspection cannot use a board cursor or fixed_commit",
                         ));
                     }
                     return self
@@ -450,8 +462,8 @@ impl TicketApplication {
                         .await;
                 }
                 if before_generation.is_some() || request_id.is_some() {
-                    return Err(Error::InvalidTransition(
-                        "before_generation or request_id requires work_id".into(),
+                    return Err(Error::invalid(
+                        "before_generation or request_id requires work_id",
                     ));
                 }
                 let board = service.project_board(
@@ -483,7 +495,7 @@ impl TicketApplication {
                 )
                 .await?;
                 let target = bamboo_domain::SupervisorCurrentUserTarget::capture(&manager)
-                    .map_err(|error| Error::ScopeDenied(error.to_string()))?;
+                    .map_err(Error::denied)?;
                 let receipt = host
                     .creator
                     .messenger
@@ -496,7 +508,7 @@ impl TicketApplication {
                         true,
                     )
                     .await
-                    .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+                    .map_err(Error::unavailable)?;
                 Ok(json!({
                     "project_id":project_id, "manager_session_id":manager.id,
                     "message_id":receipt.delivery.id, "inbox_sequence":receipt.delivery.generation,
@@ -509,19 +521,19 @@ impl TicketApplication {
         &self,
         caller: &SessionCallerReference,
     ) -> Result<(ProjectManifest, Session)> {
-        let host = self.managed_work_host.get().ok_or_else(|| {
-            Error::AuthorityUnavailable("Project Work Host is unavailable".into())
-        })?;
+        let host = self
+            .managed_work_host
+            .get()
+            .ok_or_else(|| Error::unavailable("Project Work Host is unavailable"))?;
         let current = host
             .creator
             .check_original_caller(caller)
             .await
-            .map_err(|error| Error::ScopeDenied(error.to_string()))?;
+            .map_err(Error::denied)?;
         let project_id = current
             .project_id_meta()
-            .ok_or_else(|| Error::ScopeDenied("Session has no Project".into()))?;
-        let project_id =
-            ProjectId::parse(&project_id).map_err(|error| Error::ScopeDenied(error.to_string()))?;
+            .ok_or_else(|| Error::denied("Session has no Project"))?;
+        let project_id = ProjectId::parse(&project_id).map_err(Error::denied)?;
         let project = active_project(&host.creator.projects, &project_id)?;
         Ok((project, current))
     }
@@ -532,8 +544,8 @@ impl TicketApplication {
     ) -> Result<ProjectManifest> {
         let (project, current) = self.resolve_project_caller(caller).await?;
         if !manager_matches(&project, &current) {
-            return Err(Error::ScopeDenied(
-                "This Project's verified Project Manager is required".into(),
+            return Err(Error::denied(
+                "This Project's verified Project Manager is required",
             ));
         }
         Ok(project)
@@ -602,7 +614,7 @@ impl TicketApplication {
                 let projects = Arc::clone(&self.project_work_host()?.creator.projects);
                 tokio::task::spawn_blocking(move || {
                     let candidates = dispatch_worktrees(&projects, &project, None)
-                        .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+                        .map_err(Error::unavailable)?;
                     let offset = offset.unwrap_or_default();
                     let limit = limit.unwrap_or(20).clamp(1, 20);
                     let next_offset = offset.saturating_add(limit);
@@ -628,7 +640,7 @@ impl TicketApplication {
                     }))
                 })
                 .await
-                .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?
+                .map_err(Error::unavailable)?
             }
             ManagerRequest::Manage(request) => self.manage_ticket(caller, &project, request).await,
             ManagerRequest::Replan {
@@ -643,9 +655,7 @@ impl TicketApplication {
                     || reason.len() > 512
                     || !(1..=16).contains(&add_dependencies.len())
                 {
-                    return Err(Error::InvalidTransition(
-                        "Provide a reason and 1 to 16 prerequisites".into(),
-                    ));
+                    return Err(Error::invalid("Provide a reason and 1 to 16 prerequisites"));
                 }
                 let (service, _) = self.authority(coordinator()).await?;
                 let (_, snapshot) = service.published()?;
@@ -674,9 +684,7 @@ impl TicketApplication {
                                 && t.state != WorkState::Cancelled
                         })
                     {
-                        return Err(Error::InvalidTransition(
-                            "Invalid or duplicate Project dependency".into(),
-                        ));
+                        return Err(Error::invalid("Invalid or duplicate Project dependency"));
                     }
                 }
                 if self.verify_project_manager(caller).await?.revision != project.revision {
@@ -751,9 +759,7 @@ impl TicketApplication {
                 message,
             } => {
                 let project_path = project.project_path.ok_or_else(|| {
-                    Error::ResourceBlocked(
-                        "Set this Project's working directory before starting a Session".into(),
-                    )
+                    Error::blocked("Set this Project's working directory before starting a Session")
                 })?;
                 let result = self
                     .project_work_host()?
@@ -767,9 +773,9 @@ impl TicketApplication {
                         message,
                     )
                     .await
-                    .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
-                let mut receipt: Value = serde_json::from_str(&result.result)
-                    .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+                    .map_err(Error::unavailable)?;
+                let mut receipt: Value =
+                    serde_json::from_str(&result.result).map_err(Error::unavailable)?;
                 if receipt["admitted"] == true && receipt["replayed"] == false {
                     let _ = self.worker_events.send(caller.session_id.clone());
                 }
@@ -790,14 +796,14 @@ pub(super) fn selected_workspace(
     project: &ProjectManifest,
     requested: Option<&str>,
 ) -> Result<(WorkspaceBinding, ExecutionWorkspace)> {
-    let candidates = dispatch_worktrees(projects, project, requested)
-        .map_err(|error| Error::AuthorityUnavailable(error.to_string()))?;
+    let candidates =
+        dispatch_worktrees(projects, project, requested).map_err(Error::unavailable)?;
     let count = candidates.worktrees.len();
     let mut worktrees = candidates.worktrees.into_iter();
     if let Some(tree) = worktrees.next() {
         if requested.is_some() || (!candidates.incomplete && worktrees.next().is_none()) {
             return execution_workspace(project, tree)
-                .ok_or_else(|| Error::ResourceBlocked("Worktree identity is unavailable".into()));
+                .ok_or_else(|| Error::blocked("Worktree identity is unavailable"));
         }
     }
     let reason = if requested.is_some() {
@@ -824,11 +830,7 @@ pub(super) fn execution_workspace(
         .iter()
         .find(|binding| binding.path == path)
         .cloned()
-        .unwrap_or_else(|| WorkspaceBinding {
-            path: path.into(),
-            label: None,
-            git_common_dir: None,
-        });
+        .unwrap_or_else(|| WorkspaceBinding::path_only(path));
     Some((
         binding,
         ExecutionWorkspace {
@@ -869,7 +871,7 @@ impl TicketApplication {
             .load_session(&caller.session_id)
             .await?
             .filter(|session| caller.matches_session(session))
-            .ok_or_else(|| Error::ScopeDenied("Project Manager Session changed".into()))?;
+            .ok_or_else(|| Error::denied("Project Manager Session changed"))?;
         let scan = super::project_scan::latest_permit(&manager)?;
         let iteration = manager
             .messages
@@ -883,8 +885,8 @@ impl TicketApplication {
                     .is_some_and(|metadata| metadata["runtime_kind"] == "paced_loop_iteration")
             });
         if iteration.is_some() && scan.is_none() {
-            return Err(Error::ScopeDenied(
-                "Automatic Project dispatch requires a scan permit".into(),
+            return Err(Error::denied(
+                "Automatic Project dispatch requires a scan permit",
             ));
         }
         let key = operation_key(
@@ -897,9 +899,8 @@ impl TicketApplication {
             .or_else(|| scan.as_ref().map(Permit::record_revision))
             .filter(|v| *v > 0)
             .ok_or_else(|| {
-                Error::InvalidTransition(
-                    "start requires expected_record_revision from the Ticket preview or inspect"
-                        .into(),
+                Error::invalid(
+                    "start requires expected_record_revision from the Ticket preview or inspect",
                 )
             })?;
         let key = scan.as_ref().map_or(key, Permit::start_key);
@@ -961,7 +962,7 @@ impl TicketApplication {
         let ticket = snapshot
             .tickets
             .get(work_id)
-            .ok_or_else(|| Error::InvalidTransition("Work not found".into()))?;
+            .ok_or_else(|| Error::invalid("Work not found"))?;
         initiator.validate_ticket(&snapshot, ticket, &key)?;
         if let Some(receipt) = snapshot.receipts.get(&key) {
             let stored: Command = serde_json::from_str(&receipt.canonical_request)?;
@@ -994,9 +995,7 @@ impl TicketApplication {
             || ticket.paused
             || !matches!(ticket.state, WorkState::Draft | WorkState::Ready)
         {
-            return Err(Error::InvalidTransition(
-                "Work must be an unpaused Draft or Ready card to start. Inspect capabilities.actions for review, rework or recovery.".into(),
-            ));
+            return Err(Error::invalid("Work must be an unpaused Draft or Ready card to start. Inspect capabilities.actions for review, rework or recovery."));
         }
         let sections = project
             .sidebar
@@ -1004,13 +1003,13 @@ impl TicketApplication {
             .map_or(&[][..], |sidebar| sidebar.sections.as_slice());
         match section_id {
             Some(id) if !sections.iter().any(|section| section.id == id) => {
-                return Err(Error::ScopeDenied(
-                    "Section is outside this Project or no longer exists".into(),
+                return Err(Error::denied(
+                    "Section is outside this Project or no longer exists",
                 ));
             }
             None if !sections.is_empty() => {
-                return Err(Error::InvalidTransition(
-                    "Choose an existing Project Section for this Work".into(),
+                return Err(Error::invalid(
+                    "Choose an existing Project Section for this Work",
                 ));
             }
             _ => {}
@@ -1023,7 +1022,7 @@ impl TicketApplication {
             selected_workspace(&projects, &workspace_project, selection.as_deref())
         })
         .await
-        .map_err(|error| Error::AuthorityUnavailable(error.to_string()))??;
+        .map_err(Error::unavailable)??;
         initiator.validate_workspace(&workspace)?;
         if matches!(scan, Some(ScanStart::Host(selection)) if workspace != selection.target.workspace)
         {
@@ -1067,9 +1066,7 @@ impl TicketApplication {
             .load_execution_admission_snapshot(DEFAULT_SUPERVISOR_SESSION_ID)
             .await?
             .filter(|root| root.supervisor_incarnation_id().is_some())
-            .ok_or_else(|| {
-                Error::AuthorityUnavailable("Ticket Supervisor is unavailable".into())
-            })?;
+            .ok_or_else(|| Error::unavailable("Ticket Supervisor is unavailable"))?;
         initiator.verify(self, &project).await?;
         let command = bamboo_orchestration::dispatch::project_command(
             &snapshot, ticket, context, workspace, key,

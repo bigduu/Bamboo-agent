@@ -19,7 +19,7 @@ impl TicketApplication {
             reference.session_id != snapshot.binding.supervisor_session_id
                 || snapshot.binding.scope_id != format!("supervisor/{}", reference.incarnation_id)
         }) {
-            return Err(Error::ScopeDenied("Supervisor scope changed".into()));
+            return Err(Error::denied("Supervisor scope changed"));
         }
         require_project_work(&snapshot, id, &project.id)?;
         let ticket = snapshot.tickets.get(id).ok_or(Error::RevisionConflict)?;
@@ -27,7 +27,7 @@ impl TicketApplication {
         let decision = request_id
             .map(|id| {
                 bamboo_orchestration::ticket_progress::decision(&snapshot, ticket, id)
-                    .ok_or_else(|| Error::ScopeDenied("Request unavailable for this Ticket".into()))
+                    .ok_or_else(|| Error::denied("Request unavailable for this Ticket"))
             })
             .transpose()?;
         let page = attempts(&snapshot, ticket, before_generation);
@@ -49,10 +49,10 @@ impl TicketApplication {
             host.creator
                 .check_original_caller(caller)
                 .await
-                .map_err(|_| Error::ScopeDenied("Supervisor changed".into()))?;
+                .map_err(|_| Error::denied("Supervisor changed"))?;
             active_project(&host.creator.projects, &project.id)?;
         } else if self.verify_project_manager(caller).await?.id != project.id {
-            return Err(Error::ScopeDenied("Project Manager binding changed".into()));
+            return Err(Error::denied("Project Manager binding changed"));
         }
         let features = self.config.read().await.features.clone();
         let context = bamboo_orchestration::ticket_actions::Context {
@@ -180,6 +180,9 @@ impl TicketApplication {
         row["execution_kind"] = json!(link.execution_kind);
         row["submission_id"] = json!(link.submission_id);
         row["accepted"] = json!(link.accepted);
+        if let Some(report) = correction::inspect(snapshot, assignment, &session) {
+            row["correction"] = report;
+        }
         row
     }
 }

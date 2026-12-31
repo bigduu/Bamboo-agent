@@ -61,14 +61,11 @@ impl LLMProvider for VerticalToolThenAnthropic {
         match self.calls.fetch_add(1, Ordering::SeqCst) {
             0 => Ok(Box::pin(futures::stream::iter([
                 Ok(LLMChunk::ToolCalls(vec![
-                    bamboo_agent_core::tools::ToolCall {
-                        id: "vertical-tool-call".into(),
-                        tool_type: "function".into(),
-                        function: bamboo_agent_core::tools::FunctionCall {
-                            name: "Read".into(),
-                            arguments: "{}".into(),
-                        },
-                    },
+                    bamboo_agent_core::tools::ToolCall::function(
+                        "vertical-tool-call",
+                        "Read",
+                        "{}",
+                    ),
                 ])),
                 Ok(LLMChunk::Done),
             ]))),

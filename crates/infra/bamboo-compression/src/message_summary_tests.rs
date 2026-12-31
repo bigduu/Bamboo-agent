@@ -1,5 +1,5 @@
 use super::*;
-use bamboo_domain::{FunctionCall, Role, ToolCall};
+use bamboo_domain::{Role, ToolCall};
 
 #[test]
 fn dynamic_message_summary_caps_cumulative_source_to_available_context() {
@@ -112,14 +112,11 @@ fn candidate(session: &Session) -> Result<CompressionCandidatePlan, CompressionP
 fn tool_call(id: &str, content: &str, name: &str) -> Message {
     Message::assistant(
         content,
-        Some(vec![ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: r#"{"file_path":"/secret/tool-argument.rs"}"#.into(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            id,
+            name,
+            r#"{"file_path":"/secret/tool-argument.rs"}"#,
+        )]),
     )
 }
 

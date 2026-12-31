@@ -24,13 +24,14 @@ enum TaskWrite {
 fn invalid_task_args(reason: impl std::fmt::Display) -> ToolError {
     let details = json!({"schema": TaskTool::new().parameters_schema()});
     ToolError::InvalidArguments(format!(
-        "Invalid Task args: {reason}. Use tasks for full replacement (content required), updates for status changes (id required, no content), or replan with expected_version from the current Task revision.\n{details}"
+        "Invalid Task args: {reason}. Use tasks for full replacement (content required) or updates for status changes (id required, no content). For a replan, set replan.expected_version to the current Task revision.\n{details}"
     ))
 }
 
 impl TaskWrite {
     fn parse(args: serde_json::Value) -> Result<Self, ToolError> {
-        let args: TaskArgsRaw = serde_json::from_value(args).map_err(invalid_task_args)?;
+        let args: TaskArgsRaw =
+            serde_path_to_error::deserialize(args).map_err(invalid_task_args)?;
         if let Some(edit) = args.replan {
             if args.tasks.is_some() || args.updates.is_some() {
                 return Err(invalid_task_args("replan must be used alone"));
@@ -140,32 +141,6 @@ fn parse_requested_task_id(
     }
 }
 
-fn normalize_criterion(value: &str) -> Option<String> {
-    let normalized = value
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim()
-        .to_lowercase();
-    if normalized.is_empty() {
-        None
-    } else {
-        Some(normalized)
-    }
-}
-
-fn parse_criterion_ref(value: &str) -> Option<usize> {
-    let trimmed = value.trim().to_ascii_lowercase();
-    let as_c_ref = trimmed
-        .strip_prefix("criterion_")
-        .or_else(|| trimmed.strip_prefix("criterion-"))
-        .or_else(|| trimmed.strip_prefix('c'));
-    if let Some(raw_index) = as_c_ref {
-        return raw_index.parse::<usize>().ok().filter(|index| *index > 0);
-    }
-    None
-}
-
 fn criterion_ids(required: &[String]) -> Vec<String> {
     (1..=required.len())
         .map(|index| format!("c{index}"))
@@ -195,33 +170,11 @@ impl CompletionGap {
 }
 
 fn completion_gap(required: &[String], submitted: &[String]) -> Option<CompletionGap> {
-    let mut required_lookup = HashMap::new();
-    for (index, criterion) in required.iter().enumerate() {
-        if let Some(normalized) = normalize_criterion(criterion) {
-            required_lookup.insert(normalized, index + 1);
-        }
-    }
-
-    let mut met = HashSet::new();
-    let mut unmatched = Vec::new();
-    for (position, value) in submitted.iter().enumerate() {
-        let index = parse_criterion_ref(value).or_else(|| {
-            normalize_criterion(value).and_then(|text| required_lookup.get(&text).copied())
-        });
-        if let Some(index) = index.filter(|index| *index <= required.len()) {
-            met.insert(index);
-        } else {
-            unmatched.push(position);
-        }
-    }
-
-    let missing: Vec<_> = (1..=required.len())
-        .filter(|index| !met.contains(index))
-        .collect();
-    (!missing.is_empty()).then(|| CompletionGap {
+    let coverage = bamboo_domain::task::completion_coverage(required, submitted);
+    (!coverage.missing.is_empty()).then(|| CompletionGap {
         expected: required.to_vec(),
-        missing,
-        unmatched,
+        missing: coverage.missing,
+        unmatched: coverage.unmatched,
     })
 }
 
@@ -231,7 +184,7 @@ fn update_task_statuses(
 ) -> Result<TaskList, ToolError> {
     let mut list = existing
         .ok_or_else(|| {
-            ToolError::InvalidArguments("Create a Task list before updating its steps".into())
+            ToolError::invalid_arguments("Create a Task list before updating its steps")
         })?
         .clone();
     let mut updated_ids = HashSet::new();
@@ -276,42 +229,78 @@ fn parse_numeric_task_id(value: &str) -> Option<u64> {
         .and_then(|suffix| suffix.parse::<u64>().ok())
 }
 
-fn next_generated_task_id(next_counter: &mut u64, assigned_ids: &HashSet<String>) -> String {
+fn next_generated_task_id(next_counter: &mut u64, assigned_ids: &mut HashSet<String>) -> String {
     loop {
-        *next_counter = next_counter.saturating_add(1);
+        *next_counter = next_counter.checked_add(1).unwrap_or(1);
         let candidate = format!("task_{}", *next_counter);
-        if !assigned_ids.contains(&candidate) {
+        if assigned_ids.insert(candidate.clone()) {
             return candidate;
         }
     }
 }
 
-fn find_reusable_task_id(
-    description: &str,
-    existing_items: &[TaskItem],
-    used_existing_ids: &HashSet<String>,
-    assigned_ids: &HashSet<String>,
-) -> Option<String> {
-    existing_items
-        .iter()
-        .find(|item| {
-            item.description == description
-                && !used_existing_ids.contains(&item.id)
-                && !assigned_ids.contains(&item.id)
-        })
-        .map(|item| item.id.clone())
-}
+/// Resolve identities across the whole replacement before carrying over any history.
+fn replacement_task_ids(
+    tasks: &[TaskWriteItem],
+    existing: &[TaskItem],
+) -> Result<Vec<String>, ToolError> {
+    let mut reserved = HashSet::new();
+    let mut ids = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        let id = parse_requested_task_id(task.id.clone(), task.task_id.clone())?;
+        if let Some(requested) = &id {
+            if !reserved.insert(requested.clone()) {
+                return Err(ToolError::InvalidArguments(format!(
+                    "Duplicate task id '{requested}' in tasks[] payload"
+                )));
+            }
+        }
+        ids.push(id);
+    }
 
-fn find_next_existing_id_by_position(
-    position: usize,
-    existing_items: &[TaskItem],
-    used_existing_ids: &HashSet<String>,
-    assigned_ids: &HashSet<String>,
-) -> Option<String> {
-    existing_items
-        .get(position)
-        .map(|item| item.id.clone())
-        .filter(|id| !used_existing_ids.contains(id) && !assigned_ids.contains(id))
+    // A later retained row has a stronger claim than an earlier positional rename.
+    for (task, id) in tasks.iter().zip(&mut ids) {
+        if id.is_some() {
+            continue;
+        }
+        let description = task.content.trim();
+        if let Some(old) = existing
+            .iter()
+            .find(|old| old.description == description && !reserved.contains(&old.id))
+        {
+            reserved.insert(old.id.clone());
+            *id = Some(old.id.clone());
+        }
+    }
+
+    // Position alone can identify an unstarted step, never its execution history.
+    if tasks.len() == existing.len() {
+        for (old, id) in existing.iter().zip(&mut ids) {
+            if id.is_none()
+                && old.status == TaskItemStatus::Pending
+                && old.evidence.is_empty()
+                && old.blockers.is_empty()
+                && old.transitions.is_empty()
+                && reserved.insert(old.id.clone())
+            {
+                *id = Some(old.id.clone());
+            }
+        }
+    }
+    if ids.iter().any(Option::is_none) && existing.iter().any(|old| !reserved.contains(&old.id)) {
+        return Err(ToolError::invalid_arguments(
+            "Ambiguous task ID assignment during full-list rewrite. Use the existing `id`/`taskId` for a retained or renamed step and a fresh ID for a new step.",
+        ));
+    }
+    let mut counter = existing
+        .iter()
+        .filter_map(|old| parse_numeric_task_id(&old.id))
+        .max()
+        .unwrap_or(0);
+    Ok(ids
+        .into_iter()
+        .map(|id| id.unwrap_or_else(|| next_generated_task_id(&mut counter, &mut reserved)))
+        .collect())
 }
 
 pub struct TaskTool;
@@ -397,8 +386,8 @@ impl TaskTool {
         existing: Option<&TaskList>,
     ) -> Result<TaskList, ToolError> {
         if args["updates"].is_array() {
-            return Err(ToolError::InvalidArguments(
-                "Private Work plans require the full `tasks` list".into(),
+            return Err(ToolError::invalid_arguments(
+                "Private Work plans require the full `tasks` list",
             ));
         }
         Self::parse_task_list(args, session_id, existing, None, None)
@@ -423,25 +412,12 @@ impl TaskTool {
                 return update_task_statuses(updates, existing);
             }
         };
-        let incoming_count = items_source.len();
-
         let existing_items = existing
-            .map(|task_list| task_list.items.clone())
+            .map(|plan| plan.items.as_slice())
             .unwrap_or_default();
-        let mut used_existing_ids = HashSet::new();
-        let mut assigned_ids = HashSet::new();
-        let preserve_positional_ids = existing
-            .map(|task_list| task_list.items.len() == incoming_count)
-            .unwrap_or(false);
-        let mut generated_new_ids = false;
-        let mut next_generated_counter = existing_items
-            .iter()
-            .filter_map(|item| parse_numeric_task_id(&item.id))
-            .max()
-            .unwrap_or(0);
-
+        let ids = replacement_task_ids(&items_source, existing_items)?;
         let mut items = Vec::with_capacity(items_source.len());
-        for task in items_source {
+        for (task, task_id) in items_source.into_iter().zip(ids) {
             let description = normalize_required_text(Some(task.content), "tasks[].content")?;
             let status = match task.status.as_str() {
                 "pending" => TaskItemStatus::Pending,
@@ -456,52 +432,21 @@ impl TaskTool {
                 }
             };
 
-            let requested_id = parse_requested_task_id(task.id, task.task_id)?;
-            let task_id = if let Some(requested_id) = requested_id {
-                if assigned_ids.contains(&requested_id) {
-                    return Err(ToolError::InvalidArguments(format!(
-                        "Duplicate task id '{}' in tasks[] payload",
-                        requested_id
-                    )));
-                }
-                requested_id
-            } else if let Some(reused_id) = find_reusable_task_id(
-                &description,
-                &existing_items,
-                &used_existing_ids,
-                &assigned_ids,
-            ) {
-                reused_id
-            } else if preserve_positional_ids {
-                find_next_existing_id_by_position(
-                    items.len(),
-                    &existing_items,
-                    &used_existing_ids,
-                    &assigned_ids,
-                )
-                .unwrap_or_else(|| {
-                    generated_new_ids = true;
-                    next_generated_task_id(&mut next_generated_counter, &assigned_ids)
-                })
-            } else {
-                generated_new_ids = true;
-                next_generated_task_id(&mut next_generated_counter, &assigned_ids)
-            };
-
-            assigned_ids.insert(task_id.clone());
             let active_form = normalize_optional_text(task.active_form);
             let existing_item = existing_items
                 .iter()
                 .find(|item| item.id == task_id)
                 .cloned();
-            if existing_item.is_some() {
-                used_existing_ids.insert(task_id.clone());
-            }
             let notes = active_form
                 .clone()
                 .or_else(|| {
                     existing_item
                         .as_ref()
+                        .filter(|old| {
+                            old.description == description
+                                || (old.notes != old.description
+                                    && old.active_form.as_deref() != Some(old.notes.as_str()))
+                        })
                         .map(|item| item.notes.trim().to_string())
                         .filter(|notes| !notes.is_empty())
                 })
@@ -547,9 +492,7 @@ impl TaskTool {
             let mut item = existing_item.unwrap_or_default();
             item.id = task_id;
             item.description = description.clone();
-            if item.status != effective_status {
-                item.transition_to(effective_status, gate_note.as_deref(), None);
-            }
+            item.transition_to(effective_status, gate_note.as_deref(), None);
             item.depends_on = depends_on;
             item.notes = if let Some(gate_note) = gate_note {
                 if notes.trim().is_empty() {
@@ -569,16 +512,6 @@ impl TaskTool {
             item.completion_criteria = completion_criteria;
 
             items.push(item);
-        }
-
-        if !existing_items.is_empty()
-            && generated_new_ids
-            && used_existing_ids.len() < existing_items.len()
-        {
-            return Err(ToolError::InvalidArguments(
-                "Ambiguous task ID assignment during full-list rewrite. Include stable `id`/`taskId` for retained tasks when adding/removing tasks in the same update."
-                    .to_string(),
-            ));
         }
 
         // A full rewrite is still supported for ordinary plans. It must
@@ -661,7 +594,7 @@ impl Tool for TaskTool {
                 "tasks": {
                     "type": "array",
                     "minItems": 1,
-                    "description": "Create or replace the whole ordered list. Omitted steps are removed.",
+                    "description": "Replace the list, dropping omitted steps. Reuse IDs for renames and assign fresh IDs to new steps.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -730,12 +663,9 @@ impl Tool for TaskTool {
             TaskWrite::Replace(items) => format!("Task list updated with {} items", items.len()),
             TaskWrite::Update(items) => format!("Validated {} Task status updates", items.len()),
         };
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result,
-            display_preference: Some("Default".to_string()),
-            images: Vec::new(),
-        }))
+        Ok(ToolOutcome::Completed(
+            ToolResult::text(true, result).with_display_preference("Default"),
+        ))
     }
 }
 
@@ -777,6 +707,56 @@ mod tests {
 
         assert!(result.success);
         assert!(result.result.contains("1 items"));
+    }
+
+    #[tokio::test]
+    async fn task_argument_path_locates_the_misplaced_revision_and_accepts_the_correction() {
+        let tool = TaskTool::new();
+        let mut args = json!({"replan":{"reason":"change approach","changes":[
+            {"id":"a","approach":"measure"},
+            {"id":"b","expected_version":2,"approach":"verify"}
+        ]}});
+        let err = tool
+            .invoke(args.clone(), ToolCtx::none("t"))
+            .await
+            .expect_err("a revision belongs on the plan");
+        let message = err.to_string();
+        let reason = message.lines().next().unwrap();
+        assert!(
+            reason.contains("replan.changes[1].expected_version"),
+            "{reason}"
+        );
+        assert!(reason.contains("unknown field"), "{reason}");
+        assert!(reason.contains("replan.expected_version"), "{reason}");
+        assert_eq!(diagnostic(err)["schema"], tool.parameters_schema());
+
+        let revision = args["replan"]["changes"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("expected_version")
+            .unwrap();
+        args["replan"]["expected_version"] = revision;
+        tool.invoke(args, ToolCtx::none("t")).await.unwrap();
+    }
+
+    #[test]
+    fn task_argument_path_identifies_nested_elements_and_missing_field_containers() {
+        for (args, path) in [
+            (
+                json!({"tasks":[{"content":"test","status":"pending","dependsOn":["a",2]}]}),
+                "tasks[0].dependsOn[1]",
+            ),
+            (
+                json!({"updates":[{"id":"a","status":"pending"},{"id":"b","status":42}]}),
+                "updates[1].status",
+            ),
+            (json!({"updates":[{"status":"pending"}]}), "updates[0]"),
+        ] {
+            let err = TaskTool::task_list_from_args(&args, "session").unwrap_err();
+            let message = err.to_string();
+            let reason = message.lines().next().unwrap();
+            assert!(reason.contains(path), "{reason}");
+        }
     }
 
     #[tokio::test]
@@ -1177,6 +1157,73 @@ mod tests {
     }
 
     #[test]
+    fn task_replacement_reserves_later_matches_before_positional_renames() {
+        let original = TaskTool::task_list_from_args(
+            &json!({"tasks":[
+                {"id":"a","content":"First","status":"pending"},
+                {"id":"b","content":"Second","status":"pending"}
+            ]}),
+            "s",
+        )
+        .unwrap();
+        for tasks in [
+            json!([{"content":"New","status":"pending"},{"content":" First ","status":"pending"}]),
+            json!([{"content":"Second","status":"pending"},{"content":"New","status":"pending"}]),
+        ] {
+            let error = TaskTool::task_list_from_args_with_existing(
+                &json!({"tasks":tasks}),
+                "s",
+                Some(&original),
+                None,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("Ambiguous task ID assignment"));
+        }
+    }
+
+    #[test]
+    fn task_replacement_reserves_explicit_ids_before_matching_or_generating_ids() {
+        let original = TaskTool::task_list_from_args(
+            &json!({"tasks":[{"id":"a","content":"First","status":"pending"}]}),
+            "s",
+        )
+        .unwrap();
+        let list = TaskTool::task_list_from_args_with_existing(
+            &json!({"tasks":[
+                {"content":"First","status":"pending"},
+                {"taskId":" a ","content":"Renamed","status":"pending"},
+                {"id":"task_1","content":"Added","status":"pending"}
+            ]}),
+            "s",
+            Some(&original),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            list.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["task_2", "a", "task_1"]
+        );
+    }
+
+    #[test]
+    fn task_replacement_refreshes_the_display_text_on_a_pending_rename() {
+        let original = TaskTool::task_list_from_args(
+            &json!({"tasks":[{"content":"First","status":"pending","activeForm":"Doing first"}]}),
+            "s",
+        )
+        .unwrap();
+        let list = TaskTool::task_list_from_args_with_existing(
+            &json!({"tasks":[{"content":"Renamed","status":"in_progress"}]}),
+            "s",
+            Some(&original),
+            None,
+        )
+        .unwrap();
+        assert_eq!(list.items[0].id, original.items[0].id);
+        assert_eq!(list.items[0].effective_active_form(), Some("Renamed"));
+    }
+
+    #[test]
     fn task_list_from_args_with_existing_reuses_positional_ids_when_descriptions_change() {
         let existing = TaskList {
             session_id: "session_6".to_string(),
@@ -1279,18 +1326,16 @@ mod tests {
             session_id: "session_9".to_string(),
             title: "Task List".to_string(),
             items: vec![
-                TaskItem {
-                    id: "task_30".to_string(),
-                    description: "Keep me".to_string(),
-                    status: TaskItemStatus::Pending,
-                    ..TaskItem::default()
-                },
-                TaskItem {
-                    id: "task_31".to_string(),
-                    description: "Remove me".to_string(),
-                    status: TaskItemStatus::Pending,
-                    ..TaskItem::default()
-                },
+                TaskItem::new(
+                    "task_30".to_string(),
+                    "Keep me".to_string(),
+                    TaskItemStatus::Pending,
+                ),
+                TaskItem::new(
+                    "task_31".to_string(),
+                    "Remove me".to_string(),
+                    TaskItemStatus::Pending,
+                ),
             ],
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
@@ -1320,18 +1365,16 @@ mod tests {
             session_id: "session_10".to_string(),
             title: "Task List".to_string(),
             items: vec![
-                TaskItem {
-                    id: "task_40".to_string(),
-                    description: "First".to_string(),
-                    status: TaskItemStatus::Pending,
-                    ..TaskItem::default()
-                },
-                TaskItem {
-                    id: "task_41".to_string(),
-                    description: "Second".to_string(),
-                    status: TaskItemStatus::Pending,
-                    ..TaskItem::default()
-                },
+                TaskItem::new(
+                    "task_40".to_string(),
+                    "First".to_string(),
+                    TaskItemStatus::Pending,
+                ),
+                TaskItem::new(
+                    "task_41".to_string(),
+                    "Second".to_string(),
+                    TaskItemStatus::Pending,
+                ),
             ],
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),

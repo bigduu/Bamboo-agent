@@ -723,11 +723,7 @@ mod tests {
         })
         .unwrap();
         tx.send(AgentEvent::Complete {
-            usage: bamboo_agent_core::TokenUsage {
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                total_tokens: 2,
-            },
+            usage: bamboo_agent_core::TokenUsage::from_counts(1, 1),
         })
         .unwrap();
 
@@ -834,11 +830,7 @@ mod tests {
         })
         .unwrap();
         tx.send(AgentEvent::Complete {
-            usage: bamboo_agent_core::TokenUsage {
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                total_tokens: 2,
-            },
+            usage: bamboo_agent_core::TokenUsage::from_counts(1, 1),
         })
         .unwrap();
 
@@ -949,11 +941,7 @@ mod tests {
         })
         .unwrap();
         tx2.send(AgentEvent::Complete {
-            usage: bamboo_agent_core::TokenUsage {
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                total_tokens: 2,
-            },
+            usage: bamboo_agent_core::TokenUsage::from_counts(1, 1),
         })
         .unwrap();
         stream_execution(platform.clone() as Arc<dyn Platform>, ctx, rx2, state).await;
@@ -988,11 +976,7 @@ mod tests {
             .unwrap();
         }
         tx.send(AgentEvent::Complete {
-            usage: bamboo_agent_core::TokenUsage {
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                total_tokens: 2,
-            },
+            usage: bamboo_agent_core::TokenUsage::from_counts(1, 1),
         })
         .unwrap();
 
@@ -1014,11 +998,7 @@ mod tests {
         })
         .unwrap();
         tx.send(AgentEvent::Complete {
-            usage: bamboo_agent_core::TokenUsage {
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                total_tokens: 2,
-            },
+            usage: bamboo_agent_core::TokenUsage::from_counts(1, 1),
         })
         .unwrap();
 
@@ -1043,11 +1023,7 @@ mod tests {
         let ctx = ReplyCtx(serde_json::json!({"chat_id": "1"}));
 
         tx.send(AgentEvent::Complete {
-            usage: bamboo_agent_core::TokenUsage {
-                prompt_tokens: 1,
-                completion_tokens: 1,
-                total_tokens: 2,
-            },
+            usage: bamboo_agent_core::TokenUsage::from_counts(1, 1),
         })
         .unwrap();
 

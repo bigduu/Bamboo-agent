@@ -211,7 +211,7 @@ impl FileReadyRetryStore {
         // necessary because flock on that same descriptor is reentrant.
         let mut descriptor = self.lock_file.try_lock().map_err(|error| match error {
             std::sync::TryLockError::WouldBlock => {
-                Error::ResourceBlocked("another Ready retry metadata transaction is active".into())
+                Error::blocked("another Ready retry metadata transaction is active")
             }
             std::sync::TryLockError::Poisoned(_) => unavailable("retry lock guard is poisoned"),
         })?;
@@ -223,9 +223,8 @@ impl FileReadyRetryStore {
         if !root.metadata()?.is_dir() {
             return Err(unavailable("Host root is not a directory"));
         }
-        FileExt::try_lock_exclusive(&root).map_err(|_| {
-            Error::ResourceBlocked("another Ready retry metadata transaction is active".into())
-        })?;
+        FileExt::try_lock_exclusive(&root)
+            .map_err(|_| Error::blocked("another Ready retry metadata transaction is active"))?;
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
                 return Err(unavailable("retry lock is not a plain file"))
@@ -247,9 +246,8 @@ impl FileReadyRetryStore {
         let file = descriptor
             .as_ref()
             .ok_or_else(|| unavailable("retry lock descriptor is unavailable"))?;
-        file.try_lock_exclusive().map_err(|_| {
-            Error::ResourceBlocked("another Ready retry metadata transaction is active".into())
-        })?;
+        file.try_lock_exclusive()
+            .map_err(|_| Error::blocked("another Ready retry metadata transaction is active"))?;
         let lock = TransactionLock {
             descriptor,
             path,

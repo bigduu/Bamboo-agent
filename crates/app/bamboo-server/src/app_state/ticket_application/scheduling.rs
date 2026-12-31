@@ -85,14 +85,14 @@ impl ReadyWorkHost for TicketApplication {
             .get()
             .is_some_and(|adapter| !adapter.supports_native_ticket_budget())
         {
-            return Err(Error::ScopeDenied(
-                "Ready Work requires the assembled native Tokio backend".into(),
+            return Err(Error::denied(
+                "Ready Work requires the assembled native Tokio backend",
             ));
         }
         let config = self.config.read().await;
         if !config.features.ticket_mutation || !config.features.ticket_dispatch {
-            return Err(Error::AuthorityUnavailable(
-                "Ticket scheduling features are disabled".into(),
+            return Err(Error::unavailable(
+                "Ticket scheduling features are disabled",
             ));
         }
         if !config
@@ -100,8 +100,8 @@ impl ReadyWorkHost for TicketApplication {
             .max_rounds
             .is_some_and(|n| n > 0 && n <= max_rounds)
         {
-            return Err(Error::ResourceBlocked(
-                "a finite configured run round ceiling is required".into(),
+            return Err(Error::blocked(
+                "a finite configured run round ceiling is required",
             ));
         }
         Ok(())
@@ -234,7 +234,7 @@ impl TicketApplication {
         let assignment =
             bamboo_orchestration::dispatch::published(&snapshot, &command.operation_id, work_id)?
                 .filter(|a| response["receipt"]["ids"]["assignment"] == a.id)
-                .ok_or_else(|| Error::AuthorityUnavailable("claimed Assignment missing".into()))?;
+                .ok_or_else(|| Error::unavailable("claimed Assignment missing"))?;
         Ok(ReadyDispatch::Observed {
             dispatch_key: assignment.dispatch_key.clone(),
         })

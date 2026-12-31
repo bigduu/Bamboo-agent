@@ -15,7 +15,7 @@ async fn initial_release_batch_waits_for_every_owned_host_receipt() {
             "cancel-before-last",
         ] {
             let host_temp = tempfile::tempdir().unwrap();
-            let host = Arc::new(SessionStoreV2::new(host_temp.path().into()).await.unwrap());
+            let host = SessionStoreV2::shared_for_test(host_temp.path()).await;
             let parent = Session::new("batch-release-parent", "model");
             host.save_session(&parent).await.unwrap();
             let mut child =
@@ -126,10 +126,7 @@ async fn initial_release_batch_waits_for_every_owned_host_receipt() {
                 ChildExecutor::run(&executor, worker_run, events, steer, worker_cancel).await
             });
             for slot in 0..count {
-                let control =
-                    tokio::time::timeout(std::time::Duration::from_secs(5), controls.recv())
-                        .await
-                        .unwrap();
+                let control = within_secs(5, controls.recv()).await;
                 let control = match control {
                     Some(control) => control,
                     None => {
@@ -185,10 +182,7 @@ async fn initial_release_batch_waits_for_every_owned_host_receipt() {
                     .send(SteerMessage::InitialInputRelease(release))
                     .unwrap();
             }
-            let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), worker)
-                .await
-                .unwrap()
-                .unwrap();
+            let outcome = within_secs(5, worker).await.unwrap();
             {
                 let calls = provider.calls.lock().unwrap();
                 if matches!(case, "accepted" | "duplicate-releases") {

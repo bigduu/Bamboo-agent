@@ -16,7 +16,7 @@ async fn fixture(
     ActorActivation,
 ) {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let parent = Session::new("terminal-parent", "model");
     store.save_session(&parent).await.unwrap();
     let mut child = Session::new_child_of("terminal-child", &parent, "model", "Child");
@@ -46,15 +46,13 @@ async fn fixture(
 }
 
 fn claim(id: &str, run: &str, now: DateTime<Utc>) -> ActorActivationClaim {
-    ActorActivationClaim {
-        actor_id: id.into(),
-        run_id: run.into(),
-        lease_owner: run.into(),
-        lease_expires_at: now + chrono::Duration::minutes(5),
-        inbox_generation: 0,
-        placement_ref: None,
+    ActorActivationClaim::local_for(
+        id.into(),
+        run.into(),
+        run.into(),
         now,
-    }
+        chrono::Duration::minutes(5),
+    )
 }
 
 fn runtime_path(home: &Path) -> PathBuf {
@@ -70,7 +68,7 @@ async fn assert_terminal(
     expected: AgentStatusState,
     status: &str,
 ) -> Session {
-    let child = store.load_session("terminal-child").await.unwrap().unwrap();
+    let child = store.expect_session("terminal-child").await;
     let state = child.agent_runtime_state.as_ref().unwrap();
     assert_eq!(state.status, expected);
     assert_eq!(state.round.current_round, 8, "projection keeps accounting");
@@ -122,7 +120,7 @@ async fn terminal_runtime_finish_matrix_reopens_and_retries_without_rewriting_au
             let authority = std::fs::read(&authority_path).unwrap();
             let runtime = std::fs::read(runtime_path(home.path())).unwrap();
             drop(store);
-            let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
+            let reopened = SessionStoreV2::for_test(home.path()).await;
             let retry = reopened
                 .finish_activation(&activation.fence(), Utc::now(), finish)
                 .await
@@ -177,8 +175,8 @@ async fn terminal_runtime_authority_commit_survives_projection_io_fault_and_reop
         let authority =
             std::fs::read(runtime_path(home.path()).with_file_name(ACTOR_AUTHORITY_FILE)).unwrap();
         drop(store);
-        let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
-        let expected = reopened.load_session(&child.id).await.unwrap().unwrap();
+        let reopened = SessionStoreV2::for_test(home.path()).await;
+        let expected = reopened.expect_session(&child.id).await;
         let retry_hook = ActorWriteHook::install(
             &reopened,
             "runtime.json",
@@ -190,7 +188,7 @@ async fn terminal_runtime_authority_commit_survives_projection_io_fault_and_reop
             .reconcile_child_runtime(&expected, Utc::now(), Some("restart"))
             .await
             .is_err());
-        let expected = reopened.load_session(&child.id).await.unwrap().unwrap();
+        let expected = reopened.expect_session(&child.id).await;
         let readable = std::fs::read(runtime_path(home.path())).unwrap();
         let repaired = reopened
             .reconcile_child_runtime(&expected, Utc::now(), Some("restart"))
@@ -242,12 +240,8 @@ async fn terminal_runtime_repairs_existing_terminal_initializing_record_without_
     raw["agent_runtime_state"]["tools"]["active_tool_calls"] = 1.into();
     std::fs::write(runtime_path(home.path()), serde_json::to_vec(&raw).unwrap()).unwrap();
     drop(store);
-    let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
-    let expected = reopened
-        .load_session("terminal-child")
-        .await
-        .unwrap()
-        .unwrap();
+    let reopened = SessionStoreV2::for_test(home.path()).await;
+    let expected = reopened.expect_session("terminal-child").await;
     reopened
         .reconcile_child_runtime(&expected, Utc::now(), None)
         .await
@@ -270,7 +264,7 @@ async fn terminal_runtime_old_final_save_checkpoint_finish_and_recovery_cannot_o
 {
     let (_home, store, child, activation) = fixture(AgentStatusState::Running).await;
     store.begin_host_run(&child, "host-A").await.unwrap();
-    let mut old = store.load_session(&child.id).await.unwrap().unwrap();
+    let mut old = store.expect_session(&child.id).await;
     old.set_last_run_status("error");
     store
         .finish_activation(
@@ -280,7 +274,7 @@ async fn terminal_runtime_old_final_save_checkpoint_finish_and_recovery_cannot_o
         )
         .await
         .unwrap();
-    let latest = store.load_session(&child.id).await.unwrap().unwrap();
+    let latest = store.expect_session(&child.id).await;
     store.begin_host_run(&latest, "host-B").await.unwrap();
     let now = Utc::now();
     let successor = store
@@ -291,7 +285,7 @@ async fn terminal_runtime_old_final_save_checkpoint_finish_and_recovery_cannot_o
         .start_activation(&successor.fence(), now)
         .await
         .unwrap();
-    let expected = store.load_session(&child.id).await.unwrap().unwrap();
+    let expected = store.expect_session(&child.id).await;
     assert_eq!(expected.host_run_id(), Some("host-B"));
     assert_eq!(
         expected.agent_runtime_state.as_ref().unwrap().run_id,
@@ -319,7 +313,7 @@ async fn terminal_runtime_old_final_save_checkpoint_finish_and_recovery_cannot_o
         .unwrap()
         .is_none());
     assert!(store.begin_host_run(&latest, "host-C").await.is_err());
-    let current = store.load_session(&child.id).await.unwrap().unwrap();
+    let current = store.expect_session(&child.id).await;
     assert_eq!(
         serde_json::to_value(current).unwrap(),
         serde_json::to_value(expected).unwrap()
@@ -379,7 +373,7 @@ async fn terminal_runtime_waits_are_not_completed_by_success_or_orphan_recovery(
             _ => unreachable!(),
         }
         store.save_session(&child).await.unwrap();
-        let expected = store.load_session(&child.id).await.unwrap().unwrap();
+        let expected = store.expect_session(&child.id).await;
         store
             .finish_activation(
                 &activation.fence(),
@@ -389,12 +383,7 @@ async fn terminal_runtime_waits_are_not_completed_by_success_or_orphan_recovery(
             .await
             .unwrap();
         assert_eq!(
-            store
-                .load_session(&child.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .agent_runtime_state,
+            store.expect_session(&child.id).await.agent_runtime_state,
             expected.agent_runtime_state
         );
         assert!(store
@@ -428,7 +417,7 @@ async fn terminal_runtime_host_final_save_io_fault_reopens_to_trusted_outcome() 
         for file in ["runtime.json", "session.json"] {
             let (home, store, child, activation) = fixture(AgentStatusState::Initializing).await;
             store.begin_host_run(&child, "host-A").await.unwrap();
-            let mut final_snapshot = store.load_session(&child.id).await.unwrap().unwrap();
+            let mut final_snapshot = store.expect_session(&child.id).await;
             final_snapshot.set_last_run_status(status);
             final_snapshot.synchronize_terminal_runtime_status();
             let host = crate::LockedSessionStore::new(store.clone());
@@ -444,8 +433,8 @@ async fn terminal_runtime_host_final_save_io_fault_reopens_to_trusted_outcome() 
                 .unwrap();
             drop(host);
             drop(store);
-            let reopened = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
-            let current = reopened.load_session(&child.id).await.unwrap().unwrap();
+            let reopened = SessionStoreV2::shared_for_test(home.path()).await;
+            let current = reopened.expect_session(&child.id).await;
             let repaired = reopened
                 .reconcile_child_runtime(&current, Utc::now(), Some("restart"))
                 .await
@@ -461,7 +450,7 @@ async fn terminal_runtime_host_final_save_io_fault_reopens_to_trusted_outcome() 
                 final_snapshot.set_last_run_status(status);
                 final_snapshot.synchronize_terminal_runtime_status();
                 retry.merge_save_runtime(&mut final_snapshot).await.unwrap();
-                let current = reopened.load_session(&child.id).await.unwrap().unwrap();
+                let current = reopened.expect_session(&child.id).await;
                 reopened
                     .reconcile_child_runtime(&current, Utc::now(), None)
                     .await
@@ -492,12 +481,12 @@ async fn terminal_runtime_real_filesystem_final_save_serializes_with_successor_s
         )
         .await
         .unwrap();
-    let mut completed = store.load_session(&child.id).await.unwrap().unwrap();
+    let mut completed = store.expect_session(&child.id).await;
     completed.set_last_run_status("completed");
     completed.synchronize_terminal_runtime_status();
     store.save_session(&completed).await.unwrap();
-    let second = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
-    let expected = store.load_session(&child.id).await.unwrap().unwrap();
+    let second = SessionStoreV2::shared_for_test(home.path()).await;
+    let expected = store.expect_session(&child.id).await;
     let hook = DefaultWriteHook::install(
         &store,
         "runtime.json",
@@ -523,7 +512,7 @@ async fn terminal_runtime_real_filesystem_final_save_serializes_with_successor_s
     hook.release();
     old_save.await.unwrap().unwrap();
     starting.await.unwrap().unwrap();
-    let final_state = store.load_session(&child.id).await.unwrap().unwrap();
+    let final_state = store.expect_session(&child.id).await;
     assert_eq!(final_state.host_run_id(), Some("host-B"));
     assert_eq!(final_state.last_run_status().as_deref(), Some("running"));
     assert_eq!(
@@ -536,7 +525,7 @@ async fn terminal_runtime_real_filesystem_final_save_serializes_with_successor_s
 async fn terminal_runtime_pending_retry_generation_survives_old_finish_and_reconciliation() {
     let (_home, store, child, activation) = fixture(AgentStatusState::Running).await;
     store.begin_host_run(&child, "host-A").await.unwrap();
-    let mut completed = store.load_session(&child.id).await.unwrap().unwrap();
+    let mut completed = store.expect_session(&child.id).await;
     completed.set_last_run_status("cancelled");
     store.save_session(&completed).await.unwrap();
     store
@@ -547,12 +536,12 @@ async fn terminal_runtime_pending_retry_generation_survives_old_finish_and_recon
         )
         .await
         .unwrap();
-    let old = store.load_session(&child.id).await.unwrap().unwrap();
+    let old = store.expect_session(&child.id).await;
     let mut queued = old.clone();
     queued.advance_child_launch_generation().unwrap();
     queued.set_last_run_status("pending");
     store.save_session(&queued).await.unwrap();
-    let queued = store.load_session(&child.id).await.unwrap().unwrap();
+    let queued = store.expect_session(&child.id).await;
     assert!(store
         .reconcile_child_runtime(&queued, Utc::now(), None)
         .await
@@ -568,10 +557,8 @@ async fn terminal_runtime_pending_retry_generation_survives_old_finish_and_recon
         .unwrap();
     assert_eq!(
         store
-            .load_session(&child.id)
+            .expect_session(&child.id)
             .await
-            .unwrap()
-            .unwrap()
             .last_run_status()
             .as_deref(),
         Some("pending")
@@ -585,7 +572,7 @@ async fn terminal_runtime_pending_retry_generation_survives_old_finish_and_recon
         .await
         .unwrap();
     store.start_activation(&next.fence(), now).await.unwrap();
-    let resumed = store.load_session(&child.id).await.unwrap().unwrap();
+    let resumed = store.expect_session(&child.id).await;
     assert_eq!(resumed.host_run_id(), Some("host-B"));
     assert!(resumed.host_run_matches_launch());
     assert_eq!(
@@ -623,7 +610,7 @@ async fn terminal_runtime_uncertain_finish_readback_preserves_outcome_before_rea
     host.merge_save_runtime(&mut child).await.unwrap();
     drop(host);
     drop(store);
-    let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let reopened = SessionStoreV2::for_test(home.path()).await;
     assert_terminal(&reopened, AgentStatusState::Completed, "completed").await;
 }
 
@@ -639,7 +626,7 @@ async fn terminal_runtime_inflight_host_does_not_publish_terminal_before_broker_
         )
         .await
         .unwrap();
-    let mut staged = store.load_session(&child.id).await.unwrap().unwrap();
+    let mut staged = store.expect_session(&child.id).await;
     assert_eq!(staged.last_run_status().as_deref(), Some("running"));
     assert_eq!(
         staged.agent_runtime_state.as_ref().unwrap().status,
@@ -650,7 +637,7 @@ async fn terminal_runtime_inflight_host_does_not_publish_terminal_before_broker_
         "{\"pending_confirmation\":{}}".into(),
     );
     store.save_runtime_state(&staged).await.unwrap();
-    let current = store.load_session(&child.id).await.unwrap().unwrap();
+    let current = store.expect_session(&child.id).await;
     assert!(store
         .reconcile_child_runtime(&current, Utc::now(), None)
         .await
@@ -705,7 +692,7 @@ async fn terminal_runtime_authority_after_replace_error_requires_durable_exact_r
 async fn terminal_runtime_finish_preserves_confirmed_timeout_status_error_and_source() {
     let (_home, store, child, activation) = fixture(AgentStatusState::Running).await;
     store.begin_host_run(&child, "host-A").await.unwrap();
-    let mut final_save = store.load_session(&child.id).await.unwrap().unwrap();
+    let mut final_save = store.expect_session(&child.id).await;
     final_save.set_last_run_status("timeout");
     final_save.set_last_run_error("owned child watchdog expired");
     let source = "{\"status\":\"timeout\",\"activation_run_id\":\"host-A\"}";
@@ -747,7 +734,7 @@ async fn terminal_runtime_finish_preserves_confirmed_timeout_status_error_and_so
 async fn terminal_runtime_finish_preserves_skipped_error_and_source() {
     let (_home, store, child, activation) = fixture(AgentStatusState::Running).await;
     store.begin_host_run(&child, "host-A").await.unwrap();
-    let mut skipped = store.load_session(&child.id).await.unwrap().unwrap();
+    let mut skipped = store.expect_session(&child.id).await;
     skipped.set_last_run_status("skipped");
     skipped.set_last_run_error("No pending message to execute");
     let source = "{\"status\":\"skipped\",\"activation_run_id\":\"host-A\"}";
@@ -857,7 +844,7 @@ async fn terminal_runtime_live_lease_is_not_orphaned_and_expiry_revokes_only_log
         .await
         .unwrap();
     store.start_activation(&old.fence(), now).await.unwrap();
-    let expected = store.load_session(&child.id).await.unwrap().unwrap();
+    let expected = store.expect_session(&child.id).await;
     store
         .reconcile_child_runtime(
             &expected,
@@ -883,7 +870,7 @@ async fn terminal_runtime_live_lease_is_not_orphaned_and_expiry_revokes_only_log
 #[tokio::test]
 async fn terminal_runtime_missing_authority_and_nonterminal_host_remain_unknown() {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let parent = Session::new("terminal-parent", "model");
     store.save_session(&parent).await.unwrap();
     let mut child = Session::new_child_of("terminal-child", &parent, "model", "Child");
@@ -892,7 +879,7 @@ async fn terminal_runtime_missing_authority_and_nonterminal_host_remain_unknown(
     child.set_last_run_status("running");
     store.save_session(&child).await.unwrap();
     let before = std::fs::read(runtime_path(home.path())).unwrap();
-    let current = store.load_session(&child.id).await.unwrap().unwrap();
+    let current = store.expect_session(&child.id).await;
     assert!(store
         .reconcile_child_runtime(&current, Utc::now(), Some("no local runner"))
         .await
@@ -909,7 +896,7 @@ async fn terminal_runtime_expiry_cannot_mutate_authority_before_host_conflict_ch
     for status in ["completed", "cancelled"] {
         let (home, store, child, _) = fixture(AgentStatusState::Running).await;
         store.begin_host_run(&child, "host-A").await.unwrap();
-        let mut final_save = store.load_session(&child.id).await.unwrap().unwrap();
+        let mut final_save = store.expect_session(&child.id).await;
         final_save.set_last_run_status(status);
         final_save.synchronize_terminal_runtime_status();
         final_save.metadata.insert(
@@ -926,7 +913,7 @@ async fn terminal_runtime_expiry_cannot_mutate_authority_before_host_conflict_ch
         std::fs::write(&path, serde_json::to_vec(&actor).unwrap()).unwrap();
         let authority = std::fs::read(&path).unwrap();
         let runtime = std::fs::read(runtime_path(home.path())).unwrap();
-        let current = store.load_session(&child.id).await.unwrap().unwrap();
+        let current = store.expect_session(&child.id).await;
         assert!(store
             .reconcile_child_runtime(&current, Utc::now(), Some("restart"))
             .await
@@ -948,7 +935,7 @@ async fn terminal_runtime_replayed_finish_does_not_close_an_idle_next_input_gate
         )
         .await
         .unwrap();
-    let mut ready = store.load_session(&child.id).await.unwrap().unwrap();
+    let mut ready = store.expect_session(&child.id).await;
     ready.agent_runtime_state.as_mut().unwrap().status = AgentStatusState::Idle;
     ready.metadata.insert(
         "agent.runtime.state".into(),
@@ -965,7 +952,7 @@ async fn terminal_runtime_replayed_finish_does_not_close_an_idle_next_input_gate
         .await
         .unwrap();
     assert_eq!(before, std::fs::read(runtime_path(home.path())).unwrap());
-    let latest = store.load_session(&child.id).await.unwrap().unwrap();
+    let latest = store.expect_session(&child.id).await;
     let repaired = store
         .reconcile_child_runtime(&latest, Utc::now(), None)
         .await
@@ -1006,7 +993,7 @@ async fn terminal_runtime_replayed_finish_does_not_close_an_idle_next_input_gate
 async fn terminal_runtime_unmarked_old_enqueue_failure_cannot_close_new_pending_launch() {
     for status in ["error", "cancelled"] {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let parent = Session::new("unmarked-parent", "model");
         store.save_session(&parent).await.unwrap();
         let mut old = Session::new_child_of("unmarked-child", &parent, "model", "Child");
@@ -1026,8 +1013,8 @@ async fn terminal_runtime_unmarked_old_enqueue_failure_cannot_close_new_pending_
         let locked = crate::LockedSessionStore::new(store.clone());
         assert!(locked.merge_save_runtime(&mut old).await.is_err());
         assert_eq!(std::fs::read(&main).unwrap(), before);
-        let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
-        let current = reopened.load_session(&newer.id).await.unwrap().unwrap();
+        let reopened = SessionStoreV2::for_test(home.path()).await;
+        let current = reopened.expect_session(&newer.id).await;
         assert_eq!(current.last_run_status().as_deref(), Some("pending"));
         assert_eq!(current.child_launch_generation(), 1);
         assert!(!current.is_child_launch_cancelled(1));
@@ -1047,16 +1034,16 @@ async fn terminal_runtime_host_startup_accepts_only_its_observed_terminal_predec
         )
         .await
         .unwrap();
-    let current = store.load_session(&child.id).await.unwrap().unwrap();
+    let current = store.expect_session(&child.id).await;
     store.begin_host_run(&current, "host-B").await.unwrap();
-    let mut startup = store.load_session(&child.id).await.unwrap().unwrap();
+    let mut startup = store.expect_session(&child.id).await;
     store.save_runtime_state(&startup).await.unwrap();
     let mut forged = startup.clone();
     forged
         .metadata
         .remove("runtime.host_prior_activation_fence");
     store.save_runtime_state(&forged).await.unwrap();
-    let canonical = store.load_session(&child.id).await.unwrap().unwrap();
+    let canonical = store.expect_session(&child.id).await;
     assert!(canonical
         .metadata
         .contains_key("runtime.host_prior_activation_fence"));
@@ -1080,7 +1067,7 @@ async fn terminal_runtime_queued_closure_after_prior_host_cannot_restart_or_reus
     ] {
         let (home, store, child, activation) = fixture(AgentStatusState::Initializing).await;
         store.begin_host_run(&child, "host-A").await.unwrap();
-        let mut completed = store.load_session(&child.id).await.unwrap().unwrap();
+        let mut completed = store.expect_session(&child.id).await;
         completed.set_last_run_status("completed");
         completed.synchronize_terminal_runtime_status();
         store.save_session(&completed).await.unwrap();
@@ -1092,7 +1079,7 @@ async fn terminal_runtime_queued_closure_after_prior_host_cannot_restart_or_reus
             )
             .await
             .unwrap();
-        let mut queued = store.load_session(&child.id).await.unwrap().unwrap();
+        let mut queued = store.expect_session(&child.id).await;
         queued.advance_child_launch_generation().unwrap();
         queued.mark_child_auto_run_launch_intent();
         queued.set_last_run_status("pending");
@@ -1105,10 +1092,8 @@ async fn terminal_runtime_queued_closure_after_prior_host_cannot_restart_or_reus
         assert!(locked.merge_save_runtime(&mut old_failure).await.is_err());
         assert_eq!(
             store
-                .load_session(&child.id)
+                .expect_session(&child.id)
                 .await
-                .unwrap()
-                .unwrap()
                 .last_run_status()
                 .as_deref(),
             Some("pending")
@@ -1138,7 +1123,7 @@ async fn terminal_runtime_queued_closure_after_prior_host_cannot_restart_or_reus
             .await
             .unwrap();
         assert_eq!(std::fs::read(runtime_path(home.path())).unwrap(), before);
-        let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let reopened = SessionStoreV2::for_test(home.path()).await;
         let current = assert_terminal(&reopened, typed, status).await;
         assert_eq!(current.child_launch_generation(), 1);
         assert_eq!(current.host_run_id(), Some("host-A"));
@@ -1149,7 +1134,7 @@ async fn terminal_runtime_queued_closure_after_prior_host_cannot_restart_or_reus
 #[tokio::test]
 async fn terminal_runtime_unmarked_legacy_save_grants_no_actor_authority() {
     let home = tempfile::tempdir().unwrap();
-    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
     let mut root = Session::new("legacy-runtime-root", "model");
     root.set_last_run_status("running");
     store.save_session(&root).await.unwrap();
@@ -1176,13 +1161,11 @@ async fn terminal_runtime_unmarked_legacy_save_grants_no_actor_authority() {
         .save_root_actor_runtime(&owner, &root, true, Arc::new(|_| {}))
         .await
         .is_err());
-    let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
+    let reopened = SessionStoreV2::for_test(home.path()).await;
     assert_eq!(
         reopened
-            .load_session(&root.id)
+            .expect_session(&root.id)
             .await
-            .unwrap()
-            .unwrap()
             .last_run_status()
             .as_deref(),
         Some("error")
@@ -1202,17 +1185,17 @@ async fn terminal_runtime_unmarked_legacy_save_grants_no_actor_authority() {
 async fn terminal_runtime_marked_predecessor_refuses_old_saves_before_new_host_marker() {
     {
         let home = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
         let mut root = Session::new("startup-gap-root", "model");
         root.set_last_run_status("completed");
         root.synchronize_terminal_runtime_status();
         store.save_session(&root).await.unwrap();
         store.begin_host_run(&root, "host-A").await.unwrap();
-        root = store.load_session(&root.id).await.unwrap().unwrap();
+        root = store.expect_session(&root.id).await;
         root.set_last_run_status("completed");
         root.synchronize_terminal_runtime_status();
         store.save_session(&root).await.unwrap();
-        let stale = store.load_session(&root.id).await.unwrap().unwrap();
+        let stale = store.expect_session(&root.id).await;
         let now = Utc::now();
         let activation = store
             .claim_activation(&claim(&root.id, "host-B", now))
@@ -1249,26 +1232,21 @@ async fn terminal_runtime_marked_predecessor_refuses_old_saves_before_new_host_m
             assert!(store.save_session(&old).await.is_err());
             assert_eq!(before, std::fs::read(&path).unwrap());
         }
-        let current = store.load_session(&root.id).await.unwrap().unwrap();
+        let current = store.expect_session(&root.id).await;
         assert_eq!(current.last_run_status().as_deref(), Some("running"));
         assert_eq!(
             current.agent_runtime_state.as_ref().unwrap().status,
             AgentStatusState::Running
         );
         store.begin_host_run(&current, "host-B").await.unwrap();
-        let mut running = store.load_session(&root.id).await.unwrap().unwrap();
+        let mut running = store.expect_session(&root.id).await;
         running.agent_runtime_state.as_mut().unwrap().status = AgentStatusState::Running;
         store
             .save_root_actor_runtime(&owner, &running, true, Arc::new(|_| {}))
             .await
             .unwrap();
         assert_eq!(
-            store
-                .load_session(&root.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .host_run_id(),
+            store.expect_session(&root.id).await.host_run_id(),
             Some("host-B")
         );
     }
@@ -1282,7 +1260,7 @@ async fn expired_binding_fixture() -> (
     DateTime<Utc>,
 ) {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let parent = Session::new("expiry-parent", "model");
     store.save_session(&parent).await.unwrap();
     let mut child = Session::new_child_of("expiry-child", &parent, "model", "task");
@@ -1297,7 +1275,7 @@ async fn expired_binding_fixture() -> (
         .await
         .unwrap();
     store.begin_host_run(&child, "host-A").await.unwrap();
-    child = store.load_session(&child.id).await.unwrap().unwrap();
+    child = store.expect_session(&child.id).await;
     (home, store, child, activation, request.lease_expires_at)
 }
 
@@ -1365,18 +1343,13 @@ async fn terminal_runtime_child_expiry_binding_serializes_renewal_and_preserves_
                 .unwrap();
         }
         let before = store.inspect_actor(&child.id).await.unwrap();
-        let canonical = store.load_session(&child.id).await.unwrap().unwrap();
+        let canonical = store.expect_session(&child.id).await;
         let bound = store.begin_host_run(&canonical, "host-B").await;
         if mode != "revoke-first" {
             assert!(bound.is_err());
             assert_eq!(store.inspect_actor(&child.id).await.unwrap(), before);
             assert_eq!(
-                store
-                    .load_session(&child.id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .host_run_id(),
+                store.expect_session(&child.id).await.host_run_id(),
                 Some("host-A")
             );
         } else {
@@ -1398,7 +1371,7 @@ async fn terminal_runtime_child_expiry_binding_serializes_renewal_and_preserves_
                 )
                 .await
                 .is_err());
-            let running = store.load_session(&child.id).await.unwrap().unwrap();
+            let running = store.expect_session(&child.id).await;
             assert_eq!(running.host_run_id(), Some("host-B"));
             store.save_runtime_state(&running).await.unwrap();
             assert!(store.save_runtime_state(&canonical).await.is_err());
@@ -1411,7 +1384,7 @@ async fn terminal_runtime_child_expiry_binding_serializes_renewal_and_preserves_
 async fn terminal_runtime_old_terminal_merge_cannot_consume_new_user_launch() {
     for marked in [false, true] {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let parent = Session::new("turn-parent", "model");
         store.save_session(&parent).await.unwrap();
         let mut child = Session::new_child_of("turn-child", &parent, "model", "task");
@@ -1421,7 +1394,7 @@ async fn terminal_runtime_old_terminal_merge_cannot_consume_new_user_launch() {
         child.set_last_run_status("completed");
         child.synchronize_terminal_runtime_status();
         store.save_session(&child).await.unwrap();
-        let mut pending = store.load_session(&child.id).await.unwrap().unwrap();
+        let mut pending = store.expect_session(&child.id).await;
         pending.advance_child_launch_generation().unwrap();
         pending.add_message(bamboo_domain::Message::user("next User turn"));
         pending.set_last_run_status("pending");
@@ -1433,7 +1406,7 @@ async fn terminal_runtime_old_terminal_merge_cannot_consume_new_user_launch() {
             old.synchronize_terminal_runtime_status();
             assert!(locked.merge_save_runtime(&mut old).await.is_err());
         }
-        let current = store.load_session(&child.id).await.unwrap().unwrap();
+        let current = store.expect_session(&child.id).await;
         assert_eq!(current.child_launch_generation(), 1);
         assert_eq!(current.last_run_status().as_deref(), Some("pending"));
         assert_eq!(current.messages.last().unwrap().content, "next User turn");
@@ -1449,7 +1422,7 @@ async fn terminal_runtime_failed_child_startup_reopens_and_cannot_close_successo
             DurableWritePhase::AfterReplace,
         ] {
             let home = tempfile::tempdir().unwrap();
-            let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+            let store = SessionStoreV2::for_test(home.path()).await;
             let parent = Session::new("startup-parent", "model");
             store.save_session(&parent).await.unwrap();
             let mut child = Session::new_child_of("startup-child", &parent, "model", "task");
@@ -1460,15 +1433,15 @@ async fn terminal_runtime_failed_child_startup_reopens_and_cannot_close_successo
                 child.messages.last().unwrap().id.clone(),
             );
             store.save_session(&child).await.unwrap();
-            let expected = store.load_session(&child.id).await.unwrap().unwrap();
+            let expected = store.expect_session(&child.id).await;
             store.begin_host_run(&expected, "host-B").await.unwrap();
-            let mut startup = store.load_session(&child.id).await.unwrap().unwrap();
+            let mut startup = store.expect_session(&child.id).await;
             startup.metadata.remove("execute.pending_turn_message_id");
             let hook = DefaultWriteHook::install(&store, file, phase, true);
             hook.release();
             assert!(store.save_session(&startup).await.is_err());
             drop(store);
-            let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+            let store = SessionStoreV2::for_test(home.path()).await;
             let path = home
                 .path()
                 .join("sessions/startup-parent/children/startup-child/session.json");
@@ -1522,7 +1495,7 @@ async fn terminal_runtime_failed_child_startup_reopens_and_cannot_close_successo
                 first_runtime
             );
             store.begin_host_run(&after, "host-C").await.unwrap();
-            let later = store.load_session(&child.id).await.unwrap().unwrap();
+            let later = store.expect_session(&child.id).await;
             assert!(store
                 .fail_child_host_startup(&expected, "host-B", "real startup IO failed", publisher)
                 .await
@@ -1530,8 +1503,7 @@ async fn terminal_runtime_failed_child_startup_reopens_and_cannot_close_successo
                 .is_none());
             assert_eq!(publications.load(std::sync::atomic::Ordering::SeqCst), 2);
             assert_eq!(
-                serde_json::to_value(store.load_session(&child.id).await.unwrap().unwrap())
-                    .unwrap(),
+                serde_json::to_value(store.expect_session(&child.id).await).unwrap(),
                 serde_json::to_value(later).unwrap()
             );
         }
@@ -1546,7 +1518,7 @@ async fn terminal_runtime_startup_abort_preserves_pending_published_and_unknown_
         "{invalid",
     ] {
         let home = tempfile::tempdir().unwrap();
-        let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
         let parent = Session::new("source-parent", "model");
         store.save_session(&parent).await.unwrap();
         let mut child = Session::new_child_of("source-child", &parent, "model", "task");
@@ -1555,12 +1527,12 @@ async fn terminal_runtime_startup_abort_preserves_pending_published_and_unknown_
         store.save_session(&child).await.unwrap();
         store.begin_host_run(&child, "host-B").await.unwrap();
         let expected = child;
-        let mut current = store.load_session(&expected.id).await.unwrap().unwrap();
+        let mut current = store.expect_session(&expected.id).await;
         current
             .metadata
             .insert("runtime.child_completion_source_v1".into(), source.into());
         store.save_session(&current).await.unwrap();
-        let before = store.load_session(&expected.id).await.unwrap().unwrap();
+        let before = store.expect_session(&expected.id).await;
         let result = store
             .fail_child_host_startup(
                 &expected,
@@ -1571,7 +1543,7 @@ async fn terminal_runtime_startup_abort_preserves_pending_published_and_unknown_
             .await;
         assert!(result.is_err() || result.unwrap().is_none());
         assert_eq!(
-            serde_json::to_value(store.load_session(&expected.id).await.unwrap().unwrap()).unwrap(),
+            serde_json::to_value(store.expect_session(&expected.id).await).unwrap(),
             serde_json::to_value(before).unwrap()
         );
     }
@@ -1639,8 +1611,8 @@ async fn terminal_runtime_expiry_job_finishes_old_runtime_before_failed_or_cance
             entry.activation.as_ref().unwrap().status,
             ActorActivationStatus::Failed
         );
-        let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
-        let current = reopened.load_session(&child.id).await.unwrap().unwrap();
+        let reopened = SessionStoreV2::for_test(home.path()).await;
+        let current = reopened.expect_session(&child.id).await;
         assert_eq!(current.host_run_id(), Some("host-A"));
         assert_eq!(current.last_run_status().as_deref(), Some("error"));
         assert_eq!(
@@ -1677,9 +1649,9 @@ async fn terminal_runtime_expiry_job_finishes_old_runtime_before_failed_or_cance
 #[tokio::test]
 async fn terminal_runtime_expired_prebind_actor_cannot_project_its_error_into_previous_host() {
     let (home, store, _, a) = fixture(AgentStatusState::Running).await;
-    let original = store.load_session("terminal-child").await.unwrap().unwrap();
+    let original = store.expect_session("terminal-child").await;
     store.begin_host_run(&original, "host-A").await.unwrap();
-    let mut previous = store.load_session(&original.id).await.unwrap().unwrap();
+    let mut previous = store.expect_session(&original.id).await;
     previous.set_last_run_status("error");
     previous.set_last_run_error("original A error, retained by its source");
     previous.synchronize_terminal_runtime_status();
@@ -1715,7 +1687,7 @@ async fn terminal_runtime_expired_prebind_actor_cannot_project_its_error_into_pr
     while Utc::now() <= request.lease_expires_at {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    let previous = store.load_session(&previous.id).await.unwrap().unwrap();
+    let previous = store.expect_session(&previous.id).await;
     let main = fs::read(main_path(home.path())).await.unwrap();
     // There must be only C's runtime write. The old bug wrote B's expiry error
     // into A, then this second-write fault stranded that false A outcome.
@@ -1728,7 +1700,7 @@ async fn terminal_runtime_expired_prebind_actor_cannot_project_its_error_into_pr
     );
     hook.release();
     store.begin_host_run(&previous, "host-C").await.unwrap();
-    let current = store.load_session(&previous.id).await.unwrap().unwrap();
+    let current = store.expect_session(&previous.id).await;
     assert_eq!(current.host_run_id(), Some("host-C"));
     assert_eq!(current.last_run_error(), None);
     assert_eq!(
@@ -1744,8 +1716,8 @@ async fn terminal_runtime_expired_prebind_actor_cannot_project_its_error_into_pr
         .unwrap();
     assert_eq!(ended.fence(), b.fence());
     assert_eq!(ended.status, ActorActivationStatus::Failed);
-    let reopened = SessionStoreV2::new(home.path().into()).await.unwrap();
-    let current = reopened.load_session(&previous.id).await.unwrap().unwrap();
+    let reopened = SessionStoreV2::for_test(home.path()).await;
+    let current = reopened.expect_session(&previous.id).await;
     assert_eq!(current.host_run_id(), Some("host-C"));
     assert_eq!(current.last_run_error(), None);
 }

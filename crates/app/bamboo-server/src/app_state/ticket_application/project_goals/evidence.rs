@@ -13,7 +13,7 @@ use bamboo_tickets::{Error, Health, Result, Snapshot};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-mod cards;
+pub(super) mod cards;
 #[cfg(test)]
 mod tests;
 
@@ -56,7 +56,7 @@ impl Observation {
 }
 
 fn unavailable() -> Error {
-    Error::ScopeDenied("Selected Project Work is unavailable".into())
+    Error::denied("Selected Project Work is unavailable")
 }
 
 async fn current_board(app: &TicketApplication) -> Result<Option<Snapshot>> {
@@ -65,9 +65,7 @@ async fn current_board(app: &TicketApplication) -> Result<Option<Snapshot>> {
     let board = if app.service.get().is_some() {
         let (service, authority) = app.authority(project_manager::coordinator()).await?;
         if service.health() != Health::Writable {
-            return Err(Error::AuthorityUnavailable(
-                "Ticket recovery required".into(),
-            ));
+            return Err(Error::unavailable("Ticket recovery required"));
         }
         Some(service.supervisor_snapshot(&authority)?.1)
     } else {
@@ -100,6 +98,31 @@ pub(super) async fn observe(
     project: &ProjectManifest,
     work_ids: &[String],
 ) -> Result<Observation> {
+    observe_for_check(app, project, work_ids, false).await
+}
+
+fn assignments_settled(board: &Snapshot, project: &bamboo_domain::ProjectId) -> bool {
+    // Stopping the process and publishing its result are separate writes.
+    // A crash between them leaves the current assignment attached, even
+    // when its resources have all been released. Submit clears that link.
+    board.project.links.iter().all(|(id, linked)| {
+        linked != project
+            || board
+                .tickets
+                .get(id)
+                .is_some_and(|work| work.active_assignment.is_none())
+    }) && board
+        .assignments
+        .values()
+        .all(|a| board.project.links.get(&a.work_id) != Some(project) || a.resources_settled())
+}
+
+pub(super) async fn observe_for_check(
+    app: &TicketApplication,
+    project: &ProjectManifest,
+    work_ids: &[String],
+    monitor_only: bool,
+) -> Result<Observation> {
     let host = app.project_work_host()?;
     let verify = || {
         let current = project_manager::active_project(&host.creator.projects, &project.id)?;
@@ -121,7 +144,7 @@ pub(super) async fn observe(
             // A concurrent replacement is stale. A missing Root under
             // an unchanged manifest is a lost grant and needs a report.
             verify()?;
-            return Err(Error::ScopeDenied("Project Manager missing".into()));
+            return Err(Error::denied("Project Manager missing"));
         }
         current
     } else {
@@ -134,7 +157,20 @@ pub(super) async fn observe(
         _ => Workers::default(),
     };
     let board = current_board(app).await?;
-    let dispatch = app.require_managed_work_enabled().await.is_ok();
+    if monitor_only {
+        // Inspect the whole Project, even for a single-Ticket goal. Neither
+        // missing scope authority nor an unconfirmed stop proves quiescence.
+        let settled = match &board {
+            Some(board) => assignments_settled(board, &project.id),
+            None => super::super::initialization::scope_is_empty(&app.root.join("tickets"))?,
+        };
+        if !settled {
+            return Err(Error::denied(
+                "Outstanding Project work requires owner review",
+            ));
+        }
+    }
+    let dispatch = !monitor_only && app.require_managed_work_enabled().await.is_ok();
     let observation = project_view(
         project,
         manager.as_ref(),

@@ -32,6 +32,42 @@ pub use load_skill::LoadSkillTool;
 pub use output_budget::skill_response_byte_budget;
 pub use read_resource::ReadSkillResourceTool;
 
+/// Forward only synchronous metadata. Each Skill wrapper retains its own
+/// caller checks, tool visibility and exact-owner routing.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! forward_skill_tool_metadata {
+    ($inner:ident) => {
+        fn tool_guidance(&self) -> Option<String> {
+            self.$inner.tool_guidance()
+        }
+        fn tool_guidance_for(&self, exposed: &[&str]) -> Option<String> {
+            self.$inner.tool_guidance_for(exposed)
+        }
+        fn tool_mutability(&self, name: &str) -> ::bamboo_agent_core::ToolMutability {
+            self.$inner.tool_mutability(name)
+        }
+        fn call_mutability(
+            &self,
+            call: &::bamboo_agent_core::tools::ToolCall,
+        ) -> ::bamboo_agent_core::ToolMutability {
+            self.$inner.call_mutability(call)
+        }
+        fn tool_concurrency_safe(&self, name: &str) -> bool {
+            self.$inner.tool_concurrency_safe(name)
+        }
+        fn call_concurrency_safe(&self, call: &::bamboo_agent_core::tools::ToolCall) -> bool {
+            self.$inner.call_concurrency_safe(call)
+        }
+        fn call_parallel_classification(
+            &self,
+            call: &::bamboo_agent_core::tools::ToolCall,
+        ) -> (::bamboo_agent_core::ToolMutability, bool) {
+            self.$inner.call_parallel_classification(call)
+        }
+    };
+}
+
 /// Trusted, ephemeral invocation intent tied to one accepted host input.
 #[derive(Clone, serde::Serialize)]
 pub struct SkillCatalogInvocation {
@@ -73,8 +109,8 @@ pub trait SkillCatalogCallerResolver: Send + Sync {
         &self,
         _ctx: &bamboo_agent_core::tools::ToolCtx,
     ) -> Result<SkillCatalogCaller, ToolError> {
-        Err(ToolError::Execution(
-            "Current preappend caller resolution is unavailable".into(),
+        Err(ToolError::execution(
+            "Current preappend caller resolution is unavailable",
         ))
     }
 
@@ -91,8 +127,8 @@ pub trait SkillCatalogCallerResolver: Send + Sync {
         _ctx: &bamboo_agent_core::tools::ToolCtx,
         _expected: &SkillCatalogCaller,
     ) -> Result<(), ToolError> {
-        Err(ToolError::Execution(
-            "Current Skill caller authority validation is unavailable".into(),
+        Err(ToolError::execution(
+            "Current Skill caller authority validation is unavailable",
         ))
     }
 }
@@ -184,9 +220,7 @@ impl SkillToolAccess {
         session_id: Option<&str>,
     ) -> Result<SessionSkillScope, ToolError> {
         let session_id = session_id.ok_or_else(|| {
-            ToolError::Execution(
-                "Skill runtime tools require a session_id in tool context".to_string(),
-            )
+            ToolError::execution("Skill runtime tools require a session_id in tool context")
         })?;
         let session = self
             .session_for_context(Some(session_id))
@@ -210,9 +244,7 @@ impl SkillToolAccess {
                     ))
                 })?;
                 let project_store = self.project_store.as_ref().ok_or_else(|| {
-                    ToolError::Execution(
-                        "Assigned Project skill resolution is unavailable".to_string(),
-                    )
+                    ToolError::execution("Assigned Project skill resolution is unavailable")
                 })?;
                 project_store.get(&project_id).map_err(|error| {
                     ToolError::Execution(format!("Assigned Project is unavailable: {error}"))

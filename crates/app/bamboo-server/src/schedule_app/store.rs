@@ -125,6 +125,12 @@ struct ScheduleEntryCompat {
 }
 
 impl ScheduleEntry {
+    fn search_after(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        self.state
+            .last_scheduled_at
+            .map_or(now, |last| now.max(last))
+    }
+
     fn from_compat(raw: ScheduleEntryCompat) -> Result<Self, String> {
         let trigger = match raw.trigger.clone() {
             Some(ScheduleTrigger::Interval {
@@ -404,6 +410,12 @@ pub(crate) enum SchedulePatchRejection {
     PromptChanged,
 }
 
+impl SchedulePatchRejection {
+    fn invalid_input(self) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidInput, self)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum ScheduleClockKind {
     Daily,
@@ -488,10 +500,7 @@ fn compute_patch_next_run_at(
         .zip(window.end_at)
         .is_some_and(|(start, end)| start > end || (updates_window && start == end))
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            SchedulePatchRejection::InvalidWindow,
-        ));
+        return Err(SchedulePatchRejection::InvalidWindow.invalid_input());
     }
 
     let consumed_once = matches!(existing.trigger, ScheduleTrigger::Once { .. })
@@ -507,12 +516,7 @@ fn compute_patch_next_run_at(
             now,
         )?
     };
-    next.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            SchedulePatchRejection::NoFutureOccurrence,
-        )
-    })
+    next.ok_or_else(|| SchedulePatchRejection::NoFutureOccurrence.invalid_input())
 }
 
 pub(super) fn normalize_trigger_for_storage(
@@ -1378,19 +1382,19 @@ impl ScheduleStore {
             enabled,
             run_config,
             definition,
-            Some(expected_project_id.cloned()),
+            Some(expected_project_id),
         )
         .await
     }
 
-    async fn patch_schedule_with_definition_inner(
+    /// Resolve visibility under the write lock. A missing, hidden, or out-of-scope
+    /// schedule returns None. A no-op edit returns the existing entry without
+    /// cloning the index, changing timestamps, or writing anything to disk.
+    async fn edit_definition(
         &self,
         id: &str,
-        name: Option<String>,
-        enabled: Option<bool>,
-        run_config: Option<ScheduleRunConfig>,
-        definition: ScheduleDefinitionChanges,
-        expected_project_id: Option<Option<ProjectId>>,
+        expected_project_id: Option<Option<&ProjectId>>,
+        edit: impl FnOnce(&ScheduleEntry) -> io::Result<Option<ScheduleEntry>>,
     ) -> io::Result<Option<ScheduleEntry>> {
         let _guard = self.write_lock.lock().await;
         let mut index = self.index.write().await;
@@ -1402,73 +1406,92 @@ impl ScheduleStore {
             return Ok(None);
         };
         if expected_project_id
-            .as_ref()
-            .is_some_and(|expected| existing.run_config.project_id.as_ref() != expected.as_ref())
+            .is_some_and(|expected| existing.run_config.project_id.as_ref() != expected)
         {
             return Ok(None);
         }
 
-        let changes_run_definition = run_config.is_some() || !definition.is_empty();
-        let name_only = name.as_deref().is_some_and(|name| !name.trim().is_empty())
-            && enabled.is_none()
-            && !changes_run_definition;
-        let enabled_only = enabled.is_some() && name.is_none() && !changes_run_definition;
-        if (name_only && name.as_deref() == Some(existing.name.as_str()))
-            || (enabled_only && enabled == Some(existing.enabled))
-        {
+        let Some(candidate) = edit(existing)? else {
             return Ok(Some(existing.clone()));
-        }
-
-        let now = Utc::now();
-        let updates_window = definition.start_at.is_some() || definition.end_at.is_some();
-        let mut candidate = existing.clone();
-        if let Some(enabled) = enabled {
-            candidate.enabled = enabled;
-        }
-        if let Some(name) = name {
-            candidate.name = name;
-        }
-        if !name_only && !enabled_only {
-            candidate.trigger = normalize_trigger_for_storage(
-                definition
-                    .trigger
-                    .unwrap_or_else(|| existing.trigger.clone()),
-                existing.derived_anchor_at().unwrap_or(now),
-            );
-
-            if let Some(timezone) = definition.timezone {
-                candidate.timezone = normalize_optional_string(Some(timezone));
-            }
-            if let Some(start_at) = definition.start_at {
-                candidate.start_at = Some(start_at);
-            }
-            if let Some(end_at) = definition.end_at {
-                candidate.end_at = Some(end_at);
-            }
-            if let Some(misfire_policy) = definition.misfire_policy {
-                candidate.misfire_policy = misfire_policy;
-            }
-            if let Some(overlap_policy) = definition.overlap_policy {
-                candidate.overlap_policy = overlap_policy;
-            }
-            if let Some(run_config) = run_config {
-                candidate.run_config = run_config;
-            }
-        }
-        if !name_only && (!enabled_only || candidate.enabled) {
-            candidate.state.next_fire_at = Some(compute_patch_next_run_at(
-                &candidate,
-                existing,
-                updates_window,
-                now,
-            )?);
-        }
-        candidate.updated_at = now;
+        };
+        // Publish only after a durable write. A retry after failure must see
+        // the old definition, not a partially applied schedule.
         let mut next = index.clone();
         next.replace_definition(existing, &candidate);
         self.persist_updated_index(&mut next).await?;
         *index = next;
         Ok(Some(candidate))
+    }
+
+    async fn patch_schedule_with_definition_inner(
+        &self,
+        id: &str,
+        name: Option<String>,
+        enabled: Option<bool>,
+        run_config: Option<ScheduleRunConfig>,
+        definition: ScheduleDefinitionChanges,
+        expected_project_id: Option<Option<&ProjectId>>,
+    ) -> io::Result<Option<ScheduleEntry>> {
+        self.edit_definition(id, expected_project_id, |existing| {
+            let changes_run_definition = run_config.is_some() || !definition.is_empty();
+            let name_only = name.as_deref().is_some_and(|name| !name.trim().is_empty())
+                && enabled.is_none()
+                && !changes_run_definition;
+            let enabled_only = enabled.is_some() && name.is_none() && !changes_run_definition;
+            if (name_only && name.as_deref() == Some(existing.name.as_str()))
+                || (enabled_only && enabled == Some(existing.enabled))
+            {
+                return Ok(None);
+            }
+
+            let now = Utc::now();
+            let updates_window = definition.start_at.is_some() || definition.end_at.is_some();
+            let mut candidate = existing.clone();
+            if let Some(enabled) = enabled {
+                candidate.enabled = enabled;
+            }
+            if let Some(name) = name {
+                candidate.name = name;
+            }
+            if !name_only && !enabled_only {
+                candidate.trigger = normalize_trigger_for_storage(
+                    definition
+                        .trigger
+                        .unwrap_or_else(|| existing.trigger.clone()),
+                    existing.derived_anchor_at().unwrap_or(now),
+                );
+
+                if let Some(timezone) = definition.timezone {
+                    candidate.timezone = normalize_optional_string(Some(timezone));
+                }
+                if let Some(start_at) = definition.start_at {
+                    candidate.start_at = Some(start_at);
+                }
+                if let Some(end_at) = definition.end_at {
+                    candidate.end_at = Some(end_at);
+                }
+                if let Some(misfire_policy) = definition.misfire_policy {
+                    candidate.misfire_policy = misfire_policy;
+                }
+                if let Some(overlap_policy) = definition.overlap_policy {
+                    candidate.overlap_policy = overlap_policy;
+                }
+                if let Some(run_config) = run_config {
+                    candidate.run_config = run_config;
+                }
+            }
+            if !name_only && (!enabled_only || candidate.enabled) {
+                candidate.state.next_fire_at = Some(compute_patch_next_run_at(
+                    &candidate,
+                    existing,
+                    updates_window,
+                    now,
+                )?);
+            }
+            candidate.updated_at = now;
+            Ok(Some(candidate))
+        })
+        .await
     }
 
     pub(crate) async fn patch_interval_period(
@@ -1477,53 +1500,34 @@ impl ScheduleStore {
         every_seconds: u64,
     ) -> io::Result<Option<ScheduleEntry>> {
         if interval_duration(every_seconds).is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                SchedulePatchRejection::InvalidInterval,
-            ));
+            return Err(SchedulePatchRejection::InvalidInterval.invalid_input());
         }
-        let _guard = self.write_lock.lock().await;
-        let mut index = self.index.write().await;
-        let Some(existing) = index
-            .schedules
-            .get(id)
-            .filter(|entry| entry.log_monitor.is_none())
-        else {
-            return Ok(None);
-        };
-        let ScheduleTrigger::Interval {
-            every_seconds: previous,
-            ..
-        } = &existing.trigger
-        else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                SchedulePatchRejection::TriggerChanged,
-            ));
-        };
-        if every_seconds == *previous {
-            return Ok(Some(existing.clone()));
-        }
+        self.edit_definition(id, None, |existing| {
+            let ScheduleTrigger::Interval {
+                every_seconds: previous,
+                ..
+            } = &existing.trigger
+            else {
+                return Err(SchedulePatchRejection::TriggerChanged.invalid_input());
+            };
+            if every_seconds == *previous {
+                return Ok(None);
+            }
 
-        let now = Utc::now();
-        let mut candidate = existing.clone();
-        candidate.trigger =
-            ScheduleTrigger::legacy_interval(every_seconds, existing.derived_anchor_at());
-        // A clock change must not put the edited cadence back before a claimed fire.
-        let after = existing
-            .state
-            .last_scheduled_at
-            .map_or(now, |last| now.max(last));
-        candidate.state.next_fire_at = Some(compute_patch_next_run_at(
-            &candidate, existing, false, after,
-        )?);
-        candidate.updated_at = now;
+            let now = Utc::now();
+            let mut candidate = existing.clone();
+            candidate.trigger =
+                ScheduleTrigger::legacy_interval(every_seconds, existing.derived_anchor_at());
+            // A clock change must not put the edited cadence back before a claimed fire.
+            let after = existing.search_after(now);
+            candidate.state.next_fire_at = Some(compute_patch_next_run_at(
+                &candidate, existing, false, after,
+            )?);
+            candidate.updated_at = now;
 
-        let mut next = index.clone();
-        next.replace_definition(existing, &candidate);
-        self.persist_updated_index(&mut next).await?;
-        *index = next;
-        Ok(Some(candidate))
+            Ok(Some(candidate))
+        })
+        .await
     }
 
     pub(crate) async fn patch_once_at(
@@ -1531,61 +1535,39 @@ impl ScheduleStore {
         id: &str,
         at: DateTime<Utc>,
     ) -> io::Result<Option<ScheduleEntry>> {
-        let _guard = self.write_lock.lock().await;
-        let mut index = self.index.write().await;
-        let Some(existing) = index
-            .schedules
-            .get(id)
-            .filter(|entry| entry.log_monitor.is_none())
-        else {
-            return Ok(None);
-        };
-        if !matches!(existing.trigger, ScheduleTrigger::Once { .. })
-            || existing.run_config.workflow_target.is_some()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                SchedulePatchRejection::TriggerChanged,
-            ));
-        }
+        self.edit_definition(id, None, |existing| {
+            if !matches!(existing.trigger, ScheduleTrigger::Once { .. })
+                || existing.run_config.workflow_target.is_some()
+            {
+                return Err(SchedulePatchRejection::TriggerChanged.invalid_input());
+            }
 
-        let now = Utc::now();
-        if existing.state.next_fire_at.is_none_or(|due| due <= now)
-            || current_due_at(existing).is_none()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                SchedulePatchRejection::OnceNotPending,
-            ));
-        }
-        let after = existing
-            .state
-            .last_scheduled_at
-            .map_or(now, |last| now.max(last));
-        if at <= after
-            || existing.start_at.is_some_and(|start| at < start)
-            || existing.end_at.is_some_and(|end| at > end)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                SchedulePatchRejection::NoFutureOccurrence,
-            ));
-        }
+            let now = Utc::now();
+            if existing.state.next_fire_at.is_none_or(|due| due <= now)
+                || current_due_at(existing).is_none()
+            {
+                return Err(SchedulePatchRejection::OnceNotPending.invalid_input());
+            }
+            let after = existing.search_after(now);
+            if at <= after
+                || existing.start_at.is_some_and(|start| at < start)
+                || existing.end_at.is_some_and(|end| at > end)
+            {
+                return Err(SchedulePatchRejection::NoFutureOccurrence.invalid_input());
+            }
 
-        let trigger = ScheduleTrigger::Once { at };
-        if existing.trigger == trigger && existing.state.next_fire_at == Some(at) {
-            return Ok(Some(existing.clone()));
-        }
+            let trigger = ScheduleTrigger::Once { at };
+            if existing.trigger == trigger && existing.state.next_fire_at == Some(at) {
+                return Ok(None);
+            }
 
-        let mut candidate = existing.clone();
-        candidate.trigger = trigger;
-        candidate.state.next_fire_at = Some(at);
-        candidate.updated_at = now;
-        let mut next = index.clone();
-        next.replace_definition(existing, &candidate);
-        self.persist_updated_index(&mut next).await?;
-        *index = next;
-        Ok(Some(candidate))
+            let mut candidate = existing.clone();
+            candidate.trigger = trigger;
+            candidate.state.next_fire_at = Some(at);
+            candidate.updated_at = now;
+            Ok(Some(candidate))
+        })
+        .await
     }
 
     pub(crate) async fn patch_cron_expression(
@@ -1594,70 +1576,46 @@ impl ScheduleStore {
         expression: String,
     ) -> io::Result<Option<ScheduleEntry>> {
         let expression = expression.trim();
-        let invalid_expression = || {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                SchedulePatchRejection::InvalidCronExpression,
-            )
-        };
+        let invalid_expression = || SchedulePatchRejection::InvalidCronExpression.invalid_input();
         if expression.is_empty() {
             return Err(invalid_expression());
         }
 
-        let _guard = self.write_lock.lock().await;
-        let mut index = self.index.write().await;
-        let Some(existing) = index
-            .schedules
-            .get(id)
-            .filter(|entry| entry.log_monitor.is_none())
-        else {
-            return Ok(None);
-        };
-        let old_expression = match &existing.trigger {
-            ScheduleTrigger::Cron { expr } if existing.run_config.workflow_target.is_none() => expr,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    SchedulePatchRejection::TriggerChanged,
-                ));
+        self.edit_definition(id, None, |existing| {
+            let old_expression = match &existing.trigger {
+                ScheduleTrigger::Cron { expr } if existing.run_config.workflow_target.is_none() => {
+                    expr
+                }
+                _ => {
+                    return Err(SchedulePatchRejection::TriggerChanged.invalid_input());
+                }
+            };
+            let cron = expression.parse().map_err(|_| invalid_expression())?;
+            if expression == old_expression.trim() {
+                return Ok(None);
             }
-        };
-        let cron = expression.parse().map_err(|_| invalid_expression())?;
-        if expression == old_expression.trim() {
-            return Ok(Some(existing.clone()));
-        }
 
-        let now = Utc::now();
-        let after = existing
-            .state
-            .last_scheduled_at
-            .map_or(now, |last| now.max(last));
-        let window = ScheduleWindow {
-            start_at: existing.start_at,
-            end_at: existing.end_at,
-        };
-        let next_fire_at =
-            next_edited_cron_occurrence(&cron, existing.timezone.as_deref(), after, &window)
-                .ok()
-                .flatten()
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        SchedulePatchRejection::NoFutureOccurrence,
-                    )
-                })?;
-        let mut candidate = existing.clone();
-        candidate.trigger = ScheduleTrigger::Cron {
-            expr: expression.to_owned(),
-        };
-        candidate.state.next_fire_at = Some(next_fire_at);
-        candidate.updated_at = now;
+            let now = Utc::now();
+            let after = existing.search_after(now);
+            let window = ScheduleWindow {
+                start_at: existing.start_at,
+                end_at: existing.end_at,
+            };
+            let next_fire_at =
+                next_edited_cron_occurrence(&cron, existing.timezone.as_deref(), after, &window)
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| SchedulePatchRejection::NoFutureOccurrence.invalid_input())?;
+            let mut candidate = existing.clone();
+            candidate.trigger = ScheduleTrigger::Cron {
+                expr: expression.to_owned(),
+            };
+            candidate.state.next_fire_at = Some(next_fire_at);
+            candidate.updated_at = now;
 
-        let mut next = index.clone();
-        next.replace_definition(existing, &candidate);
-        self.persist_updated_index(&mut next).await?;
-        *index = next;
-        Ok(Some(candidate))
+            Ok(Some(candidate))
+        })
+        .await
     }
 
     pub(crate) async fn patch_calendar_time(
@@ -1669,110 +1627,87 @@ impl ScheduleStore {
         second: u8,
     ) -> io::Result<Option<ScheduleEntry>> {
         if NaiveTime::from_hms_opt(hour.into(), minute.into(), second.into()).is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                SchedulePatchRejection::InvalidClockTime,
-            ));
+            return Err(SchedulePatchRejection::InvalidClockTime.invalid_input());
         }
-        let _guard = self.write_lock.lock().await;
-        let mut index = self.index.write().await;
-        let Some(existing) = index
-            .schedules
-            .get(id)
-            .filter(|entry| entry.log_monitor.is_none())
-        else {
-            return Ok(None);
-        };
-        let trigger_changed = || {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                SchedulePatchRejection::TriggerChanged,
-            )
-        };
-        if existing.run_config.workflow_target.is_some() {
-            return Err(trigger_changed());
-        }
-        let trigger = match (&existing.trigger, kind) {
-            (ScheduleTrigger::Daily { .. }, ScheduleClockKind::Daily) => ScheduleTrigger::Daily {
-                hour,
-                minute,
-                second,
-            },
-            (ScheduleTrigger::Weekly { weekdays, .. }, ScheduleClockKind::Weekly)
-                if !weekdays.is_empty() =>
-            {
-                ScheduleTrigger::Weekly {
-                    weekdays: weekdays.clone(),
-                    hour,
-                    minute,
-                    second,
-                }
+        self.edit_definition(id, None, |existing| {
+            let trigger_changed = || SchedulePatchRejection::TriggerChanged.invalid_input();
+            if existing.run_config.workflow_target.is_some() {
+                return Err(trigger_changed());
             }
-            (ScheduleTrigger::Monthly { days, .. }, ScheduleClockKind::Monthly)
-                if !days.is_empty() && days.iter().all(|day| (1..=31).contains(day)) =>
-            {
-                ScheduleTrigger::Monthly {
-                    days: days.clone(),
-                    hour,
-                    minute,
-                    second,
+            let trigger = match (&existing.trigger, kind) {
+                (ScheduleTrigger::Daily { .. }, ScheduleClockKind::Daily) => {
+                    ScheduleTrigger::Daily {
+                        hour,
+                        minute,
+                        second,
+                    }
                 }
+                (ScheduleTrigger::Weekly { weekdays, .. }, ScheduleClockKind::Weekly)
+                    if !weekdays.is_empty() =>
+                {
+                    ScheduleTrigger::Weekly {
+                        weekdays: weekdays.clone(),
+                        hour,
+                        minute,
+                        second,
+                    }
+                }
+                (ScheduleTrigger::Monthly { days, .. }, ScheduleClockKind::Monthly)
+                    if !days.is_empty() && days.iter().all(|day| (1..=31).contains(day)) =>
+                {
+                    ScheduleTrigger::Monthly {
+                        days: days.clone(),
+                        hour,
+                        minute,
+                        second,
+                    }
+                }
+                _ => return Err(trigger_changed()),
+            };
+            if existing.trigger == trigger {
+                return Ok(None);
             }
-            _ => return Err(trigger_changed()),
-        };
-        if existing.trigger == trigger {
-            return Ok(Some(existing.clone()));
-        }
 
-        let now = Utc::now();
-        let after = existing
-            .state
-            .last_scheduled_at
-            .map_or(now, |last| now.max(last));
-        // Searching immediately before the inclusive opening lets the engine
-        // return a real clock occurrence instead of clipping to the opening.
-        let after = existing
-            .start_at
-            .and_then(|start| start.checked_sub_signed(Duration::nanoseconds(1)))
-            .map_or(after, |start| after.max(start));
-        let window = ScheduleWindow {
-            start_at: None,
-            end_at: existing.end_at,
-        };
-        let no_future_occurrence = || {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                SchedulePatchRejection::NoFutureOccurrence,
-            )
-        };
-        let timezone = existing.timezone.as_deref();
-        if let Some(timezone) = timezone {
-            // Calendar recurrence assumes the lower bound has a representable
-            // date in the chosen zone.
-            let zone = timezone
-                .parse::<chrono_tz::Tz>()
-                .map_err(|_| no_future_occurrence())?;
-            let offset = after.with_timezone(&zone).offset().fix();
-            after
-                .naive_utc()
-                .checked_add_offset(offset)
+            let now = Utc::now();
+            let after = existing.search_after(now);
+            // Searching immediately before the inclusive opening lets the engine
+            // return a real clock occurrence instead of clipping to the opening.
+            let after = existing
+                .start_at
+                .and_then(|start| start.checked_sub_signed(Duration::nanoseconds(1)))
+                .map_or(after, |start| after.max(start));
+            let window = ScheduleWindow {
+                start_at: None,
+                end_at: existing.end_at,
+            };
+            let no_future_occurrence =
+                || SchedulePatchRejection::NoFutureOccurrence.invalid_input();
+            let timezone = existing.timezone.as_deref();
+            if let Some(timezone) = timezone {
+                // Calendar recurrence assumes the lower bound has a representable
+                // date in the chosen zone.
+                let zone = timezone
+                    .parse::<chrono_tz::Tz>()
+                    .map_err(|_| no_future_occurrence())?;
+                let offset = after.with_timezone(&zone).offset().fix();
+                after
+                    .naive_utc()
+                    .checked_add_offset(offset)
+                    .ok_or_else(no_future_occurrence)?;
+            }
+            let next_fire_at = default_trigger_engine()
+                .next_after(&trigger, timezone, after, &window)
+                .ok()
+                .flatten()
                 .ok_or_else(no_future_occurrence)?;
-        }
-        let next_fire_at = default_trigger_engine()
-            .next_after(&trigger, timezone, after, &window)
-            .ok()
-            .flatten()
-            .ok_or_else(no_future_occurrence)?;
-        let mut candidate = existing.clone();
-        candidate.trigger = trigger;
-        candidate.state.next_fire_at = Some(next_fire_at);
-        candidate.updated_at = now;
+            let mut candidate = existing.clone();
+            candidate.trigger = trigger;
+            candidate.state.next_fire_at = Some(next_fire_at);
+            candidate.updated_at = now;
 
-        let mut next = index.clone();
-        next.replace_definition(existing, &candidate);
-        self.persist_updated_index(&mut next).await?;
-        *index = next;
-        Ok(Some(candidate))
+            Ok(Some(candidate))
+        })
+        .await
     }
 
     pub(crate) async fn patch_task_prompt(
@@ -1781,45 +1716,29 @@ impl ScheduleStore {
         task_message: String,
     ) -> io::Result<Option<ScheduleEntry>> {
         if task_message.trim().is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                SchedulePatchRejection::InvalidPrompt,
-            ));
+            return Err(SchedulePatchRejection::InvalidPrompt.invalid_input());
         }
-        let _guard = self.write_lock.lock().await;
-        let mut index = self.index.write().await;
-        let Some(existing) = index
-            .schedules
-            .get(id)
-            .filter(|entry| entry.log_monitor.is_none())
-        else {
-            return Ok(None);
-        };
-        let Some(previous) = existing
-            .run_config
-            .task_message
-            .as_deref()
-            .filter(|prompt| {
-                !prompt.trim().is_empty() && existing.run_config.workflow_target.is_none()
-            })
-        else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                SchedulePatchRejection::PromptChanged,
-            ));
-        };
-        if previous == task_message {
-            return Ok(Some(existing.clone()));
-        }
+        self.edit_definition(id, None, |existing| {
+            let Some(previous) = existing
+                .run_config
+                .task_message
+                .as_deref()
+                .filter(|prompt| {
+                    !prompt.trim().is_empty() && existing.run_config.workflow_target.is_none()
+                })
+            else {
+                return Err(SchedulePatchRejection::PromptChanged.invalid_input());
+            };
+            if previous == task_message {
+                return Ok(None);
+            }
 
-        let mut candidate = existing.clone();
-        candidate.run_config.task_message = Some(task_message);
-        candidate.updated_at = Utc::now();
-        let mut next = index.clone();
-        next.replace_definition(existing, &candidate);
-        self.persist_updated_index(&mut next).await?;
-        *index = next;
-        Ok(Some(candidate))
+            let mut candidate = existing.clone();
+            candidate.run_config.task_message = Some(task_message);
+            candidate.updated_at = Utc::now();
+            Ok(Some(candidate))
+        })
+        .await
     }
 
     pub async fn delete_schedule(&self, id: &str) -> io::Result<bool> {

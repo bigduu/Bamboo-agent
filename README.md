@@ -28,7 +28,9 @@ Personal Bot can save the task in your personal Ledger and schedule a reminder. 
 
 For ongoing checks, open **Briefs & follow-ups**. You can set morning and evening briefings or ask “Watch the Windows acceptance ticket until it’s ready for review.” Check the proposed goal and source, then choose **Allow and start**. [Follow-ups](./docs/supervisor-identity.md#briefs-and-follow-ups) stop when Bamboo exits. Choose **Resume checks** after relaunch. Missed briefings are skipped.
 
-Open **Project goal** from a Project Manager conversation or its board. Set a goal and acceptance criteria. By default the Manager observes progress. You can authorize it to start eligible Ready Tickets within scope. Read updates and blockers in Personal Bot's **Project reports**. After Bamboo exits, resume each [Project Manager](./docs/supervisor-identity.md#project-manager-goals) explicitly.
+Open **Project goal** from a Project Manager conversation or its board. Set a goal and acceptance criteria. By default the Manager observes progress. You can authorize it to start eligible Ready Tickets within scope. Read updates and blockers in Personal Bot's **Project reports**. After Bamboo exits, resume each [Project Manager](./docs/supervisor-identity.md#project-manager-goals) explicitly. On a standalone server you can [allow read-only checks to resume](./docs/guides/API.md#project-manager-goals) for a specific goal until a deadline.
+
+When starting a [coding Ticket through the API](./crates/infra/bamboo-skills/assets/bamboo-manual/references/work.md#project-work), you can name an existing GitHub PR. The Project Manager checks CI and review at handoff and can ask the original Worker to fix one failure. You decide whether to accept the result or merge the PR.
 
 For project work, you can ask the same conversation to coordinate separate sessions.
 

@@ -1,6 +1,7 @@
 //! Hold one Child at its provider and prove that the Parent can use both
 //! sibling results and reuse an idle Child before the last lane returns.
 use super::*;
+use bamboo_infrastructure::test_support::await_within;
 
 async fn next_turn(
     requests: &mut mpsc::UnboundedReceiver<native_work::ModelRequest>,
@@ -40,7 +41,7 @@ async fn parent_and_child_turns(
 async fn wait_for_suspension(state: &AppState, id: &str) {
     tokio::time::timeout(WAIT, async {
         loop {
-            let saved = state.storage.load_session(id).await.unwrap().unwrap();
+            let saved = state.storage.expect_session(id).await;
             if saved
                 .agent_runtime_state
                 .as_ref()
@@ -166,7 +167,7 @@ async fn partial_run(home: &Path) -> PartialRun {
         .reply
         .send(LLMChunk::Token("second-ready-384".into()))
         .unwrap();
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, async {
         loop {
             let backlog = state.session_inbox.inspect(&root.id).await.unwrap();
             if backlog.generation > before.generation
@@ -177,8 +178,7 @@ async fn partial_run(home: &Path) -> PartialRun {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     PartialRun {
         state,
         root,
@@ -224,15 +224,13 @@ async fn exercise_parent(queued_and_batched: bool) {
     assert_eq!(
         state
             .storage
-            .load_session(&three)
+            .expect_session(&three)
             .await
-            .unwrap()
-            .unwrap()
             .last_run_status()
             .as_deref(),
         Some("running")
     );
-    let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    let saved = state.storage.expect_session(&root.id).await;
     let plan = saved.task_list.unwrap();
     assert_eq!(plan.session_id, root.id);
     assert_eq!(plan.items.len(), 4);
@@ -257,7 +255,7 @@ async fn exercise_parent(queued_and_batched: bool) {
         (prior, "one", Kind::Contract),
         (direct, "apply/tests", Kind::Evidence),
     ] {
-        let child = state.storage.load_session(id).await.unwrap().unwrap();
+        let child = state.storage.expect_session(id).await;
         state
             .session_store
             .team_board(
@@ -330,7 +328,7 @@ async fn exercise_parent(queued_and_batched: bool) {
         "{work}"
     );
     let target = targets.iter().find(|id| *id == &one).unwrap();
-    let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    let saved = state.storage.expect_session(&root.id).await;
     assert_eq!(
         saved.task_list.unwrap().items[2].status,
         bamboo_domain::TaskItemStatus::Pending
@@ -373,10 +371,8 @@ async fn exercise_parent(queued_and_batched: bool) {
     assert_eq!(
         state
             .storage
-            .load_session(&three)
+            .expect_session(&three)
             .await
-            .unwrap()
-            .unwrap()
             .last_run_status()
             .as_deref(),
         Some("running")
@@ -397,13 +393,12 @@ async fn exercise_parent(queued_and_batched: bool) {
         .any(|m| m.content.contains("verified-ready-486")));
     if queued_and_batched {
         wait_for_idle_child(&state, &one).await;
-        let calls = ["offer-new", "wait-last"].map(|id| ToolCall {
-            id: id.to_owned(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "SubAgent".into(),
-                arguments: json!({"intent":"wait"}).to_string(),
-            },
+        let calls = ["offer-new", "wait-last"].map(|id| {
+            ToolCall::function(
+                id.to_owned(),
+                "SubAgent",
+                json!({"intent":"wait"}).to_string(),
+            )
         });
         verified
             .reply
@@ -447,7 +442,7 @@ async fn exercise_parent(queued_and_batched: bool) {
     done.reply
         .send(LLMChunk::Token("Reviewed all three.".into()))
         .unwrap();
-    tokio::time::timeout(WAIT, async {
+    await_within(WAIT, async {
         while state
             .session_activation_router
             .has_activation_owner_or_reservation(&root.id)
@@ -456,10 +451,9 @@ async fn exercise_parent(queued_and_batched: bool) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     for id in [&root.id, &one, &two, &three] {
-        let session = state.storage.load_session(id).await.unwrap().unwrap();
+        let session = state.storage.expect_session(id).await;
         assert_eq!(session.last_run_status().as_deref(), Some("completed"));
         assert!(session
             .agent_runtime_state
@@ -540,7 +534,7 @@ async fn exercise_local_progress(plan: LocalPlan) {
             .await
             .unwrap();
     }
-    let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    let saved = state.storage.expect_session(&root.id).await;
     let armed = saved
         .agent_runtime_state
         .unwrap()
@@ -556,7 +550,7 @@ async fn exercise_local_progress(plan: LocalPlan) {
         let completed = work["completed_targets"].as_array().unwrap();
         assert_eq!(completed.len(), 2);
         assert!(completed.contains(&json!(one)) && completed.contains(&json!(two)));
-        let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
+        let saved = state.storage.expect_session(&root.id).await;
         assert_eq!(
             saved.agent_runtime_state.unwrap().waiting_for_children,
             Some(armed)
@@ -621,7 +615,7 @@ async fn exercise_local_progress(plan: LocalPlan) {
     } else {
         "unchanged"
     };
-    let suspended = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    let suspended = state.storage.expect_session(&root.id).await;
     let receipt = suspended
         .messages
         .iter()
@@ -662,7 +656,7 @@ async fn exercise_local_progress(plan: LocalPlan) {
         .send(LLMChunk::Token("Finished.".into()))
         .unwrap();
     wait_for_idle_child(&state, &root.id).await;
-    let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    let saved = state.storage.expect_session(&root.id).await;
     assert_eq!(saved.last_run_status().as_deref(), Some("completed"));
     assert!(saved
         .agent_runtime_state
@@ -820,7 +814,7 @@ async fn quiet_command_stays_with_the_model_until_write_stdin_collects_exit() {
         .unwrap();
     wait_for_idle_child(&state, &root.id).await;
 
-    let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    let saved = state.storage.expect_session(&root.id).await;
     let actual: Vec<_> = saved
         .messages
         .iter()
@@ -879,7 +873,7 @@ async fn task_wait_survives_the_tool_boundary_without_claiming_verified_delivery
         .send(LLMChunk::Token("Task completed.".into()))
         .unwrap();
     wait_for_idle_child(&state, &root.id).await;
-    let session = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    let session = state.storage.expect_session(&root.id).await;
     let snapshot = bamboo_orchestration::status::snapshot(&session, chrono::Utc::now());
     assert_eq!(snapshot["delivery_status"], "untracked", "{snapshot}");
     assert!(snapshot["wait"].is_null());
@@ -927,7 +921,7 @@ async fn child_time_limit_expires_only_the_selected_local_child() {
         .to_owned();
     assert_ne!(ordinary, bounded);
     wait_for_idle_child(&state, &bounded).await;
-    let saved = state.storage.load_session(&bounded).await.unwrap().unwrap();
+    let saved = state.storage.expect_session(&bounded).await;
     assert_eq!(saved.last_run_status().as_deref(), Some("timeout"));
     assert!(saved.last_run_error().unwrap().contains("max_total_secs=5"));
     assert!(
@@ -941,12 +935,7 @@ async fn child_time_limit_expires_only_the_selected_local_child() {
         .send(LLMChunk::Token("First review done".into()))
         .unwrap();
     wait_for_idle_child(&state, &ordinary).await;
-    let saved = state
-        .storage
-        .load_session(&ordinary)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = state.storage.expect_session(&ordinary).await;
     assert_eq!(saved.last_run_status().as_deref(), Some("completed"));
     parent
         .reply
@@ -1059,7 +1048,7 @@ async fn condition_wait_exposes_its_deadline_and_duplicate_boot_recovery_resumes
             .peer_addr("127.0.0.1:5700".parse().unwrap())
             .to_request()
     };
-    let snapshot: Value = tokio::time::timeout(WAIT, async {
+    let snapshot: Value = await_within(WAIT, async {
         loop {
             let status: Value = test::call_and_read_body_json(&app, observe()).await;
             if status["wait"].is_object() {
@@ -1068,11 +1057,10 @@ async fn condition_wait_exposes_its_deadline_and_duplicate_boot_recovery_resumes
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(snapshot["wait"]["reason"], "conditions");
     assert_eq!(snapshot["wait"]["waited_on"], json!(["proof", "draft"]));
-    let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    let saved = state.storage.expect_session(&root.id).await;
     let summary = bamboo_orchestration::status::bounded_wait(&saved, chrono::Utc::now()).unwrap();
     assert_eq!(summary["wait"]["reason"], "conditions");
     assert_eq!(
@@ -1105,7 +1093,7 @@ async fn condition_wait_exposes_its_deadline_and_duplicate_boot_recovery_resumes
         json!(["pending", "satisfied"])
     );
     assert_eq!(snapshot["delivery_status"], "untracked");
-    let session = state.storage.load_session(&root.id).await.unwrap().unwrap();
+    let session = state.storage.expect_session(&root.id).await;
     assert_eq!(
         session
             .messages

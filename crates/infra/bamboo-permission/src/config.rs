@@ -1622,76 +1622,61 @@ impl PermissionConfig {
             }
         }
 
-        for session_entry in self.scoped_session_grants.iter() {
-            for permission_entry in session_entry.value().iter() {
-                for grant in permission_entry.value().values() {
-                    if grant.expires_at < now_instant {
-                        continue;
+        for (entries, effect) in [
+            (
+                &self.scoped_session_grants,
+                TemporaryPermissionGrantEffect::Allow,
+            ),
+            (
+                &self.scoped_session_denies,
+                TemporaryPermissionGrantEffect::Deny,
+            ),
+        ] {
+            for session_entry in entries.iter() {
+                for permission_entry in session_entry.value().iter() {
+                    for grant in permission_entry.value().values() {
+                        if grant.expires_at < now_instant {
+                            continue;
+                        }
+                        result.push(temporary_session_grant(
+                            TemporaryPermissionGrantScope::Session,
+                            effect,
+                            Some(session_entry.key().clone()),
+                            *permission_entry.key(),
+                            grant,
+                            now_instant,
+                            now_utc,
+                        ));
                     }
-                    result.push(temporary_session_grant(
-                        TemporaryPermissionGrantScope::Session,
-                        TemporaryPermissionGrantEffect::Allow,
-                        Some(session_entry.key().clone()),
-                        *permission_entry.key(),
-                        grant,
-                        now_instant,
-                        now_utc,
-                    ));
                 }
             }
         }
 
-        for session_entry in self.scoped_session_denies.iter() {
-            for permission_entry in session_entry.value().iter() {
-                for grant in permission_entry.value().values() {
-                    if grant.expires_at < now_instant {
-                        continue;
+        for (entries, effect) in [
+            (
+                &self.typed_scoped_session_grants,
+                TemporaryPermissionGrantEffect::Allow,
+            ),
+            (
+                &self.typed_scoped_session_denies,
+                TemporaryPermissionGrantEffect::Deny,
+            ),
+        ] {
+            for session_entry in entries.iter() {
+                for permission_entry in session_entry.value().iter() {
+                    for grant in permission_entry.value().values() {
+                        if grant.expires_at < now_instant {
+                            continue;
+                        }
+                        result.push(temporary_typed_session_grant(
+                            effect,
+                            session_entry.key().clone(),
+                            *permission_entry.key(),
+                            grant,
+                            now_instant,
+                            now_utc,
+                        ));
                     }
-                    result.push(temporary_session_grant(
-                        TemporaryPermissionGrantScope::Session,
-                        TemporaryPermissionGrantEffect::Deny,
-                        Some(session_entry.key().clone()),
-                        *permission_entry.key(),
-                        grant,
-                        now_instant,
-                        now_utc,
-                    ));
-                }
-            }
-        }
-
-        for session_entry in self.typed_scoped_session_grants.iter() {
-            for permission_entry in session_entry.value().iter() {
-                for grant in permission_entry.value().values() {
-                    if grant.expires_at < now_instant {
-                        continue;
-                    }
-                    result.push(temporary_typed_session_grant(
-                        TemporaryPermissionGrantEffect::Allow,
-                        session_entry.key().clone(),
-                        *permission_entry.key(),
-                        grant,
-                        now_instant,
-                        now_utc,
-                    ));
-                }
-            }
-        }
-
-        for session_entry in self.typed_scoped_session_denies.iter() {
-            for permission_entry in session_entry.value().iter() {
-                for grant in permission_entry.value().values() {
-                    if grant.expires_at < now_instant {
-                        continue;
-                    }
-                    result.push(temporary_typed_session_grant(
-                        TemporaryPermissionGrantEffect::Deny,
-                        session_entry.key().clone(),
-                        *permission_entry.key(),
-                        grant,
-                        now_instant,
-                        now_utc,
-                    ));
                 }
             }
         }
@@ -1815,17 +1800,31 @@ impl PermissionConfig {
         &self,
         mut input: PermissionEvaluation,
     ) -> PermissionOutcome {
-        if input.tool_name == "project_manager_work" {
-            let rows = crate::tool_permissions::project_worker_restrictions(&input.tool_args);
+        let peer_reply =
+            input.tool_name == "session_message" && input.tool_args["action"] == "reply";
+        if input.tool_name == "project_manager_work" || peer_reply {
+            let (resource, rows, invalid) = if peer_reply {
+                (
+                    "session_message reply",
+                    crate::tool_permissions::current_user_reply_restrictions(&input.tool_args),
+                    "Invalid Session reply",
+                )
+            } else {
+                (
+                    "project_manager_work followup_sessions",
+                    crate::tool_permissions::project_worker_restrictions(&input.tool_args),
+                    "Invalid Project Worker batch",
+                )
+            };
             if input.permission_type != PermissionType::ExecuteCommand
-                || input.resource != "project_manager_work followup_sessions"
+                || input.resource != resource
                 || rows.is_err()
             {
-                input.platform_hard_deny = Some("Invalid Project Worker batch".into());
+                input.platform_hard_deny = Some(invalid.into());
                 return self.evaluate(input);
             }
             let restrictions: Vec<_> = rows
-                .expect("validated Worker batch")
+                .expect("validated restrictions")
                 .into_iter()
                 .map(|(name, args, context)| PermissionEvaluation {
                     tool_name: name.into(),

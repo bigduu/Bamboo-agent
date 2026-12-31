@@ -14,10 +14,10 @@ use bamboo_metrics::types::{PromptMemoryExposureObservation, PromptMemoryRecallO
 use sha2::{Digest, Sha256};
 
 use super::super::tool_execution::LessonQuery;
-use super::system_sections::strip_existing_prompt_block;
+use crate::runtime::context::{
+    strip_wrapped_sections, EXTERNAL_MEMORY_END_MARKER, EXTERNAL_MEMORY_START_MARKER,
+};
 
-const EXTERNAL_MEMORY_START_MARKER: &str = "<!-- BAMBOO_EXTERNAL_MEMORY_START -->";
-const EXTERNAL_MEMORY_END_MARKER: &str = "<!-- BAMBOO_EXTERNAL_MEMORY_END -->";
 pub(super) const LEGACY_EXTERNAL_MEMORY_RENDERED_KEY: &str = "external_memory_rendered";
 /// Round-local ledger agenda and context usage. Prior sessions may still have
 /// the legacy field containing rendered Jiandu fragments. Never read it here.
@@ -159,8 +159,8 @@ impl PromptMemoryExposureProvenance {
     }
 }
 
-pub(super) fn strip_existing_external_memory(prompt: &str) -> String {
-    strip_existing_prompt_block(
+pub(in crate::runtime::runner) fn strip_existing_external_memory(prompt: &str) -> String {
+    strip_wrapped_sections(
         prompt,
         EXTERNAL_MEMORY_START_MARKER,
         EXTERNAL_MEMORY_END_MARKER,

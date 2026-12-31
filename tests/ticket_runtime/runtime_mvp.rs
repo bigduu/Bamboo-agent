@@ -8,6 +8,24 @@ use bamboo_engine::ticket_worker_plan::tickets::content_hash;
 use serde_json::{json, Value};
 use std::{sync::atomic::Ordering, time::Duration};
 
+#[test]
+fn scripted_worker_requires_exact_native_tools_and_local_discovery() {
+    let probe = Probe::default();
+    let matches = |names: &[&str]| {
+        let tools = names
+            .iter()
+            .map(|name| json!({"type":"function","function":{"name":name}}))
+            .collect::<Vec<_>>();
+        probe.worker_tools(&json!({"tools":tools}), &["Task", "Read"])
+    };
+    let discover = "discover_capabilities";
+    assert!(matches(&[discover, "Read", "Task"]));
+    assert!(!matches(&["Task", "Read"]));
+    assert!(!matches(&["Task", "Task", discover]));
+    assert!(!matches(&["Task", "Read", "session_message"]));
+    assert!(!matches(&["Task", "Read", discover, "Write"]));
+}
+
 #[actix_web::test]
 async fn ticket_restart_discovers_a_new_listener_while_the_old_port_is_occupied() {
     let started = tokio::time::Instant::now();
@@ -275,8 +293,7 @@ const VERIFIED_RESULT: &str = "verified local result";
 const REWORK_CONTEXT: &str = "The host returned previous submission";
 
 fn artifact_verification_worker(body: &Value, probe: &Probe) -> Option<(Value, &'static str)> {
-    let tools = body["tools"].as_array()?;
-    if tools.len() != 1 || tools[0]["function"]["name"] != "Task" {
+    if !probe.worker_tools(body, &["Task"]) {
         return None;
     }
     let input = body["messages"].to_string();

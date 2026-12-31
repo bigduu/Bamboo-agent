@@ -84,14 +84,7 @@ impl Request {
 }
 
 fn command(id: &str, name: &str, args: Value) -> LLMChunk {
-    LLMChunk::ToolCalls(vec![ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: name.into(),
-            arguments: args.to_string(),
-        },
-    }])
+    LLMChunk::ToolCalls(vec![ToolCall::function(id, name, args.to_string())])
 }
 
 #[async_trait]
@@ -230,7 +223,7 @@ async fn run(state: &web::Data<AppState>, id: &str, query: &str) -> Session {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
     assert!(matches!(done(state, id).await, AgentStatus::Completed));
-    state.storage.load_session(id).await.unwrap().unwrap()
+    state.storage.expect_session(id).await
 }
 
 // Discovery is scored from the persisted control result. Schema loading is

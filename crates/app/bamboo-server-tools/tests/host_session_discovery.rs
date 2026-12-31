@@ -29,7 +29,7 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let mut caller = Session::new("ordinary-reader", "model");
         caller.set_project_id_meta("caller-project");
         caller.add_message(Message::system("private own system"));
@@ -133,11 +133,7 @@ impl Fixture {
                 .await
                 .unwrap();
         }
-        self.store
-            .load_session(&receipt.session_id)
-            .await
-            .unwrap()
-            .unwrap()
+        self.store.expect_session(&receipt.session_id).await
     }
 }
 
@@ -599,12 +595,7 @@ async fn canonical_supervisor_default_history_ignores_legacy_host_acl_and_revoca
             .await
             .is_ok());
     }
-    let mut current = fixture
-        .store
-        .load_session(&supervisor.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut current = fixture.store.expect_session(&supervisor.id).await;
     for ultra in [true, false, true] {
         current.set_root_orchestration_only(ultra).unwrap();
         fixture.store.save_session(&current).await.unwrap();
@@ -894,11 +885,7 @@ async fn unsupported_denied_and_fresh_store_issuer_never_become_a_legacy_fallbac
             0,
         )
         .await;
-    let reopened = Arc::new(
-        SessionStoreV2::new(fixture.home.path().into())
-            .await
-            .unwrap(),
-    );
+    let reopened = SessionStoreV2::shared_for_test(fixture.home.path()).await;
     assert!(reopened
         .find_host_session_scope(&SessionCallerReference::from(&fixture.caller))
         .await

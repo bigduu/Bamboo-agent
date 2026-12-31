@@ -92,6 +92,10 @@ actix-ws = "0.4"
 # process-default provider (avoids the rustls 0.23 "no process-level
 # CryptoProvider" panic); `ring` is the provider already resolved in the lock.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+if-addrs = "0.15"
+mdns-sd = { version = "0.23", default-features = false, features = ["async"] }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
@@ -205,6 +209,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 zbus = { version = "6", default-features = false }
 
 [dev-dependencies]
+bamboo-domain = { path = "../../core/bamboo-domain", features = ["test-utils"] }
 jsonschema = { version = "0.66.1", default-features = false, features = ["idna"] }
 bamboo-server-tools = { path = "../bamboo-server-tools", features = ["test-utils"] }
 bamboo-skills = { path = "../../infra/bamboo-skills", features = ["test-utils"] }

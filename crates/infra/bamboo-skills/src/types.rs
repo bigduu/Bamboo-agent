@@ -99,15 +99,21 @@ pub struct SkillStoreConfig {
     pub active_mode: Option<String>,
 }
 
-impl Default for SkillStoreConfig {
-    fn default() -> Self {
+impl SkillStoreConfig {
+    /// Use an explicit skill directory without project or mode overlays.
+    pub fn for_directory(skills_dir: std::path::PathBuf) -> Self {
         Self {
-            // Keep runtime path resolution consistent across the codebase:
-            // use BAMBOO_DATA_DIR (or `${HOME}/.bamboo`) as the single storage root.
-            skills_dir: bamboo_config::paths::bamboo_dir().join("skills"),
+            skills_dir,
             project_dir: None,
             active_mode: None,
         }
+    }
+}
+
+impl Default for SkillStoreConfig {
+    fn default() -> Self {
+        // Resolve the data root only when no directory was supplied.
+        Self::for_directory(bamboo_config::paths::bamboo_dir().join("skills"))
     }
 }
 

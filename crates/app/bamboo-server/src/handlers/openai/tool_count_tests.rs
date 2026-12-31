@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use actix_web::{http::StatusCode, test as actix_test, web, App};
+use actix_web::{http::StatusCode, test as actix_test, web};
 use bamboo_agent_core::{tools::ToolSchema, Message};
 use bamboo_llm::provider::{LLMError, LLMProvider, LLMStream};
 use serde_json::{json, Value};
@@ -148,9 +148,7 @@ async fn responses_tool_count_both_registrations_bound_dispatch_for_streaming_an
         crate::routes::openai_prefixed_routes as fn(&mut web::ServiceConfig),
         configured_routes,
     ] {
-        let app =
-            actix_test::init_service(App::new().app_data(state.clone()).configure(registration))
-                .await;
+        let app = crate::test_http::app(state.clone(), registration).await;
         for stream in [false, true] {
             for count in [
                 MAX_RESPONSES_TOOLS - 1,

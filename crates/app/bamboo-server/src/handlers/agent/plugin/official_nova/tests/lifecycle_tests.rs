@@ -1,4 +1,5 @@
 use super::*;
+use bamboo_infrastructure::test_support::within_secs;
 use chrono::Duration as Age;
 
 fn installed(version: &str, compatible: bool, path: &str) -> String {
@@ -254,10 +255,7 @@ async fn cancelled_started_request_retains_ownership_until_start_and_fresh_statu
         .await;
         finished.send(result.is_ok()).unwrap();
     }));
-    tokio::time::timeout(Duration::from_secs(5), started)
-        .await
-        .unwrap()
-        .unwrap();
+    within_secs(5, started).await.unwrap();
     request.abort();
     assert!(request.await.unwrap_err().is_cancelled());
     let mut following = Box::pin(installer.begin_operation());
@@ -267,7 +265,5 @@ async fn cancelled_started_request_retains_ownership_until_start_and_fresh_statu
         .await
         .unwrap()
         .unwrap());
-    let _guard = tokio::time::timeout(Duration::from_secs(5), following)
-        .await
-        .unwrap();
+    let _guard = within_secs(5, following).await;
 }

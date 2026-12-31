@@ -97,6 +97,19 @@ pub struct Ticket {
     pub import_source: Option<ImportSource>,
 }
 
+impl Ticket {
+    /// One eligibility rule for owner inspection and the ledger transaction.
+    /// This is not a grant. The Host must select the exact Run separately.
+    pub fn supports_owner_coding(&self) -> bool {
+        self.kind == TicketKind::Work
+            && self.contract.user_acceptance_required
+            && self.contract.allowed_tools.contains("Read")
+            && !self.contract.allowed_tools.contains("Write")
+            && self.required_new_files.is_empty()
+            && self.expected_artifact_sha256.is_none()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BlockReason {
     pub reason: String,
@@ -362,9 +375,7 @@ impl ExistingWorkRoot {
                 .parse::<u64>()
                 .ok()
                 .and_then(|version| version.checked_add(1))
-                .ok_or_else(|| {
-                    crate::Error::ResourceBlocked("Session Task version cannot advance".into())
-                }),
+                .ok_or_else(|| crate::Error::blocked("Session Task version cannot advance")),
         }
     }
 
@@ -384,11 +395,27 @@ impl ExistingWorkRoot {
     }
 }
 
+/// Owner-selected GitHub change for one correction in the admitted coding Run.
+/// The Assignment's checkout supplies the source branch and exact revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullRequestCorrection {
+    pub repository: String,
+    pub pull_request: u32,
+    pub base: String,
+}
+
 /// Frozen Host selection for one explicit Work dispatch. New Roots are
 /// reserved by the creation store. Existing Roots retain their original birth.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedWorkRoot {
+    /// Exact owner request for this managed Root only. Omitted on normal
+    /// starts, so existing dispatch identities retain their original bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_coding_operation: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction: Option<PullRequestCorrection>,
     pub operation_id: uuid::Uuid,
     pub caller: bamboo_domain::SessionCallerReference,
     pub scope_revision: u64,
@@ -401,6 +428,9 @@ pub struct ManagedWorkRoot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub existing: Option<ExistingWorkRoot>,
 }
+
+/// Additional native tools available only on an explicitly approved local Run.
+pub const MANAGED_CODING_TOOLS: [&str; 3] = ["Edit", "exec_command", "write_stdin"];
 
 impl ManagedWorkRoot {
     pub fn session_id(&self) -> Result<String, &'static str> {
@@ -818,4 +848,17 @@ pub enum Operation {
     AttachLegacy {
         source: ImportSource,
     },
+}
+
+impl Operation {
+    /// Create an independent work item without a parent or dependencies.
+    pub fn create_work(temp_id: String, contract: Contract) -> Self {
+        Self::Create {
+            temp_id,
+            kind: TicketKind::Work,
+            parent: None,
+            contract,
+            depends_on: BTreeSet::new(),
+        }
+    }
 }

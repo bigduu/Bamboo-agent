@@ -121,16 +121,12 @@ fn strip_trailing_commas_in_place(value: &mut String) {
     }
 }
 
-fn preview_for_log(value: &str, max_chars: usize) -> String {
-    let mut iter = value.chars();
-    let mut preview = String::new();
-    for _ in 0..max_chars {
-        match iter.next() {
-            Some(ch) => preview.push(ch),
-            None => break,
-        }
-    }
-    if iter.next().is_some() {
+/// Format already-approved log text. Callers must decide whether to redact
+/// the value before passing it here. Truncation counts Unicode scalar values.
+pub fn format_log_preview(value: &str, max_chars: usize) -> String {
+    let mut chars = value.chars();
+    let mut preview: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
         preview.push_str("...");
     }
     preview.replace('\n', "\\n").replace('\r', "\\r")
@@ -231,7 +227,7 @@ fn parse_tool_args_with_repair(
                         let warning = format!(
                             "Invalid JSON arguments recovered via auto-repair: original_error={}, repaired_preview=\"{}\"",
                             primary_error,
-                            preview_for_log(&repaired_json, 180)
+                            format_log_preview(&repaired_json, 180)
                         );
                         return (parsed, Some(warning));
                     }
@@ -859,11 +855,17 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::mpsc;
 
-    use crate::tools::{
-        observed_tool_output_cap, scope_tool_output_cap, FunctionCall, ToolCtx, ToolSchema,
-    };
+    use crate::tools::{observed_tool_output_cap, scope_tool_output_cap, ToolCtx, ToolSchema};
 
     use super::*;
+
+    #[test]
+    fn log_preview_truncates_unicode_before_escaping_line_breaks() {
+        assert_eq!(format_log_preview("", 0), "");
+        assert_eq!(format_log_preview("a", 0), "...");
+        assert_eq!(format_log_preview("文🙂", 2), "文🙂");
+        assert_eq!(format_log_preview("文🙂\n\rZ", 4), "文🙂\\n\\r...");
+    }
 
     #[test]
     fn browser_file_input_start_event_hides_bytes_without_changing_authoritative_args() {
@@ -1030,14 +1032,7 @@ mod tests {
     }
 
     fn make_tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
-        ToolCall {
-            id: id.to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: arguments.to_string(),
-            },
-        }
+        ToolCall::function(id.to_string(), name.to_string(), arguments.to_string())
     }
 
     struct NestedOwnerRecorder {
@@ -1075,13 +1070,12 @@ mod tests {
             ["SubAgent", "spawn_session"]
                 .into_iter()
                 .filter(|name| *name != "spawn_session" || self.installed_root)
-                .map(|name| ToolSchema {
-                    schema_type: "function".into(),
-                    function: crate::tools::FunctionSchema {
-                        name: name.into(),
-                        description: "installed owner probe".into(),
-                        parameters: serde_json::json!({"type":"object"}),
-                    },
+                .map(|name| {
+                    ToolSchema::function(
+                        name,
+                        "installed owner probe",
+                        serde_json::json!({"type":"object"}),
+                    )
                 })
                 .collect()
         }
@@ -1290,13 +1284,8 @@ mod tests {
                     "vendor::Read",
                 ]
                 .into_iter()
-                .map(|name| ToolSchema {
-                    schema_type: "function".into(),
-                    function: crate::tools::FunctionSchema {
-                        name: name.into(),
-                        description: "probe".into(),
-                        parameters: serde_json::json!({"type":"object"}),
-                    },
+                .map(|name| {
+                    ToolSchema::function(name, "probe", serde_json::json!({"type":"object"}))
                 })
                 .collect()
             }
@@ -1422,16 +1411,14 @@ mod tests {
         let mut session = Session::new("s1", "test-model");
         let tool_call = make_tool_call("call_parent", "smart_tool", "{}");
 
-        let result = ToolResult {
-            success: true,
-            result: serde_json::to_string(&AgenticToolResult::NeedClarification {
+        let result = ToolResult::text(
+            true,
+            serde_json::to_string(&AgenticToolResult::NeedClarification {
                 question: "Which file should I inspect?".to_string(),
                 options: Some(vec!["src/main.rs".to_string(), "src/lib.rs".to_string()]),
             })
             .unwrap(),
-            display_preference: None,
-            images: Vec::new(),
-        };
+        );
 
         let outcome = handle_tool_result_with_agentic_support(
             &result,
@@ -1470,26 +1457,19 @@ mod tests {
         let mut results = HashMap::new();
         results.insert(
             "sub_tool".to_string(),
-            ToolResult {
-                success: true,
-                result: "sub-action-done".to_string(),
-                display_preference: None,
-                images: Vec::new(),
-            },
+            ToolResult::text(true, "sub-action-done"),
         );
         let tools: Arc<dyn ToolExecutor> = Arc::new(StaticExecutor::new(results));
         let mut session = Session::new("s2", "test-model");
 
-        let result = ToolResult {
-            success: true,
-            result: serde_json::to_string(&AgenticToolResult::NeedMoreActions {
+        let result = ToolResult::text(
+            true,
+            serde_json::to_string(&AgenticToolResult::NeedMoreActions {
                 actions: vec![sub_action],
                 reason: "Need workspace context".to_string(),
             })
             .unwrap(),
-            display_preference: None,
-            images: Vec::new(),
-        };
+        );
 
         let outcome = handle_tool_result_with_agentic_support(
             &result,
@@ -1647,31 +1627,27 @@ mod tests {
         let mut results = HashMap::new();
         results.insert(
             "sub_tool".to_string(),
-            ToolResult {
-                success: true,
-                result: serde_json::to_string(&AgenticToolResult::NeedClarification {
+            ToolResult::text(
+                true,
+                serde_json::to_string(&AgenticToolResult::NeedClarification {
                     question: "Which nested action?".to_string(),
                     options: Some(vec!["A".to_string(), "B".to_string()]),
                 })
                 .unwrap(),
-                display_preference: None,
-                images: Vec::new(),
-            },
+            ),
         );
         let tools: Arc<dyn ToolExecutor> = Arc::new(StaticExecutor::new(results));
         let persistence = Arc::new(BlockingClarificationPersistence::default());
         let persistence_port: Arc<dyn bamboo_domain::RuntimeSessionPersistence> =
             persistence.clone();
-        let parent_result = ToolResult {
-            success: true,
-            result: serde_json::to_string(&AgenticToolResult::NeedMoreActions {
+        let parent_result = ToolResult::text(
+            true,
+            serde_json::to_string(&AgenticToolResult::NeedMoreActions {
                 actions: vec![sub_action],
                 reason: "Need nested input".to_string(),
             })
             .unwrap(),
-            display_preference: None,
-            images: Vec::new(),
-        };
+        );
 
         let handling = tokio::spawn(async move {
             let mut session = Session::new("nested-clarification", "test-model");
@@ -1727,16 +1703,14 @@ mod tests {
     async fn failed_agentic_clarification_persistence_is_terminal_and_never_published() {
         let (event_tx, mut event_rx) = mpsc::channel(16);
         let tool_call = make_tool_call("call_pending", "smart_tool", "{}");
-        let result = ToolResult {
-            success: true,
-            result: serde_json::to_string(&AgenticToolResult::NeedClarification {
+        let result = ToolResult::text(
+            true,
+            serde_json::to_string(&AgenticToolResult::NeedClarification {
                 question: "Choose safely?".to_string(),
                 options: Some(vec!["A".to_string(), "B".to_string()]),
             })
             .unwrap(),
-            display_preference: None,
-            images: Vec::new(),
-        };
+        );
         let tools: Arc<dyn ToolExecutor> = Arc::new(StaticExecutor::new(HashMap::new()));
         let persistence: Arc<dyn bamboo_domain::RuntimeSessionPersistence> =
             Arc::new(FailingClarificationPersistence);
@@ -1770,16 +1744,14 @@ mod tests {
         let tools = Arc::new(ContextRecordingExecutor::default());
         let mut session = Session::new("plan-sub-action", "test-model");
         let parent_call = make_tool_call("call_parent", "smart_tool", "{}");
-        let result = ToolResult {
-            success: true,
-            result: serde_json::to_string(&AgenticToolResult::NeedMoreActions {
+        let result = ToolResult::text(
+            true,
+            serde_json::to_string(&AgenticToolResult::NeedMoreActions {
                 actions: vec![make_tool_call("call_write", "Write", "{}")],
                 reason: "mutate".to_string(),
             })
             .unwrap(),
-            display_preference: None,
-            images: Vec::new(),
-        };
+        );
         let flags = ToolExecutionSessionFlags {
             bypass_permissions: false,
             auto_approve_permissions: true,
@@ -1911,16 +1883,14 @@ mod tests {
                 ToolExecutionSessionFlags::from_session_and_configured_mode(&session, configured);
             assert!(flags.auto_approve_permissions);
             let parent_call = make_tool_call("call_parent", "smart_tool", "{}");
-            let result = ToolResult {
-                success: true,
-                result: serde_json::to_string(&AgenticToolResult::NeedMoreActions {
+            let result = ToolResult::text(
+                true,
+                serde_json::to_string(&AgenticToolResult::NeedMoreActions {
                     actions: vec![make_tool_call("call_sub", "sub_tool", "{}")],
                     reason: "context".to_string(),
                 })
                 .unwrap(),
-                display_preference: None,
-                images: Vec::new(),
-            };
+            );
 
             let outcome = handle_tool_result_with_agentic_support(
                 &result,

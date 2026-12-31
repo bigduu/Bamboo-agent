@@ -6,7 +6,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use bamboo_agent_core::{AgentError, FunctionSchema, Message, Role, Session, ToolCall, ToolSchema};
+use bamboo_agent_core::{AgentError, Message, Role, Session, ToolCall, ToolSchema};
 use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
 use bamboo_domain::ReasoningEffort;
 use bamboo_llm::{
@@ -219,25 +219,21 @@ fn build_messages(packet: &EvidencePacket, candidate: &str) -> Vec<Message> {
 }
 
 fn report_schema() -> ToolSchema {
-    ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: REPORT_TOOL.to_string(),
-            description: "Report one evidence-grounded final answer check without executing tools"
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "verdict": {"type": "string", "enum": ["supported", "revise"]},
-                    "corrected_answer": {"type": ["string", "null"]},
-                    "reason": {"type": "string"},
-                    "evidence_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1}
-                },
-                "required": ["verdict", "corrected_answer", "reason", "evidence_ids"]
-            }),
-        },
-    }
+    ToolSchema::function(
+        REPORT_TOOL.to_string(),
+        "Report one evidence-grounded final answer check without executing tools",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "verdict": {"type": "string", "enum": ["supported", "revise"]},
+                "corrected_answer": {"type": ["string", "null"]},
+                "reason": {"type": "string"},
+                "evidence_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1}
+            },
+            "required": ["verdict", "corrected_answer", "reason", "evidence_ids"]
+        }),
+    )
 }
 
 #[derive(Deserialize)]

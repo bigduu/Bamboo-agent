@@ -74,22 +74,7 @@ async fn spawn_discover_run_stream_terminal() {
         .await
         .expect("connect to child");
     client
-        .send(ParentFrame::Run(RunSpec {
-            assignment: "hello world".into(),
-            logical_session: None,
-            project_id: None,
-            reasoning_effort: None,
-            permission_policy: None,
-            messages: Vec::new(),
-            activation_run_id: None,
-            execution_epoch: 0,
-            forwarded_idle_drafts: false,
-            forwarded_parent_work: false,
-            session_peer_discovery: false,
-            session_peer_send: false,
-            initial_session_messages: Vec::new(),
-            secrets: Default::default(),
-        }))
+        .send(ParentFrame::Run(RunSpec::new("hello world")))
         .await
         .unwrap();
 
@@ -161,22 +146,7 @@ async fn reusable_worker_serves_two_sequential_assignments_same_process() {
     async fn run_assignment(endpoint: &str, assignment: &str) -> Option<String> {
         let mut client = ChildClient::connect(endpoint).await.expect("connect");
         client
-            .send(ParentFrame::Run(RunSpec {
-                assignment: assignment.into(),
-                logical_session: None,
-                project_id: None,
-                reasoning_effort: None,
-                permission_policy: None,
-                messages: Vec::new(),
-                activation_run_id: None,
-                execution_epoch: 0,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
-                initial_session_messages: Vec::new(),
-                secrets: Default::default(),
-            }))
+            .send(ParentFrame::Run(RunSpec::new(assignment)))
             .await
             .unwrap();
         let mut result = None;

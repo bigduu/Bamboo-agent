@@ -98,20 +98,15 @@ impl ReadyRetryClock for SystemReadyRetryClock {
     fn now_ms(&self) -> Result<u64> {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|_| Error::AuthorityUnavailable("retry clock predates its epoch".into()))?
+            .map_err(|_| Error::unavailable("retry clock predates its epoch"))?
             .as_millis()
             .try_into()
-            .map_err(|_| Error::AuthorityUnavailable("retry clock overflow".into()))
+            .map_err(|_| Error::unavailable("retry clock overflow"))
     }
 }
 
 pub fn validate_ready_retry_record(record: &ReadyRetryRecord) -> Result<()> {
-    fn hash(value: &str) -> bool {
-        value.len() == 64
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    }
+    use bamboo_domain::is_lowercase_hex_64 as hash;
     let request_valid = match &record.request {
         None => record.phase != ReadyRetryPhase::Reserved,
         Some(ReadyRetryRequest::Start {
@@ -135,9 +130,7 @@ pub fn validate_ready_retry_record(record: &ReadyRetryRecord) -> Result<()> {
         || !request_valid
         || record.phase == ReadyRetryPhase::Reserved && record.attempts == 0
     {
-        return Err(Error::AuthorityUnavailable(
-            "invalid durable Ready retry metadata".into(),
-        ));
+        return Err(Error::unavailable("invalid durable Ready retry metadata"));
     }
     Ok(())
 }
@@ -158,8 +151,8 @@ pub fn validate_ready_retry_transition(
         || previous.phase == ReadyRetryPhase::Quarantined
             && next.phase != ReadyRetryPhase::Quarantined
     {
-        return Err(Error::InvalidTransition(
-            "durable retry identity/count/deadline cannot be reset".into(),
+        return Err(Error::invalid(
+            "durable retry identity/count/deadline cannot be reset",
         ));
     }
     Ok(())
@@ -201,8 +194,8 @@ impl RetryDeadline {
     pub fn check(&self) -> Result<()> {
         let now = self.clock.now_ms()?;
         if now < self.floor_ms || now >= self.expires_ms {
-            return Err(Error::ResourceBlocked(
-                "durable retry deadline/floor no longer permits admission".into(),
+            return Err(Error::blocked(
+                "durable retry deadline/floor no longer permits admission",
             ));
         }
         Ok(())
@@ -237,11 +230,11 @@ impl ReadyRecovery {
                 .value
                 .revision
                 .checked_add(1)
-                .ok_or_else(|| Error::AuthorityUnavailable("retry revision overflow".into()))?
+                .ok_or_else(|| Error::unavailable("retry revision overflow"))?
             || next.record != permit.value.record
         {
-            return Err(Error::AuthorityUnavailable(
-                "retry store returned a mismatched CAS receipt".into(),
+            return Err(Error::unavailable(
+                "retry store returned a mismatched CAS receipt",
             ));
         }
         permit.value = next;
@@ -292,16 +285,14 @@ impl ReadyRecovery {
                     .compare_exchange(&key, None, record.clone())
                     .await?;
                 if value.revision != 1 || value.record != record {
-                    return Err(Error::AuthorityUnavailable(
-                        "retry initialization receipt mismatch".into(),
-                    ));
+                    return Err(Error::unavailable("retry initialization receipt mismatch"));
                 }
                 value
             }
         };
         validate_ready_retry_record(&value.record)?;
         if value.revision == 0 {
-            return Err(Error::AuthorityUnavailable("invalid retry revision".into()));
+            return Err(Error::unavailable("invalid retry revision"));
         }
         // Storage can await a competing writer. Compare its clock floor to a
         // fresh sample, not the stale sample taken before that await.
@@ -454,9 +445,7 @@ impl ReadyRecovery {
     ) -> Result<RetryPermit> {
         let now = self.check_time(&permit)?;
         if permit.value.record.attempts >= READY_RETRY_LIMIT {
-            return Err(Error::ResourceBlocked(
-                "durable retry attempts exhausted".into(),
-            ));
+            return Err(Error::blocked("durable retry attempts exhausted"));
         }
         permit.value.record.attempts += 1;
         permit.value.record.phase = ReadyRetryPhase::Reserved;
@@ -474,8 +463,8 @@ impl ReadyRecovery {
     pub fn check_time(&self, permit: &RetryPermit) -> Result<u64> {
         let now = self.clock.now_ms()?;
         if now < permit.value.record.last_seen_at_ms || now >= permit.value.record.expires_at_ms {
-            return Err(Error::ResourceBlocked(
-                "durable retry clock/deadline no longer permits admission".into(),
+            return Err(Error::blocked(
+                "durable retry clock/deadline no longer permits admission",
             ));
         }
         Ok(now)
@@ -542,9 +531,7 @@ impl ReadyRecovery {
         let intent = canonical_intent(&permit.value.record, snapshot)?
             .filter(|intent| intent.dispatch_key == dispatch_key)
             .ok_or_else(|| {
-                Error::AuthorityUnavailable(
-                    "admission observation has no matching canonical receipt".into(),
-                )
+                Error::unavailable("admission observation has no matching canonical receipt")
             })?;
         permit.value.record.request = Some(ReadyRetryRequest::Intent {
             dispatch_key: dispatch_key.into(),
@@ -597,8 +584,8 @@ fn canonical_intent<'a>(
                 return Err(Error::IdempotencyConflict);
             }
             let Some(assignment) = crate::dispatch::assignment(snapshot, receipt) else {
-                return Err(Error::AuthorityUnavailable(
-                    "original Start receipt has no Assignment".into(),
+                return Err(Error::unavailable(
+                    "original Start receipt has no Assignment",
                 ));
             };
             Ok(snapshot.intents.get(&assignment.dispatch_key))

@@ -135,13 +135,13 @@ fn admitted_assignment(
     )
 }
 
-/// Keep the coordinator's batch proof separate from single-Read adoption.
-/// The caller has already located the final batch and checked its activation.
+/// Match an already checked contiguous group of Reads to the immediately
+/// preceding input. Only a fresh launch can use the original assignment.
 pub(super) fn batch_assignment(
     parent: &Session,
     child: &Session,
     before: &[Message],
-    initial: &str,
+    initial: impl FnOnce() -> Option<String>,
 ) -> Option<ReadAssignment> {
     let (input, earlier) = before.split_last()?;
     if input.role != Role::User || !complete(input) {
@@ -172,7 +172,7 @@ pub(super) fn batch_assignment(
         );
     }
     if queued.is_some()
-        || input.content != initial
+        || input.content != initial()?
         || earlier.iter().any(|m| m.role != Role::System)
     {
         return None;
@@ -615,10 +615,7 @@ fn observation(
 ) -> Option<Value> {
     let status = child.last_run_status()?;
     if !result_projection::observable_member(parent, child)
-        || !matches!(
-            status.as_str(),
-            "completed" | "timeout" | "error" | "cancelled" | "skipped"
-        )
+        || !bamboo_domain::is_terminal_child_status(status.as_str())
     {
         return None;
     }

@@ -1,5 +1,5 @@
 use super::fixtures::*;
-use bamboo_domain::{FunctionCall, Message, ToolCall};
+use bamboo_domain::{Message, ToolCall};
 use serde_json::{json, Value};
 
 #[test]
@@ -471,14 +471,7 @@ fn native_capture_rejects_thinking_after_or_repeated_signature_delta() {
         assert!(!reasoning.is_empty());
         let mut assistant = Message::assistant(
             "normalized",
-            Some(vec![ToolCall {
-                id: "tool_1".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "get_weather".to_string(),
-                    arguments: "{}".to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function("tool_1", "get_weather", "{}")]),
         );
         assistant.reasoning = Some(reasoning);
         assistant.reasoning_signature = chunks.iter().find_map(|chunk| match chunk {

@@ -1,8 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
-use actix_web::{web, HttpResponse, Result};
+use actix_web::{http::StatusCode, web, HttpResponse, Result};
 
 use crate::app_state::AppState;
+use crate::error::json_error;
 use bamboo_agent_core::AgentEvent;
 use bamboo_domain::{
     latest_response_occurrence, ResponseOccurrence, SessionCallerReference,
@@ -161,14 +162,19 @@ async fn submit_response_inner(
     // reservation; the existing response CAS still owns consumption.
     match state.storage.load_session(&session_id).await {
         Ok(Some(session)) => {
-            if let Some(response) = crate::handlers::agent::sessions::SessionSummary::execution_conflict(&session) {
+            if let Some(response) =
+                crate::handlers::agent::sessions::SessionSummary::execution_conflict(&session)
+            {
                 return Ok(response);
             }
         }
-        Ok(None) => {},
-        Err(error) => return Ok(HttpResponse::InternalServerError().json(serde_json::json!({
-            "error": crate::error::error_value(format!("Failed to inspect Session compatibility: {error}")),
-        }))),
+        Ok(None) => {}
+        Err(error) => {
+            return Ok(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to inspect Session compatibility: {error}"),
+            ))
+        }
     }
     // Reload using the same durable-consumption rules as the response CAS
     // before creating a long-lived sender or reserving a successor runner.
@@ -181,16 +187,13 @@ async fn submit_response_inner(
     {
         Ok(Some(session)) => session,
         Ok(None) => {
-            return Ok(HttpResponse::NotFound().json(serde_json::json!({
-                "error": crate::error::error_value("Session not found")
-            })));
+            return Ok(json_error(StatusCode::NOT_FOUND, "Session not found"));
         }
         Err(error) => {
-            return Ok(HttpResponse::InternalServerError().json(serde_json::json!({
-                "error": crate::error::error_value(format!(
-                    "Failed to load session before response: {error}"
-                ))
-            })));
+            return Ok(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to load session before response: {error}"),
+            ));
         }
     };
     if let Some(response) =
@@ -199,9 +202,10 @@ async fn submit_response_inner(
         return Ok(response);
     }
     let Some(pending) = preflight.pending_question.as_ref() else {
-        return Ok(HttpResponse::BadRequest().json(serde_json::json!({
-            "error": crate::error::error_value("No pending question waiting for response")
-        })));
+        return Ok(json_error(
+            StatusCode::BAD_REQUEST,
+            "No pending question waiting for response",
+        ));
     };
     let stop_progress_pause =
         bamboo_engine::session_app::no_progress::is_no_progress_question(&preflight, pending)
@@ -256,11 +260,10 @@ async fn submit_response_inner(
         {
             Ok(handoff) => handoff,
             Err(_) => {
-                return Ok(HttpResponse::ServiceUnavailable().json(serde_json::json!({
-                    "error": crate::error::error_value(
-                        "The suspending run is still finalizing; the answer was not consumed"
-                    )
-                })));
+                return Ok(json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "The suspending run is still finalizing; the answer was not consumed",
+                ));
             }
         };
 
@@ -304,9 +307,10 @@ async fn submit_response_inner(
         Ok(access) => access,
         Err(error) => {
             handoff.abandon().await;
-            return Ok(HttpResponse::InternalServerError().json(serde_json::json!({
-                "error": crate::error::error_value(format!("Response writer unavailable: {error}"))
-            })));
+            return Ok(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Response writer unavailable: {error}"),
+            ));
         }
     };
     let response_access: &dyn SessionAccess = bound_access.as_deref().unwrap_or(state.as_ref());
@@ -336,16 +340,13 @@ async fn submit_response_inner(
             handoff.abandon().await;
             return match error {
                 bamboo_engine::session_app::errors::RespondError::NotFound(_) => {
-                    Ok(HttpResponse::NotFound().json(serde_json::json!({
-                        "error": crate::error::error_value("Session not found")
-                    })))
+                    Ok(json_error(StatusCode::NOT_FOUND, "Session not found"))
                 }
                 bamboo_engine::session_app::errors::RespondError::NoPendingQuestion => {
-                    Ok(HttpResponse::BadRequest().json(serde_json::json!({
-                        "error": crate::error::error_value(
-                            "No pending question waiting for response"
-                        )
-                    })))
+                    Ok(json_error(
+                        StatusCode::BAD_REQUEST,
+                        "No pending question waiting for response",
+                    ))
                 }
                 bamboo_engine::session_app::errors::RespondError::PendingQuestionMismatch {
                     expected,
@@ -361,11 +362,10 @@ async fn submit_response_inner(
                         "message": msg,
                     })))
                 }
-                _ => Ok(HttpResponse::InternalServerError().json(serde_json::json!({
-                    "error": crate::error::error_value(format!(
-                        "Response submission failed: {error}"
-                    ))
-                }))),
+                _ => Ok(json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Response submission failed: {error}"),
+                )),
             };
         }
     };
@@ -388,9 +388,10 @@ async fn submit_response_inner(
         Ok(approval) => approval,
         Err(error) => {
             handoff.abandon().await;
-            return Ok(HttpResponse::InternalServerError().json(serde_json::json!({
-                "error": crate::error::error_value(error.to_string()),
-            })));
+            return Ok(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error.to_string(),
+            ));
         }
     };
 
@@ -412,9 +413,10 @@ async fn submit_response_inner(
         .await
         .unwrap_or(false)
         {
-            return Ok(HttpResponse::InternalServerError().json(serde_json::json!({
-                "error": crate::error::error_value("Stop was saved but its event publication failed")
-            })));
+            return Ok(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Stop was saved but its event publication failed",
+            ));
         }
         return Ok(HttpResponse::Ok().json(serde_json::json!({
             "success": true,
@@ -503,9 +505,10 @@ async fn submit_response_inner(
     {
         Ok(outcome) => outcome,
         Err(error) => {
-            return Ok(HttpResponse::InternalServerError().json(serde_json::json!({
-                "error": crate::error::error_value(error.to_string()),
-            })))
+            return Ok(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error.to_string(),
+            ))
         }
     };
 
@@ -664,11 +667,7 @@ mod tests {
     #[actix_web::test]
     async fn nonexistent_response_ids_do_not_allocate_runner_or_sender_state() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(
-            AppState::new(dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(dir.path()).await;
         let baseline_runners = state.agent_runners.read().await.len();
         let baseline_senders = state.session_event_senders.read().await.len();
 
@@ -700,11 +699,7 @@ mod tests {
     #[actix_web::test]
     async fn queued_duplicate_cannot_replace_a_fast_completed_successor() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(
-            AppState::new(dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(dir.path()).await;
         let session_id = "duplicate-after-fast-successor";
         let tool_call_id = "call-fast-successor";
         let mut session = Session::new(session_id, "test-model");
@@ -819,11 +814,7 @@ mod tests {
     #[actix_web::test]
     async fn legacy_respond_rejects_persisted_permission_after_pending_map_loss() {
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(
-            AppState::new(dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(dir.path()).await;
         let session_id = "legacy-permission-after-map-loss";
         let tool_call_id = "permission-call-after-map-loss";
         let mut session = Session::new(session_id, "test-model");

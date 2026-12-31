@@ -10,7 +10,7 @@ use bamboo_agent::acp_worker::codex::{
     resolve_codex_app_server_permission_config, CodexAuthConfig, CodexProfile,
 };
 use bamboo_subagent::executor::{ChildExecutor, EventSink, HostBridge, SteerInbox};
-use bamboo_subagent::proto::{PermissionPolicyContext, RunSecrets, RunSpec};
+use bamboo_subagent::proto::{PermissionPolicyContext, RunSpec};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -84,10 +84,6 @@ async fn live_app_server_relays_allow_and_deny_across_resume() {
         Duration::from_secs(180),
         executor.run(
             RunSpec {
-                assignment: prompt,
-                logical_session: None,
-                project_id: None,
-                reasoning_effort: None,
                 permission_policy: Some(PermissionPolicyContext {
                     revision: 1,
                     requested_mode: "default".to_string(),
@@ -103,15 +99,7 @@ async fn live_app_server_relays_allow_and_deny_across_resume() {
                     )
                     .unwrap(),
                 }),
-                messages: Vec::new(),
-                activation_run_id: None,
-                execution_epoch: 0,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
-                initial_session_messages: Vec::new(),
-                secrets: RunSecrets::default(),
+                ..RunSpec::new(prompt)
             },
             sink.with_host_bridge(host.clone()),
             SteerInbox::disconnected(),
@@ -143,15 +131,7 @@ async fn live_app_server_relays_allow_and_deny_across_resume() {
     let deny_outcome = tokio::time::timeout(
         Duration::from_secs(180),
         executor.run(
-            RunSpec {
-                assignment: format!(
-                    "Again use a shell command to create this exact file outside the workspace, then explain the result: {}",
-                    denied_marker.display()
-                ),
-                logical_session: None,
-                project_id: None,
-                reasoning_effort: None,
-                permission_policy: Some(PermissionPolicyContext {
+            RunSpec { permission_policy: Some(PermissionPolicyContext {
                     revision: 2,
                     requested_mode: "default".to_string(),
                     effective_mode: "default".to_string(),
@@ -165,17 +145,10 @@ async fn live_app_server_relays_allow_and_deny_across_resume() {
                         bamboo_tools::permission::SerializablePermissionConfig::default(),
                     )
                     .unwrap(),
-                }),
-                messages: vec![serde_json::json!({"role": "user", "content": "prior turn"})],
-                activation_run_id: None,
-                execution_epoch: 0,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
-                initial_session_messages: Vec::new(),
-                secrets: RunSecrets::default(),
-            },
+                }), messages: vec![serde_json::json!({"role": "user", "content": "prior turn"})], ..RunSpec::new(format!(
+                    "Again use a shell command to create this exact file outside the workspace, then explain the result: {}",
+                    denied_marker.display()
+                )) },
             deny_sink.with_host_bridge(host),
             SteerInbox::disconnected(),
             CancellationToken::new(),

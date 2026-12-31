@@ -8,7 +8,7 @@ use super::output_compressor::tee;
 use crate::runtime::config::DisabledFilterResolver;
 use async_trait::async_trait;
 use bamboo_agent_core::storage::Storage;
-use bamboo_agent_core::tools::{observed_tool_output_cap, FunctionSchema, ToolExecutionContext};
+use bamboo_agent_core::tools::{observed_tool_output_cap, ToolExecutionContext};
 use bamboo_agent_core::{ToolCall, ToolError, ToolExecutor, ToolResult, ToolSchema};
 use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
 use bamboo_domain::{Session, SessionCallerReference};
@@ -28,7 +28,7 @@ const MAX_REPORT_BYTES: usize = 64 * 1024;
 const MAX_REPORT_TOKENS: u32 = 8192;
 
 fn denied() -> ToolError {
-    ToolError::Execution("MCP read projection is not authorized".into())
+    ToolError::execution("MCP read projection is not authorized")
 }
 
 /// A single reviewed, argument-free PR status read, bound to one ordinary
@@ -270,8 +270,8 @@ impl McpReadProjection {
             .filter(|n| *n > 0)
             .fold(MAX_REPORT_TOKENS, u32::min);
         if rendered.len() > MAX_REPORT_BYTES || tokens > limit {
-            return Err(ToolError::Execution(
-                "MCP projection exceeds the active output limit".into(),
+            return Err(ToolError::execution(
+                "MCP projection exceeds the active output limit",
             ));
         }
         // No await between the final gates, publication and returning the report.
@@ -288,14 +288,7 @@ impl ToolExecutor for McpReadProjection {
         if !self.current() {
             return Vec::new();
         }
-        vec![ToolSchema {
-            schema_type: "function".into(),
-            function: FunctionSchema {
-                name: self.reviewed.canonical_name().into(),
-                description: "List failed checks at current PR heads. Inspect omissions and errors before drawing conclusions.".into(),
-                parameters: json!({"type":"object","properties":{},"additionalProperties":false}),
-            }
-        }]
+        vec![ToolSchema::function(self.reviewed.canonical_name(), "List failed checks at current PR heads. Inspect omissions and errors before drawing conclusions.", json!({"type":"object","properties":{},"additionalProperties":false}))]
     }
 
     async fn execute(&self, call: &ToolCall) -> Result<ToolResult, ToolError> {
@@ -328,7 +321,7 @@ impl ToolExecutor for McpReadProjection {
             }
             Err(_) => {
                 audit.outcome = "timeout";
-                Err(ToolError::Execution("MCP projection timed out".into()))
+                Err(ToolError::execution("MCP projection timed out"))
             }
         }
     }
@@ -361,6 +354,6 @@ fn bounded_evidence(result: &McpCallResult) -> Result<String, ToolError> {
     }
     let mut writer = Limited(Vec::new());
     serde_json::to_writer(&mut writer, result)
-        .map_err(|_| ToolError::Execution("MCP evidence size limit exceeded".into()))?;
-    String::from_utf8(writer.0).map_err(|_| ToolError::Execution("invalid MCP evidence".into()))
+        .map_err(|_| ToolError::execution("MCP evidence size limit exceeded"))?;
+    String::from_utf8(writer.0).map_err(|_| ToolError::execution("invalid MCP evidence"))
 }

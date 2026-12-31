@@ -6,7 +6,8 @@ use crate::runtime::managers::lifecycle::{
 use bamboo_domain::{CapabilityLoadingMode, RootActorRuntimeWrite, SessionMessageEnvelope};
 
 const MARKER: &str = "let each owner read their inputs first";
-const BRANCH: &str = "batch parallel Reads locally";
+const BRANCH: &str = "when savings exceed handoff and recheck costs";
+const LOCAL: &str = "If you need every entry again";
 const ENTRIES: &str = "Trace both entry points.\nalpha /vault/src/a.rs\nbeta /vault/src/b.rs";
 
 struct Checkpoint(RootActorRuntimeWrite);
@@ -19,6 +20,7 @@ impl bamboo_domain::RuntimeSessionPersistence for Checkpoint {
     async fn save_runtime_session(&self, session: &mut Session) -> std::io::Result<()> {
         assert!(!serde_json::to_string(session).unwrap().contains(MARKER));
         assert!(!serde_json::to_string(session).unwrap().contains(BRANCH));
+        assert!(!serde_json::to_string(session).unwrap().contains(LOCAL));
         Ok(())
     }
 }
@@ -27,16 +29,79 @@ async fn dispatch(case: &str, reserve: u32) -> bool {
     request(case, reserve, 1, "Assess the proposal.", MARKER).await
 }
 
-async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: &str) -> bool {
+fn previous_turns(case: &str, generation: u64) -> Session {
     let mut root = Session::new("ownership", "test-model");
     root.set_root_orchestration_prompt_enabled(case != "off");
-    let mut config = test_config("system");
     for i in 1..generation {
         let previous = SessionMessageEnvelope::user_input(&root.id, ENTRIES);
         root.add_message(previous.to_provider_message().unwrap());
         root.session_inbox_admission_mut().record(previous.id, i);
+        if case.starts_with("read_") && (i == 1 || case != "read_old") {
+            let mut calls = vec![];
+            let mut results = vec![];
+            for file in ["a.rs", "b.rs"] {
+                let id = format!("{i}-{file}");
+                let name = if case == "read_partial" { "a.rs" } else { file };
+                calls.push(ToolCall {
+                    id: id.clone(),
+                    tool_type: "function".into(),
+                    function: FunctionCall {
+                        name: "Read".into(),
+                        arguments: serde_json::json!({"file_path":format!("/vault/src/{name}")})
+                            .to_string(),
+                    },
+                });
+                let mut result = Message::tool_result(&id, "data");
+                result.metadata = Some(serde_json::json!({"tool_name":"Read","success":true}));
+                if file == "b.rs" {
+                    match case {
+                        "read_failed" => result.tool_success = Some(false),
+                        "read_duplicate" => {
+                            calls[1].id = format!("{i}-a.rs");
+                            result.tool_call_id = Some(format!("{i}-a.rs"));
+                        }
+                        "read_mismatch" => result.tool_call_id = Some("other".into()),
+                        "read_compressed" => result.compressed = true,
+                        _ => {}
+                    }
+                }
+                results.push(result);
+            }
+            root.add_message(Message::assistant("", Some(calls)));
+            for result in results {
+                root.add_message(result);
+            }
+        }
         root.add_message(Message::assistant("Complete", None));
     }
+    root
+}
+
+// Invalid transcripts can independently reset the provider prefix during
+// reconciliation. Exercise the eligibility decision before that repair.
+#[test]
+fn incomplete_or_ambiguous_history_cannot_select_local_allocation() {
+    for case in [
+        "read_both",
+        "read_partial",
+        "read_failed",
+        "read_compressed",
+        "read_mismatch",
+        "read_duplicate",
+        "read_old",
+    ] {
+        let root = previous_turns(case, 6);
+        assert_eq!(
+            super::super::input_ownership::covered_locally(&root, &root.messages, 2),
+            case == "read_both",
+            "{case}"
+        );
+    }
+}
+
+async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: &str) -> bool {
+    let mut root = previous_turns(case, generation);
+    let mut config = test_config("system");
     let input = SessionMessageEnvelope::user_input(&root.id, text);
     root.add_message(input.to_provider_message().unwrap());
     if case != "unadmitted" {
@@ -117,6 +182,7 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
                 serde_json::json!(["wait"])
         }
         "initial" | "off" | "unadmitted" | "unscoped" | "other_hint" => {}
+        case if case.starts_with("read_") => {}
         _ => panic!("unknown fixture"),
     }
     config.persistence = Some(Arc::new(Checkpoint(RootActorRuntimeWrite {
@@ -184,22 +250,18 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
             &prepared,
             &tools,
             &LlmStreamFrame {
-                event_tx: &events,
-                cancel_token: &CancellationToken::new(),
-                session_id: "ownership",
-                model: "test-model",
-                provider_name: None,
-                provider_type: None,
-                reasoning_effort: None,
-                output_limit_recovery: None,
-                budget: &TokenBudget::with_safety_margin(
-                    usage.input_tokens + 128 + reserve,
-                    128,
-                    Default::default(),
-                    0,
-                ),
                 observation_progress_hint: (case == "other_hint").then_some("progress"),
-                prompt_memory_exposure: None,
+                ..LlmStreamFrame::test(
+                    &events,
+                    &CancellationToken::new(),
+                    "ownership",
+                    &TokenBudget::with_safety_margin(
+                        usage.input_tokens + 128 + reserve,
+                        128,
+                        Default::default(),
+                        0,
+                    ),
+                )
             },
         ),
     )
@@ -219,16 +281,23 @@ async fn request(case: &str, reserve: u32, generation: u64, text: &str, marker: 
             assert!(note.content.contains("saves time or context"));
             assert!(note.content.contains("If authorized"));
             assert!(note.content.contains("discovery and verification"));
+        } else if marker == LOCAL {
+            assert!(note.content.contains("Follow user limits and assignments"));
+            assert!(note.content.contains("batch parallel Reads locally"));
+            assert!(!note.content.contains("/vault/"));
+            assert!(!wire.iter().any(|row| row.content.contains(BRANCH)));
         } else {
             for condition in [
-                "Follow user limits and assignments. Otherwise batch",
+                "Follow user limits and assignments. Keep one-batch Reads local.",
                 "authorized SubAgent chat within budget",
-                "independent branch needs expertise",
-                "saves more time or context than handoff costs",
-                "Reuse suitable members",
+                "one independent chain you can use without retracing",
+                "Reuse a suitable member",
+                "Give its entry and exact reply fields",
+                "when savings exceed handoff and recheck costs",
             ] {
                 assert!(note.content.contains(condition), "{condition}");
             }
+            assert!(!note.content.contains("batch parallel Reads locally"));
             assert!(!note.content.contains("start one SubAgent chat"));
             assert!(!note.content.contains("/vault/"));
             assert!(!wire.iter().any(|row| row.content.contains(MARKER)));
@@ -298,6 +367,38 @@ async fn separate_entries_compare_local_batches_and_delegation_on_each_new_input
     ] {
         assert!(!request("initial", 4096, 2, text, BRANCH).await, "{text}");
         assert!(!request("initial", 4096, 2, text, MARKER).await, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn allocation_follows_current_entry_shape_without_inferring_intent_from_words() {
+    let _env = isolate_prompt_safe_env_cache().await;
+    // Prior turns in this fixture each had separate entries. New inputs
+    // with known files in one batch must not inherit the chain advice.
+    let flat = "Trace the imports.\n/vault/a.rs /vault/b.rs\n/vault/c.rs /vault/d.rs";
+    for generation in [1, 6] {
+        assert!(!request("initial", 4096, generation, flat, BRANCH).await);
+        assert_eq!(
+            request("initial", 4096, generation, flat, MARKER).await,
+            generation == 1
+        );
+    }
+    let separate = "分别检查两个包\n甲 /vault/a.rs\n乙 /vault/b.rs";
+    assert!(request("initial", 4096, 6, separate, BRANCH).await);
+    assert!(!request("no_chat", 4096, 6, separate, BRANCH).await);
+}
+
+#[tokio::test]
+async fn consider_recent_local_coverage_without_assuming_the_new_inputs_are_the_same() {
+    let _env = isolate_prompt_safe_env_cache().await;
+    let next = "Follow imports\n/vault/new/c.rs\n/vault/new/d.rs";
+    assert!(request("read_both", 4096, 2, next, LOCAL).await);
+    assert!(!request("read_both", 0, 2, next, LOCAL).await);
+    assert!(!request("read_both", 4096, 2, "Single /vault/c.rs", LOCAL).await);
+    let wider = format!("{next}\n/vault/new/e.rs");
+    assert!(request("read_both", 4096, 2, &wider, BRANCH).await);
+    for case in ["read_partial", "read_failed", "read_old"] {
+        assert!(request(case, 4096, 6, next, BRANCH).await, "{case}");
     }
 }
 

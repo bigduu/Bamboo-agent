@@ -60,54 +60,13 @@ impl MiniLoopExecutor for LLMMiniLoopExecutor {
 
         let now = chrono::Utc::now();
         let messages = vec![
-            Message {
-                id: String::new(),
-                role: Role::System,
-                content: "You are a task complexity classifier. Respond with exactly one word: simple, standard, or complex.".to_string(),
-                reasoning: None,
-                reasoning_signature: None,
-                content_parts: None,
-                image_ocr: None,
-                phase: None,
-                tool_calls: None,
-                tool_call_id: None,
-                tool_success: None,
-                compressed: false,
-                compressed_by_event_id: None,
-                never_compress: false,
-                compression_level: 0,
-                created_at: now,
-                metadata: None,
-            },
-            Message {
-                id: String::new(),
-                role: Role::User,
-                content: user_content,
-                reasoning: None,
-                reasoning_signature: None,
-                content_parts: None,
-                image_ocr: None,
-                phase: None,
-                tool_calls: None,
-                tool_call_id: None,
-                tool_success: None,
-                compressed: false,
-                compressed_by_event_id: None,
-                never_compress: false,
-                compression_level: 0,
-                created_at: now,
-                metadata: None,
-            },
+            Message::plain(String::new(), Role::System, "You are a task complexity classifier. Respond with exactly one word: simple, standard, or complex.".to_string(), now),
+            Message::plain(String::new(), Role::User, user_content, now),
         ];
 
         let options = bamboo_llm::provider::LLMRequestOptions {
-            session_id: None,
-            reasoning_effort: None,
-            parallel_tool_calls: None,
-            required_tool: None,
-            responses: None,
             request_purpose: Some("mini_loop".to_string()),
-            cache: None,
+            ..Default::default()
         };
         let timeout_context = self.timeout_context.clone().begin_request();
         let cancel_token = tokio_util::sync::CancellationToken::new();

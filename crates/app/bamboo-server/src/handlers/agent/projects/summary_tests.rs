@@ -1,6 +1,6 @@
 use actix_web::{
     http::{header, StatusCode},
-    test, web, App,
+    test, web,
 };
 use bamboo_agent_core::AgentEvent;
 use bamboo_domain::Session;
@@ -17,12 +17,7 @@ async fn projects_list_reports_indexed_session_counts_and_latest_activity() {
             .await
             .unwrap(),
     );
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::agent_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::agent_routes).await;
     let list_projects = || {
         test::TestRequest::get()
             .peer_addr("127.0.0.1:5700".parse().unwrap())
@@ -112,12 +107,7 @@ async fn project_reads_project_manager_id_only_for_the_owner() {
     let manager = format!("{detail}/manager");
     let owner = "127.0.0.1:5700".parse().unwrap();
     let remote = "198.51.100.42:5700".parse().unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::agent_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::agent_routes).await;
 
     let before: Value = test::call_and_read_body_json(
         &app,

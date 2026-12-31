@@ -1,8 +1,7 @@
 use super::cluster_runtime::EmbeddedBroker;
 use super::init::{
-    build_connect_manager, build_provider_handles_with_injected,
-    build_schedule_manager_with_shutdown, build_spawn_scheduler, init_mcp_manager,
-    init_metrics_service, init_schedule_store, init_skill_manager,
+    build_connect_manager, build_provider_handles_with_injected, build_spawn_scheduler,
+    init_mcp_manager, init_metrics_service, init_schedule_store, init_skill_manager,
     init_storage_with_root_child_budget, load_permission_checker, spawn_session_map_cleanup_task,
 };
 use super::tools::{build_base_tools, build_root_tools};
@@ -83,7 +82,7 @@ fn default_app_state_memory_store(
     {
         let _ = bamboo_home_dir;
         let selection = resolve_jiandu_data_root(std::env::var_os(BAMBOO_JIANDU_DATA_DIR_ENV))
-            .map_err(|message| AppError::InternalError(anyhow::anyhow!(message)))?;
+            .map_err(|message| anyhow::anyhow!(message))?;
         let mode = selection.mode();
         let root = selection.into_path();
         tracing::info!(
@@ -191,6 +190,19 @@ struct StorageReady {
     storage: Arc<dyn Storage>,
     boot_application_inputs: super::config_application::ApplicationInputs,
     config_application: Arc<std::sync::RwLock<super::config_application::ConfigApplicationState>>,
+}
+
+#[cfg(test)]
+impl AppState {
+    pub(crate) async fn for_test(home: impl Into<PathBuf>) -> Self {
+        Self::new(home.into())
+            .await
+            .expect("initialize test app state")
+    }
+
+    pub(crate) async fn test_data(home: impl Into<PathBuf>) -> actix_web::web::Data<Self> {
+        actix_web::web::Data::new(Self::for_test(home).await)
+    }
 }
 
 impl AppState {
@@ -615,13 +627,11 @@ impl AppState {
                 "failed to prune expired session-create operation receipts"
             ),
         }
-        let project_store = Arc::new(bamboo_projects::ProjectStore::open(&data_dir).map_err(
-            |error| {
-                AppError::InternalError(anyhow::anyhow!(
-                    "failed to initialize Project registry: {error}"
-                ))
-            },
-        )?);
+        let project_store = Arc::new(
+            bamboo_projects::ProjectStore::open(&data_dir).map_err(|error| {
+                anyhow::anyhow!("failed to initialize Project registry: {error}")
+            })?,
+        );
         let persistence = Arc::new(LockedSessionStore::new(storage.clone()));
         let file_session_inbox = Arc::new(bamboo_storage::FileSessionInbox::new(
             session_store.clone(),
@@ -841,20 +851,14 @@ impl AppState {
         let account_sink = init_account_event_sink(data_dir.join("events"))
             .await
             .map_err(|e| {
-                AppError::InternalError(anyhow::anyhow!(
-                    "failed to initialize account change-feed journal: {e}"
-                ))
+                anyhow::anyhow!("failed to initialize account change-feed journal: {e}")
             })?;
         let project_resource_watcher = super::project_watcher::ProjectResourceWatcher::start(
             project_store.clone(),
             account_sink.clone(),
             std::time::Duration::from_millis(120),
         )
-        .map_err(|error| {
-            AppError::InternalError(anyhow::anyhow!(
-                "failed to start Project resource watcher: {error}"
-            ))
-        })?;
+        .map_err(|error| anyhow::anyhow!("failed to start Project resource watcher: {error}"))?;
 
         // Build one creation service before shared tools. Both the generic
         // caller port and Supervisor controls retain this same durable writer.
@@ -942,11 +946,11 @@ impl AppState {
             permission_checker.permission_config(),
         )
         .await
-        .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?
+        .map_err(|error| anyhow::anyhow!(error))?
         .with_project_scope(project_store.clone(), workspace_resolver.clone());
         workflow_workspace_scope_guard
             .bind(&workflow_runs)
-            .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?;
+            .map_err(|error| anyhow::anyhow!(error))?;
 
         // Idle-evict completed runners together with their paired session event
         // senders (issue #346). Spawned here (not next to `agent_runners`) so it
@@ -1009,9 +1013,7 @@ impl AppState {
                 data_dir.join("approvals/child-approvals-v1.json"),
             )
             .map_err(|error| {
-                AppError::InternalError(anyhow::anyhow!(
-                    "failed to initialize durable child approvals: {error}"
-                ))
+                anyhow::anyhow!("failed to initialize durable child approvals: {error}")
             })?;
         for event in restart_approval_events {
             account_sink.record(event.session_id(), &event);
@@ -1099,14 +1101,7 @@ impl AppState {
             bamboo_engine::auto_dream::MemoryMaintenanceAdmission::for_host(&mcp_proxy_shutdown);
         let managed_update_runtime = managed_lifecycle_hooks.map(|lifecycle_hooks| {
             super::planned_update::ManagedUpdateRuntime {
-                boot_refusal: super::planned_update::unsupported_host_routes(
-                    &config_snapshot,
-                    false,
-                ),
-                immediate_boot_refusal: super::planned_update::unsupported_host_routes(
-                    &config_snapshot,
-                    true,
-                ),
+                routes: super::planned_update::HostRoutes::capture(&config_snapshot),
                 memory: memory_maintenance_admission.clone(),
                 lifecycle_hooks,
             }
@@ -1275,27 +1270,38 @@ impl AppState {
             )))
             .await;
 
-        let schedule_manager = build_schedule_manager_with_shutdown(
-            schedule_store.clone(),
+        let schedule_runtime = crate::schedule_app::manager::ScheduleRuntime::new(
             non_http_agent.clone(),
-            tools_with_task.clone(),
-            permission_checker.permission_config(),
-            sessions.clone(),
-            agent_runners.clone(),
-            session_event_senders.clone(),
-            persistence.clone(),
             config.clone(),
             provider_registry.clone(),
-            Some(data_dir.clone()),
-            Some(account_sink.inbox()),
-            Some(account_sink.clone()),
-            notification_relay_deps.clone(),
-            project_store.clone(),
-            workspace_resolver.clone(),
-            workflow_runs.clone(),
-            Some(child_completion_coordinator.clone()),
-            mcp_proxy_shutdown.clone(),
         );
+        let schedule_manager = Arc::new(super::ScheduleManager::new_with_shutdown(
+            crate::schedule_app::ScheduleContext {
+                schedule_store: schedule_store.clone(),
+                workflow_runs: Some(workflow_runs.clone()),
+                agent: schedule_runtime.agent,
+                tools: tools_with_task.clone(),
+                permission_config: permission_checker.permission_config(),
+                sessions_cache: sessions.clone(),
+                agent_runners: agent_runners.clone(),
+                session_event_senders: session_event_senders.clone(),
+                account_feed_inbox: Some(account_sink.inbox()),
+                root_account_sink: Some(account_sink.clone()),
+                persistence: persistence.clone(),
+                app_data_dir: Some(data_dir.clone()),
+                trigger_engine: crate::schedule_app::default_trigger_engine(),
+                project_store: project_store.clone(),
+                workspace_resolver: workspace_resolver.clone(),
+                notification_relay: notification_relay_deps.clone(),
+                resolve_run_config: schedule_runtime.resolve_run_config,
+            },
+            mcp_proxy_shutdown.clone(),
+            Some((
+                child_completion_coordinator.clone(),
+                config.clone(),
+                provider_registry.clone(),
+            )),
+        ));
 
         let ledger_store = account_sink.ledger_store(data_dir.clone());
         let dream = bamboo_engine::auto_dream::AutoDreamContext {
@@ -1665,7 +1671,7 @@ impl AppState {
                 workspace_resolver.clone(),
             )
             .await
-            .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?,
+            .map_err(|error| anyhow::anyhow!(error))?,
         );
         // Connect starts from the boot platform snapshot before config watching begins.
         config_application
@@ -1682,10 +1688,10 @@ impl AppState {
         let child_adapter = new_child_adapter();
         workflow_runs
             .bind_child_adapter(child_adapter.clone())
-            .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?;
+            .map_err(|error| anyhow::anyhow!(error))?;
         agent
             .bind_team_observer(child_adapter.clone())
-            .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?;
+            .map_err(|error| anyhow::anyhow!(error))?;
         let guardian_spawner: Arc<dyn bamboo_engine::GuardianSpawner> = child_adapter.clone();
         tickets.bind_adapter(child_adapter.clone());
         tickets.bind_messenger(session_messenger.clone());
@@ -1801,6 +1807,7 @@ impl AppState {
             credential_store,
             fabric_deployer,
             cluster_runtime,
+            pairing: Default::default(),
             provider: provider_lock,
             provider_handle,
             initial_injected_provider,
@@ -1940,12 +1947,10 @@ pub(super) async fn maybe_embed_broker(
     // Set the endpoint IN MEMORY ONLY — `subagents.broker` is `#[serde(skip)]`, so
     // this ephemeral loopback port is regenerated every boot and never touches disk.
     config.subagents_mut().broker = Some(bamboo_config::BrokerClientConfig {
-        tls_ca_cert: None,
         endpoint: format!("ws://127.0.0.1:{port}"),
         token,
-        token_encrypted: None,
-        credential_ref: None,
         configured: false,
+        ..Default::default()
     });
     tracing::info!(port, "embedded mailbox bus (broker) started in-process");
     Some(EmbeddedBroker::new(task, gc_task))
@@ -2017,7 +2022,7 @@ mod boot_model_limits_tests {
         let path = home.path().join("model_limits.json");
         std::fs::write(&path, serde_json::to_vec(&limits).unwrap()).unwrap();
 
-        let state = AppState::new(home.path().into()).await.unwrap();
+        let state = AppState::for_test(home.path()).await;
         let section = &state
             .config_facade
             .as_ref()
@@ -2054,7 +2059,7 @@ mod fabric_boot_reconcile_tests {
     async fn restart_reconcile_keeps_runtime_process_facade_and_disk_on_one_revision() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x7b; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let first = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let first = AppState::for_test(dir.path()).await;
         first
             .update_cluster_fabric_credentials(
                 0,
@@ -2094,7 +2099,7 @@ mod fabric_boot_reconcile_tests {
         );
         drop(first);
 
-        let restarted = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let restarted = AppState::for_test(dir.path()).await;
         let process_snapshot = restarted
             .config_facade
             .as_ref()
@@ -2327,12 +2332,10 @@ mod broker_embed_tests {
         let mut config = Config::default();
         config.subagents_mut().fabric_dir = Some("stale-discovery".into());
         config.subagents_mut().broker = Some(bamboo_config::BrokerClientConfig {
-            tls_ca_cert: None,
             endpoint: "ws://127.0.0.1:1".into(),
             token: "stale-runtime-token".into(),
-            token_encrypted: None,
-            credential_ref: None,
             configured: false,
+            ..Default::default()
         });
         assert!(maybe_embed_broker(&mut config, dir.path()).await.is_none());
         assert!(config.subagents().broker.is_none());

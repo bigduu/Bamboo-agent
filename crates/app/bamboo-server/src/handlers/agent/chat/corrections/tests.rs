@@ -1,5 +1,5 @@
 use super::*;
-use actix_web::{test, App};
+use actix_web::test;
 use bamboo_domain::Message;
 use bamboo_memory::memory_store::{ExposedLesson, LessonExposure, MemoryScope};
 use serde_json::Value;
@@ -23,12 +23,7 @@ async fn host_owner_only_rejects_forged_feedback_and_edited_replies() {
     session.add_message(reply.clone());
     session.metadata.insert("lessons".into(), "forged".into());
     state.storage.save_session(&session).await.unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let url = format!(
         "/api/v1/sessions/{}/messages/{}/corrections",
         session.id, reply.id
@@ -142,12 +137,7 @@ async fn signed_correction_http() {
         .unwrap();
     app_state.memory_store = store.clone();
     let state = web::Data::new(app_state);
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let scope = MemoryScope::Global;
     let mut times = Vec::new();
     for n in 0..10 {

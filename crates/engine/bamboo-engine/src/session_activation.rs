@@ -1796,22 +1796,22 @@ impl SessionActivationRouter {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .ok_or_else(|| {
-                bamboo_domain::SessionInboxError::InvalidClaim("scoped Loop Inbox missing".into())
+                bamboo_domain::SessionInboxError::invalid_claim("scoped Loop Inbox missing")
             })?;
         binding
             .validate()
             .map_err(bamboo_domain::SessionInboxError::InvalidClaim)?;
         if execution_cancel.is_cancelled() || host_stop.is_cancelled() {
-            return Err(bamboo_domain::SessionInboxError::InvalidClaim(
-                "Loop owner is stopped".into(),
+            return Err(bamboo_domain::SessionInboxError::invalid_claim(
+                "Loop owner is stopped",
             ));
         }
         if !ownership.matches_router(self)
             || ownership.target_session_id != binding.target_session_id
             || ownership.run_id != binding.owner_run_id
         {
-            return Err(bamboo_domain::SessionInboxError::InvalidClaim(
-                "Loop owner proof mismatch".into(),
+            return Err(bamboo_domain::SessionInboxError::invalid_claim(
+                "Loop owner proof mismatch",
             ));
         }
         let _publication = self.lock_publication(&binding.target_session_id).await;
@@ -1827,20 +1827,18 @@ impl SessionActivationRouter {
                     && owner.session_created_at == Some(binding.target_created_at)
             })
             .ok_or_else(|| {
-                bamboo_domain::SessionInboxError::InvalidClaim(
-                    "Loop owner is no longer current".into(),
-                )
+                bamboo_domain::SessionInboxError::invalid_claim("Loop owner is no longer current")
             })?;
         // Tokens can be cancelled while waiting for the publication fence.
         if execution_cancel.is_cancelled() || host_stop.is_cancelled() {
-            return Err(bamboo_domain::SessionInboxError::InvalidClaim(
-                "Loop owner stopped during grant binding".into(),
+            return Err(bamboo_domain::SessionInboxError::invalid_claim(
+                "Loop owner stopped during grant binding",
             ));
         }
         if let Some(old) = &owner.scoped_loop {
             if old.binding != binding || old.stopped() {
-                return Err(bamboo_domain::SessionInboxError::InvalidClaim(
-                    "different or stopped Loop grant already bound".into(),
+                return Err(bamboo_domain::SessionInboxError::invalid_claim(
+                    "different or stopped Loop grant already bound",
                 ));
             }
             // Idempotency must not replace the original stop/cancel tokens.
@@ -1850,8 +1848,8 @@ impl SessionActivationRouter {
         if !inbox
             .bind_scoped_transport_runtime(Arc::downgrade(&runtime), self.runtime_instance.clone())
         {
-            return Err(bamboo_domain::SessionInboxError::InvalidClaim(
-                "scoped Inbox belongs to another live runtime or is unsupported".into(),
+            return Err(bamboo_domain::SessionInboxError::invalid_claim(
+                "scoped Inbox belongs to another live runtime or is unsupported",
             ));
         }
         owner.scoped_loop = Some(SupervisorLoopGrant {
@@ -2770,16 +2768,14 @@ impl SessionActivationPort for SessionActivationRouter {
             .get(target)
             .and_then(|state| state.owner.as_ref())
             .filter(|owner| !owner.finalizing && owner.registrations > 0)
-            .ok_or_else(|| {
-                bamboo_domain::SessionInboxError::InvalidClaim("no live Loop owner".into())
-            })?;
+            .ok_or_else(|| bamboo_domain::SessionInboxError::invalid_claim("no live Loop owner"))?;
         let grant = owner
             .scoped_loop
             .as_ref()
             .filter(|grant| !grant.stopped())
             .ok_or_else(|| {
-                bamboo_domain::SessionInboxError::InvalidClaim(
-                    "host did not grant Supervisor Loop control".into(),
+                bamboo_domain::SessionInboxError::invalid_claim(
+                    "host did not grant Supervisor Loop control",
                 )
             })?;
         let binding = &grant.binding;
@@ -2795,8 +2791,8 @@ impl SessionActivationPort for SessionActivationRouter {
             || (expected_link_revision.is_none()
                 && action != bamboo_domain::LoopControlAction::Status)
         {
-            return Err(bamboo_domain::SessionInboxError::InvalidClaim(
-                "live Loop grant observation mismatch".into(),
+            return Err(bamboo_domain::SessionInboxError::invalid_claim(
+                "live Loop grant observation mismatch",
             ));
         }
         Ok(binding.clone())
@@ -2997,6 +2993,7 @@ impl SessionActivationRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bamboo_infrastructure::test_support::within_secs;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::{Barrier, Notify};
 
@@ -3008,7 +3005,7 @@ mod tests {
         use bamboo_storage::{FileSessionInbox, SessionStoreV2};
 
         let temp = tempfile::TempDir::new().unwrap();
-        let store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(temp.path()).await;
         store
             .save_session(&Session::new("target", "model"))
             .await
@@ -3075,7 +3072,7 @@ mod tests {
         use bamboo_storage::{FileSessionInbox, SessionStoreV2};
 
         let temp = tempfile::TempDir::new().unwrap();
-        let store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(temp.path()).await;
         store
             .save_session(&Session::new("target", "model"))
             .await
@@ -3179,7 +3176,7 @@ mod tests {
             [(false, false), (true, false), (false, true), (true, true)]
         {
             let temp = tempfile::TempDir::new().unwrap();
-            let store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+            let store = SessionStoreV2::shared_for_test(temp.path()).await;
             store
                 .save_session(&Session::new("parent", "model"))
                 .await
@@ -3199,7 +3196,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let reopened_store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+            let reopened_store = SessionStoreV2::shared_for_test(temp.path()).await;
             let restarted = Arc::new(FileSessionInbox::new(
                 reopened_store,
                 SessionInboxLimits::default(),
@@ -3278,7 +3275,7 @@ mod tests {
         use bamboo_storage::{FileSessionInbox, SessionStoreV2};
         for with_older_sibling in [false, true] {
             let temp = tempfile::TempDir::new().unwrap();
-            let store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+            let store = SessionStoreV2::shared_for_test(temp.path()).await;
             store
                 .save_session(&Session::new("parent", "model"))
                 .await
@@ -3404,7 +3401,7 @@ mod tests {
         use bamboo_storage::{FileSessionInbox, SessionStoreV2};
         for abandon in [false, true] {
             let temp = tempfile::TempDir::new().unwrap();
-            let store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+            let store = SessionStoreV2::shared_for_test(temp.path()).await;
             store
                 .save_session(&Session::new("parent", "model"))
                 .await
@@ -3469,10 +3466,7 @@ mod tests {
                 SessionActivationDisposition::ActivationCoalesced
             );
             release.notify_one();
-            let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), finalizing)
-                .await
-                .unwrap()
-                .unwrap();
+            let outcome = within_secs(2, finalizing).await.unwrap();
             assert_eq!(
                 outcome,
                 (!abandon).then_some(SessionActivationDisposition::ActivationReserved)
@@ -3577,7 +3571,7 @@ mod tests {
         use bamboo_storage::{FileSessionInbox, SessionStoreV2};
 
         let temp = tempfile::TempDir::new().unwrap();
-        let store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(temp.path()).await;
         for id in ["active", "manual"] {
             store
                 .save_session(&Session::new(id, "model"))
@@ -3631,10 +3625,7 @@ mod tests {
         assert_eq!(spawner.reservations.load(Ordering::SeqCst), 0);
 
         drop(update);
-        let manual = tokio::time::timeout(std::time::Duration::from_secs(5), manual)
-            .await
-            .unwrap()
-            .unwrap();
+        let manual = within_secs(5, manual).await.unwrap();
         assert!(router.owns_run("manual", "fresh").await);
         assert_eq!(
             router
@@ -4836,7 +4827,7 @@ mod tests {
             SessionActivationDisposition::ActiveNotified
                 | SessionActivationDisposition::ActivationCoalesced
         ));
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        within_secs(1, async {
             loop {
                 if router.states.lock().await["session"]
                     .owner
@@ -4849,8 +4840,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert_eq!(
             router.request_activation("session", 8).await.unwrap(),
             SessionActivationDisposition::ActivationCoalesced
@@ -4891,11 +4881,7 @@ mod tests {
             Session, SessionActivationPolicy, SessionInboxLimits, SessionMessageEnvelope, Storage,
         };
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().into())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
         store
             .save_session(&Session::new("selected", "model"))
             .await
@@ -4936,13 +4922,12 @@ mod tests {
                 "abandon" => selected.abandon().await,
                 _ => drop(selected),
             }
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            within_secs(2, async {
                 while router.current_run_id("selected").await.is_some() {
                     tokio::task::yield_now().await;
                 }
             })
-            .await
-            .unwrap();
+            .await;
             assert_eq!(spawner.reservations.load(Ordering::SeqCst), 0, "{mode}");
             assert_eq!(spawner.launches.load(Ordering::SeqCst), 0);
             assert_eq!(inbox.inspect("selected").await.unwrap().pending, 1);
@@ -4985,13 +4970,12 @@ mod tests {
                     "abandon" => selected.abandon().await,
                     _ => drop(selected),
                 }
-                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                within_secs(2, async {
                     while spawner.reservations.load(Ordering::SeqCst) == 0 {
                         tokio::task::yield_now().await;
                     }
                 })
-                .await
-                .unwrap();
+                .await;
                 assert_eq!(
                     spawner.reservations.load(Ordering::SeqCst),
                     1,
@@ -5016,13 +5000,12 @@ mod tests {
         assert!(futures::poll!(finish.as_mut()).is_pending());
         drop(finish);
         drop(lock);
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        within_secs(2, async {
             while router.current_run_id("selected").await.is_some() {
                 tokio::task::yield_now().await;
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert_eq!(spawner.reservations.load(Ordering::SeqCst), 0);
         assert_eq!(inbox.inspect("selected").await.unwrap().pending, 1);
     }
@@ -5039,11 +5022,7 @@ mod tests {
         async fn new() -> Self {
             use bamboo_domain::{Session, SessionInboxLimits, Storage};
             let temp = tempfile::tempdir().unwrap();
-            let store = Arc::new(
-                bamboo_storage::SessionStoreV2::new(temp.path().into())
-                    .await
-                    .unwrap(),
-            );
+            let store = bamboo_storage::SessionStoreV2::shared_for_test(temp.path()).await;
             let target = Session::new("target", "model");
             let source = Session::new_child_of("sender", &target, "model", "task");
             store.save_session(&target).await.unwrap();
@@ -5106,9 +5085,7 @@ mod tests {
                     Some((entered.clone(), release.clone()));
                 let registration = registration.take().unwrap();
                 race = Some(tokio::spawn(async move { registration.finish(0).await }));
-                tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
-                    .await
-                    .unwrap();
+                within_secs(2, entered.notified()).await;
             }
             let receipt = fixture
                 .messenger
@@ -5187,7 +5164,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(claims.len(), 1);
-        let mut saved = fixture.store.load_session("target").await.unwrap().unwrap();
+        let mut saved = fixture.store.expect_session("target").await;
         saved.add_message(claims[0].envelope.to_provider_message().unwrap());
         fixture.store.save_session(&saved).await.unwrap();
         fixture.inbox.ack("target", &claims[0]).await.unwrap();
@@ -5200,7 +5177,7 @@ mod tests {
             None
         );
         assert_eq!(fixture.spawner.reservations.load(Ordering::SeqCst), 0);
-        let saved = fixture.store.load_session("target").await.unwrap().unwrap();
+        let saved = fixture.store.expect_session("target").await;
         assert_eq!(
             saved
                 .messages
@@ -5262,7 +5239,7 @@ mod tests {
                     .await
                     .unwrap()
                     .remove(0);
-                let mut saved = fixture.store.load_session("target").await.unwrap().unwrap();
+                let mut saved = fixture.store.expect_session("target").await;
                 saved.add_message(claim.envelope.to_provider_message().unwrap());
                 saved
                     .session_inbox_admission_mut()

@@ -544,11 +544,7 @@ mod tests {
             run(&server, 20).await,
             WorkTextReply::Complete {
                 text: Some("advice".into()),
-                exact_usage: Some(TokenUsage {
-                    prompt_tokens: 12,
-                    completion_tokens: 3,
-                    total_tokens: 15,
-                }),
+                exact_usage: Some(TokenUsage::from_counts(12, 3)),
             }
         );
         let requests = server.received_requests().await.unwrap();
@@ -787,11 +783,7 @@ mod tests {
             reasoning_reply,
             WorkTextReply::Complete {
                 text: None,
-                exact_usage: Some(TokenUsage {
-                    prompt_tokens: 726,
-                    completion_tokens: 4,
-                    total_tokens: 730
-                })
+                exact_usage: Some(TokenUsage::from_counts(726, 4))
             }
         );
         assert!(reasoning.reasoning_seen);
@@ -802,11 +794,7 @@ mod tests {
             text_reply,
             WorkTextReply::Complete {
                 text: Some(ordinary.into()),
-                exact_usage: Some(TokenUsage {
-                    prompt_tokens: 726,
-                    completion_tokens: 4,
-                    total_tokens: 730
-                })
+                exact_usage: Some(TokenUsage::from_counts(726, 4))
             }
         );
         assert!(!text.reasoning_seen);
@@ -856,11 +844,7 @@ mod tests {
                 reply,
                 WorkTextReply::Complete {
                     text: (content.len() <= MAX_TEXT_BYTES).then_some(content),
-                    exact_usage: Some(TokenUsage {
-                        prompt_tokens: 12,
-                        completion_tokens: 3,
-                        total_tokens: 15
-                    }),
+                    exact_usage: Some(TokenUsage::from_counts(12, 3)),
                 }
             );
         }

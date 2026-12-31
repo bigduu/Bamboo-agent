@@ -29,6 +29,12 @@ fn has_read_receipt(suffix: &str, remaining: usize) -> Option<()> {
             return None;
         }
         expected["consecutive_reads"] = json!(count);
+        if receipt["first_path_mentioned"] == true {
+            expected["first_path_mentioned"] = json!(true);
+            if receipt["linked_reads"] == true {
+                expected["linked_reads"] = json!(true);
+            }
+        }
     }
     if receipt["path_in_assignment"] == true {
         expected["path_in_assignment"] = json!(true);
@@ -178,6 +184,58 @@ fn compact_child_notice_preserves_complete_frames_and_legacy_receipts_only() {
         assert_eq!(result["child_text"], answer);
         assert!(result["host_observation"]["terminal_ref"].is_object());
         assert!(result["host_observation"].get("terminal_source").is_none());
+    }
+}
+
+#[test]
+fn first_path_hint_needs_the_exact_final_series_receipt() {
+    let receipt =
+        json!({"read_succeeded":true, "consecutive_reads":4, "first_path_mentioned":true});
+    let hint = read_guidance(&receipt, 0);
+    let framed = |r: &Value| format!("{READ_RECEIPT_PREFIX}{r}. {hint}");
+    assert!(has_read_receipt(&framed(&receipt), 0).is_some());
+    assert!(has_read_receipt(&framed(&receipt), 1).is_none());
+    // The same typed reply must still fit at the delivery budget boundary,
+    // both as a message and as the escaped copy inside a provider envelope.
+    let old = json!({"read_succeeded":true,"consecutive_reads":4});
+    let mut baseline = format!("{READ_RECEIPT_PREFIX}{old}. {}", read_guidance(&old, 0));
+    let mut current = framed(&receipt);
+    for _ in 0..3 {
+        assert!(current.len() <= baseline.len());
+        baseline = json!(baseline).to_string();
+        current = json!(current).to_string();
+    }
+    for changed in [
+        json!({"read_succeeded":true, "first_path_mentioned":true}),
+        json!({"read_succeeded":true, "consecutive_reads":1, "first_path_mentioned":true}),
+        json!({"read_succeeded":true, "consecutive_reads":4}),
+        json!({"read_succeeded":true, "consecutive_reads":4, "first_path_mentioned":"true"}),
+    ] {
+        assert!(has_read_receipt(&framed(&changed), 0).is_none());
+    }
+}
+
+#[test]
+fn linked_reads_require_a_final_entry_receipt_and_fit_its_budget() {
+    let entry = json!({"read_succeeded":true, "consecutive_reads":4, "first_path_mentioned":true});
+    let mut linked = entry.clone();
+    linked["linked_reads"] = json!(true);
+    let hint = read_guidance(&linked, 0);
+    let framed = |r: &Value| format!("{READ_RECEIPT_PREFIX}{r}. {hint}");
+    assert!(has_read_receipt(&framed(&linked), 0).is_some());
+    assert!(has_read_receipt(&framed(&linked), 1).is_none());
+    assert!(has_read_receipt(&framed(&entry), 0).is_none());
+    for field in ["first_path_mentioned", "consecutive_reads", "linked_reads"] {
+        let mut changed = linked.clone();
+        changed[field] = json!("true");
+        assert!(has_read_receipt(&framed(&changed), 0).is_none());
+    }
+    let mut original = format!("{READ_RECEIPT_PREFIX}{entry}. {}", read_guidance(&entry, 0));
+    let mut current = framed(&linked);
+    for _ in 0..3 {
+        assert!(current.len() <= original.len());
+        original = json!(original).to_string();
+        current = json!(current).to_string();
     }
 }
 

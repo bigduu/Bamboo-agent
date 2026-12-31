@@ -5,6 +5,7 @@ use actix_web::{
 };
 
 use crate::app_state::AppState;
+use crate::error::json_error;
 use crate::handlers::settings::{bootstrap_access_snapshot, BootstrapRequestState};
 use crate::services::named_agent_catalog::{self, CatalogError};
 
@@ -30,14 +31,10 @@ pub async fn handler(
     );
     drop(config);
     if codex || !authenticated {
-        return HttpResponse::Unauthorized().json(serde_json::json!({
-            "error": crate::error::error_value("host_authentication_required")
-        }));
+        return json_error(StatusCode::UNAUTHORIZED, "host_authentication_required");
     }
     if !req.query_string().is_empty() {
-        return HttpResponse::BadRequest().json(serde_json::json!({
-            "error": crate::error::error_value("invalid_catalog_selector")
-        }));
+        return json_error(StatusCode::BAD_REQUEST, "invalid_catalog_selector");
     }
     match named_agent_catalog::discover(&state, &path.into_inner()).await {
         Ok(catalog) => HttpResponse::Ok()

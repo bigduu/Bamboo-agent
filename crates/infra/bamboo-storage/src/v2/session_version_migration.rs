@@ -1,6 +1,7 @@
 //! Explicit, idle-only behavior-stamp migration. This is a Host operation,
 //! never an ordinary checkpoint, model capability, or automatic legacy load.
 use super::*;
+use bamboo_domain::is_lowercase_hex_64;
 use bamboo_domain::{
     ActorDirectoryEntry, ActorLogicalState, AgentRuntimeState, AgentStatusState,
     AGENT_RUNTIME_STATE_VERSION, CURRENT_SESSION_VERSION,
@@ -33,8 +34,8 @@ pub struct SessionVersionMigrationRequest {
 impl SessionVersionMigrationRequest {
     pub fn valid(&self) -> bool {
         Uuid::parse_str(&self.operation_id).is_ok_and(|id| id.to_string() == self.operation_id)
-            && digest_valid(&self.birth_token)
-            && digest_valid(&self.expected_snapshot_sha256)
+            && is_lowercase_hex_64(&self.birth_token)
+            && is_lowercase_hex_64(&self.expected_snapshot_sha256)
     }
 }
 
@@ -126,10 +127,7 @@ impl Pair {
 }
 
 fn invalid(error: impl std::fmt::Display) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("Session version migration: {error}"),
-    )
+    crate::invalid_data(format!("Session version migration: {error}"))
 }
 fn pending() -> io::Error {
     io::Error::new(
@@ -137,12 +135,7 @@ fn pending() -> io::Error {
         "Session version migration recovery is required",
     )
 }
-fn digest_valid(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
+
 fn pair_digest(main: &[u8], runtime: &[u8]) -> String {
     let mut hash = Sha256::new();
     hash.update(b"session-version-migration-pair-v1\0");
@@ -633,7 +626,7 @@ impl SessionStoreV2 {
             || receipt.source_version != receipt.request.expected_session_version
             || receipt.birth_token != receipt.request.birth_token
             || receipt.before_sha256 != receipt.request.expected_snapshot_sha256
-            || !digest_valid(&receipt.after_sha256)
+            || !is_lowercase_hex_64(&receipt.after_sha256)
         {
             return Err(invalid("invalid committed migration receipt"));
         }

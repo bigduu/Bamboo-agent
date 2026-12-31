@@ -120,10 +120,7 @@ fn operation_io_error_response(io_error: std::io::Error) -> HttpResponse {
 
     match io_error.kind() {
         std::io::ErrorKind::Unsupported => {
-            if io_error
-                .get_ref()
-                .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>())
-            {
+            if bamboo_domain::SessionAuthorityConflict::is_cause_of(&io_error) {
                 tracing::warn!(%io_error, "Root mode protected context mutation rejected");
                 operation_error(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -255,7 +252,8 @@ pub async fn recover_root_mode(
 
 #[cfg(test)]
 mod tests {
-    use actix_web::{http::StatusCode, test, web, App};
+    use crate::test_http::TestApp as _;
+    use actix_web::{http::StatusCode, test};
     use bamboo_agent_core::Session;
     use serde_json::Value;
 
@@ -266,62 +264,37 @@ mod tests {
     #[actix_web::test]
     async fn ultra_mode_reuses_terminal_proof_and_exposes_its_temporal_meaning() {
         let home = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(home.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(home.path()).await;
         let mut root = Session::new("ultra-mode-http", "test-model");
         root.reasoning_effort = Some(bamboo_domain::ReasoningEffort::Max);
         state.save_and_cache_session(&mut root).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let base = format!("/api/v1/sessions/{}", root.id);
         let operation_id = format!("0:{}", uuid::Uuid::new_v4());
         let operation = format!("{base}/root-mode-operations/{operation_id}");
         let body = serde_json::json!({"birth_token": root.root_mode_birth_token(), "expected_epoch": 0, "thinking_mode": "ultra"});
-        let selected: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::post()
-                .uri(&operation)
-                .set_json(&body)
-                .to_request(),
-        )
-        .await;
+        let selected: Value =
+            test::call_and_read_body_json(&app, crate::test_http::post_json(&operation, &body))
+                .await;
         assert_eq!(selected["status"], "committed");
         assert_eq!(selected["thinking_mode_at_completion"], "ultra");
         assert!(selected.get("thinking_mode").is_none());
-        let restarted = web::Data::new(AppState::new(home.path().to_path_buf()).await.unwrap());
-        let app = test::init_service(
-            App::new()
-                .app_data(restarted.clone())
-                .configure(configure_routes),
-        )
-        .await;
-        let detail: Value =
-            test::call_and_read_body_json(&app, test::TestRequest::get().uri(&base).to_request())
-                .await;
+        let restarted = AppState::test_data(home.path()).await;
+        let app = crate::test_http::app(restarted.clone(), configure_routes).await;
+        let detail: Value = app.get_json(&base).await;
         assert_eq!(detail["session"]["thinking_mode"], "ultra");
         assert_eq!(detail["session"]["reasoning_effort"], "max");
         let next = format!("{base}/root-mode-operations/1:{}", uuid::Uuid::new_v4());
         let standard = serde_json::json!({"birth_token": root.root_mode_birth_token(), "expected_epoch": 1, "thinking_mode": "standard", "enabled": false});
-        let changed: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::post()
-                .uri(&next)
-                .set_json(&standard)
-                .to_request(),
-        )
-        .await;
+        let changed: Value =
+            test::call_and_read_body_json(&app, crate::test_http::post_json(&next, &standard))
+                .await;
         assert_eq!(changed["thinking_mode_at_completion"], "standard");
         // An old canonical request can recover using its legacy representation.
         let legacy = serde_json::json!({"birth_token": root.root_mode_birth_token(), "expected_epoch": 0, "enabled": true});
         let historical: Value = test::call_and_read_body_json(
             &app,
-            test::TestRequest::post()
-                .uri(&format!("{operation}/recover"))
-                .set_json(&legacy)
-                .to_request(),
+            crate::test_http::post_json(&format!("{operation}/recover"), &legacy),
         )
         .await;
         assert_eq!(historical["thinking_mode_at_completion"], "ultra");
@@ -329,23 +302,12 @@ mod tests {
             "{base}/root-mode-operations/0:{}/recover",
             uuid::Uuid::new_v4()
         );
-        let successor: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::post()
-                .uri(&stale)
-                .set_json(&body)
-                .to_request(),
-        )
-        .await;
+        let successor: Value =
+            test::call_and_read_body_json(&app, crate::test_http::post_json(&stale, &body)).await;
         assert_eq!(successor["status"], "fenced_by_successor");
         assert_eq!(successor["current_thinking_mode"], "standard");
         assert!(successor.get("thinking_mode_at_completion").is_none());
-        let durable_before = restarted
-            .storage
-            .load_session(&root.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable_before = restarted.storage.expect_session(&root.id).await;
         for selector in [
             serde_json::json!({}),
             serde_json::json!({"thinking_mode": "ultra", "enabled": false}),
@@ -355,17 +317,12 @@ mod tests {
             let mut invalid = selector;
             invalid["birth_token"] = root.root_mode_birth_token().into();
             invalid["expected_epoch"] = 2.into();
-            let response = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri(&format!(
-                        "{base}/root-mode-operations/2:{}",
-                        uuid::Uuid::new_v4()
-                    ))
-                    .set_json(&invalid)
-                    .to_request(),
-            )
-            .await;
+            let response = app
+                .post_json(
+                    &format!("{base}/root-mode-operations/2:{}", uuid::Uuid::new_v4()),
+                    &invalid,
+                )
+                .await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
         for mode in [
@@ -374,39 +331,28 @@ mod tests {
             Value::Null,
             serde_json::json!(7),
         ] {
-            let response = test::call_service(
-                &app,
-                test::TestRequest::patch()
-                    .uri(&base)
-                    .set_json(serde_json::json!({"thinking_mode": mode, "title": "must not write"}))
-                    .to_request(),
-            )
-            .await;
+            let response = app
+                .patch_json(
+                    &base,
+                    serde_json::json!({"thinking_mode": mode, "title": "must not write"}),
+                )
+                .await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             let error: Value = test::read_body_json(response).await;
             assert_eq!(error["error"]["code"], "root_mode_operation_required");
         }
-        let durable_after = restarted
-            .storage
-            .load_session(&root.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable_after = restarted.storage.expect_session(&root.id).await;
         assert_eq!(
             serde_json::to_value(durable_after).unwrap(),
             serde_json::to_value(durable_before).unwrap()
         );
-        let detail: Value =
-            test::call_and_read_body_json(&app, test::TestRequest::get().uri(&base).to_request())
-                .await;
+        let detail: Value = app.get_json(&base).await;
         assert_eq!(detail["session"]["thinking_mode"], "standard");
         assert_eq!(detail["session"]["reasoning_effort"], "max");
         let mut child =
             Session::new_child_of("ultra-mode-child-http", &root, "test-model", "child");
         restarted.save_and_cache_session(&mut child).await;
-        let response = test::call_service(&app, test::TestRequest::post()
-            .uri(&format!("/api/v1/sessions/{}/root-mode-operations/0:{}", child.id, uuid::Uuid::new_v4()))
-            .set_json(serde_json::json!({"birth_token": child.root_mode_birth_token(), "expected_epoch":0, "thinking_mode":"ultra"})).to_request()).await;
+        let response = app.post_json(&format!("/api/v1/sessions/{}/root-mode-operations/0:{}", child.id, uuid::Uuid::new_v4()), serde_json::json!({"birth_token": child.root_mode_birth_token(), "expected_epoch":0, "thinking_mode":"ultra"})).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let error: Value = test::read_body_json(response).await;
         assert_eq!(error["error"]["code"], "root_orchestration_requires_root");
@@ -416,22 +362,12 @@ mod tests {
     async fn two_app_states_recover_only_after_cross_process_mode_commit() {
         let home = tempfile::tempdir().unwrap().keep();
         bamboo_config::paths::init_bamboo_dir(home.clone());
-        let first = web::Data::new(AppState::new(home.clone()).await.unwrap());
+        let first = AppState::test_data(home.clone()).await;
         let mut root = Session::new("mode-http-two-app-states", "test-model");
         first.save_and_cache_session(&mut root).await;
-        let second = web::Data::new(AppState::new(home).await.unwrap());
-        let first_app = test::init_service(
-            App::new()
-                .app_data(first.clone())
-                .configure(configure_routes),
-        )
-        .await;
-        let second_app = test::init_service(
-            App::new()
-                .app_data(second.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let second = AppState::test_data(home).await;
+        let first_app = crate::test_http::app(first.clone(), configure_routes).await;
+        let second_app = crate::test_http::app(second.clone(), configure_routes).await;
         let (reached, release) = first
             .session_store
             .pause_full_save_before_filesystem_commit_for_test(&root.id);
@@ -445,26 +381,10 @@ mod tests {
             "expected_epoch": 0,
             "enabled": true,
         });
-        let (selected, recovered) = tokio::join!(
-            async {
-                test::call_service(
-                    &first_app,
-                    test::TestRequest::post()
-                        .uri(&path)
-                        .set_json(&body)
-                        .to_request(),
-                )
-                .await
-            },
-            async {
+        let (selected, recovered) =
+            tokio::join!(async { first_app.post_json(&path, &body).await }, async {
                 reached.wait().await;
-                let recovery = test::call_service(
-                    &second_app,
-                    test::TestRequest::post()
-                        .uri(&format!("{path}/recover"))
-                        .set_json(&body)
-                        .to_request(),
-                );
+                let recovery = second_app.post_json(&format!("{path}/recover"), &body);
                 tokio::pin!(recovery);
                 assert!(
                     tokio::time::timeout(std::time::Duration::from_millis(100), &mut recovery)
@@ -473,8 +393,7 @@ mod tests {
                 );
                 release.wait().await;
                 recovery.await
-            }
-        );
+            });
         assert_eq!(selected.status(), StatusCode::OK);
         assert_eq!(recovered.status(), StatusCode::OK);
         let selected: Value = test::read_body_json(selected).await;
@@ -482,12 +401,7 @@ mod tests {
         assert_eq!(selected, recovered);
         assert_eq!(recovered["status"], "committed");
         assert_eq!(recovered["resulting_epoch"], 1);
-        let durable = second
-            .storage
-            .load_session(&root.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = second.storage.expect_session(&root.id).await;
         assert_eq!(durable.root_mode_transition_epoch, 1);
         assert!(durable.messages.is_empty());
     }
@@ -496,22 +410,11 @@ mod tests {
     async fn mode_terminal_response_does_not_wait_for_chat_process_lock() {
         let home = tempfile::tempdir().unwrap().keep();
         bamboo_config::paths::init_bamboo_dir(home.clone());
-        let state = web::Data::new(AppState::new(home).await.unwrap());
+        let state = AppState::test_data(home).await;
         let mut root = Session::new("mode-http-lock-barrier", "test-model");
         state.save_and_cache_session(&mut root).await;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
-        let detail: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri(&format!("/api/v1/sessions/{}", root.id))
-                .to_request(),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
+        let detail: Value = app.get_json(&format!("/api/v1/sessions/{}", root.id)).await;
         let birth_token = detail["session"]["root_mode_birth_token"].as_str().unwrap();
         assert_eq!(detail["session"]["root_mode_transition_epoch"], 0);
         let operation_id = format!("0:{}", uuid::Uuid::new_v4());
@@ -528,13 +431,7 @@ mod tests {
         let _chat_lock = state.persistence.acquire_lock(&root.id).await;
         let selected = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri(&path)
-                    .set_json(&body)
-                    .to_request(),
-            ),
+            app.post_json(&path, &body),
         )
         .await
         .expect("durable select response must not wait for chat process lock");
@@ -545,13 +442,7 @@ mod tests {
 
         let recovered = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri(&format!("{path}/recover"))
-                    .set_json(&body)
-                    .to_request(),
-            ),
+            app.post_json(&format!("{path}/recover"), &body),
         )
         .await
         .expect("durable recovery response must not wait for chat process lock");
@@ -561,17 +452,15 @@ mod tests {
         assert_eq!(recovered["resulting_epoch"], 1);
 
         let old_operation_id = format!("0:{}", uuid::Uuid::new_v4());
-        let successor = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&format!(
+        let successor = app
+            .post_json(
+                &format!(
                     "/api/v1/sessions/{}/root-mode-operations/{old_operation_id}/recover",
                     root.id
-                ))
-                .set_json(&body)
-                .to_request(),
-        )
-        .await;
+                ),
+                &body,
+            )
+            .await;
         assert_eq!(successor.status(), StatusCode::OK);
         let successor: Value = test::read_body_json(successor).await;
         assert_eq!(successor["status"], "fenced_by_successor");
@@ -579,7 +468,7 @@ mod tests {
         assert_eq!(successor["expected_epoch"], 0);
         assert_eq!(successor["current_epoch"], 1);
 
-        let durable = state.storage.load_session(&root.id).await.unwrap().unwrap();
+        let durable = state.storage.expect_session(&root.id).await;
         assert!(durable.root_orchestration_only_enabled());
         assert_eq!(durable.messages.len(), 0);
     }
@@ -628,7 +517,7 @@ mod tests {
             ActorActivationClaim, ActorActivationFinish, ActorDirectoryPort, ModelContextState,
         };
         let home = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let state = AppState::test_data(home.path()).await;
         let mut root = Session::new("activated-mode-http", "test-model");
         root.reasoning_effort = Some(bamboo_domain::ReasoningEffort::Max);
         root.model_context_state = Some(ModelContextState {
@@ -647,15 +536,13 @@ mod tests {
         let now = chrono::Utc::now();
         let activation = state
             .session_store
-            .claim_activation(&ActorActivationClaim {
-                actor_id: root.id.clone(),
-                run_id: "fixture-run".into(),
-                lease_owner: "fixture-host".into(),
-                lease_expires_at: now + chrono::Duration::minutes(5),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                root.id.clone(),
+                "fixture-run".into(),
+                "fixture-host".into(),
                 now,
-            })
+                chrono::Duration::minutes(5),
+            ))
             .await
             .unwrap();
         state
@@ -668,59 +555,31 @@ mod tests {
             .finish_activation(&activation.fence(), now, ActorActivationFinish::Succeeded)
             .await
             .unwrap();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), configure_routes).await;
         let base = format!("/api/v1/sessions/{}", root.id);
         let operation = format!("{base}/root-mode-operations/0:{}", uuid::Uuid::new_v4());
         let body = serde_json::json!({"birth_token":root.root_mode_birth_token(), "expected_epoch":0, "thinking_mode":"ultra"});
-        let selected = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri(&operation)
-                .set_json(&body)
-                .to_request(),
-        )
-        .await;
+        let selected = app.post_json(&operation, &body).await;
         assert_eq!(selected.status(), StatusCode::OK);
         let selected: Value = test::read_body_json(selected).await;
         assert_eq!(selected["status"], "committed");
         assert_eq!(selected["thinking_mode_at_completion"], "ultra");
-        let restarted = web::Data::new(AppState::new(home.path().into()).await.unwrap());
-        let app = test::init_service(
-            App::new()
-                .app_data(restarted.clone())
-                .configure(configure_routes),
-        )
-        .await;
+        let restarted = AppState::test_data(home.path()).await;
+        let app = crate::test_http::app(restarted.clone(), configure_routes).await;
         let recovered: Value = test::call_and_read_body_json(
             &app,
-            test::TestRequest::post()
-                .uri(&format!("{operation}/recover"))
-                .set_json(&body)
-                .to_request(),
+            crate::test_http::post_json(&format!("{operation}/recover"), &body),
         )
         .await;
         assert_eq!(recovered, selected);
         let standard = format!("{base}/root-mode-operations/1:{}", uuid::Uuid::new_v4());
-        let changed: Value = test::call_and_read_body_json(&app, test::TestRequest::post().uri(&standard)
-            .set_json(serde_json::json!({"birth_token":root.root_mode_birth_token(),"expected_epoch":1,"thinking_mode":"standard"})).to_request()).await;
+        let changed: Value = test::call_and_read_body_json(&app, crate::test_http::post_json(&standard, serde_json::json!({"birth_token":root.root_mode_birth_token(),"expected_epoch":1,"thinking_mode":"standard"}))).await;
         assert_eq!(changed["status"], "committed");
         assert_eq!(changed["thinking_mode_at_completion"], "standard");
-        let detail: Value =
-            test::call_and_read_body_json(&app, test::TestRequest::get().uri(&base).to_request())
-                .await;
+        let detail: Value = app.get_json(&base).await;
         assert_eq!(detail["session"]["thinking_mode"], "standard");
         assert_eq!(detail["session"]["reasoning_effort"], "max");
-        let durable = restarted
-            .storage
-            .load_session(&root.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = restarted.storage.expect_session(&root.id).await;
         assert_eq!(durable.root_mode_transition_epoch, 2);
         assert_eq!(
             durable.model_context_state.as_ref().unwrap().prefix_epoch,

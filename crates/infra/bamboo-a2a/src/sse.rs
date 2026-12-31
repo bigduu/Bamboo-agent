@@ -1,5 +1,5 @@
-use eventsource_stream::Eventsource;
 use futures::StreamExt;
+use sse_stream::{Error as SseError, SseByteStream};
 use std::pin::Pin;
 
 use super::error::{map_jsonrpc_error, A2AClientError, A2AClientResult};
@@ -10,49 +10,49 @@ pub type A2AStream = Pin<Box<dyn futures::Stream<Item = A2AClientResult<StreamRe
 
 /// Convert an SSE HTTP [`reqwest::Response`] into an [`A2AStream`].
 ///
-/// Each SSE `data:` line is parsed as a `JsonRpcResponse<StreamResponse>`.
+/// Each SSE `data` payload is parsed as a `JsonRpcResponse<StreamResponse>`.
 /// Empty data lines and `[DONE]` markers are skipped.
 /// JSON-RPC errors are mapped to [`A2AClientError`] variants.
 pub fn stream_response_from_sse(response: reqwest::Response) -> A2AStream {
-    let stream = response
-        .bytes_stream()
-        .eventsource()
-        .filter_map(|event| async move {
-            let event = match event {
-                Ok(e) => e,
-                Err(e) => {
-                    return Some(Err(A2AClientError::Sse(e.to_string())));
-                }
-            };
-
-            let data = event.data.trim();
-            if data.is_empty() || data == "[DONE]" {
-                return None;
+    let stream = SseByteStream::new(response.bytes_stream()).filter_map(|event| async move {
+        let data = match event {
+            Ok(frame) => frame.data?,
+            Err(error) => {
+                return Some(Err(A2AClientError::Sse(match error {
+                    SseError::Body(e) => format!("Transport error: {e}"),
+                    SseError::Utf8Parse(e) => format!("UTF8 error: {e}"),
+                    other => other.to_string(),
+                })))
             }
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            return None;
+        }
 
-            let envelope: JsonRpcResponse<StreamResponse> = match serde_json::from_str(data) {
-                Ok(e) => e,
-                Err(e) => {
-                    return Some(Err(A2AClientError::Json(e)));
-                }
-            };
-
-            if let Some(err) = envelope.error {
-                return Some(Err(map_jsonrpc_error(err, None)));
+        let envelope: JsonRpcResponse<StreamResponse> = match serde_json::from_str(data) {
+            Ok(e) => e,
+            Err(e) => {
+                return Some(Err(A2AClientError::Json(e)));
             }
+        };
 
-            match envelope.result {
-                Some(result) => {
-                    if let Err(e) = result.payload_kind() {
-                        return Some(Err(e));
-                    }
-                    Some(Ok(result))
+        if let Some(err) = envelope.error {
+            return Some(Err(map_jsonrpc_error(err, None)));
+        }
+
+        match envelope.result {
+            Some(result) => {
+                if let Err(e) = result.payload_kind() {
+                    return Some(Err(e));
                 }
-                None => Some(Err(A2AClientError::InvalidStreamResponse(
-                    "missing result and error in JSON-RPC SSE event".to_string(),
-                ))),
+                Some(Ok(result))
             }
-        });
+            None => Some(Err(A2AClientError::InvalidStreamResponse(
+                "missing result and error in JSON-RPC SSE event".to_string(),
+            ))),
+        }
+    });
 
     Box::pin(stream)
 }
@@ -92,6 +92,19 @@ mod tests {
         ));
 
         // Stream should be exhausted
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn sse_parser_accepts_a_leading_bom_and_multiline_envelope() {
+        let body = concat!(
+            "\u{feff}data: {\"jsonrpc\":\"2.0\",\"id\":1,\r\n",
+            "data: \"result\":{\"statusUpdate\":{\"taskId\":\"t1\",\"contextId\":\"c1\",\"status\":{\"state\":\"TASK_STATE_WORKING\"}}}}\r\n\r\n",
+            "id: heartbeat\n\ndata: [DONE]\n\n",
+        );
+        let mut stream = stream_response_from_sse(make_sse_response(body));
+        let event = stream.next().await.unwrap().unwrap();
+        assert_eq!(event.status_update.unwrap().task_id, "t1");
         assert!(stream.next().await.is_none());
     }
 

@@ -1,3 +1,4 @@
+use bamboo_infrastructure::test_support::within_secs;
 use std::{
     net::TcpListener,
     sync::{
@@ -43,9 +44,8 @@ async fn serve_chat_host(
     actix_web::dev::ServerHandle,
     tokio::task::JoinHandle<std::io::Result<()>>,
 ) {
-    let state = AppState::new(home.to_path_buf())
+    let state = AppState::for_test(home.to_path_buf())
         .await
-        .unwrap()
         .into_http_data();
     let (listener, port) = test_listener();
     let server = build_h1_server(
@@ -149,10 +149,7 @@ async fn ledger_change_feed_fixture() {
     use LedgerRecordChangeKind::{Cancelled, Created, Updated};
 
     let home = tempfile::tempdir().unwrap();
-    let state = AppState::new(home.path().to_path_buf())
-        .await
-        .unwrap()
-        .into_http_data();
+    let state = AppState::for_test(home.path()).await.into_http_data();
     let (listener, port) = test_listener();
     let host = build_h1_server(
         {
@@ -370,10 +367,7 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
     )
     .unwrap();
     let start_host = || async {
-        let state = AppState::new(home.path().to_path_buf())
-            .await
-            .unwrap()
-            .into_http_data();
+        let state = AppState::for_test(home.path()).await.into_http_data();
         let (listener, port) = test_listener();
         let host = build_h1_server(
             {
@@ -477,7 +471,7 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
             ))
             .await
             .unwrap();
-        let streamed = tokio::time::timeout(Duration::from_secs(5), async {
+        let streamed = within_secs(5, async {
             while let Some(frame) = socket.next().await {
                 let frame: Value = serde_json::from_str(frame.unwrap().to_text().unwrap()).unwrap();
                 assert_ne!(frame["event"]["type"], "session_history_committed");
@@ -487,8 +481,7 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
             }
             false
         })
-        .await
-        .unwrap();
+        .await;
         assert!(streamed);
         let retry: Value = send()
             .await
@@ -540,7 +533,7 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
             release.notify_one();
             "complete"
         };
-        let terminal = tokio::time::timeout(Duration::from_secs(5), async {
+        let terminal = within_secs(5, async {
             while let Some(frame) = socket.next().await {
                 let frame: Value = serde_json::from_str(frame.unwrap().to_text().unwrap()).unwrap();
                 assert_ne!(frame["event"]["type"], "session_history_committed");
@@ -553,8 +546,7 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
             }
             false
         })
-        .await
-        .unwrap();
+        .await;
         assert!(terminal);
         let response = http
             .get(&history)
@@ -1105,12 +1097,11 @@ async fn renewed_pem_pair_reloads_on_the_same_listener_and_failed_reloads_keep_i
             .build()
             .unwrap();
         let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(5),
+        within_secs(
+            5,
             TokioTlsConnector::from(connector).connect("localhost", tcp),
         )
         .await
-        .unwrap()
         .unwrap()
     }
     fn peer_leaf(tls: &tokio_native_tls::TlsStream<TcpStream>) -> Vec<u8> {
@@ -1158,12 +1149,11 @@ async fn renewed_pem_pair_reloads_on_the_same_listener_and_failed_reloads_keep_i
         .unwrap();
     existing.flush().await.unwrap();
     let mut status = String::new();
-    tokio::time::timeout(
-        Duration::from_secs(5),
+    within_secs(
+        5,
         tokio::io::BufReader::new(&mut existing).read_line(&mut status),
     )
     .await
-    .unwrap()
     .unwrap();
     assert!(status.starts_with("HTTP/1.1 200"), "{status}");
     assert_eq!(peer_leaf(&existing), old_der);
@@ -1185,7 +1175,7 @@ async fn password_cookie_transport_uses_native_tls_not_forwarded_scheme_labels()
     .unwrap();
     for native_tls in [false, true] {
         let data = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(data.path().to_owned()).await.unwrap());
+        let state = AppState::test_data(data.path()).await;
         state.config.write().await.access_control = Some(bamboo_config::AccessControlConfig {
             password_enabled: true,
             password_hash: Some(
@@ -1326,11 +1316,7 @@ async fn rustls_server_is_http11_secure_wss_and_never_negotiates_h2() {
     assert!(unsafe_error.to_string().contains("only ALPN http/1.1"));
 
     let state_dir = tempfile::tempdir().expect("AppState tempdir");
-    let state = web::Data::new(
-        AppState::new(state_dir.path().to_path_buf())
-            .await
-            .expect("test AppState"),
-    );
+    let state = AppState::test_data(state_dir.path()).await;
     let state_for_factory = state.clone();
     let (listener, port) = test_listener();
     let server = build_h1_server(

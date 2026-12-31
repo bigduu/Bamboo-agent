@@ -1,6 +1,7 @@
 use super::*;
 use crate::execution::child_log_capture::capture_child_log;
 use bamboo_agent_core::AgentError;
+use bamboo_infrastructure::test_support::{await_within, within_secs};
 use bamboo_llm::providers::anthropic::AnthropicProvider;
 use futures::StreamExt;
 use wiremock::matchers::method;
@@ -75,7 +76,7 @@ async fn actual_provider_failure_receipt_reaches_the_session_and_survives_cold_s
     // this component test exercises the same durable Session representation.
     session.set_last_run_error(error.to_string());
     storage.save_session(&session).await.unwrap();
-    let cold = storage.load_session(&session.id).await.unwrap().unwrap();
+    let cold = storage.expect_session(&session.id).await;
     let persisted = cold.last_run_diagnostic().unwrap();
     assert_eq!(persisted.diagnostic_id(), captured.diagnostic_id());
     assert!(persisted.matches_error_message(&cold.last_run_error().unwrap()));
@@ -181,7 +182,7 @@ async fn connector_exhaustion_preserves_context_and_never_replays_successful_too
     );
     assert!(requests.iter().all(|r| r.body == requests[0].body));
     assert!(String::from_utf8_lossy(&requests[0].body).contains("mid-loop tool result"));
-    let saved = storage.load_session(&session.id).await.unwrap().unwrap();
+    let saved = storage.expect_session(&session.id).await;
     assert_eq!(
         saved
             .messages
@@ -259,7 +260,7 @@ async fn connector_recovery_then_zero_semantic_stream_failure_does_not_reset_htt
         .unwrap_err();
     assert!(matches!(error, AgentError::LLMNonRetryable(_)));
     assert_eq!(generation_requests(&server).await.len(), 2);
-    let saved = storage.load_session(&session.id).await.unwrap().unwrap();
+    let saved = storage.expect_session(&session.id).await;
     assert_eq!(
         saved
             .messages
@@ -351,7 +352,7 @@ async fn terminal_stream_timeout_receipt_reaches_live_events_and_the_existing_ch
         bamboo_llm::retry::public_request_diagnostic("foreign-session", &error.to_string())
             .is_none()
     );
-    let mut saved = storage.load_session(&session.id).await.unwrap().unwrap();
+    let mut saved = storage.expect_session(&session.id).await;
     let captured = bamboo_domain::LlmRequestDiagnostic::from_json(
         saved
             .metadata
@@ -384,7 +385,7 @@ async fn terminal_stream_timeout_receipt_reaches_live_events_and_the_existing_ch
     // no new checkpoint or status lifecycle is introduced for diagnostics.
     saved.set_last_run_error(error.to_string());
     storage.save_session(&saved).await.unwrap();
-    let cold = storage.load_session(&session.id).await.unwrap().unwrap();
+    let cold = storage.expect_session(&session.id).await;
     assert_eq!(cold.last_run_diagnostic(), Some(captured));
 }
 
@@ -407,7 +408,7 @@ async fn partial_text_reasoning_and_tool_fragments_remain_terminal_and_durable()
             .unwrap_err();
         assert!(matches!(error, AgentError::LLMNonRetryable(_)));
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
-        let saved = storage.load_session(&session.id).await.unwrap().unwrap();
+        let saved = storage.expect_session(&session.id).await;
         let interrupted = saved
             .messages
             .iter()
@@ -452,14 +453,13 @@ async fn cancelling_anthropic_backoff_stops_without_another_model_request() {
         }
         trigger.cancel();
     };
-    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    let (result, ()) = within_secs(2, async {
         tokio::join!(
             agent.execute(&mut session, direct_request(tx, cancel)),
             cancellation
         )
     })
-    .await
-    .unwrap();
+    .await;
     assert!(matches!(result, Err(AgentError::Cancelled)));
     assert_eq!(generation_requests(&server).await.len(), 1);
 }
@@ -507,7 +507,7 @@ async fn connector_recovery_then_terminal_422_does_not_reset_the_request_budget(
     assert!(requests
         .iter()
         .all(|request| request.body == requests[0].body));
-    let cold = storage.load_session(&session.id).await.unwrap().unwrap();
+    let cold = storage.expect_session(&session.id).await;
     assert_eq!(
         cold.messages
             .iter()
@@ -613,7 +613,7 @@ async fn anthropic_bootstrap_watchdog_does_not_restart_a_managed_budget() {
         assert_eq!(times.len(), 2);
         assert!(times[1].duration_since(times[0]) >= std::time::Duration::from_secs(2));
     }
-    let cold = storage.load_session(&session.id).await.unwrap().unwrap();
+    let cold = storage.expect_session(&session.id).await;
     assert_eq!(
         cold.messages
             .iter()
@@ -702,12 +702,11 @@ async fn verify_silent_replacement(opening_retry_after: Option<u64>) {
     storage.save_session(&session).await.unwrap();
     let (tx, _rx) = mpsc::channel(128);
     let started = tokio::time::Instant::now();
-    let error = tokio::time::timeout(
+    let error = await_within(
         std::time::Duration::from_secs(5 + opening_retry_after.unwrap_or_default()),
         agent.execute(&mut session, direct_request(tx, CancellationToken::new())),
     )
     .await
-    .unwrap()
     .unwrap_err();
     if let Some(delay) = opening_retry_after {
         assert!(started.elapsed() >= std::time::Duration::from_secs(delay + 1));
@@ -716,10 +715,7 @@ async fn verify_silent_replacement(opening_retry_after: Option<u64>) {
         AgentError::StreamTimeout(timeout) => assert!(!timeout.retry_safe()),
         other => panic!("expected managed stream timeout, got {other:?}"),
     }
-    tokio::time::timeout(std::time::Duration::from_secs(1), server)
-        .await
-        .unwrap()
-        .unwrap();
+    within_secs(1, server).await.unwrap();
 }
 
 #[tokio::test]
@@ -743,7 +739,7 @@ async fn credential_and_permission_denials_with_overflow_text_remain_terminal() 
             .unwrap_err();
         assert!(matches!(error, AgentError::LLMNonRetryable(_)), "{error:?}");
         assert_eq!(generation_requests(&server).await.len(), 1);
-        let saved = storage.load_session(&session.id).await.unwrap().unwrap();
+        let saved = storage.expect_session(&session.id).await;
         assert!(saved
             .messages
             .iter()
@@ -761,12 +757,7 @@ impl ToolExecutor for InitialRetryTool {
         assert_eq!(call.function.name, "Read");
         assert_eq!(call.function.arguments, "{}");
         assert_eq!(self.0.fetch_add(1, Ordering::SeqCst), 0);
-        Ok(ToolResult {
-            success: true,
-            result: "controlled retry tool result".to_string(),
-            display_preference: None,
-            images: Vec::new(),
-        })
+        Ok(ToolResult::text(true, "controlled retry tool result"))
     }
 
     fn list_tools(&self) -> Vec<ToolSchema> {
@@ -874,7 +865,7 @@ async fn execute_opt_in_retries_initial_http_without_replaying_tools_or_user_mes
         assert_eq!(tools.0.load(Ordering::SeqCst), 1);
         let requests = generation_requests(&server).await;
         assert!(requests.iter().all(|r| r.body == requests[0].body));
-        let cold = storage.load_session(&session.id).await.unwrap().unwrap();
+        let cold = storage.expect_session(&session.id).await;
         assert_eq!(
             cold.messages
                 .iter()
@@ -918,7 +909,7 @@ async fn continuous_initial_retry_never_replays_partial_text_reasoning_or_tool_f
             .unwrap_err();
         assert!(matches!(error, AgentError::LLMNonRetryable(_)));
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
-        let cold = storage.load_session(&session.id).await.unwrap().unwrap();
+        let cold = storage.expect_session(&session.id).await;
         assert_eq!(
             cold.messages
                 .iter()
@@ -964,7 +955,7 @@ async fn actual_openai_bounded_consumer_stops_when_retry_after_cannot_fit_withou
         .unwrap_err();
         assert!(matches!(error, AgentError::LLMNonRetryable(_)));
         assert_eq!(generation_requests(&server).await.len(), 1);
-        let cold = storage.load_session(&session.id).await.unwrap().unwrap();
+        let cold = storage.expect_session(&session.id).await;
         assert_eq!(
             cold.messages
                 .iter()
@@ -1017,12 +1008,11 @@ async fn legacy_public_http_policy_cannot_be_reset_by_an_engine_turn_retry() {
     session.add_message(Message::user("one legacy synthetic message"));
     storage.save_session(&session).await.unwrap();
     let (tx, _rx) = mpsc::channel(128);
-    let error = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+    let error = within_secs(
+        5,
         agent.execute(&mut session, direct_request(tx, CancellationToken::new())),
     )
     .await
-    .unwrap()
     .unwrap_err();
     assert!(matches!(error, AgentError::LLMNonRetryable(_)));
     assert_eq!(generation_requests(&server).await.len(), 1);
@@ -1090,7 +1080,7 @@ async fn verify_opening_recovery(rejection: ResponseTemplate) {
     let requests = generation_requests(&server).await;
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].body, requests[1].body);
-    let saved = storage.load_session(&session.id).await.unwrap().unwrap();
+    let saved = storage.expect_session(&session.id).await;
     for text in ["one durable user message", "recovered once"] {
         assert_eq!(
             saved.messages.iter().filter(|m| m.content == text).count(),

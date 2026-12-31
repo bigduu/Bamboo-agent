@@ -1,5 +1,5 @@
 use super::*;
-use actix_web::{http::StatusCode, test, web, App};
+use actix_web::{http::StatusCode, test, web};
 use bamboo_agent_core::ToolSchema;
 use bamboo_domain::{ActorDirectoryPort, ScheduleTrigger};
 use bamboo_llm::{LLMChunk, LLMError, LLMProvider, LLMStream};
@@ -85,14 +85,7 @@ fn scheduled_tool_names(tools: &[ToolSchema]) -> Vec<String> {
 }
 
 fn shell_call(id: &str, name: &str, args: Value) -> bamboo_agent_core::tools::ToolCall {
-    bamboo_agent_core::tools::ToolCall {
-        id: id.to_owned(),
-        tool_type: "function".into(),
-        function: bamboo_agent_core::tools::FunctionCall {
-            name: name.to_owned(),
-            arguments: args.to_string(),
-        },
-    }
+    bamboo_agent_core::tools::ToolCall::function(id.to_owned(), name.to_owned(), args.to_string())
 }
 
 #[async_trait::async_trait]
@@ -263,12 +256,7 @@ async fn submit_quiet_scheduled_occurrence(
         )
         .await
         .unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let response = test::call_service(
         &app,
         test::TestRequest::post()
@@ -348,12 +336,7 @@ async fn start_quiet_scheduled_occurrence_with_provider(
                 .activation
                 .is_some_and(|activation| !activation.status.is_live())
             {
-                let saved = state
-                    .storage
-                    .load_session(&session.id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let saved = state.storage.expect_session(&session.id).await;
                 let checkpoint = ScheduleCheckpoint::for_occurrence(&saved, &record.run_id)
                     .unwrap()
                     .unwrap();
@@ -396,10 +379,8 @@ async fn wait_for_scheduled_terminal(
         Err(error) => {
             let session = state
                 .storage
-                .load_session(expected.session_id.as_deref().unwrap())
-                .await
-                .unwrap()
-                .unwrap();
+                .expect_session(expected.session_id.as_deref().unwrap())
+                .await;
             panic!("the original scheduled occurrence did not settle: {error}; status {:?}; wait {:?}; checkpoint {:?}",
                 session.last_run_status(), session.has_runtime_wait(), session.metadata.get(CHECKPOINT_KEY));
         }
@@ -452,10 +433,8 @@ async fn scheduled_quiet_command_retains_occurrence_until_native_resume_finishes
     let session = fixture
         .state
         .storage
-        .load_session(&fixture.session.id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&fixture.session.id)
+        .await;
     assert_eq!(session.last_run_status().as_deref(), Some("completed"));
     assert!(!session.has_runtime_wait());
     assert!(session
@@ -470,12 +449,7 @@ async fn scheduled_quiet_command_stop_settles_the_exact_occurrence() {
     let home = tempfile::tempdir().unwrap();
     let release = ScheduledShellRelease(home.path().join("workspace/release"));
     let fixture = start_quiet_scheduled_occurrence(home.path(), &release.0).await;
-    let app = test::init_service(
-        App::new()
-            .app_data(fixture.state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(fixture.state.clone(), crate::routes::configure_routes).await;
     let cancel = || {
         test::TestRequest::post()
             .uri(&format!(
@@ -492,10 +466,8 @@ async fn scheduled_quiet_command_stop_settles_the_exact_occurrence() {
     let session = fixture
         .state
         .storage
-        .load_session(&fixture.session.id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&fixture.session.id)
+        .await;
     assert_eq!(session.last_run_status().as_deref(), Some("cancelled"));
     assert!(!session.has_runtime_wait());
     let suspended: ScheduleCheckpoint =
@@ -542,24 +514,14 @@ async fn scheduled_quiet_command_honours_stop_during_handoff() {
     }
     let record = state.schedule_store.get_run_record(&run_id).await.unwrap();
     let session_id = record.session_id.as_deref().unwrap();
-    let saved = state
-        .storage
-        .load_session(session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = state.storage.expect_session(session_id).await;
     let [handle]: [String; 1] =
         bamboo_tools::tools::bash_runtime::uncollected_polled_shells_for_session(session_id)
             .try_into()
             .expect("one command before committing the legacy wait");
     assert_ne!(saved.last_run_status().as_deref(), Some("suspended"));
     assert_eq!(record.status, ScheduleRunStatus::Running);
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let response = test::call_service(
         &app,
         test::TestRequest::post()
@@ -582,12 +544,7 @@ async fn scheduled_quiet_command_honours_stop_during_handoff() {
         .lock()
         .unwrap()
         .contains_key(&run_id));
-    let stopped = state
-        .storage
-        .load_session(session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let stopped = state.storage.expect_session(session_id).await;
     assert_eq!(stopped.last_run_status().as_deref(), Some("cancelled"));
     assert!(!stopped.has_runtime_wait());
     assert!(bamboo_tools::tools::bash_runtime::get_shell(&handle)
@@ -638,12 +595,7 @@ async fn scheduled_quiet_command_releases_the_occurrence_after_human_takeover() 
             .status,
         ScheduleRunStatus::Running
     );
-    let app = test::init_service(
-        App::new()
-            .app_data(fixture.state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(fixture.state.clone(), crate::routes::configure_routes).await;
     let response = test::call_service(
         &app,
         test::TestRequest::post()
@@ -666,13 +618,7 @@ async fn scheduled_quiet_command_releases_the_occurrence_after_human_takeover() 
     );
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let session = fixture
-                .state
-                .storage
-                .load_session(id)
-                .await
-                .unwrap()
-                .unwrap();
+            let session = fixture.state.storage.expect_session(id).await;
             if session
                 .messages
                 .iter()
@@ -729,10 +675,8 @@ async fn scheduled_quiet_command_reports_unavailable_policy_after_session_commit
     let saved = fixture
         .state
         .storage
-        .load_session(&fixture.session.id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&fixture.session.id)
+        .await;
     assert_eq!(saved.last_run_status().as_deref(), Some("error"));
     assert!(saved.messages.iter().any(|message| message
         .content
@@ -854,10 +798,8 @@ async fn scheduled_quiet_command_resumes_unknown_outcome_after_host_restart() {
     );
     let session = state
         .storage
-        .load_session(record.session_id.as_deref().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(record.session_id.as_deref().unwrap())
+        .await;
     assert!(!session.has_runtime_wait());
     assert!(session
         .messages

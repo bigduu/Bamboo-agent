@@ -49,6 +49,7 @@ pub async fn running_sessions_snapshot(state: web::Data<AppState>) -> Result<Htt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::TestApp as _;
     use actix_web::{test, App};
     use bamboo_domain::{Session, Storage};
     use serde_json::{json, Value};
@@ -85,11 +86,7 @@ mod tests {
         )
         .await;
 
-        let active: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get().uri("/runs/active").to_request(),
-        )
-        .await;
+        let active: Value = app.get_json("/runs/active").await;
         let rows = active["sessions"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
         let parent = rows
@@ -98,18 +95,12 @@ mod tests {
             .unwrap();
         assert_eq!(parent["running_child_session_ids"], json!([child.id]));
 
-        let peer = bamboo_storage::SessionStoreV2::new(home.path().to_owned())
-            .await
-            .unwrap();
+        let peer = bamboo_storage::SessionStoreV2::for_test(home.path()).await;
         let third = Session::new("peer-snapshot-root", "model");
         peer.save_session(&third).await.unwrap();
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {
-                let list: Value = test::call_and_read_body_json(
-                    &app,
-                    test::TestRequest::get().uri("/sessions").to_request(),
-                )
-                .await;
+                let list: Value = app.get_json("/sessions").await;
                 let entries = list["sessions"].as_array().unwrap();
                 assert!(entries.iter().any(|row| row["id"] == root.id));
                 if entries.iter().any(|row| row["id"] == third.id) {

@@ -8,18 +8,16 @@ use bamboo_domain::ProviderModelRef;
 
 fn fixture(session: &mut Session) -> LoopRunState {
     let now = chrono::Utc::now();
-    session.set_task_list(bamboo_domain::TaskList {
-        session_id: session.id.clone(),
-        title: "Synthetic routing plan".into(),
-        items: vec![bamboo_domain::TaskItem {
-            id: "synthetic-item".into(),
-            description: "Verify synthetic routing".into(),
-            status: bamboo_domain::TaskItemStatus::InProgress,
-            ..Default::default()
-        }],
-        created_at: now,
-        updated_at: now,
-    });
+    session.set_task_list(bamboo_domain::TaskList::at(
+        session.id.clone(),
+        "Synthetic routing plan".into(),
+        vec![bamboo_domain::TaskItem::new(
+            "synthetic-item".into(),
+            "Verify synthetic routing".into(),
+            bamboo_domain::TaskItemStatus::InProgress,
+        )],
+        now,
+    ));
     session.set_task_list_version_meta("1");
     let mut task_context = TaskLoopContext::from_session(session).unwrap();
     task_context.task_list_dirty = true;
@@ -187,20 +185,15 @@ async fn routing_contract_task_and_gold_reject_invalid_fast_without_dispatch() {
 #[tokio::test]
 async fn stale_task_evaluation_after_same_batch_read_skips_dispatch() {
     use crate::runtime::runner::{round_frame::RoundFrame, tool_execution};
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use bamboo_agent_core::tools::ToolCall;
     use serde_json::json;
 
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().canonicalize().unwrap();
     let input = path.join("input");
     std::fs::write(&input, "source evidence").unwrap();
-    let call = |name: &str, args: serde_json::Value| ToolCall {
-        id: name.to_owned(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: name.to_owned(),
-            arguments: args.to_string(),
-        },
+    let call = |name: &str, args: serde_json::Value| {
+        ToolCall::function(name.to_owned(), name.to_owned(), args.to_string())
     };
     let tools: Arc<dyn ToolExecutor> = Arc::new(bamboo_tools::BuiltinToolExecutor::new());
     let schemas = tools.list_tools();

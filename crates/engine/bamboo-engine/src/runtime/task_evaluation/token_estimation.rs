@@ -1,43 +1,11 @@
-use bamboo_agent_core::tools::ToolCall;
-use bamboo_agent_core::Message;
-use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
-
-pub(super) fn estimate_prompt_tokens(messages: &[Message]) -> u64 {
-    let counter = TiktokenTokenCounter::default();
-    u64::from(counter.count_messages(messages))
-}
-
-pub(super) fn estimate_completion_tokens(content: &str, tool_calls: &[ToolCall]) -> u64 {
-    let counter = TiktokenTokenCounter::default();
-    let mut completion_surface = content.to_string();
-
-    for call in tool_calls {
-        if !completion_surface.is_empty() {
-            completion_surface.push('\n');
-        }
-        completion_surface.push_str(&call.function.name);
-        completion_surface.push('\n');
-        completion_surface.push_str(&call.function.arguments);
-    }
-
-    u64::from(counter.count_text(&completion_surface))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use crate::runtime::token_estimation::{estimate_completion_tokens, estimate_prompt_tokens};
+    use bamboo_agent_core::tools::ToolCall;
     use bamboo_agent_core::Message;
 
     fn make_tool_call(name: &str, args: &str) -> ToolCall {
-        ToolCall {
-            id: "call-123".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: args.to_string(),
-            },
-        }
+        ToolCall::function("call-123", name.to_string(), args.to_string())
     }
 
     #[test]

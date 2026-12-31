@@ -25,7 +25,7 @@ use bamboo_llm::providers::gemini::{reasoning_control_for_model, GeminiReasoning
 use bamboo_llm::LLMProvider;
 use bamboo_metrics::TokenUsage as MetricsTokenUsage;
 
-use token_estimation::estimate_completion_tokens;
+use crate::runtime::token_estimation::estimate_completion_tokens;
 
 mod context_ledger;
 pub(crate) mod continuity;
@@ -43,6 +43,7 @@ pub(crate) use token_budget::{
     auxiliary_output_limits_for_input, configured_model_ceilings, resolve_auxiliary_token_budget,
     resolve_chat_model_limits, resolve_known_token_ceilings,
 };
+#[cfg(test)]
 mod token_estimation;
 #[cfg(test)]
 mod tool_loading_http_tests;
@@ -438,6 +439,8 @@ pub(super) struct RoundToolDispatch {
     pub mode: CapabilityLoadingMode,
     pub catalog: Vec<ToolSchema>,
     pub fallback_discovery: bool,
+    /// Request-local projection. Never carried into a later provider round.
+    pub peer_reply: Option<super::session_setup::capabilities::PeerReplyOffer>,
     pub selection: RequestToolSelection,
 }
 
@@ -666,6 +669,10 @@ async fn execute_observed_round(
     output_limit_recovery: Option<RoundRecoveryPolicy<'_>>,
 ) -> Result<RoundLlmExecutionOutput, AgentError> {
     // Clear the previous receipt even when preflight or admission fails.
+    let headless = config
+        .session_update_router
+        .as_ref()
+        .and_then(|router| router.begin_headless_round(session_id));
     let host_gold_attempt = config.host_gold_run.as_ref().map(|run| run.begin());
     let round_cap_summary = output_limit_recovery.is_some_and(|policy| policy.round_cap_summary);
     if round_cap_summary {
@@ -794,6 +801,9 @@ async fn execute_observed_round(
         && stream_output.content.trim().is_empty()
         && !openai_client_search_boundary;
     let finish_reason = completion.finish_reason();
+    if let Some(run) = headless {
+        run.record_model_response(finish_reason, stream_output.tool_calls.len());
+    }
     let task_split = output_limit_recovery.is_some_and(|policy| policy.task_split.is_some());
     let output_limited = rejected_output_limit(
         &stream_output,
@@ -1040,7 +1050,7 @@ mod tests {
         select_request_tool_schemas, RequestToolSelection,
     };
     use async_trait::async_trait;
-    use bamboo_agent_core::tools::{FunctionCall, FunctionSchema, ToolCall, ToolSchema};
+    use bamboo_agent_core::tools::{ToolCall, ToolSchema};
     use bamboo_agent_core::{AgentEvent, Message, Session};
     use bamboo_domain::{
         CapabilityLoadingMode, ProviderFamily, ProviderProtocol, ProviderTranscriptAuthor,
@@ -1220,14 +1230,11 @@ mod tests {
     }
 
     fn schema(name: &str) -> ToolSchema {
-        ToolSchema {
-            schema_type: "function".to_string(),
-            function: FunctionSchema {
-                name: name.to_string(),
-                description: format!("{name} description"),
-                parameters: json!({"type":"object","properties":{}}),
-            },
-        }
+        ToolSchema::function(
+            name.to_string(),
+            format!("{name} description"),
+            json!({"type":"object","properties":{}}),
+        )
     }
 
     #[test]
@@ -1658,14 +1665,11 @@ mod tests {
         .unwrap();
         let mut discovery_call = Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "sticky-loaded-read-archive".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME.to_string(),
-                    arguments: r#"{"query":"archive","kinds":["tool"],"limit":1}"#.to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "sticky-loaded-read-archive",
+                bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME.to_string(),
+                r#"{"query":"archive","kinds":["tool"],"limit":1}"#,
+            )]),
         );
         discovery_call.never_compress = true;
         discovery_call.metadata = Some(json!({

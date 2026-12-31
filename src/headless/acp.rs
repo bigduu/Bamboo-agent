@@ -1,6 +1,6 @@
 //! ACP v1 stdio entrypoint for the same runtime as the headless CLI.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use agent_client_protocol::v1::schema::{
     PromptResponse, RequestId, SessionConfigOption, SessionConfigOptionCategory,
     SessionConfigOptionValue, SessionConfigSelectOption, SessionId, SessionNotification,
     SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
-    ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, Usage,
+    ToolCall, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, Usage,
 };
 use agent_client_protocol::{
     on_receive_notification, on_receive_request, Agent, ByteStreams, Error,
@@ -527,11 +527,17 @@ impl Endpoint {
         );
         tokio::pin!(execute);
         let mut sent_text = false;
+        let mut approvals = super::ToolApprovals::default();
+        let mut announced = HashSet::new();
         let mut forward = |event| {
-            if let Some(update) = session_update(prompt.turn_id, event) {
+            let pending = approvals.observe(&event);
+            if let Some(update) = session_update(prompt.turn_id, event, pending) {
                 sent_text |= matches!(update, SessionUpdate::AgentMessageChunk(_));
-                if notify(update).is_err() {
-                    control.cancellation.cancel();
+                for frame in correlate(&mut announced, update) {
+                    if notify(frame).is_err() {
+                        control.cancellation.cancel();
+                        break;
+                    }
                 }
             }
         };
@@ -545,7 +551,7 @@ impl Endpoint {
             forward(event);
         }
 
-        let usage = {
+        let session_usage = {
             let mut sessions = self.sessions.lock();
             sessions.active = None;
             let session = sessions
@@ -580,15 +586,45 @@ impl Endpoint {
                     reply.into(),
                 )))?;
             }
-            StopReason::EndTurn
+            if terminal.termination.is_none()
+                && terminal
+                    .last_response
+                    .is_some_and(|(reason, _)| bamboo_llm::provider::is_output_token_limit(reason))
+            {
+                StopReason::MaxTokens
+            } else {
+                StopReason::EndTurn
+            }
         };
-        Ok(PromptResponse::new(stop).usage(usage.map(|usage| {
-            Usage::new(
-                usage.total_tokens,
-                usage.prompt_tokens,
-                usage.completion_tokens,
-            )
-        })))
+        Ok(prompt_response(stop, session_usage, terminal.usage))
+    }
+}
+
+fn prompt_response(
+    stop: StopReason,
+    session_usage: Option<TokenUsage>,
+    turn_usage: Option<TokenUsage>,
+) -> PromptResponse {
+    let counts = |u: TokenUsage| Usage::new(u.total_tokens, u.prompt_tokens, u.completion_tokens);
+    // Keep the cumulative ACP field compatible. Only the current runner
+    // knows this prompt's usage, including all of its tool rounds.
+    let mut result = PromptResponse::new(stop).usage(session_usage.map(counts));
+    if let Some(turn) = turn_usage.filter(|_| stop != StopReason::Cancelled) {
+        result.meta = Some(serde_json::Map::from_iter([(
+            "bamboo/turnUsage".to_owned(),
+            json!(counts(turn)),
+        )]));
+    }
+    result
+}
+
+#[test]
+fn missing_or_cancelled_turn_does_not_inherit_the_session_usage() {
+    let total = Some(TokenUsage::from_counts(24, 2));
+    for (stop, turn) in [(StopReason::EndTurn, None), (StopReason::Cancelled, total)] {
+        let reply = prompt_response(stop, total, turn);
+        assert_eq!(reply.usage.unwrap().total_tokens, 26);
+        assert!(reply.meta.is_none());
     }
 }
 
@@ -596,7 +632,62 @@ fn invalid(message: &str) -> Error {
     Error::invalid_params().data(json!({"detail": message}))
 }
 
-fn session_update(turn: Uuid, event: AgentEvent) -> Option<SessionUpdate> {
+/// Keep introductions for the whole turn. A later checkpoint rejection can
+/// correct a previously completed call with another update for the same ID.
+fn correlate(
+    announced: &mut HashSet<ToolCallId>,
+    update: SessionUpdate,
+) -> impl Iterator<Item = SessionUpdate> {
+    let introduction = match &update {
+        SessionUpdate::ToolCall(call) => {
+            announced.insert(call.tool_call_id.clone());
+            None
+        }
+        SessionUpdate::ToolCallUpdate(change) if announced.insert(change.tool_call_id.clone()) => {
+            // No ToolStart for a pre-dispatch rejection. Keep the name and
+            // arguments redacted and never imply the request was executed.
+            Some(SessionUpdate::ToolCall(
+                ToolCall::new(change.tool_call_id.clone(), "Tool request")
+                    .status(ToolCallStatus::Pending),
+            ))
+        }
+        _ => None,
+    };
+    introduction.into_iter().chain([update])
+}
+
+#[test]
+fn checkpoint_corrections_keep_the_original_or_synthetic_tool_call() {
+    let turn = Uuid::new_v4();
+    let complete = |success| AgentEvent::ToolComplete {
+        tool_call_id: "archive".into(),
+        result: bamboo_domain::ToolResult::text(success, "fixture"),
+    };
+    let start = AgentEvent::ToolStart {
+        tool_call_id: "archive".into(),
+        tool_name: "archive_context".into(),
+        arguments: json!({}),
+    };
+    for first in [Some(start), None] {
+        let mut announced = HashSet::new();
+        let mut frames = Vec::new();
+        for event in first.into_iter().chain([complete(true), complete(false)]) {
+            let update = session_update(turn, event, false).unwrap();
+            frames.extend(correlate(&mut announced, update));
+        }
+        let [SessionUpdate::ToolCall(call), SessionUpdate::ToolCallUpdate(done), SessionUpdate::ToolCallUpdate(correction)] =
+            frames.as_slice()
+        else {
+            panic!("expected one announcement, completion and correction");
+        };
+        assert_eq!(call.tool_call_id, done.tool_call_id);
+        assert_eq!(call.tool_call_id, correction.tool_call_id);
+        assert_eq!(done.fields.status, Some(ToolCallStatus::Completed));
+        assert_eq!(correction.fields.status, Some(ToolCallStatus::Failed));
+    }
+}
+
+fn session_update(turn: Uuid, event: AgentEvent, awaiting_approval: bool) -> Option<SessionUpdate> {
     let call_id = |id: String| format!("{turn}:{id}");
     let tool_output = |id, status, text: String| {
         SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
@@ -621,6 +712,11 @@ fn session_update(turn: Uuid, event: AgentEvent) -> Option<SessionUpdate> {
             ToolCall::new(call_id(tool_call_id), tool_name)
                 .status(ToolCallStatus::InProgress)
                 .raw_input(arguments),
+        ),
+        AgentEvent::ToolComplete { tool_call_id, .. } if awaiting_approval => tool_output(
+            tool_call_id,
+            ToolCallStatus::Pending,
+            "Waiting for approval".into(),
         ),
         AgentEvent::ToolComplete {
             tool_call_id,

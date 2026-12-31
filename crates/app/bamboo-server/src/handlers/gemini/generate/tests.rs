@@ -1,6 +1,5 @@
 use futures::stream;
 
-use bamboo_agent_core::tools::FunctionCall;
 use bamboo_agent_core::ToolCall;
 use bamboo_llm::LLMChunk;
 
@@ -103,12 +102,5 @@ fn build_gemini_response_uses_empty_object_for_invalid_tool_arguments() {
 }
 
 fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
-    ToolCall {
-        id: id.to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: name.to_string(),
-            arguments: arguments.to_string(),
-        },
-    }
+    ToolCall::function(id.to_string(), name.to_string(), arguments.to_string())
 }

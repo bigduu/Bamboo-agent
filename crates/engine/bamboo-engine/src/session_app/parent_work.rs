@@ -688,14 +688,11 @@ mod tests {
         assert_eq!(work["ready_task_ids"], json!(["local"]));
         assert_eq!(ids[0].as_str(), host.messages[0].id);
         for (selected, expected) in [(ids, 1), (vec![SessionMessageId::new()], 0)] {
-            let call = bamboo_domain::ToolCall {
-                id: "wait".into(),
-                tool_type: "function".into(),
-                function: bamboo_domain::FunctionCall {
-                    name: "SubAgent".into(),
-                    arguments: json!({"intent":"wait"}).to_string(),
-                },
-            };
+            let call = bamboo_domain::ToolCall::function(
+                "wait",
+                "SubAgent",
+                json!({"intent":"wait"}).to_string(),
+            );
             let batch = AssistantToolCallBatch::from_forwarded_checkpoint(
                 &host,
                 &SessionMessageId::new(),

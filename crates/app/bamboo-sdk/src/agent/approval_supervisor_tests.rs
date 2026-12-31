@@ -10,16 +10,13 @@ const TARGET: &str = "transport-target";
 // management identity. Direct shell execution is tested as a refusal below.
 // Its strict durable link write is a probe, not the production followup API.
 fn management_call() -> ToolCall {
-    ToolCall {
-        id: CALL.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "default::session_control".into(),
-            arguments: json!({"action":"followup", "target_session_id":TARGET,
+    ToolCall::function(
+        CALL,
+        "default::session_control",
+        json!({"action":"followup", "target_session_id":TARGET,
                 "operation_id":"transport-operation", "message":"continue the authorized work"})
-            .to_string(),
-        },
-    }
+        .to_string(),
+    )
 }
 
 fn management_config() -> Arc<PermissionConfig> {

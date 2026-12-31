@@ -9,6 +9,7 @@ use bamboo_llm::{
 
 #[derive(Default)]
 pub(crate) struct CaptureProvider {
+    pub(crate) last_request: Mutex<Option<(Option<u32>, LLMRequestOptions)>>,
     pub(crate) models: Mutex<Vec<String>>,
     pub(crate) efforts: Mutex<Vec<Option<bamboo_domain::ReasoningEffort>>>,
 }
@@ -36,6 +37,7 @@ impl LLMProvider for CaptureProvider {
         model: &str,
         options: Option<&LLMRequestOptions>,
     ) -> Result<LLMStream, LLMError> {
+        *self.last_request.lock().unwrap() = options.cloned().map(|options| (max, options));
         self.efforts
             .lock()
             .unwrap()

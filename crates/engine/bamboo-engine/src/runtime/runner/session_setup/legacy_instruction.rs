@@ -801,14 +801,11 @@ mod tests {
             SKILL_RUNTIME_SELECTED_SKILL_IDS_KEY.into(),
             r#"["review"]"#.into(),
         );
-        let call = bamboo_agent_core::tools::ToolCall {
-            id: "model-issued-load".into(),
-            tool_type: "function".into(),
-            function: bamboo_agent_core::tools::FunctionCall {
-                name: "default::LOAD_SKILL".into(),
-                arguments: r#"{"skill_id":" review "}"#.into(),
-            },
-        };
+        let call = bamboo_agent_core::tools::ToolCall::function(
+            "model-issued-load",
+            "default::LOAD_SKILL",
+            r#"{"skill_id":" review "}"#,
+        );
         let attempt = validate_first_step(&session, &[call]).unwrap().unwrap();
         // Preserve the original any-role matching receipt test; this extraction must not strengthen it.
         let mut receipt = bamboo_agent_core::Message::user("legacy matching receipt");
@@ -853,14 +850,11 @@ mod sdk_inert_tests {
             .metadata
             .insert(SKILL_RUNTIME_SELECTION_SOURCE_KEY.into(), "explicit".into());
         assert!(explicit_activation_pending(&session));
-        let mut schemas = vec![ToolSchema {
-            schema_type: "function".into(),
-            function: bamboo_agent_core::tools::FunctionSchema {
-                name: "load_skill".into(),
-                description: "old".into(),
-                parameters: serde_json::json!({"type":"object"}),
-            },
-        }];
+        let mut schemas = vec![ToolSchema::function(
+            "load_skill",
+            "old",
+            serde_json::json!({"type":"object"}),
+        )];
         scope_sdk_runtime(async {
             assert!(!explicit_activation_pending(&session));
             assert!(active_context_block(&session).is_none());

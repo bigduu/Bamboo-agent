@@ -5,12 +5,7 @@ use bamboo_engine::ticket_worker_plan::tickets::{content_hash, FileReply};
 use serde_json::Value;
 
 fn response(body: &Value, probe: &fixture::Probe) -> Option<(Value, &'static str)> {
-    let tools = body["tools"].as_array()?;
-    if tools.len() != 2
-        || !tools
-            .iter()
-            .all(|t| matches!(t["function"]["name"].as_str(), Some("Read" | "Task")))
-    {
+    if !probe.worker_tools(body, &["Task", "Read"]) {
         return None;
     }
     probe.calls.fetch_add(1, Ordering::SeqCst);
@@ -193,7 +188,7 @@ async fn native_read_task_handoff_crosses_retry_window_and_survives_restart() {
     assert_eq!(started["errors"], json!([]), "{started}");
     eprintln!("Native paged audit dispatched: {}", started["runtime"]);
     let inspect = json!({"ids":[work],"depth":0,"sections":["assignments","submissions"],"budget_bytes":65536,"fixed_commit":null});
-    let view = tokio::time::timeout(Duration::from_secs(120), async {
+    let view = bamboo_infrastructure::test_support::within_secs(120, async {
         loop {
             let view = post(&f.client, &f.base, "/tickets/inspect", &inspect).await;
             if view["data"][0]["ticket"]["state"] == "submitted" {
@@ -206,8 +201,7 @@ async fn native_read_task_handoff_crosses_retry_window_and_survives_restart() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     let state = f.probe.scenario.lock().unwrap().clone();
     assert_eq!(state["file_index"], 3, "all pages reached verified EOF");
     assert!(f.probe.input_checks.load(Ordering::SeqCst) > 64);

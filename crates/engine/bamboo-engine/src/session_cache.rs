@@ -175,6 +175,12 @@ impl SessionCacheMap {
         Self::default()
     }
 
+    /// Publish a complete session under its own ID. Explicit keys and
+    /// pre-existing snapshots still go through `insert` directly.
+    pub fn publish(&self, session: Session) {
+        self.insert(session.id.clone(), Arc::new(SessionSnapshot::new(session)));
+    }
+
     pub fn insert(&self, id: String, snapshot: Arc<SessionSnapshot>) {
         // Keep the slot stable until eviction. A concurrent narrow update must
         // retry against this publication, not succeed on an orphaned old Arc.
@@ -335,7 +341,7 @@ mod tests {
         session.model = "second".into();
         session.advance_model_selection_revision();
         let revision = session.model_selection_revision().unwrap();
-        cache.insert(session.id.clone(), Arc::new(SessionSnapshot::new(session)));
+        cache.publish(session);
         assert!(changes.has_changed().unwrap());
         assert_eq!(*changes.borrow(), revision);
     }
@@ -380,13 +386,10 @@ mod tests {
         let stale = selected.clone();
         selected.model = "second".into();
         selected.advance_model_selection_revision();
-        cache.insert(
-            selected.id.clone(),
-            Arc::new(SessionSnapshot::new(selected)),
-        );
+        cache.publish(selected);
         let entry = cache.get("active").unwrap();
         let changes = entry.model_selection_changes();
-        cache.insert(stale.id.clone(), Arc::new(SessionSnapshot::new(stale)));
+        cache.publish(stale);
         assert_eq!(entry.read().model, "second");
         assert_eq!(
             entry.read().model_selection_revision(),

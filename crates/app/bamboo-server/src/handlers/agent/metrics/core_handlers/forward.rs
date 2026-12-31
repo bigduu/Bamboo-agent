@@ -1,7 +1,8 @@
-use actix_web::{web, HttpResponse, Responder};
+use actix_web::{web, Responder};
 
-use super::super::{internal_error, ForwardMetricsQuery};
+use super::super::ForwardMetricsQuery;
 use super::filters::{build_forward_filter, build_forward_grouped_filter};
+use super::metrics_response;
 use crate::app_state::AppState;
 
 /// Gets forward proxy metrics summary
@@ -13,11 +14,7 @@ pub async fn forward_summary(
     query: web::Query<ForwardMetricsQuery>,
 ) -> impl Responder {
     let filter = build_forward_filter(&query);
-
-    match state.metrics_service.forward_summary(filter).await {
-        Ok(summary) => HttpResponse::Ok().json(summary),
-        Err(error) => internal_error(error),
-    }
+    metrics_response(state.metrics_service.forward_summary(filter).await)
 }
 
 /// Gets forward metrics grouped by endpoint
@@ -29,11 +26,7 @@ pub async fn forward_by_endpoint(
     query: web::Query<ForwardMetricsQuery>,
 ) -> impl Responder {
     let filter = build_forward_grouped_filter(&query);
-
-    match state.metrics_service.forward_by_endpoint(filter).await {
-        Ok(data) => HttpResponse::Ok().json(data),
-        Err(error) => internal_error(error),
-    }
+    metrics_response(state.metrics_service.forward_by_endpoint(filter).await)
 }
 
 /// Lists individual forward proxy requests
@@ -45,9 +38,5 @@ pub async fn forward_requests(
     query: web::Query<ForwardMetricsQuery>,
 ) -> impl Responder {
     let filter = build_forward_filter(&query);
-
-    match state.metrics_service.forward_requests(filter).await {
-        Ok(data) => HttpResponse::Ok().json(data),
-        Err(error) => internal_error(error),
-    }
+    metrics_response(state.metrics_service.forward_requests(filter).await)
 }

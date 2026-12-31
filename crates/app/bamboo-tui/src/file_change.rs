@@ -2,7 +2,7 @@
 //! result contract. This module deliberately operates only on supplied JSON;
 //! rendering a tool result must never read a path or invoke source control.
 
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 
@@ -41,7 +41,7 @@ impl FileChangeState {
             Self::Applied => colors::tool_done(),
             Self::Failed => colors::tool_error(),
         };
-        Style::default().fg(color).add_modifier(Modifier::BOLD)
+        crate::theme::bold(color)
     }
 }
 
@@ -311,10 +311,7 @@ impl FileChangeView {
 
         vec![
             Line::from(Span::styled(format!("{indent}{primary}"), state.style())),
-            Line::from(Span::styled(
-                format!("{indent}{stats}"),
-                Style::default().fg(colors::subtle()),
-            )),
+            Line::from(Span::styled(format!("{indent}{stats}"), colors::subtle())),
             Line::from(Span::styled(
                 format!("{indent}{meta}"),
                 Style::default().fg(if self.truncated {

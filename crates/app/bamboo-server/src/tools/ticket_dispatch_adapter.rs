@@ -53,11 +53,11 @@ impl ChildSessionAdapter {
     ) -> Result<DispatchObservation> {
         let mut dispatch = ticket_runtime::dispatch_binding(&service, key, spec)?;
         if policy.max_rounds == Some(0) {
-            return Err(Error::InvalidTransition("zero Host round ceiling".into()));
+            return Err(Error::invalid("zero Host round ceiling"));
         }
         if policy.max_rounds.is_some() && !self.supports_native_ticket_budget() {
-            return Err(Error::ScopeDenied(
-                "Ready Work requires the assembled native Tokio backend".into(),
+            return Err(Error::denied(
+                "Ready Work requires the assembled native Tokio backend",
             ));
         }
         dispatch.max_rounds = policy.max_rounds;
@@ -68,22 +68,20 @@ impl ChildSessionAdapter {
         )
         .await?;
         if binding != dispatch.binding {
-            return Err(Error::ScopeDenied("Supervisor binding changed".into()));
+            return Err(Error::denied("Supervisor binding changed"));
         }
         if !policy.enabled {
-            return Err(Error::AuthorityUnavailable(
-                "Ticket dispatch feature is disabled".into(),
-            ));
+            return Err(Error::unavailable("Ticket dispatch feature is disabled"));
         }
         if policy.worker_role.is_empty() || policy.workspace.is_empty() {
-            return Err(Error::InvalidTransition(
-                "Ticket dispatch requires a configured local worker and workspace".into(),
+            return Err(Error::invalid(
+                "Ticket dispatch requires a configured local worker and workspace",
             ));
         }
         let scheduler = self
             .scheduler
             .acquire()
-            .ok_or_else(|| Error::AuthorityUnavailable("Child scheduler is unavailable".into()))?;
+            .ok_or_else(|| Error::unavailable("Child scheduler is unavailable"))?;
         scheduler.set_ticket_service(Some(service.clone()));
         let child_id = ticket_runtime::ticket_child_id(key);
         let guard = scheduler.lock_child_launch(&child_id).await;
@@ -92,10 +90,10 @@ impl ChildSessionAdapter {
             self.storage.load_runtime_control_plane(&child_id).await?,
         ) {
             let canonical = ticket_runtime::read_dispatch(&child)?
-                .ok_or_else(|| Error::ScopeDenied("canonical dispatch ceiling missing".into()))?;
+                .ok_or_else(|| Error::denied("canonical dispatch ceiling missing"))?;
             if canonical.max_rounds.is_none_or(|old| old == 0 || old > cap) {
-                return Err(Error::ScopeDenied(
-                    "pending dispatch does not retain the Host round ceiling".into(),
+                return Err(Error::denied(
+                    "pending dispatch does not retain the Host round ceiling",
                 ));
             }
         }
@@ -112,8 +110,8 @@ impl ChildSessionAdapter {
                     .iter()
                     .any(|tool| matches!(tool.as_str(), "Read" | "Write"))
                 {
-                    return Err(Error::ScopeDenied(
-                        "Ticket file tools require an explicit isolated Git worktree".into(),
+                    return Err(Error::denied(
+                        "Ticket file tools require an explicit isolated Git worktree",
                     ));
                 }
                 let mut metadata = self.resolve_runtime_metadata(&policy.worker_role).await;
@@ -159,7 +157,7 @@ impl ChildSessionAdapter {
                     &spec.assignment_id,
                 )
                 .await
-                .map_err(|e| Error::InvalidTransition(e.to_string()))?;
+                .map_err(Error::invalid)?;
             }
             DispatchObservation::Pending { .. } => {
                 ticket_runtime::require_dispatch_permission(&service, &dispatch)?;
@@ -170,12 +168,12 @@ impl ChildSessionAdapter {
             .storage
             .load_session(&child_id)
             .await?
-            .ok_or_else(|| Error::AuthorityUnavailable("prepared Child missing".into()))?;
+            .ok_or_else(|| Error::unavailable("prepared Child missing"))?;
         if scheduler.supports_native_child_startup(&child) {
             // Check the frozen profile before reserving or enqueueing a native
             // Run. The executor still applies the live ceiling at startup.
             let profile_tools = named_profile_tool_names(&child).map_err(|_| {
-                Error::ScopeDenied("Invalid frozen named worker profile for native Work.".into())
+                Error::denied("Invalid frozen named worker profile for native Work.")
             })?;
             if let Some(tools) = profile_tools {
                 let intersection = tools
@@ -183,10 +181,7 @@ impl ChildSessionAdapter {
                     .map(String::as_str)
                     .filter(|tool| spec.contract.allowed_tools.contains(*tool));
                 bamboo_tickets::validate_native_tool_ceiling(intersection).map_err(|_| {
-                    Error::ScopeDenied(
-                        "Native Work requires Task. Configure the Work worker without this incompatible named worker profile."
-                            .into(),
-                    )
+                    Error::denied("Native Work requires Task. Configure the Work worker without this incompatible named worker profile.")
                 })?;
             }
         }
@@ -210,7 +205,7 @@ impl ChildSessionAdapter {
         };
         self.admit_child_run_revalidated(&parent, &child, None, Some(&admission_check), preflight)
             .await
-            .map_err(|e| Error::AuthorityUnavailable(e.to_string()))?;
+            .map_err(Error::unavailable)?;
         self.query_ticket_dispatch(&service, key, spec).await
     }
 }

@@ -2,6 +2,7 @@ mod complete;
 mod config;
 mod conversion;
 mod errors;
+mod forward;
 mod messages;
 mod models;
 mod resolution;

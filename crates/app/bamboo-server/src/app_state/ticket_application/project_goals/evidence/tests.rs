@@ -57,6 +57,51 @@ fn submit(board: &mut Snapshot, id: &str) {
 }
 
 #[test]
+fn recovered_monitor_fences_unsettled_assignments_and_cannot_select_ready_work() {
+    let (project, manager, mut board) = fixture();
+    add(&mut board, &project.id, "submitted");
+    add(&mut board, &project.id, "ready");
+    submit(&mut board, "submitted");
+    assert!(assignments_settled(&board, &project.id));
+    let view = project_view(
+        &project,
+        Some(&manager),
+        Some(&board),
+        &[],
+        Workers::default(),
+        false,
+    )
+    .unwrap();
+    assert!(view.candidates.is_empty() && view.origin.is_none());
+    board
+        .assignments
+        .get_mut("attempt")
+        .unwrap()
+        .process_stopped = false;
+    assert!(!assignments_settled(&board, &project.id));
+    assert!(assignments_settled(&board, &ProjectId::new()));
+
+    // Runtime recorded the stop but the submission never committed. The
+    // writer changes Running to OutcomeUnknown when it reopens the ledger.
+    let work = board.tickets.get_mut("submitted").unwrap();
+    work.current_submission = None;
+    work.active_assignment = Some("attempt".into());
+    board.submissions.clear();
+    use bamboo_tickets::AssignmentState;
+    for (attempt, state) in [
+        (AssignmentState::Running, WorkState::Active),
+        (AssignmentState::OutcomeUnknown, WorkState::Blocked),
+    ] {
+        board.tickets.get_mut("submitted").unwrap().state = state;
+        let assignment = board.assignments.get_mut("attempt").unwrap();
+        assignment.state = attempt;
+        assignment.process_stopped = true;
+        assert!(assignment.resources_settled());
+        assert!(!assignments_settled(&board, &project.id));
+    }
+}
+
+#[test]
 fn uninitialized_or_empty_is_not_delivery_and_explicit_ids_fail_closed() {
     let (project, manager, mut board) = fixture();
     let view = |board: Option<&Snapshot>, ids: &[String]| {

@@ -41,7 +41,7 @@ async fn remote_parent_queue_holds_the_source_actor_and_replays_across_replaceme
     };
 
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let parent = Session::new("parent", "model");
     let child = Session::new_child_of("child", &parent, "model", "short");
     store.save_session(&parent).await.unwrap();
@@ -173,7 +173,7 @@ async fn final_send_checks_canonical_project_metadata_birth_and_complete_ancesto
         "target-ancestor",
     ] {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let mut left = Session::new("left", "model");
         left.set_project_id_meta("left-project");
         let mut right = Session::new("right", "model");
@@ -267,7 +267,7 @@ async fn final_send_checks_canonical_project_metadata_birth_and_complete_ancesto
 #[tokio::test]
 async fn raw_host_port_rejects_forged_source_thread_reply_kind_and_operation() {
     let home = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(home.path()).await;
     let caller = Session::new("caller", "model");
     let mut target = Session::new("target", "model");
     target.set_project_id_meta("target-project");
@@ -326,24 +326,37 @@ async fn raw_host_port_rejects_forged_source_thread_reply_kind_and_operation() {
 
 #[test]
 fn scoped_publication_and_all_physical_guards_survive_started_job_shutdown() {
-    for scoped in [false, true] {
-        physical_retention(scoped);
+    for route in [Route::SameTree, Route::Host, Route::CurrentUser] {
+        physical_retention(route);
     }
 }
 
-fn physical_retention(scoped: bool) {
+#[derive(Clone, Copy)]
+enum Route {
+    SameTree,
+    Host,
+    CurrentUser,
+}
+
+fn physical_retention(route: Route) {
+    let scoped = matches!(route, Route::Host);
     let f = Fixture::new();
     let (caller, target, token) = f.runtime.block_on(async {
-        let mut target = f.store.load_session("target").await.unwrap().unwrap();
+        let mut target = f.store.expect_session("target").await;
         target.set_project_id_meta("target-project");
         target.metadata_version = target.metadata_version.checked_add(1).unwrap();
         f.store.save_session(&target).await.unwrap();
-        let mut caller = if scoped {
-            Session::new("host-caller", "model")
-        } else {
-            Session::new_child_of("legacy-caller", &target, "model", "short work")
+        let mut caller = match route {
+            Route::Host | Route::CurrentUser => Session::new("host-caller", "model"),
+            Route::SameTree => {
+                Session::new_child_of("legacy-caller", &target, "model", "short work")
+            }
         };
-        caller.set_project_id_meta("target-project");
+        caller.set_project_id_meta(if matches!(route, Route::CurrentUser) {
+            "other-project"
+        } else {
+            "target-project"
+        });
         f.store.save_session(&caller).await.unwrap();
         let token = if scoped {
             Some(install(&f.store, &caller, vec![], &target, vec![]).await)
@@ -360,6 +373,7 @@ fn physical_retention(scoped: bool) {
         .join("new")
         .join(format!("{:020}-{}.json", 1, wrapper.id.0));
     let job_token = token.clone();
+    let receiver = target.clone();
     let source_actor = bamboo_domain::ActorSession::from_session(&caller).unwrap();
     let target_actor = bamboo_domain::ActorSession::from_session(&target).unwrap();
     let mut parked = Parked::start(
@@ -373,6 +387,16 @@ fn physical_retention(scoped: bool) {
                         &token,
                         &original,
                         &envelope,
+                        SessionMessageDeliveryIntent::QueueOnly,
+                    )
+                    .await
+                    .map(|_| ()),
+                None if matches!(route, Route::CurrentUser) => inbox
+                    .deliver_current_user_peer_message(
+                        &envelope,
+                        &original,
+                        &receiver,
+                        None,
                         SessionMessageDeliveryIntent::QueueOnly,
                     )
                     .await
@@ -430,7 +454,11 @@ fn physical_retention(scoped: bool) {
             install(
                 &store,
                 &install_caller,
-                vec![ancestor(&install_target)],
+                if matches!(route, Route::SameTree) {
+                    vec![ancestor(&install_target)]
+                } else {
+                    vec![]
+                },
                 &install_target,
                 vec![],
             )
@@ -442,7 +470,7 @@ fn physical_retention(scoped: bool) {
     let target_id = target.id.clone();
     let mutation = scoped.then(|| {
         f.runtime.spawn(async move {
-            let mut target = other.load_session(&target_id).await.unwrap().unwrap();
+            let mut target = other.expect_session(&target_id).await;
             target.metadata_version += 1;
             other.save_session(&target).await.unwrap();
         })

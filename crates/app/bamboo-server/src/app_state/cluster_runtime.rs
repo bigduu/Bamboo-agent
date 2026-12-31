@@ -190,9 +190,7 @@ fn start_proxy(
 mod tests {
     use super::*;
     use crate::app_state::AppState;
-    use bamboo_config::{
-        ClusterNodeCredentialIntents, DeployProfile, Node, NodePlacement, TrustLevel,
-    };
+    use bamboo_config::{ClusterNodeCredentialIntents, Node, NodePlacement};
     use std::collections::BTreeMap;
 
     async fn add_node(
@@ -205,15 +203,11 @@ mod tests {
                 revision,
                 BTreeMap::from([(id.into(), ClusterNodeCredentialIntents::clear_all())]),
                 move |cfg| {
-                    cfg.cluster_fabric.nodes.push(Node {
-                        id: id.into(),
-                        label: id.into(),
-                        placement: NodePlacement::Local,
-                        trust_level: TrustLevel::Trusted,
-                        deploy: DeployProfile::default(),
-                        state: None,
-                        enabled: true,
-                    });
+                    cfg.cluster_fabric.nodes.push(Node::trusted_for_test(
+                        id.into(),
+                        id.into(),
+                        NodePlacement::Local,
+                    ));
                     Ok(())
                 },
             )
@@ -234,7 +228,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_node_commits_share_services_until_shutdown() {
         let dir = tempfile::tempdir().unwrap();
-        let state = AppState::new(dir.path().into()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         assert!(add_node(&state, 42, "stale").await.is_err());
         assert!(state.cluster_runtime.lock().await.is_idle());
 
@@ -283,7 +277,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("broker.json");
         std::fs::write(&path, "invalid").unwrap();
-        let state = AppState::new(dir.path().into()).await.unwrap();
+        let state = AppState::for_test(dir.path()).await;
         add_node(&state, 0, "a").await.unwrap();
         assert!(state.cluster_runtime.lock().await.is_idle());
         assert!(state.config.read().await.subagents().broker.is_none());

@@ -38,8 +38,7 @@ impl ClientIpKeyExtractor {
             .get_all("x-forwarded-for")
             .filter_map(|value| value.to_str().ok())
             .flat_map(|line| line.split(','))
-            .map(str::trim)
-            .filter(|entry| !entry.is_empty())
+            .filter_map(bamboo_domain::trim_nonempty)
             .nth_back(hops.get() - 1)
             .and_then(parse_forwarded_ip)
     }
@@ -185,8 +184,7 @@ fn default_csp(extra_sources: &[String]) -> String {
 
 fn parse_csp_connect_src_append(raw: &str) -> Vec<String> {
     raw.split(|c: char| c == ',' || c.is_ascii_whitespace())
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
+        .filter_map(bamboo_domain::trim_nonempty)
         .map(|token| normalize_origin(token).unwrap_or_else(|| token.to_owned()))
         .collect()
 }
@@ -256,8 +254,7 @@ impl CorsAllowlist {
 
         for token in configured
             .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter_map(bamboo_domain::trim_nonempty)
         {
             if token.contains("://") {
                 if let Some(origin) = normalize_origin(token) {
@@ -334,7 +331,7 @@ impl CorsAllowlist {
     }
 }
 
-fn is_local_dev_origin(origin: &str) -> bool {
+pub(crate) fn is_local_dev_origin(origin: &str) -> bool {
     let Some(("http" | "https", authority)) = origin.split_once("://") else {
         return origin == "tauri://localhost";
     };

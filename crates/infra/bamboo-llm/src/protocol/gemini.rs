@@ -22,9 +22,11 @@
 //! }
 //! ```
 
-use crate::protocol::{FromProvider, ProtocolError, ProtocolResult, ToProvider};
-use bamboo_domain::{FunctionCall, ToolCall};
-use bamboo_domain::{FunctionSchema, ToolSchema};
+use crate::protocol::{
+    parse_data_url_base64, FromProvider, ProtocolError, ProtocolResult, ToProvider,
+};
+use bamboo_domain::ToolCall;
+use bamboo_domain::ToolSchema;
 use bamboo_domain::{Message, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -90,7 +92,7 @@ pub struct GeminiContent {
 }
 
 /// Gemini content part
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GeminiPart {
     /// Text content
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -434,16 +436,13 @@ impl FromProvider<GeminiContent> for Message {
             }
 
             if let Some(func_call) = part.function_call {
-                tool_calls.push(ToolCall {
-                    id: func_call
+                tool_calls.push(ToolCall::function(
+                    func_call
                         .id
                         .unwrap_or_else(|| format!("gemini_{}", uuid::Uuid::new_v4())),
-                    tool_type: "function".to_string(),
-                    function: FunctionCall {
-                        name: func_call.name,
-                        arguments: serde_json::to_string(&func_call.args).unwrap_or_default(),
-                    },
-                });
+                    func_call.name,
+                    serde_json::to_string(&func_call.args).unwrap_or_default(),
+                ));
             }
 
             if let Some(func_response) = part.function_response {
@@ -460,27 +459,9 @@ impl FromProvider<GeminiContent> for Message {
         let content_text = text_parts.join("");
 
         Ok(Message {
-            id: String::new(),
-            role,
-            content: content_text,
-            reasoning: None,
-            reasoning_signature: None,
             content_parts: has_image_parts.then_some(content_parts),
-            image_ocr: None,
-            phase: None,
-            tool_calls: if tool_calls.is_empty() {
-                None
-            } else {
-                Some(tool_calls)
-            },
-            tool_call_id: None,
-            tool_success: None,
-            compressed: false,
-            compressed_by_event_id: None,
-            never_compress: false,
-            compression_level: 0,
-            created_at: chrono::Utc::now(),
-            metadata: None,
+            tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
+            ..Message::plain(String::new(), role, content_text, chrono::Utc::now())
         })
     }
 }
@@ -500,14 +481,11 @@ impl FromProvider<GeminiTool> for ToolSchema {
             .or(func.parameters)
             .unwrap_or(Value::Null);
 
-        Ok(ToolSchema {
-            schema_type: "function".to_string(),
-            function: FunctionSchema {
-                name: func.name,
-                description: func.description.unwrap_or_default(),
-                parameters,
-            },
-        })
+        Ok(ToolSchema::function(
+            func.name,
+            func.description.unwrap_or_default(),
+            parameters,
+        ))
     }
 }
 
@@ -564,10 +542,7 @@ impl ToProvider<GeminiRequest> for Vec<Message> {
                 role: "system".to_string(),
                 parts: vec![GeminiPart {
                     text: Some(system_texts.join("\n\n")),
-                    inline_data: None,
-                    file_data: None,
-                    function_call: None,
-                    function_response: None,
+                    ..Default::default()
                 }],
             })
         };
@@ -643,10 +618,7 @@ impl ToProvider<GeminiContent> for Message {
         if parts.is_empty() && !self.content.is_empty() {
             parts.push(GeminiPart {
                 text: Some(self.content.clone()),
-                inline_data: None,
-                file_data: None,
-                function_call: None,
-                function_response: None,
+                ..Default::default()
             });
         }
 
@@ -657,15 +629,12 @@ impl ToProvider<GeminiContent> for Message {
                     .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
 
                 parts.push(GeminiPart {
-                    text: None,
-                    inline_data: None,
-                    file_data: None,
                     function_call: Some(GeminiFunctionCall {
                         id: Some(tc.id.clone()),
                         name: tc.function.name.clone(),
                         args,
                     }),
-                    function_response: None,
+                    ..Default::default()
                 });
             }
         }
@@ -674,10 +643,7 @@ impl ToProvider<GeminiContent> for Message {
         if parts.is_empty() {
             parts.push(GeminiPart {
                 text: Some(String::new()),
-                inline_data: None,
-                file_data: None,
-                function_call: None,
-                function_response: None,
+                ..Default::default()
             });
         }
 
@@ -740,10 +706,7 @@ fn message_content_part_to_gemini_part(part: &bamboo_domain::MessagePart) -> Opt
     match part {
         bamboo_domain::MessagePart::Text { text } => Some(GeminiPart {
             text: Some(text.clone()),
-            inline_data: None,
-            file_data: None,
-            function_call: None,
-            function_response: None,
+            ..Default::default()
         }),
         bamboo_domain::MessagePart::ImageUrl { image_url } => {
             image_url_to_gemini_part(&image_url.url)
@@ -759,51 +722,18 @@ fn image_url_to_gemini_part(url: &str) -> Option<GeminiPart> {
 
     if let Some((mime_type, data)) = parse_data_url_base64(trimmed) {
         return Some(GeminiPart {
-            text: None,
             inline_data: Some(GeminiInlineData { mime_type, data }),
-            file_data: None,
-            function_call: None,
-            function_response: None,
+            ..Default::default()
         });
     }
 
     Some(GeminiPart {
-        text: None,
-        inline_data: None,
         file_data: Some(GeminiFileData {
             file_uri: trimmed.to_string(),
             mime_type: None,
         }),
-        function_call: None,
-        function_response: None,
+        ..Default::default()
     })
-}
-
-pub(crate) fn parse_data_url_base64(url: &str) -> Option<(String, String)> {
-    let rest = url.strip_prefix("data:")?;
-    let (meta, data) = rest.split_once(',')?;
-    let data = data.trim();
-    if data.is_empty() {
-        return None;
-    }
-
-    let mut mime_type = "application/octet-stream";
-    let mut is_base64 = false;
-    for (idx, seg) in meta.split(';').enumerate() {
-        let segment = seg.trim();
-        if idx == 0 && !segment.is_empty() && !segment.eq_ignore_ascii_case("base64") {
-            mime_type = segment;
-        }
-        if segment.eq_ignore_ascii_case("base64") {
-            is_base64 = true;
-        }
-    }
-
-    if !is_base64 {
-        return None;
-    }
-
-    Some((mime_type.to_string(), data.to_string()))
 }
 
 fn inline_data_to_data_url(inline: &GeminiInlineData) -> Option<String> {
@@ -1010,10 +940,7 @@ mod tests {
             role: "user".to_string(),
             parts: vec![GeminiPart {
                 text: Some("Hello".to_string()),
-                inline_data: None,
-                file_data: None,
-                function_call: None,
-                function_response: None,
+                ..Default::default()
             }],
         };
 
@@ -1101,10 +1028,7 @@ mod tests {
             role: "model".to_string(),
             parts: vec![GeminiPart {
                 text: Some("Hello there!".to_string()),
-                inline_data: None,
-                file_data: None,
-                function_call: None,
-                function_response: None,
+                ..Default::default()
             }],
         };
 
@@ -1124,9 +1048,7 @@ mod tests {
                     mime_type: "image/png".to_string(),
                     data: "BBBB".to_string(),
                 }),
-                file_data: None,
-                function_call: None,
-                function_response: None,
+                ..Default::default()
             }],
         };
 
@@ -1147,14 +1069,7 @@ mod tests {
 
     #[test]
     fn test_internal_to_gemini_with_tool_call() {
-        let tool_call = ToolCall {
-            id: "call_1".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "search".to_string(),
-                arguments: r#"{"q":"test"}"#.to_string(),
-            },
-        };
+        let tool_call = ToolCall::function("call_1", "search", r#"{"q":"test"}"#);
 
         let internal = Message::assistant("Let me search", Some(vec![tool_call]));
 
@@ -1175,15 +1090,12 @@ mod tests {
         let gemini = GeminiContent {
             role: "model".to_string(),
             parts: vec![GeminiPart {
-                text: None,
-                inline_data: None,
-                file_data: None,
                 function_call: Some(GeminiFunctionCall {
                     id: None,
                     name: "search".to_string(),
                     args: serde_json::json!({"q": "test"}),
                 }),
-                function_response: None,
+                ..Default::default()
             }],
         };
 
@@ -1303,22 +1215,8 @@ mod tests {
     #[test]
     fn test_multiple_tools_grouped() {
         let tools = vec![
-            ToolSchema {
-                schema_type: "function".to_string(),
-                function: FunctionSchema {
-                    name: "search".to_string(),
-                    description: "Search".to_string(),
-                    parameters: serde_json::json!({"type": "object"}),
-                },
-            },
-            ToolSchema {
-                schema_type: "function".to_string(),
-                function: FunctionSchema {
-                    name: "read".to_string(),
-                    description: "Read file".to_string(),
-                    parameters: serde_json::json!({"type": "object"}),
-                },
-            },
+            ToolSchema::function("search", "Search", serde_json::json!({"type": "object"})),
+            ToolSchema::function("read", "Read file", serde_json::json!({"type": "object"})),
         ];
 
         let gemini_tools: Vec<GeminiTool> = tools.to_provider().unwrap();
@@ -1336,10 +1234,7 @@ mod tests {
             role: "invalid_role".to_string(),
             parts: vec![GeminiPart {
                 text: Some("test".to_string()),
-                inline_data: None,
-                file_data: None,
-                function_call: None,
-                function_response: None,
+                ..Default::default()
             }],
         };
 
@@ -1349,21 +1244,18 @@ mod tests {
 
     #[test]
     fn test_to_provider_uses_parameters_json_schema_field() {
-        let tool = ToolSchema {
-            schema_type: "function".to_string(),
-            function: FunctionSchema {
-                name: "bash".to_string(),
-                description: "Run a command".to_string(),
-                parameters: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "command": { "type": "string" }
-                    },
-                    "required": ["command"],
-                    "additionalProperties": false
-                }),
-            },
-        };
+        let tool = ToolSchema::function(
+            "bash",
+            "Run a command",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" }
+                },
+                "required": ["command"],
+                "additionalProperties": false
+            }),
+        );
 
         let gemini_tool: GeminiTool = tool.to_provider().unwrap();
         let decl = &gemini_tool.function_declarations[0];
@@ -1386,20 +1278,17 @@ mod tests {
 
     #[test]
     fn test_to_provider_serializes_as_parameters_json_schema() {
-        let tool = ToolSchema {
-            schema_type: "function".to_string(),
-            function: FunctionSchema {
-                name: "read".to_string(),
-                description: "Read a file".to_string(),
-                parameters: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" }
-                    },
-                    "additionalProperties": false
-                }),
-            },
-        };
+        let tool = ToolSchema::function(
+            "read",
+            "Read a file",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+        );
 
         let gemini_tool: GeminiTool = tool.to_provider().unwrap();
         let json = serde_json::to_string(&gemini_tool).unwrap();
@@ -1421,39 +1310,33 @@ mod tests {
     #[test]
     fn test_batch_to_provider_uses_parameters_json_schema() {
         let tools = vec![
-            ToolSchema {
-                schema_type: "function".to_string(),
-                function: FunctionSchema {
-                    name: "bash".to_string(),
-                    description: "Run".to_string(),
-                    parameters: serde_json::json!({
-                        "type": "object",
-                        "properties": { "command": { "type": "string" } },
-                        "additionalProperties": false
-                    }),
-                },
-            },
-            ToolSchema {
-                schema_type: "function".to_string(),
-                function: FunctionSchema {
-                    name: "read".to_string(),
-                    description: "Read".to_string(),
-                    parameters: serde_json::json!({
-                        "type": "object",
-                        "properties": {
-                            "path": { "type": "string" },
-                            "options": {
-                                "type": "object",
-                                "properties": {
-                                    "encoding": { "type": "string" }
-                                },
-                                "additionalProperties": false
-                            }
-                        },
-                        "additionalProperties": false
-                    }),
-                },
-            },
+            ToolSchema::function(
+                "bash",
+                "Run",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "command": { "type": "string" } },
+                    "additionalProperties": false
+                }),
+            ),
+            ToolSchema::function(
+                "read",
+                "Read",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "options": {
+                            "type": "object",
+                            "properties": {
+                                "encoding": { "type": "string" }
+                            },
+                            "additionalProperties": false
+                        }
+                    },
+                    "additionalProperties": false
+                }),
+            ),
         ];
 
         let gemini_tools: Vec<GeminiTool> = tools.to_provider().unwrap();
@@ -1533,22 +1416,19 @@ mod tests {
 
     #[test]
     fn test_tool_roundtrip_preserves_additional_properties() {
-        let tool = ToolSchema {
-            schema_type: "function".to_string(),
-            function: FunctionSchema {
-                name: "edit".to_string(),
-                description: "Edit a file".to_string(),
-                parameters: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "content": { "type": "string" }
-                    },
-                    "required": ["path"],
-                    "additionalProperties": false
-                }),
-            },
-        };
+        let tool = ToolSchema::function(
+            "edit",
+            "Edit a file",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+        );
 
         // Internal → Gemini
         let gemini: GeminiTool = tool.to_provider().unwrap();

@@ -36,7 +36,7 @@ async fn seed(state: &AppState, n: u64) {
 #[tokio::test]
 async fn plan_replay_returns_events_after_cursor() {
     let dir = tempfile::tempdir().unwrap();
-    let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+    let state = AppState::for_test(dir.path()).await;
     seed(&state, 5).await;
     let events_dir = state.account_sink.events_dir();
 
@@ -52,7 +52,7 @@ async fn plan_replay_returns_events_after_cursor() {
 #[tokio::test]
 async fn plan_replay_from_zero_returns_all() {
     let dir = tempfile::tempdir().unwrap();
-    let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+    let state = AppState::for_test(dir.path()).await;
     seed(&state, 4).await;
 
     let plan = plan_replay(state.account_sink.events_dir(), 0, 4);
@@ -97,7 +97,7 @@ async fn plan_replay_triggers_feed_reset_when_cursor_predates_retained_window() 
 #[tokio::test]
 async fn plan_replay_at_head_returns_empty() {
     let dir = tempfile::tempdir().unwrap();
-    let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+    let state = AppState::for_test(dir.path()).await;
     seed(&state, 5).await;
 
     let plan = plan_replay(state.account_sink.events_dir(), 5, 5);
@@ -121,7 +121,7 @@ fn parse_seqs(body: &str) -> Vec<u64> {
 #[actix_web::test]
 async fn stream_resume_delivers_only_events_after_cursor() {
     let dir = tempfile::tempdir().unwrap();
-    let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+    let state = AppState::test_data(dir.path()).await;
 
     // 5 durable events, plus an ephemeral one that must never reach the feed.
     seed(&state, 5).await;
@@ -139,9 +139,7 @@ async fn stream_resume_delivers_only_events_after_cursor() {
     )
     .await;
 
-    let req = test::TestRequest::get()
-        .uri("/api/v1/stream?since=3")
-        .to_request();
+    let req = crate::test_http::get("/api/v1/stream?since=3");
     let resp = test::call_service(&app, req).await;
     assert!(resp.status().is_success());
     assert_eq!(

@@ -433,16 +433,15 @@ mod tests {
 
     fn root(now: DateTime<Utc>) -> Session {
         let mut s = Session::new("root", "local");
-        s.task_list = Some(TaskList {
-            session_id: s.id.clone(),
-            created_at: now,
-            updated_at: now,
-            title: "Release".into(),
-            items: vec![TaskItem {
+        s.task_list = Some(TaskList::at(
+            s.id.clone(),
+            "Release".into(),
+            vec![TaskItem {
                 id: "ship".into(),
                 ..Default::default()
             }],
-        });
+            now,
+        ));
         s
     }
     #[test]
@@ -678,18 +677,17 @@ mod tests {
     fn five_prs_two_repositories_restart_expiry_and_one_changed_head() {
         let now = Utc::now();
         let mut session = Session::new("owner", "local");
-        session.task_list = Some(TaskList {
-            session_id: session.id.clone(),
-            created_at: now,
-            updated_at: now,
-            title: "deliveries".into(),
-            items: (0..5)
+        session.task_list = Some(TaskList::at(
+            session.id.clone(),
+            "deliveries".into(),
+            (0..5)
                 .map(|i| TaskItem {
                     id: format!("task-{i}"),
                     ..Default::default()
                 })
                 .collect(),
-        });
+            now,
+        ));
         let plan = |i: usize| -> ConditionWait {
             serde_json::from_value(json!({
             "delivery":true,"delivery_task":format!("task-{i}"),"deadline_ms":3000,"repository":if i<3{"org/one"}else{"org/two"},"checkout":format!("checkout-{i}"),

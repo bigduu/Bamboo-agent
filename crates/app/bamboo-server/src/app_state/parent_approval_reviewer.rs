@@ -499,12 +499,10 @@ fn parent_context(session: &bamboo_agent_core::Session) -> String {
         if remaining == 0 || matches!(message.role, Role::Tool) {
             continue;
         }
-        let role = match message.role {
-            Role::System => "system",
-            Role::User => "user",
-            Role::Assistant => "assistant",
-            Role::Tool => continue,
-        };
+        if message.role == Role::Tool {
+            continue;
+        }
+        let role = message.role.as_str();
         let content = sanitize_untrusted(&message.content, remaining.min(400));
         remaining = remaining.saturating_sub(content.chars().count());
         if !content.trim().is_empty() {
@@ -963,11 +961,7 @@ mod tests {
         }
         async fn new_with_age(nested: bool, age: chrono::Duration) -> Self {
             let home = tempfile::tempdir().unwrap();
-            let store = Arc::new(
-                bamboo_storage::SessionStoreV2::new(home.path().into())
-                    .await
-                    .unwrap(),
-            );
+            let store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
             let mut parent = if nested {
                 let root = Session::new("approval-root", "review-model");
                 store.save_session(&root).await.unwrap();
@@ -1107,12 +1101,7 @@ mod tests {
     async fn await_live_request(f: &Fixture) -> SessionMessageEnvelope {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let parent = f
-                    .store
-                    .load_session("approval-parent")
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let parent = f.store.expect_session("approval-parent").await;
                 if let Some(envelope) = parent.messages.iter().find_map(|message| {
                     let marker = message.metadata.as_ref()?.get("session_message")?;
                     let envelope: SessionMessageEnvelope =
@@ -1148,12 +1137,7 @@ mod tests {
             fixture.scoped(&fixture.body).await,
             ChildApprovalReview::Reply(false)
         );
-        let parent = fixture
-            .store
-            .load_session("approval-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = fixture.store.expect_session("approval-parent").await;
         assert!(
             parent.messages.is_empty(),
             "retired lineage must not receive a request"
@@ -1189,12 +1173,7 @@ mod tests {
                 0,
                 "explicit parent reply must preempt the hidden fallback"
             );
-            let parent = f
-                .store
-                .load_session("approval-parent")
-                .await
-                .unwrap()
-                .unwrap();
+            let parent = f.store.expect_session("approval-parent").await;
             assert_eq!(
                 super::super::parent_permission_outcome::state(&parent, &envelope),
                 Ok(super::super::parent_permission_outcome::State::Terminal(
@@ -1261,11 +1240,7 @@ mod tests {
         request: &SessionMessageEnvelope,
     ) {
         use super::super::parent_permission_outcome::{self as outcome, State};
-        let parent = store
-            .load_session("approval-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = store.expect_session("approval-parent").await;
         assert_eq!(parent.messages.len(), 2);
         assert_eq!(outcome::state(&parent, request), Ok(State::Terminal(false)));
     }
@@ -1440,12 +1415,7 @@ mod tests {
         .await
         .expect("concurrent replies and live review must finish together");
         assert_eq!(reviewed, ChildApprovalReview::Reply(winner));
-        let parent = f
-            .store
-            .load_session("approval-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = f.store.expect_session("approval-parent").await;
         assert_eq!(parent.messages.len(), 2);
     }
 
@@ -1485,11 +1455,7 @@ mod tests {
                 "ParentRequest has no current live Child approval scope"
             );
             assert_eq!(f.probe.0.load(Ordering::SeqCst), 0);
-            let cold = Arc::new(
-                bamboo_storage::SessionStoreV2::new(f.home.path().into())
-                    .await
-                    .unwrap(),
-            );
+            let cold = bamboo_storage::SessionStoreV2::shared_for_test(f.home.path()).await;
             let shutdown = tokio_util::sync::CancellationToken::new();
             let report = super::super::parent_permission_reconcile::reconcile_startup(
                 &cold,
@@ -1500,7 +1466,7 @@ mod tests {
             shutdown.cancel();
             assert_eq!(report.errors, 0);
             assert_eq!(report.denied, 0);
-            let parent = cold.load_session("approval-parent").await.unwrap().unwrap();
+            let parent = cold.expect_session("approval-parent").await;
             assert_eq!(parent.messages.len(), 1);
             assert_eq!(outcome::state(&parent, &envelope), Ok(State::Pending));
         }
@@ -1568,13 +1534,9 @@ mod tests {
                 .expect("pending request admission stalled");
             (f.home, f.probe, request)
         };
-        let cold = Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.path().into())
-                .await
-                .unwrap(),
-        );
+        let cold = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
         let (reviewer, inbox) = Fixture::wire_store(&home, &cold, &probe);
-        let parent = cold.load_session("approval-parent").await.unwrap().unwrap();
+        let parent = cold.expect_session("approval-parent").await;
         assert_eq!(parent.messages.len(), 1);
         assert_eq!(
             outcome::state(&parent, &request),
@@ -1660,12 +1622,7 @@ mod tests {
             .await
             .is_err());
         drop(review);
-        let parent = f
-            .store
-            .load_session("approval-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = f.store.expect_session("approval-parent").await;
         assert_eq!(
             super::super::parent_permission_outcome::state(&parent, &envelope),
             Ok(super::super::parent_permission_outcome::State::Pending)
@@ -1681,11 +1638,7 @@ mod tests {
         let pending = f.inbox.inspect("approval-parent").await.unwrap();
         assert_eq!(pending.pending, 1);
         assert_eq!(pending.interrupt_generation, 1);
-        let cold = Arc::new(
-            bamboo_storage::SessionStoreV2::new(f.home.path().into())
-                .await
-                .unwrap(),
-        );
+        let cold = bamboo_storage::SessionStoreV2::shared_for_test(f.home.path()).await;
         let inbox = bamboo_storage::FileSessionInbox::new(cold, Default::default());
         let claims = inbox.claim("approval-parent", 2).await.unwrap();
         assert_eq!(claims.len(), 1);
@@ -1718,14 +1671,10 @@ mod tests {
         assert!(!f.review(&f.body).await);
         assert_eq!(f.probe.0.load(Ordering::SeqCst), 1);
 
-        let cold = Arc::new(
-            bamboo_storage::SessionStoreV2::new(f.home.path().into())
-                .await
-                .unwrap(),
-        );
-        let parent = cold.load_session("approval-parent").await.unwrap().unwrap();
-        let root = cold.load_session("approval-root").await.unwrap().unwrap();
-        let child = cold.load_session("approval-child").await.unwrap().unwrap();
+        let cold = bamboo_storage::SessionStoreV2::shared_for_test(f.home.path()).await;
+        let parent = cold.expect_session("approval-parent").await;
+        let root = cold.expect_session("approval-root").await;
+        let child = cold.expect_session("approval-child").await;
         let inbox = bamboo_storage::FileSessionInbox::new(cold, Default::default());
         let claims = inbox.claim("approval-parent", 2).await.unwrap();
         assert_eq!(claims.len(), 1);
@@ -1988,12 +1937,7 @@ mod tests {
         assert_eq!(f.probe.0.load(Ordering::SeqCst), 0);
         assert_eq!(f.inbox.inspect("approval-parent").await.unwrap().pending, 0);
         assert!(f.store.delete_session("approval-child").await.unwrap());
-        let parent = f
-            .store
-            .load_session("approval-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = f.store.expect_session("approval-parent").await;
         let replacement =
             Session::new_child_of("approval-child", &parent, "child-model", "Replacement");
         f.store.save_session(&replacement).await.unwrap();
@@ -2012,12 +1956,7 @@ mod tests {
         let check = async {
             f.probe.3.notified().await;
             assert_eq!(f.scoped(&f.body).await, ChildApprovalReview::NoReply);
-            let parent = f
-                .store
-                .load_session("approval-parent")
-                .await
-                .unwrap()
-                .unwrap();
+            let parent = f.store.expect_session("approval-parent").await;
             let scope = f.scope(&f.body);
             let (_, permission, lineage) = super::super::parent_permission_request::lineage(
                 f.store.as_ref(),
@@ -2057,19 +1996,9 @@ mod tests {
     async fn typed_records_survive_real_stale_repository_save_routes_and_cursor_eviction() {
         use bamboo_domain::RuntimeSessionPersistence;
         let f = Fixture::new().await;
-        let stale = f
-            .store
-            .load_session("approval-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let stale = f.store.expect_session("approval-parent").await;
         assert!(!f.review(&f.body).await);
-        let mut admitted = f
-            .store
-            .load_session("approval-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let mut admitted = f.store.expect_session("approval-parent").await;
         let recorded = admitted.messages.clone();
         assert_eq!(recorded.len(), 2);
         let id = bamboo_domain::SessionMessageId::parse(&recorded[0].id).unwrap();
@@ -2108,12 +2037,7 @@ mod tests {
                 }
             }
             .unwrap();
-            let current = f
-                .store
-                .load_session("approval-parent")
-                .await
-                .unwrap()
-                .unwrap();
+            let current = f.store.expect_session("approval-parent").await;
             for message in &recorded {
                 assert_eq!(
                     current
@@ -2143,12 +2067,7 @@ mod tests {
     async fn lost_conflicting_unknown_records_and_stale_scope_cannot_reauthorize() {
         let f = Fixture::new().await;
         assert!(!f.review(&f.body).await);
-        let original = f
-            .store
-            .load_session("approval-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let original = f.store.expect_session("approval-parent").await;
         let main_path = f
             .home
             .path()
@@ -2253,12 +2172,7 @@ mod tests {
         );
         assert_eq!(f.scoped(&f.body).await, ChildApprovalReview::Reply(false));
         assert_eq!(f.scoped(&f.body).await, ChildApprovalReview::Reply(false));
-        let parent = f
-            .store
-            .load_session("approval-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = f.store.expect_session("approval-parent").await;
         assert_eq!(parent.messages.len(), 2);
         let serialized = serde_json::to_string(&parent.messages).unwrap();
         assert!(!serialized.contains("SECRET_SENTINEL"));
@@ -2291,12 +2205,7 @@ mod tests {
             RuntimeSessionPersistence,
         };
         let f = Fixture::new().await;
-        let mut parent = f
-            .store
-            .load_session("approval-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let mut parent = f.store.expect_session("approval-parent").await;
         let mut wait = WaitingForChildrenState::for_children(
             vec!["approval-child".into()],
             ChildWaitPolicy::All,
@@ -2318,12 +2227,7 @@ mod tests {
             .save_finalized_runtime_session(&mut parent.clone())
             .await
             .unwrap();
-        let mut current = f
-            .store
-            .load_session("approval-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let mut current = f.store.expect_session("approval-parent").await;
         assert_eq!(
             current
                 .agent_runtime_state
@@ -2350,12 +2254,7 @@ mod tests {
             .save_finalized_runtime_session(&mut parent)
             .await
             .unwrap();
-        let saved = f
-            .store
-            .load_session("approval-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = f.store.expect_session("approval-parent").await;
         assert!(saved
             .agent_runtime_state
             .as_ref()
@@ -2383,12 +2282,7 @@ mod tests {
         std::fs::remove_dir(&main).unwrap();
         std::fs::rename(held, main).unwrap();
         assert_eq!(reply, ChildApprovalReview::Reply(false));
-        let parent = f
-            .store
-            .load_session("approval-parent")
-            .await
-            .unwrap()
-            .unwrap();
+        let parent = f.store.expect_session("approval-parent").await;
         assert_eq!(
             parent.messages.len(),
             1,
@@ -2451,10 +2345,8 @@ mod tests {
             assert_eq!(reply, ChildApprovalReview::Reply(false));
             assert_eq!(
                 f.store
-                    .load_session("approval-parent")
+                    .expect_session("approval-parent")
                     .await
-                    .unwrap()
-                    .unwrap()
                     .messages
                     .len(),
                 1

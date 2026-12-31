@@ -71,8 +71,7 @@ For detailed handoffs, preserve material facts under headings for decisions, evi
     }
 
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
-        let denied =
-            || ToolError::Execution("Discussion requires the live, bound Root Session".into());
+        let denied = || ToolError::execution("Discussion requires the live, bound Root Session");
         let caller = ctx
             .session_id()
             .and_then(|id| ctx.executing_caller_for(id))
@@ -85,9 +84,8 @@ For detailed handoffs, preserve material facts under headings for decisions, evi
         if !caller.matches_session(&session) {
             return Err(denied());
         }
-        let args: Args = serde_json::from_value(args).map_err(|_| {
-            ToolError::InvalidArguments("Invalid discussion action or fields".into())
-        })?;
+        let args: Args = serde_json::from_value(args)
+            .map_err(|_| ToolError::invalid_arguments("Invalid discussion action or fields"))?;
         let tool_error = |error: crate::error::AppError| ToolError::Execution(error.to_string());
 
         let matches_caller =
@@ -125,9 +123,7 @@ For detailed handoffs, preserve material facts under headings for decisions, evi
                 mentions,
             } => {
                 if ctx.plan_read_only {
-                    return Err(ToolError::Execution(
-                        "Discussion posts require write mode".into(),
-                    ));
+                    return Err(ToolError::execution("Discussion posts require write mode"));
                 }
                 let binding = self
                     .0

@@ -59,13 +59,10 @@ fn derived_message_operation_cannot_overwrite_an_existing_receipt() {
     let original = execute(
         &service,
         operation_id,
-        vec![Operation::Create {
-            temp_id: "another".into(),
-            kind: TicketKind::Work,
-            parent: None,
-            contract: contract("another"),
-            depends_on: BTreeSet::new(),
-        }],
+        vec![Operation::create_work(
+            "another".into(),
+            contract("another"),
+        )],
     );
     let result = service.settle_message(&human(), "collision").unwrap();
     assert_eq!(result.groups[0].status, ResolutionStatus::Rejected);
@@ -84,13 +81,7 @@ fn create(service: &TicketService, title: &str) -> String {
         service,
         &format!("create-{title}"),
         vec![
-            Operation::Create {
-                temp_id: "work".into(),
-                kind: TicketKind::Work,
-                parent: None,
-                contract: contract(title),
-                depends_on: BTreeSet::new(),
-            },
+            Operation::create_work("work".into(), contract(title)),
             Operation::Ready {
                 work_id: "work".into(),
             },
@@ -1283,13 +1274,7 @@ fn same_name_approval_needs_exact_id_and_optional_reply_reference_does_not_autho
         &service,
         "second-a",
         vec![
-            Operation::Create {
-                temp_id: "work".into(),
-                kind: TicketKind::Work,
-                parent: None,
-                contract: contract("A"),
-                depends_on: BTreeSet::new(),
-            },
+            Operation::create_work("work".into(), contract("A")),
             Operation::Ready {
                 work_id: "work".into(),
             },
@@ -1622,13 +1607,7 @@ fn hundred_valid_contracts_produce_a_complete_item_byte_bounded_page() {
                     let title = format!("candidate-{}", batch * 20 + i);
                     let mut c = contract(&title);
                     c.objective.clone_from(&objective);
-                    Operation::Create {
-                        temp_id: title,
-                        kind: TicketKind::Work,
-                        parent: None,
-                        contract: c,
-                        depends_on: BTreeSet::new(),
-                    }
+                    Operation::create_work(title, c)
                 })
                 .collect(),
         );

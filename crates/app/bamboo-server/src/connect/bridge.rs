@@ -205,12 +205,7 @@ enum AskResolution {
 /// helper instead.
 type ResolvedConnectRunConfig = bamboo_engine::resolved_defaults::ResolvedDefaultRunConfig;
 
-fn resolve_connect_run_config(
-    config_snapshot: &Config,
-    provider_registry: &Arc<ProviderRegistry>,
-) -> ResolvedConnectRunConfig {
-    bamboo_engine::resolved_defaults::resolve_default_run_config(config_snapshot, provider_registry)
-}
+use bamboo_engine::resolved_defaults::resolve_default_run_config as resolve_connect_run_config;
 
 // Construct the same resolver used by Connect's new-run execution. The
 // provider key comes from the resolved run, not a later global default.
@@ -857,7 +852,7 @@ impl ConnectBridge {
         key: &str,
         resolved: &ResolvedConnectRunConfig,
     ) -> Result<Session, String> {
-        let model = resolved.model_roster.model.clone().unwrap_or_default();
+        let model = resolved.model_roster.model.as_deref().unwrap_or_default();
         let platform = key.split(':').next().unwrap_or_default();
         let project_id = self.ctx.project_ids_by_platform.get(platform);
         if let Some(project_id) = project_id {
@@ -887,40 +882,24 @@ impl ConnectBridge {
         .map_err(|error| {
             format!("Connect workspace is unavailable; no session was created: {error}")
         })?;
-        let binding_status = match (project_id, final_workspace.as_deref()) {
-            (Some(project_id), Some(workspace)) => {
-                let workspace = bamboo_config::paths::path_to_display_string(workspace);
-                if self
-                    .ctx
-                    .project_store
-                    .workspace_owner_for_project(&workspace, Some(project_id))
-                    .map_err(|error| format!("resolve Connect workspace owner: {error}"))?
-                    .is_some_and(|owner| owner.id == *project_id)
-                {
-                    bamboo_engine::project_context::WorkspaceBindingStatus::Registered
-                } else {
-                    bamboo_engine::project_context::WorkspaceBindingStatus::Unregistered
-                }
-            }
-            _ => bamboo_engine::project_context::WorkspaceBindingStatus::Unregistered,
-        };
         let workspace_source = if project_id.is_some() {
             bamboo_engine::project_context::WorkspaceSource::ProjectDefault
         } else {
             bamboo_engine::project_context::WorkspaceSource::Session
         };
-        let session = create_connect_session(
+        let workspace = crate::project_context::execution_workspace(
+            &self.ctx.project_store,
+            project_id,
+            final_workspace.as_deref(),
+            workspace_source,
+        )
+        .map_err(|error| format!("resolve Connect workspace owner: {error}"))?;
+        let mut session = create_connect_session(
             key,
-            &model,
+            model,
             &resolved.system_prompt,
             &resolved.base_system_prompt,
-            final_workspace.as_deref().map(|path| {
-                bamboo_engine::session_app::execution_prep::ResolvedExecutionWorkspace {
-                    path,
-                    source: workspace_source,
-                    binding_status,
-                }
-            }),
+            workspace,
             project_id,
             resolved.reasoning_effort,
             self.ctx
@@ -932,7 +911,6 @@ impl ConnectBridge {
         );
         // Root activation validates durable birth before owning the first User
         // turn. Publish the inert identity before registering its chat mapping.
-        let mut session = session;
         bind_connect_session_to_run(&mut session, resolved)?;
         self.ctx
             .session_repo
@@ -1449,6 +1427,7 @@ async fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_http::TestApp as _;
 
     // Exercise the exact builder installed for a Connect new run. This is a
     // resolver-level test, not a complete platform/session execution.
@@ -1759,25 +1738,14 @@ mod tests {
         // `AgentEvent::Error` (non-retryable auth error), which is exactly
         // what these tests need to observe a run reach a terminal state
         // quickly without any real network access.
-        let state = AppState::new(dir.path().to_path_buf())
-            .await
-            .expect("app state");
+        let state = AppState::for_test(dir.path()).await;
         {
             let mut cfg = state.config.write().await;
             cfg.provider = "openai".to_string();
             cfg.providers_mut().openai = Some(bamboo_config::OpenAIConfig {
-                api_key: String::new(),
-                api_key_from_env: false,
-                api_key_encrypted: None,
-                credential_ref: None,
-                base_url: None,
                 model: Some("gpt-4o-mini".to_string()),
-                fast_model: None,
-                vision_model: None,
-                reasoning_effort: None,
-                responses_only_models: Vec::new(),
-                request_overrides: None,
                 extra: Default::default(),
+                ..Default::default()
             });
         }
         // Keep the original terminal-auth fixture while exercising the new
@@ -1823,7 +1791,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_startup_rejects_concurrent_model_patch_before_provider_call() {
-        use actix_web::{test, web, App};
+        use actix_web::web;
         let (_dir, state, providers) = crate::model_routing_test_support::state().await;
         let state = web::Data::new(state);
         let ctx = ConnectContext {
@@ -1854,21 +1822,13 @@ mod tests {
         let platform = FakePlatform::new("fake");
         let platform_trait: Arc<dyn Platform> = platform.clone();
         let reply = inbound("connect-startup-race", "user", "m1", "racing turn").reply_ctx;
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         let run = bridge.run_prompt(key, platform_trait, &reply, "racing turn");
         let patch = async {
             tokio::time::timeout(Duration::from_secs(5), hook.reached.notified())
                 .await
                 .expect("Connect must reach the startup gate");
-            let response = test::call_service(&app, test::TestRequest::patch()
-                .uri(&format!("/api/v1/sessions/{}", initial.id))
-                .set_json(serde_json::json!({"model_ref": {"provider":"startup-a", "model":"startup-model"}}))
-                .to_request()).await;
+            let response = app.patch_json(&format!("/api/v1/sessions/{}", initial.id), serde_json::json!({"model_ref": {"provider":"startup-a", "model":"startup-model"}})).await;
             hook.resume.notify_one();
             response
         };
@@ -1883,12 +1843,7 @@ mod tests {
             .await
             .iter()
             .any(|text| text.contains("bound startup execution profile changed")));
-        let durable = state
-            .storage
-            .load_session(&initial.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = state.storage.expect_session(&initial.id).await;
         assert_eq!(
             durable.model_ref,
             Some(bamboo_domain::ProviderModelRef::new(
@@ -2101,7 +2056,7 @@ mod tests {
             .await;
 
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         state.stop_config_watcher_for_test();
         let mut config = state.config.read().await.clone();
         config.provider = "account-a".into();
@@ -2600,11 +2555,9 @@ mod tests {
             .create_with_bindings(
                 "Workspace Owner",
                 None,
-                vec![bamboo_domain::WorkspaceBinding {
-                    path: workspace.path().to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                }],
+                vec![bamboo_domain::WorkspaceBinding::path_only(
+                    workspace.path().to_string_lossy().into_owned(),
+                )],
             )
             .expect("Workspace Owner");
         let mut projects = HashMap::new();
@@ -3002,11 +2955,7 @@ mod tests {
 
         resume_tx
             .send(AgentEvent::Complete {
-                usage: bamboo_agent_core::TokenUsage {
-                    prompt_tokens: 1,
-                    completion_tokens: 1,
-                    total_tokens: 2,
-                },
+                usage: bamboo_agent_core::TokenUsage::from_counts(1, 1),
             })
             .unwrap();
 
@@ -3097,11 +3046,7 @@ mod tests {
             .unwrap();
         resume_tx
             .send(AgentEvent::Complete {
-                usage: bamboo_agent_core::TokenUsage {
-                    prompt_tokens: 1,
-                    completion_tokens: 1,
-                    total_tokens: 2,
-                },
+                usage: bamboo_agent_core::TokenUsage::from_counts(1, 1),
             })
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), render_handle)
@@ -3465,11 +3410,7 @@ mod tests {
 
         resume_tx
             .send(AgentEvent::Complete {
-                usage: bamboo_agent_core::TokenUsage {
-                    prompt_tokens: 1,
-                    completion_tokens: 1,
-                    total_tokens: 2,
-                },
+                usage: bamboo_agent_core::TokenUsage::from_counts(1, 1),
             })
             .unwrap();
 
@@ -3731,11 +3672,7 @@ mod tests {
             .unwrap();
         resume_tx
             .send(AgentEvent::Complete {
-                usage: bamboo_agent_core::TokenUsage {
-                    prompt_tokens: 1,
-                    completion_tokens: 1,
-                    total_tokens: 2,
-                },
+                usage: bamboo_agent_core::TokenUsage::from_counts(1, 1),
             })
             .unwrap();
 

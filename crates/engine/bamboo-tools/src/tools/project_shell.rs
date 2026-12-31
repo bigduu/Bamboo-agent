@@ -104,22 +104,18 @@ impl ProjectShell {
             Some(value)
                 if value == "project" && cfg!(any(target_os = "macos", target_os = "linux")) => {}
             Some(value) if value == "project" => {
-                return Err(ToolError::Execution(
-                    "Project shell sandbox requires macOS or Linux".into(),
+                return Err(ToolError::execution(
+                    "Project shell sandbox requires macOS or Linux",
                 ));
             }
-            Some(_) => {
-                return Err(ToolError::Execution(
-                    "Invalid BAMBOO_SHELL_SANDBOX setting".into(),
-                ))
-            }
+            Some(_) => return Err(ToolError::execution("Invalid BAMBOO_SHELL_SANDBOX setting")),
         }
         let bound = EXECUTING_SHELL_WORKSPACE
             .try_with(|binding| binding.root_for(session_id))
             .ok()
             .flatten();
         let root = bound.map(PathBuf::from).ok_or_else(|| {
-            ToolError::Execution("Project shell requires a Host-bound session workspace".into())
+            ToolError::execution("Project shell requires a Host-bound session workspace")
         })?;
         let canonical = root.canonicalize().map_err(|e| {
             ToolError::Execution(format!("Invalid Host-bound shell workspace: {e}"))
@@ -139,16 +135,16 @@ impl ProjectShell {
             || canonical.parent().is_none()
             || (canonical != root && !system_alias)
         {
-            return Err(ToolError::Execution(
-                "Project shell requires a canonical, non-root project directory".into(),
+            return Err(ToolError::execution(
+                "Project shell requires a canonical, non-root project directory",
             ));
         }
         // The Workspace tool can persist a new session directory between turns.
         // Only an operator can change this separate, exact grant for this Host.
         let grant = std::env::var_os("BAMBOO_SHELL_PROJECT_ROOT").map(PathBuf::from);
         if grant.as_deref() != Some(canonical.as_path()) {
-            return Err(ToolError::Execution(
-                "Session workspace is outside the canonical BAMBOO_SHELL_PROJECT_ROOT grant".into(),
+            return Err(ToolError::execution(
+                "Session workspace is outside the canonical BAMBOO_SHELL_PROJECT_ROOT grant",
             ));
         }
         let helper = match std::env::var_os("BAMBOO_SHELL_POLICY_HELPER") {
@@ -160,16 +156,16 @@ impl ProjectShell {
                 .with_file_name("bamboo-shell-policy"),
         };
         if !helper.is_absolute() || helper.starts_with(&root) {
-            return Err(ToolError::Execution(
-                "Shell policy helper must be an absolute Host path outside the project".into(),
+            return Err(ToolError::execution(
+                "Shell policy helper must be an absolute Host path outside the project",
             ));
         }
         let helper = helper
             .canonicalize()
             .map_err(|e| ToolError::Execution(format!("Shell policy helper unavailable: {e}")))?;
         if helper.starts_with(&canonical) || !helper.is_file() {
-            return Err(ToolError::Execution(
-                "Shell policy helper must be a Host file outside the project".into(),
+            return Err(ToolError::execution(
+                "Shell policy helper must be a Host file outside the project",
             ));
         }
         Ok(Some(Self {

@@ -1,3 +1,4 @@
+use crate::test_http::TestApp as _;
 async fn builtin_selection(
     store: &bamboo_skills::SkillStore,
     workflow_id: &str,
@@ -92,19 +93,13 @@ plan:
     )
     .await
     .unwrap();
-    let state = actix_web::web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     let app = actix_web::test::init_service(actix_web::App::new().app_data(state.clone()).route(
         "/catalog",
         actix_web::web::get().to(super::list_workflow_catalog),
     ))
     .await;
-    let request = actix_web::test::TestRequest::get()
-        .uri("/catalog")
-        .to_request();
+    let request = crate::test_http::get("/catalog");
     let body = actix_web::test::call_and_read_body(&app, request).await;
     let text = std::str::from_utf8(&body).expect("utf8 response");
     assert!(text.contains("Reviews changes"));
@@ -136,13 +131,7 @@ plan:
     assert_eq!(deploy["status"], "valid");
 
     let executable: bamboo_skills::WorkflowCatalogSnapshot =
-        actix_web::test::call_and_read_body_json(
-            &app,
-            actix_web::test::TestRequest::get()
-                .uri("/catalog?orchestration_only=true")
-                .to_request(),
-        )
-        .await;
+        app.get_json("/catalog?orchestration_only=true").await;
     assert_eq!(
         executable
             .entries
@@ -194,13 +183,7 @@ plan:
         .reload_global_workflow_views()
         .await
         .expect("invalid publication stays isolated");
-    let invalid: serde_json::Value = actix_web::test::call_and_read_body_json(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri("/catalog")
-            .to_request(),
-    )
-    .await;
+    let invalid: serde_json::Value = app.get_json("/catalog").await;
     let invalid_entries = invalid["entries"].as_array().expect("invalid entries");
     let invalid_review = invalid_entries
         .iter()
@@ -229,13 +212,7 @@ plan:
         .reload_global_workflow_views()
         .await
         .expect("recovered publication");
-    let recovered: serde_json::Value = actix_web::test::call_and_read_body_json(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri("/catalog")
-            .to_request(),
-    )
-    .await;
+    let recovered: serde_json::Value = app.get_json("/catalog").await;
     let recovered_review = recovered["entries"]
         .as_array()
         .expect("recovered entries")
@@ -264,29 +241,20 @@ async fn workflow_catalog_session_without_workspace_uses_global_snapshot() {
     )
     .await
     .expect("workflow metadata");
-    let state = actix_web::web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     let session = bamboo_agent_core::Session::new("global-session", "test-model");
     state
         .storage
         .save_session(&session)
         .await
         .expect("persist catalog session authority");
-    state.sessions.insert(
-        session.id.clone(),
-        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session)),
-    );
+    state.sessions.publish(session);
     let app = actix_web::test::init_service(actix_web::App::new().app_data(state).route(
         "/catalog",
         actix_web::web::get().to(super::list_workflow_catalog),
     ))
     .await;
-    let request = actix_web::test::TestRequest::get()
-        .uri("/catalog?session_id=global-session")
-        .to_request();
+    let request = crate::test_http::get("/catalog?session_id=global-session");
     let response = actix_web::test::call_service(&app, request).await;
     assert!(response.status().is_success());
     let body: serde_json::Value = actix_web::test::read_body_json(response).await;
@@ -300,11 +268,7 @@ async fn workflow_catalog_session_without_workspace_uses_global_snapshot() {
 #[actix_web::test]
 async fn user_builtin_clone_is_exact_private_and_fresh_only() {
     let data = tempfile::tempdir().expect("data dir");
-    let state = actix_web::web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     let store = state
         .skill_manager
         .store_for_workspace(None)
@@ -331,14 +295,7 @@ async fn user_builtin_clone_is_exact_private_and_fresh_only() {
     ))
     .await;
 
-    let response = actix_web::test::call_service(
-        &app,
-        actix_web::test::TestRequest::post()
-            .uri("/catalog/review/clone")
-            .set_json(&request_json)
-            .to_request(),
-    )
-    .await;
+    let response = app.post_json("/catalog/review/clone", &request_json).await;
     let status = response.status();
     let body = actix_web::test::read_body(response).await;
     let text = std::str::from_utf8(&body).expect("UTF-8 response");
@@ -375,14 +332,7 @@ async fn user_builtin_clone_is_exact_private_and_fresh_only() {
         }
     }
     let before = std::fs::read(target.join("SKILL.md")).expect("published SKILL.md");
-    let repeated = actix_web::test::call_service(
-        &app,
-        actix_web::test::TestRequest::post()
-            .uri("/catalog/review/clone")
-            .set_json(&request_json)
-            .to_request(),
-    )
-    .await;
+    let repeated = app.post_json("/catalog/review/clone", &request_json).await;
     assert_eq!(repeated.status(), actix_web::http::StatusCode::CONFLICT);
     assert_eq!(
         std::fs::read(target.join("SKILL.md")).expect("unchanged clone"),
@@ -397,25 +347,11 @@ async fn user_builtin_clone_is_exact_private_and_fresh_only() {
         "content_digest": source.content_digest.clone(),
         "target": "user"
     });
-    let stale = actix_web::test::call_service(
-        &app,
-        actix_web::test::TestRequest::post()
-            .uri("/catalog/review/clone")
-            .set_json(stale_revision)
-            .to_request(),
-    )
-    .await;
+    let stale = app.post_json("/catalog/review/clone", stale_revision).await;
     assert_eq!(stale.status(), actix_web::http::StatusCode::CONFLICT);
     assert!(!target.exists());
 
-    let recloned = actix_web::test::call_service(
-        &app,
-        actix_web::test::TestRequest::post()
-            .uri("/catalog/review/clone")
-            .set_json(&request_json)
-            .to_request(),
-    )
-    .await;
+    let recloned = app.post_json("/catalog/review/clone", &request_json).await;
     let recloned_status = recloned.status();
     let recloned_body = actix_web::test::read_body(recloned).await;
     assert_eq!(
@@ -433,11 +369,7 @@ async fn user_builtin_clone_is_exact_private_and_fresh_only() {
 #[actix_web::test]
 async fn project_builtin_clone_uses_durable_session_project_authority() {
     let data = tempfile::tempdir().expect("data dir");
-    let state = actix_web::web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     let project = state
         .project_store
         .create("Clone Project", None)
@@ -449,10 +381,7 @@ async fn project_builtin_clone_uses_durable_session_project_authority() {
         .save_session(&session)
         .await
         .expect("persist Project Session");
-    state.sessions.insert(
-        session.id.clone(),
-        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session)),
-    );
+    state.sessions.publish(session);
     let project_home = state.project_store.paths().project_home(&project.id);
     let store = state
         .skill_manager
@@ -472,14 +401,7 @@ async fn project_builtin_clone_uses_durable_session_project_authority() {
         actix_web::web::post().to(super::clone_workflow),
     ))
     .await;
-    let response = actix_web::test::call_service(
-        &app,
-        actix_web::test::TestRequest::post()
-            .uri("/catalog/plan/clone")
-            .set_json(request_json)
-            .to_request(),
-    )
-    .await;
+    let response = app.post_json("/catalog/plan/clone", request_json).await;
     let status = response.status();
     let bytes = actix_web::test::read_body(response).await;
     let visible = String::from_utf8_lossy(&bytes);
@@ -494,11 +416,7 @@ async fn project_builtin_clone_uses_durable_session_project_authority() {
 #[actix_web::test]
 async fn stale_builtin_clone_selection_has_zero_publication_side_effects() {
     let data = tempfile::tempdir().expect("data dir");
-    let state = actix_web::web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     let store = state
         .skill_manager
         .store_for_workspace(None)
@@ -524,14 +442,7 @@ async fn stale_builtin_clone_selection_has_zero_publication_side_effects() {
             "target": "user"
         }),
     ] {
-        let response = actix_web::test::call_service(
-            &app,
-            actix_web::test::TestRequest::post()
-                .uri("/catalog/debug/clone")
-                .set_json(request)
-                .to_request(),
-        )
-        .await;
+        let response = app.post_json("/catalog/debug/clone", request).await;
         assert_eq!(response.status(), actix_web::http::StatusCode::CONFLICT);
     }
     assert!(!data.path().join("skills/debug").exists());
@@ -583,11 +494,7 @@ async fn assigned_project_workflow_catalog_reports_workspace_then_project_source
     )
     .expect("write workspace workflow metadata");
 
-    let state = actix_web::web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     let mut session = bamboo_agent_core::Session::new("project-workflow-session", "test-model");
     session.set_project_id_meta(project.id.to_string());
     session.set_workspace_path_meta(workspace.path().to_string_lossy().into_owned());
@@ -596,22 +503,15 @@ async fn assigned_project_workflow_catalog_reports_workspace_then_project_source
         .save_session(&session)
         .await
         .expect("persist catalog session authority");
-    state.sessions.insert(
-        session.id.clone(),
-        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session)),
-    );
+    state.sessions.publish(session);
     let app = actix_web::test::init_service(actix_web::App::new().app_data(state).route(
         "/catalog",
         actix_web::web::get().to(super::list_workflow_catalog),
     ))
     .await;
-    let body: serde_json::Value = actix_web::test::call_and_read_body_json(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri("/catalog?session_id=project-workflow-session")
-            .to_request(),
-    )
-    .await;
+    let body: serde_json::Value = app
+        .get_json("/catalog?session_id=project-workflow-session")
+        .await;
     let entries = body["entries"].as_array().expect("catalog entries");
     let shared = entries
         .iter()
@@ -626,6 +526,17 @@ async fn assigned_project_workflow_catalog_reports_workspace_then_project_source
     assert_eq!(project_only["source"], "project");
 }
 
+fn migration_routes(cfg: &mut actix_web::web::ServiceConfig) {
+    cfg.route(
+        "/catalog",
+        actix_web::web::get().to(super::list_workflow_catalog),
+    )
+    .route(
+        "/catalog/{workflow_id}/migrate",
+        actix_web::web::post().to(super::migrate_workflow),
+    );
+}
+
 #[actix_web::test]
 async fn assigned_project_cannot_read_another_projects_workspace_workflows() {
     let data = tempfile::tempdir().expect("data dir");
@@ -636,11 +547,7 @@ async fn assigned_project_cannot_read_another_projects_workspace_workflows() {
         "---\nname: other-project-secret\ndescription: Other Project Secret\n---\nSECRET BODY\n";
     std::fs::write(workspace_skill.join("SKILL.md"), secret).expect("workspace skill");
 
-    let state = actix_web::web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     let session_project = state
         .project_store
         .create("Session Project", None)
@@ -650,11 +557,9 @@ async fn assigned_project_cannot_read_another_projects_workspace_workflows() {
         .create_with_bindings(
             "Workspace Owner",
             None,
-            vec![bamboo_domain::WorkspaceBinding {
-                path: workspace.path().to_string_lossy().into_owned(),
-                label: None,
-                git_common_dir: None,
-            }],
+            vec![bamboo_domain::WorkspaceBinding::path_only(
+                workspace.path().to_string_lossy().into_owned(),
+            )],
         )
         .expect("workspace owner");
     let mut session =
@@ -666,31 +571,12 @@ async fn assigned_project_cannot_read_another_projects_workspace_workflows() {
         .save_session(&session)
         .await
         .expect("persist cross-Project Session");
-    state.sessions.insert(
-        session.id.clone(),
-        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session)),
-    );
+    state.sessions.publish(session);
 
-    let app = actix_web::test::init_service(
-        actix_web::App::new()
-            .app_data(state)
-            .route(
-                "/catalog",
-                actix_web::web::get().to(super::list_workflow_catalog),
-            )
-            .route(
-                "/catalog/{workflow_id}/migrate",
-                actix_web::web::post().to(super::migrate_workflow),
-            ),
-    )
-    .await;
-    let response = actix_web::test::call_service(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri("/catalog?session_id=cross-project-workflow-session")
-            .to_request(),
-    )
-    .await;
+    let app = crate::test_http::app(state, migration_routes).await;
+    let response = app
+        .get("/catalog?session_id=cross-project-workflow-session")
+        .await;
     assert_eq!(response.status(), actix_web::http::StatusCode::BAD_REQUEST);
     let body = actix_web::test::read_body(response).await;
     assert!(
@@ -699,16 +585,14 @@ async fn assigned_project_cannot_read_another_projects_workspace_workflows() {
             .any(|window| window == b"Other Project Secret"),
         "cross-Project workflow metadata must not be returned"
     );
-    let migration = actix_web::test::call_service(
-        &app,
-        actix_web::test::TestRequest::post()
-            .uri("/catalog/other-project-secret/migrate")
-            .set_json(serde_json::json!({
+    let migration = app
+        .post_json(
+            "/catalog/other-project-secret/migrate",
+            serde_json::json!({
                 "session_id": "cross-project-workflow-session"
-            }))
-            .to_request(),
-    )
-    .await;
+            }),
+        )
+        .await;
     assert_eq!(migration.status(), actix_web::http::StatusCode::BAD_REQUEST);
     assert_eq!(
         std::fs::read_to_string(workspace_skill.join("SKILL.md")).expect("secret unchanged"),
@@ -728,21 +612,15 @@ async fn project_legacy_workflow_migration_is_exact_non_destructive_and_idempote
     let protected_source = legacy_dir.join("protected.md");
     std::fs::write(&protected_source, "Legacy source must remain.\n")
         .expect("protected legacy workflow");
-    let state = actix_web::web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     let project = state
         .project_store
         .create_with_bindings(
             "Legacy Migration Project",
             None,
-            vec![bamboo_domain::WorkspaceBinding {
-                path: workspace.path().to_string_lossy().into_owned(),
-                label: None,
-                git_common_dir: None,
-            }],
+            vec![bamboo_domain::WorkspaceBinding::path_only(
+                workspace.path().to_string_lossy().into_owned(),
+            )],
         )
         .expect("create Project");
     let project_home = state.project_store.paths().project_home(&project.id);
@@ -761,32 +639,15 @@ async fn project_legacy_workflow_migration_is_exact_non_destructive_and_idempote
         .save_session(&session)
         .await
         .expect("persist migration Session");
-    state.sessions.insert(
-        session.id.clone(),
-        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session)),
-    );
-    let app = actix_web::test::init_service(
-        actix_web::App::new()
-            .app_data(state.clone())
-            .route(
-                "/catalog",
-                actix_web::web::get().to(super::list_workflow_catalog),
-            )
-            .route(
-                "/catalog/{workflow_id}/migrate",
-                actix_web::web::post().to(super::migrate_workflow),
-            ),
-    )
-    .await;
+    state.sessions.publish(session);
+    let app = crate::test_http::app(state.clone(), migration_routes).await;
 
-    let conflict = actix_web::test::call_service(
-        &app,
-        actix_web::test::TestRequest::post()
-            .uri("/catalog/protected/migrate")
-            .set_json(serde_json::json!({"session_id": "legacy-migration-session"}))
-            .to_request(),
-    )
-    .await;
+    let conflict = app
+        .post_json(
+            "/catalog/protected/migrate",
+            serde_json::json!({"session_id": "legacy-migration-session"}),
+        )
+        .await;
     assert_eq!(conflict.status(), actix_web::http::StatusCode::CONFLICT);
     assert_eq!(
         std::fs::read_to_string(&protected_target).expect("protected target unchanged"),
@@ -797,13 +658,9 @@ async fn project_legacy_workflow_migration_is_exact_non_destructive_and_idempote
         "Legacy source must remain.\n"
     );
 
-    let before: serde_json::Value = actix_web::test::call_and_read_body_json(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri("/catalog?session_id=legacy-migration-session")
-            .to_request(),
-    )
-    .await;
+    let before: serde_json::Value = app
+        .get_json("/catalog?session_id=legacy-migration-session")
+        .await;
     let legacy = before["entries"]
         .as_array()
         .expect("catalog entries")
@@ -816,10 +673,10 @@ async fn project_legacy_workflow_migration_is_exact_non_destructive_and_idempote
     assert_eq!(legacy["invocation_policy"]["automatic"], false);
 
     let migrate = || {
-        actix_web::test::TestRequest::post()
-            .uri("/catalog/daily-report/migrate")
-            .set_json(serde_json::json!({"session_id": "legacy-migration-session"}))
-            .to_request()
+        crate::test_http::post_json(
+            "/catalog/daily-report/migrate",
+            serde_json::json!({"session_id": "legacy-migration-session"}),
+        )
     };
     let first = actix_web::test::call_service(&app, migrate()).await;
     assert!(first.status().is_success());
@@ -858,17 +715,15 @@ async fn project_legacy_workflow_migration_is_exact_non_destructive_and_idempote
         "idempotent retry must not rewrite the editable target"
     );
 
-    let changed_request = actix_web::test::call_service(
-        &app,
-        actix_web::test::TestRequest::post()
-            .uri("/catalog/daily-report/migrate")
-            .set_json(serde_json::json!({
+    let changed_request = app
+        .post_json(
+            "/catalog/daily-report/migrate",
+            serde_json::json!({
                 "session_id": "legacy-migration-session",
                 "description": "Use a different migration description"
-            }))
-            .to_request(),
-    )
-    .await;
+            }),
+        )
+        .await;
     assert_eq!(
         changed_request.status(),
         actix_web::http::StatusCode::CONFLICT
@@ -943,13 +798,9 @@ async fn project_legacy_workflow_migration_is_exact_non_destructive_and_idempote
         Some(bamboo_skills::LegacyWorkflowMigrationStatus::Migrated)
     );
 
-    let after: serde_json::Value = actix_web::test::call_and_read_body_json(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri("/catalog?session_id=legacy-migration-session")
-            .to_request(),
-    )
-    .await;
+    let after: serde_json::Value = app
+        .get_json("/catalog?session_id=legacy-migration-session")
+        .await;
     let entries = after["entries"].as_array().expect("catalog entries");
     let same_id = entries
         .iter()
@@ -995,11 +846,7 @@ async fn global_legacy_workflow_migrates_into_canonical_user_skills() {
         "---\ndescription: Review changes from the global Workflow.\n---\nReview the diff.\n";
     std::fs::write(&source, original).expect("global legacy workflow");
 
-    let state = actix_web::web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     let mut session = bamboo_agent_core::Session::new("global-migration-session", "test-model");
     session.set_workspace_path_meta(workspace.path().to_string_lossy().into_owned());
     state
@@ -1007,31 +854,12 @@ async fn global_legacy_workflow_migrates_into_canonical_user_skills() {
         .save_session(&session)
         .await
         .expect("persist migration Session");
-    state.sessions.insert(
-        session.id.clone(),
-        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session)),
-    );
-    let app = actix_web::test::init_service(
-        actix_web::App::new()
-            .app_data(state.clone())
-            .route(
-                "/catalog",
-                actix_web::web::get().to(super::list_workflow_catalog),
-            )
-            .route(
-                "/catalog/{workflow_id}/migrate",
-                actix_web::web::post().to(super::migrate_workflow),
-            ),
-    )
-    .await;
+    state.sessions.publish(session);
+    let app = crate::test_http::app(state.clone(), migration_routes).await;
 
-    let before: serde_json::Value = actix_web::test::call_and_read_body_json(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri("/catalog?session_id=global-migration-session")
-            .to_request(),
-    )
-    .await;
+    let before: serde_json::Value = app
+        .get_json("/catalog?session_id=global-migration-session")
+        .await;
     let advertised = before["entries"]
         .as_array()
         .expect("catalog entries")
@@ -1041,16 +869,14 @@ async fn global_legacy_workflow_migrates_into_canonical_user_skills() {
     assert_eq!(advertised["source"], "user");
     assert_eq!(advertised["migration_status"], "available");
 
-    let response = actix_web::test::call_service(
-        &app,
-        actix_web::test::TestRequest::post()
-            .uri("/catalog/global-review/migrate")
-            .set_json(serde_json::json!({
+    let response = app
+        .post_json(
+            "/catalog/global-review/migrate",
+            serde_json::json!({
                 "session_id": "global-migration-session"
-            }))
-            .to_request(),
-    )
-    .await;
+            }),
+        )
+        .await;
     assert!(response.status().is_success());
     let body: serde_json::Value = actix_web::test::read_body_json(response).await;
     assert_eq!(body["outcome"], "migrated");
@@ -1104,11 +930,7 @@ async fn replacing_legacy_source_after_selection_conflicts_without_target_mutati
     let replacement = "---\ndescription: Review replacement bytes.\n---\nREPLACEMENT BODY\n";
     std::fs::write(&source, selected).expect("selected source");
 
-    let state = actix_web::web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     let session = bamboo_agent_core::Session::new("raced-migration-session", "test-model");
     state
         .storage
@@ -1146,11 +968,7 @@ async fn replacing_legacy_source_after_selection_conflicts_without_target_mutati
 #[actix_web::test]
 async fn legacy_api_keeps_workflow_source_only_and_bridges_catalog_event() {
     let data = tempfile::tempdir().expect("data dir");
-    let state = actix_web::web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     let mut account_events = state.account_sink.subscribe();
     let app = actix_web::test::init_service(
         actix_web::App::new()
@@ -1170,16 +988,14 @@ async fn legacy_api_keeps_workflow_source_only_and_bridges_catalog_event() {
     )
     .await;
     for content in ["First body", "Second body"] {
-        let request = actix_web::test::TestRequest::post()
-            .uri("/workflows")
-            .set_json(serde_json::json!({"name": "legacy", "content": content}))
-            .to_request();
+        let request = crate::test_http::post_json(
+            "/workflows",
+            serde_json::json!({"name": "legacy", "content": content}),
+        );
         let response = actix_web::test::call_service(&app, request).await;
         assert!(response.status().is_success());
     }
-    let request = actix_web::test::TestRequest::get()
-        .uri("/workflows/legacy")
-        .to_request();
+    let request = crate::test_http::get("/workflows/legacy");
     let body: serde_json::Value = actix_web::test::call_and_read_body_json(&app, request).await;
     assert_eq!(body["content"], "Second body");
     assert!(
@@ -1209,11 +1025,7 @@ async fn legacy_api_keeps_workflow_source_only_and_bridges_catalog_event() {
 #[actix_web::test]
 async fn instruction_catalog_lifecycle_reaches_the_durable_account_feed_in_order() {
     let data = tempfile::tempdir().expect("data dir");
-    let state = actix_web::web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     let mut account_events = state.account_sink.subscribe();
     let skill_dir = data.path().join("skills/library-refresh");
     tokio::fs::create_dir_all(&skill_dir)
@@ -1284,11 +1096,7 @@ async fn instruction_catalog_lifecycle_reaches_the_durable_account_feed_in_order
 async fn global_workflow_create_update_delete_is_immediate_in_cached_session_views() {
     let data = tempfile::tempdir().expect("data dir");
     let workspace = tempfile::tempdir().expect("workspace");
-    let state = actix_web::web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     let project = state
         .project_store
         .create("Workflow cache Project", None)
@@ -1301,10 +1109,7 @@ async fn global_workflow_create_update_delete_is_immediate_in_cached_session_vie
         .save_session(&workspace_session)
         .await
         .expect("persist catalog session authority");
-    state.sessions.insert(
-        workspace_session.id.clone(),
-        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(workspace_session)),
-    );
+    state.sessions.publish(workspace_session);
     let mut project_session =
         bamboo_agent_core::Session::new("project-cache-session", "test-model");
     project_session.set_project_id_meta(project.id.to_string());
@@ -1314,10 +1119,7 @@ async fn global_workflow_create_update_delete_is_immediate_in_cached_session_vie
         .save_session(&project_session)
         .await
         .expect("persist catalog session authority");
-    state.sessions.insert(
-        project_session.id.clone(),
-        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(project_session)),
-    );
+    state.sessions.publish(project_session);
     let app = actix_web::test::init_service(
         actix_web::App::new()
             .app_data(state)
@@ -1339,13 +1141,9 @@ async fn global_workflow_create_update_delete_is_immediate_in_cached_session_vie
     let session_ids = ["workspace-cache-session", "project-cache-session"];
     let mut initial_revisions = Vec::new();
     for session_id in session_ids {
-        let catalog: serde_json::Value = actix_web::test::call_and_read_body_json(
-            &app,
-            actix_web::test::TestRequest::get()
-                .uri(&format!("/catalog?session_id={session_id}"))
-                .to_request(),
-        )
-        .await;
+        let catalog: serde_json::Value = app
+            .get_json(&format!("/catalog?session_id={session_id}"))
+            .await;
         initial_revisions.push(catalog["revision"].as_u64().expect("catalog revision"));
         assert!(!catalog["entries"]
             .as_array()
@@ -1358,29 +1156,23 @@ async fn global_workflow_create_update_delete_is_immediate_in_cached_session_vie
         ("First global Workflow.", "First body"),
         ("Second global Workflow.", "Second body"),
     ] {
-        let response = actix_web::test::call_service(
-            &app,
-            actix_web::test::TestRequest::post()
-                .uri("/workflows")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/workflows",
+                serde_json::json!({
                     "name": "live-global",
                     "content": format!(
                         "---\ndescription: {description}\n---\n{body}\n"
                     )
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert!(response.status().is_success());
 
         for (index, session_id) in session_ids.iter().enumerate() {
-            let catalog: serde_json::Value = actix_web::test::call_and_read_body_json(
-                &app,
-                actix_web::test::TestRequest::get()
-                    .uri(&format!("/catalog?session_id={session_id}"))
-                    .to_request(),
-            )
-            .await;
+            let catalog: serde_json::Value = app
+                .get_json(&format!("/catalog?session_id={session_id}"))
+                .await;
             assert!(catalog["revision"].as_u64().unwrap() > initial_revisions[index]);
             let entry = catalog["entries"]
                 .as_array()
@@ -1403,13 +1195,9 @@ async fn global_workflow_create_update_delete_is_immediate_in_cached_session_vie
     .await;
     assert!(deleted.status().is_success());
     for (index, session_id) in session_ids.iter().enumerate() {
-        let catalog: serde_json::Value = actix_web::test::call_and_read_body_json(
-            &app,
-            actix_web::test::TestRequest::get()
-                .uri(&format!("/catalog?session_id={session_id}"))
-                .to_request(),
-        )
-        .await;
+        let catalog: serde_json::Value = app
+            .get_json(&format!("/catalog?session_id={session_id}"))
+            .await;
         assert!(catalog["revision"].as_u64().unwrap() > initial_revisions[index]);
         assert!(!catalog["entries"]
             .as_array()
@@ -1427,9 +1215,7 @@ async fn legacy_workflow_writes_report_file_outcome_when_catalog_refresh_is_unde
     use std::sync::Arc;
 
     let data = tempfile::tempdir().expect("data dir");
-    let mut state = crate::app_state::AppState::new(data.path().to_path_buf())
-        .await
-        .expect("app state");
+    let mut state = crate::app_state::AppState::for_test(data.path()).await;
     let directory = data.path().join("workflows");
     std::fs::create_dir_all(&directory).unwrap();
     let old = "---\ndescription: Published version.\n---\nPrior body\n";
@@ -1439,11 +1225,9 @@ async fn legacy_workflow_writes_report_file_outcome_when_catalog_refresh_is_unde
 
     // Use the normal store without a live watcher so only the HTTP mutations
     // and explicit reloads below can change this fixture's publication.
-    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig {
-        skills_dir: data.path().join("skills"),
-        project_dir: None,
-        active_mode: None,
-    }));
+    let manager = Arc::new(SkillManager::with_config(SkillStoreConfig::for_directory(
+        data.path().join("skills"),
+    )));
     state.skill_manager = manager.clone();
     let store = manager.store();
     store.reload_global_workflow_views().await.unwrap();
@@ -1480,27 +1264,16 @@ async fn legacy_workflow_writes_report_file_outcome_when_catalog_refresh_is_unde
     .await;
     let mut save_statuses = Vec::new();
     for _ in 0..2 {
-        let saved = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/workflows")
-                .set_json(json!({ "name": "update", "content": new }))
-                .to_request(),
-        )
-        .await;
+        let saved = app
+            .post_json("/workflows", json!({ "name": "update", "content": new }))
+            .await;
         save_statuses.push(saved.status());
         if saved.status().is_success() {
             let saved: Value = test::read_body_json(saved).await;
             assert_eq!(saved["success"], true);
             assert_eq!(saved.get("catalog_revision"), Some(&Value::Null));
         }
-        let result: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get()
-                .uri("/workflows/update")
-                .to_request(),
-        )
-        .await;
+        let result: Value = app.get_json("/workflows/update").await;
         assert_eq!(result["content"], new);
         assert_eq!(store.workflow_catalog_snapshot().await, published);
     }
@@ -1530,25 +1303,14 @@ async fn legacy_workflow_writes_report_file_outcome_when_catalog_refresh_is_unde
         ),
         "source mutations committed even when the catalog could not refresh",
     );
-    let removed = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri("/workflows/remove")
-            .to_request(),
-    )
-    .await;
+    let removed = app.get("/workflows/remove").await;
     assert_eq!(removed.status(), StatusCode::NOT_FOUND);
 
     let blocked = directory.join("blocked.md");
     std::fs::create_dir(&blocked).unwrap();
-    let failed_write = test::call_service(
-        &app,
-        test::TestRequest::post()
-            .uri("/workflows")
-            .set_json(json!({ "name": "blocked", "content": new }))
-            .to_request(),
-    )
-    .await;
+    let failed_write = app
+        .post_json("/workflows", json!({ "name": "blocked", "content": new }))
+        .await;
     assert_eq!(failed_write.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert!(blocked.is_dir());
     assert!(!std::fs::read_dir(&directory).unwrap().any(|entry| {
@@ -1613,11 +1375,7 @@ async fn historical_legacy_import_remains_a_workflow_without_rewriting_its_bundl
         .await
         .expect("legacy bundle");
 
-    let state = actix_web::web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     let app = actix_web::test::init_service(
         actix_web::App::new()
             .app_data(state)
@@ -1636,13 +1394,7 @@ async fn historical_legacy_import_remains_a_workflow_without_rewriting_its_bundl
     )
     .await;
 
-    let catalog: serde_json::Value = actix_web::test::call_and_read_body_json(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri("/catalog")
-            .to_request(),
-    )
-    .await;
+    let catalog: serde_json::Value = app.get_json("/catalog").await;
     let entry = catalog["entries"]
         .as_array()
         .expect("catalog entries")
@@ -1652,13 +1404,7 @@ async fn historical_legacy_import_remains_a_workflow_without_rewriting_its_bundl
     assert_eq!(entry["legacy"], true);
     assert_eq!(entry["migration_status"], "available");
 
-    let workflow: serde_json::Value = actix_web::test::call_and_read_body_json(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri("/workflows/legacy")
-            .to_request(),
-    )
-    .await;
+    let workflow: serde_json::Value = app.get_json("/workflows/legacy").await;
     assert_eq!(workflow["content"], "Current Workflow source\n");
     assert_eq!(
         tokio::fs::read_to_string(&bundle)
@@ -1680,13 +1426,7 @@ async fn historical_legacy_import_remains_a_workflow_without_rewriting_its_bundl
         !bundle.exists(),
         "explicit deletion may clean only the adapter owned by this source"
     );
-    let after: serde_json::Value = actix_web::test::call_and_read_body_json(
-        &app,
-        actix_web::test::TestRequest::get()
-            .uri("/catalog")
-            .to_request(),
-    )
-    .await;
+    let after: serde_json::Value = app.get_json("/catalog").await;
     assert!(!after["entries"]
         .as_array()
         .expect("catalog entries")
@@ -1712,11 +1452,7 @@ async fn deleting_legacy_source_never_deletes_a_same_id_ordinary_skill() {
     tokio::fs::write(&skill, ordinary)
         .await
         .expect("ordinary skill");
-    let state = actix_web::web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     let app = actix_web::test::init_service(actix_web::App::new().app_data(state).route(
         "/workflows/{name}",
         actix_web::web::delete().to(super::delete_workflow),
@@ -1746,11 +1482,7 @@ async fn concurrent_legacy_updates_leave_one_source_and_no_skill_bundle() {
     const EXPLICIT_RELOADS: usize = WRITES_PER_TASK * 2;
 
     let data = tempfile::tempdir().expect("data dir");
-    let state = actix_web::web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     let app = actix_web::test::init_service(actix_web::App::new().app_data(state.clone()).route(
         "/workflows",
         actix_web::web::post().to(super::save_workflow),
@@ -1767,17 +1499,15 @@ async fn concurrent_legacy_updates_leave_one_source_and_no_skill_bundle() {
     let first_writer = async {
         first_start.wait().await;
         for round in 0..WRITES_PER_TASK {
-            let response = actix_web::test::call_service(
-                &app,
-                actix_web::test::TestRequest::post()
-                    .uri("/workflows")
-                    .set_json(serde_json::json!({
+            let response = app
+                .post_json(
+                    "/workflows",
+                    serde_json::json!({
                         "name": "race",
                         "content": format!("body one {round}")
-                    }))
-                    .to_request(),
-            )
-            .await;
+                    }),
+                )
+                .await;
             assert_legacy_endpoint_success("first concurrent POST /workflows", response).await;
             tokio::task::yield_now().await;
         }
@@ -1786,17 +1516,15 @@ async fn concurrent_legacy_updates_leave_one_source_and_no_skill_bundle() {
     let second_writer = async {
         second_start.wait().await;
         for round in 0..WRITES_PER_TASK {
-            let response = actix_web::test::call_service(
-                &app,
-                actix_web::test::TestRequest::post()
-                    .uri("/workflows")
-                    .set_json(serde_json::json!({
+            let response = app
+                .post_json(
+                    "/workflows",
+                    serde_json::json!({
                         "name": "race",
                         "content": format!("body two {round}")
-                    }))
-                    .to_request(),
-            )
-            .await;
+                    }),
+                )
+                .await;
             assert_legacy_endpoint_success("second concurrent POST /workflows", response).await;
             tokio::task::yield_now().await;
         }
@@ -1838,11 +1566,7 @@ async fn concurrent_legacy_updates_leave_one_source_and_no_skill_bundle() {
 #[actix_web::test]
 async fn legacy_api_preserves_names_outside_skill_id_grammar() {
     let data = tempfile::tempdir().expect("data dir");
-    let state = actix_web::web::Data::new(
-        crate::app_state::AppState::new(data.path().to_path_buf())
-            .await
-            .expect("app state"),
-    );
+    let state = crate::app_state::AppState::test_data(data.path()).await;
     let app = actix_web::test::init_service(
         actix_web::App::new()
             .app_data(state)
@@ -1861,16 +1585,14 @@ async fn legacy_api_preserves_names_outside_skill_id_grammar() {
     )
     .await;
     let name = "发布 Workflow_v2";
-    let request = actix_web::test::TestRequest::post()
-        .uri("/workflows")
-        .set_json(serde_json::json!({"name": name, "content": "Original body"}))
-        .to_request();
+    let request = crate::test_http::post_json(
+        "/workflows",
+        serde_json::json!({"name": name, "content": "Original body"}),
+    );
     let response = actix_web::test::call_service(&app, request).await;
     assert_legacy_endpoint_success("POST /workflows with a legacy Unicode name", response).await;
 
-    let request = actix_web::test::TestRequest::get()
-        .uri("/workflows")
-        .to_request();
+    let request = crate::test_http::get("/workflows");
     let listed: serde_json::Value = actix_web::test::call_and_read_body_json(&app, request).await;
     assert!(listed
         .as_array()
@@ -1878,9 +1600,7 @@ async fn legacy_api_preserves_names_outside_skill_id_grammar() {
         .iter()
         .any(|item| item["name"] == name));
 
-    let request = actix_web::test::TestRequest::get()
-        .uri("/workflows/%E5%8F%91%E5%B8%83%20Workflow_v2")
-        .to_request();
+    let request = crate::test_http::get("/workflows/%E5%8F%91%E5%B8%83%20Workflow_v2");
     let loaded: serde_json::Value = actix_web::test::call_and_read_body_json(&app, request).await;
     assert_eq!(loaded["name"], name);
     assert_eq!(loaded["content"], "Original body");

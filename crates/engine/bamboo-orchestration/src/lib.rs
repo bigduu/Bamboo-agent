@@ -160,7 +160,7 @@ impl ReadyAdmissionFence {
     /// before preparing or releasing semantic evidence.
     pub fn check_semantic_scope(&self, snapshot: &Snapshot, scope: &patrol::Scope) -> Result<()> {
         self.check()?;
-        let denied = || Error::ScopeDenied("Semantic patrol differs from the Ready grant".into());
+        let denied = || Error::denied("Semantic patrol differs from the Ready grant");
         let policy = self.patrol_policy.as_ref().ok_or_else(denied)?;
         let grant = policy
             .grants
@@ -194,8 +194,8 @@ impl ReadyAdmissionFence {
     pub fn patrol_notice_gate(&self) -> Result<bamboo_domain::AdmissionGate> {
         self.check()?;
         if self.retry.is_some() {
-            return Err(Error::ResourceBlocked(
-                "Patrol notice cannot use a retry admission fence".into(),
+            return Err(Error::blocked(
+                "Patrol notice cannot use a retry admission fence",
             ));
         }
         Ok(bamboo_domain::AdmissionGate::with_deadline(
@@ -205,14 +205,10 @@ impl ReadyAdmissionFence {
 
     pub fn check(&self) -> Result<()> {
         if self.revoked.is_cancelled() {
-            return Err(Error::ResourceBlocked(
-                "Host policy revoked before admission".into(),
-            ));
+            return Err(Error::blocked("Host policy revoked before admission"));
         }
         if Instant::now() >= self.expires {
-            return Err(Error::ResourceBlocked(
-                "Host policy expired before admission".into(),
-            ));
+            return Err(Error::blocked("Host policy expired before admission"));
         }
         if let Some(retry) = &self.retry {
             retry.check()?;
@@ -364,9 +360,7 @@ impl ReadyWorkScheduler {
                 .len()
                 != policy.grants.len()
         {
-            return Err(Error::InvalidTransition(
-                "invalid bounded Ready Work policy".into(),
-            ));
+            return Err(Error::invalid("invalid bounded Ready Work policy"));
         }
         let generation = self
             .revocation
@@ -375,37 +369,28 @@ impl ReadyWorkScheduler {
             .current
             .clone();
         let revoked = generation.revoked.child_token();
+        let installation_revoked = || Error::blocked("Host policy revoked before installation");
         let _active = tokio::select! {
             biased;
-            _ = revoked.cancelled() => return Err(Error::ResourceBlocked(
-                "Host policy revoked before installation".into(),
-            )),
+            _ = revoked.cancelled() => return Err(installation_revoked()),
             active = generation.active.lock() => active,
         };
         if revoked.is_cancelled() {
-            return Err(Error::ResourceBlocked(
-                "Host policy revoked before installation".into(),
-            ));
+            return Err(installation_revoked());
         }
         let mut state = tokio::select! {
             biased;
-            _ = revoked.cancelled() => return Err(Error::ResourceBlocked(
-                "Host policy revoked before installation".into(),
-            )),
+            _ = revoked.cancelled() => return Err(installation_revoked()),
             state = self.state.lock() => state,
         };
         if revoked.is_cancelled() {
-            return Err(Error::ResourceBlocked(
-                "Host policy revoked before installation".into(),
-            ));
+            return Err(installation_revoked());
         }
         if state
             .as_ref()
             .is_some_and(|old| !old.revoked.is_cancelled())
         {
-            return Err(Error::InvalidTransition(
-                "revoke the previous Host policy first".into(),
-            ));
+            return Err(Error::invalid("revoke the previous Host policy first"));
         }
         // An old revoked policy grants nothing, even while a new explicit
         // installation is still checking current Host authority and budgets.
@@ -418,9 +403,7 @@ impl ReadyWorkScheduler {
         };
         let snapshot = tokio::select! {
             biased;
-            _ = revoked.cancelled() => return Err(Error::ResourceBlocked(
-                "Host policy revoked before installation".into(),
-            )),
+            _ = revoked.cancelled() => return Err(installation_revoked()),
             result = validation => result?,
         };
         *state = Some(InstalledPolicy {
@@ -648,9 +631,7 @@ impl ReadyWorkScheduler {
                     || context_hash != Some(&grant.context_hash)
                     || work.contract_revision != grant.contract_revision
                 {
-                    return Err(Error::ScopeDenied(
-                        "Host Project/context decision is stale".into(),
-                    ));
+                    return Err(Error::denied("Host Project/context decision is stale"));
                 }
                 if pending.is_none() {
                     if !dispatch::eligible_in(
@@ -659,9 +640,7 @@ impl ReadyWorkScheduler {
                         work,
                         dispatch::Route::Ready,
                     ) {
-                        return Err(Error::ResourceBlocked(
-                            "Ticket prerequisites are not satisfied".into(),
-                        ));
+                        return Err(Error::blocked("Ticket prerequisites are not satisfied"));
                     }
                     let command = Command {
                         operation_id: String::new(),
@@ -684,8 +663,8 @@ impl ReadyWorkScheduler {
                     &grant.workspace,
                     pending.map(|own| own.id.as_str()),
                 ) {
-                    return Err(Error::ResourceBlocked(
-                        "workspace still has an execution/effect owner".into(),
+                    return Err(Error::blocked(
+                        "workspace still has an execution/effect owner",
                     ));
                 }
                 if let Some(assignment) = pending {
@@ -694,9 +673,7 @@ impl ReadyWorkScheduler {
                         != Some(&grant.context_hash)
                         || intent.immutable_spec.workspace.as_ref() != Some(&grant.workspace)
                     {
-                        return Err(Error::ScopeDenied(
-                            "pending intent differs from Host decision".into(),
-                        ));
+                        return Err(Error::denied("pending intent differs from Host decision"));
                     }
                 }
                 Ok(())
@@ -834,9 +811,7 @@ impl ReadyWorkScheduler {
                 host.check_budget(policy.max_rounds).await?;
                 let permit = if let Some(recovery) = &self.recovery {
                     let permit = retry_permits.remove(&work_id).ok_or_else(|| {
-                        Error::AuthorityUnavailable(
-                            "selected Work has no durable retry check".into(),
-                        )
+                        Error::unavailable("selected Work has no durable retry check")
                     })?;
                     Some(recovery.reserve_start(permit, &command).await?)
                 } else {
@@ -892,14 +867,10 @@ impl ReadyWorkScheduler {
         permit: Option<&RetryPermit>,
     ) -> Result<()> {
         if installed.revoked.is_cancelled() {
-            return Err(Error::ResourceBlocked(
-                "Host policy revoked before admission".into(),
-            ));
+            return Err(Error::blocked("Host policy revoked before admission"));
         }
         if Instant::now() >= installed.expires {
-            return Err(Error::ResourceBlocked(
-                "Host policy expired before admission".into(),
-            ));
+            return Err(Error::blocked("Host policy expired before admission"));
         }
         if let (Some(recovery), Some(permit)) = (&self.recovery, permit) {
             recovery.check_time(permit)?;

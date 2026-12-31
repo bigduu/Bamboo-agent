@@ -94,7 +94,7 @@ async fn host_local_deploy_uses_durable_child_actor_and_canonical_inbox() {
     let actor_id = created["id"].as_str().unwrap();
     assert!(actor_id.starts_with("actor-"));
     assert_eq!(created["status"], "cold");
-    let child = store.load_session(actor_id).await.unwrap().unwrap();
+    let child = store.expect_session(actor_id).await;
     let actor = store.inspect_actor(actor_id).await.unwrap().actor;
     assert_eq!(actor.actor_id, child.id);
     assert_eq!(
@@ -310,10 +310,8 @@ async fn ask_parent_requires_host_bound_child_and_returns_agentic_clarification(
     ));
     let mut child = harness
         .storage
-        .load_session(&harness.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.child_session_id)
+        .await;
     child.set_subagent_type("planner");
     harness.storage.save_session(&child).await.unwrap();
     assert!(
@@ -369,21 +367,7 @@ async fn ask_parent_requires_host_bound_child_and_returns_agentic_clarification(
 }
 
 fn subagent_test_ctx(session_id: &str, tool_call_id: &str) -> ToolCtx {
-    ToolExecutionContext {
-        executing_supervisor: None,
-        session_id: Some(session_id),
-        root_session_id: None,
-        tool_call_id,
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
-    }
-    .to_tool_ctx()
+    ctx_for(session_id, tool_call_id).to_tool_ctx()
 }
 
 struct NoopProvider;
@@ -613,19 +597,11 @@ struct TestHarness {
 
 impl TestHarness {
     async fn parent(&self) -> Session {
-        self.storage
-            .load_session(&self.parent_session_id)
-            .await
-            .unwrap()
-            .unwrap()
+        self.storage.expect_session(&self.parent_session_id).await
     }
 
     async fn child(&self) -> Session {
-        self.storage
-            .load_session(&self.child_session_id)
-            .await
-            .unwrap()
-            .unwrap()
+        self.storage.expect_session(&self.child_session_id).await
     }
 
     fn steering_args(&self, message: &str, auto_run: bool) -> serde_json::Value {
@@ -745,7 +721,7 @@ async fn assemble_test_harness(
     tokio::fs::create_dir_all(&workspace_path).await.unwrap();
     let workspace_path = tokio::fs::canonicalize(workspace_path).await.unwrap();
 
-    let session_store = Arc::new(SessionStoreV2::new(bamboo_home.clone()).await.unwrap());
+    let session_store = SessionStoreV2::shared_for_test(bamboo_home.clone()).await;
     let project_store =
         Arc::new(bamboo_projects::ProjectStore::open(&bamboo_home).expect("Project store"));
     let storage: Arc<dyn Storage> = if use_v2_storage {
@@ -1471,7 +1447,7 @@ fn synchronous_launch_args(action: &str, child_id: &str, workspace: &str) -> ser
 
 #[tokio::test]
 async fn disabled_suspension_blocks_normalized_subagent_launch_and_wait_before_parent_lookup() {
-    use bamboo_agent_core::tools::{with_suspension_disabled, FunctionCall};
+    use bamboo_agent_core::tools::with_suspension_disabled;
     let harness = build_test_harness_with_storage(None, None, true).await;
     let port = Arc::new(WaitOrderPort::new(
         harness.adapter.clone(),
@@ -1494,14 +1470,7 @@ async fn disabled_suspension_blocks_normalized_subagent_launch_and_wait_before_p
     ];
     for name in ["SubAgent", "default::SubAgent", "sub_session_manager"] {
         for args in &cases {
-            let call = ToolCall {
-                id: "suspension-child-call".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: name.into(),
-                    arguments: args.to_string(),
-                },
-            };
+            let call = ToolCall::function("suspension-child-call", name, args.to_string());
             let ctx = ctx_for(&harness.parent_session_id, "suspension-child-call");
             let result =
                 with_suspension_disabled(tools.execute_with_context_outcome(&call, ctx)).await;
@@ -1608,10 +1577,8 @@ async fn fast_synchronous_child_completion_clears_wait_and_queues_resume() {
         loop {
             let parent = harness
                 .storage
-                .load_session(&harness.parent_session_id)
-                .await
-                .unwrap()
-                .unwrap();
+                .expect_session(&harness.parent_session_id)
+                .await;
             if parent
                 .agent_runtime_state
                 .as_ref()
@@ -1711,10 +1678,8 @@ async fn concurrent_same_child_run_failure_cannot_rollback_successor_wait() {
     );
     let durable = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     assert!(durable
         .agent_runtime_state
         .as_ref()
@@ -1751,10 +1716,8 @@ async fn run_rechecks_terminal_child_after_already_running_race() {
     );
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     assert!(parent
         .agent_runtime_state
         .as_ref()
@@ -1801,10 +1764,8 @@ async fn run_terminal_recheck_preserves_an_existing_wait_for_the_same_child() {
 
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     let wait = parent
         .agent_runtime_state
         .as_ref()
@@ -1862,10 +1823,8 @@ async fn run_does_not_rearm_wait_cleared_after_parent_snapshot() {
     );
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     assert!(parent
         .agent_runtime_state
         .as_ref()
@@ -1960,10 +1919,8 @@ async fn cancelled_synchronous_launch_still_compensates_a_rejected_enqueue() {
             loop {
                 let parent = harness
                     .storage
-                    .load_session(&harness.parent_session_id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                    .expect_session(&harness.parent_session_id)
+                    .await;
                 let wait_cleared = parent
                     .agent_runtime_state
                     .as_ref()
@@ -2015,10 +1972,8 @@ async fn cancelled_run_clears_wait_without_releasing_precommit_scheduler_block()
         loop {
             let parent = harness
                 .storage
-                .load_session(&harness.parent_session_id)
-                .await
-                .unwrap()
-                .unwrap();
+                .expect_session(&harness.parent_session_id)
+                .await;
             let wait_cleared = parent
                 .agent_runtime_state
                 .as_ref()
@@ -2100,10 +2055,8 @@ async fn assert_chat_cancellation_before_admission(compact: bool) {
         loop {
             let parent = harness
                 .storage
-                .load_session(&harness.parent_session_id)
-                .await
-                .unwrap()
-                .unwrap();
+                .expect_session(&harness.parent_session_id)
+                .await;
             if parent
                 .agent_runtime_state
                 .as_ref()
@@ -2163,12 +2116,7 @@ async fn cancelled_background_create_cannot_admit_a_late_child_job() {
     port.release_first_enqueue.notify_one();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let child = harness
-                .storage
-                .load_session(&child_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let child = harness.storage.expect_session(&child_id).await;
             if child.last_run_status().as_deref() == Some("error") {
                 break;
             }
@@ -2184,10 +2132,8 @@ async fn cancelled_background_create_cannot_admit_a_late_child_job() {
         .is_empty());
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     assert!(parent
         .agent_runtime_state
         .as_ref()
@@ -2241,10 +2187,8 @@ async fn cancelled_before_delivery_rolls_back_wait_without_sending() {
             loop {
                 let parent = harness
                     .storage
-                    .load_session(&harness.parent_session_id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                    .expect_session(&harness.parent_session_id)
+                    .await;
                 let wait_cleared = parent
                     .agent_runtime_state
                     .as_ref()
@@ -2266,12 +2210,7 @@ async fn cancelled_before_delivery_rolls_back_wait_without_sending() {
             .is_empty());
         if action != "send_message" {
             let child_id = port.last_wait_child_id.read().unwrap().clone().unwrap();
-            let child = harness
-                .storage
-                .load_session(&child_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let child = harness.storage.expect_session(&child_id).await;
             assert_eq!(
                 child.last_run_status().as_deref(),
                 Some("error"),
@@ -2323,19 +2262,12 @@ async fn failed_parent_wait_acknowledgement_marks_prepared_child_terminal() {
         .await
         .is_empty());
     let child_id = port.last_wait_child_id.read().unwrap().clone().unwrap();
-    let child = harness
-        .storage
-        .load_session(&child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = harness.storage.expect_session(&child_id).await;
     assert_eq!(child.last_run_status().as_deref(), Some("error"));
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     assert!(parent
         .agent_runtime_state
         .as_ref()
@@ -2384,10 +2316,8 @@ async fn cancelled_send_message_finishes_activation_failure_after_inbox_admissio
         loop {
             let parent = harness
                 .storage
-                .load_session(&harness.parent_session_id)
-                .await
-                .unwrap()
-                .unwrap();
+                .expect_session(&harness.parent_session_id)
+                .await;
             if parent
                 .agent_runtime_state
                 .as_ref()
@@ -2555,10 +2485,8 @@ async fn child_workspace_rejects_missing_invalid_and_foreign_paths() {
         );
         assert!(!harness
             .storage
-            .load_session(&parent.id)
+            .expect_session(&parent.id)
             .await
-            .unwrap()
-            .unwrap()
             .agent_runtime_state
             .as_ref()
             .is_some_and(|runtime| runtime.waiting_for_children.is_some()));
@@ -2666,11 +2594,7 @@ async fn supervisor_common_child_constructor_keeps_ordinary_identity_for_all_rol
         .get_or_create_default_supervisor("test-model")
         .await
         .unwrap();
-    let root = store
-        .load_session(&receipt.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let root = store.expect_session(&receipt.session_id).await;
     let mut nested_parent: Option<Session> = None;
     // This matrix exercises common child construction, including cosmetic role
     // labels; it does not invoke the separate GuardianSpawner entry point.
@@ -2715,12 +2639,7 @@ async fn supervisor_common_child_constructor_keeps_ordinary_identity_for_all_rol
         )
         .await
         .unwrap();
-        let child = harness
-            .storage
-            .load_session(&child_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let child = harness.storage.expect_session(&child_id).await;
         assert!(child.authority_identity.is_ordinary(), "{role}");
         assert_eq!(child.root_session_id, receipt.session_id);
         assert_eq!(child.project_id_meta(), root.project_id_meta());
@@ -2730,10 +2649,8 @@ async fn supervisor_common_child_constructor_keeps_ordinary_identity_for_all_rol
     }
     assert_eq!(
         store
-            .load_root_authority(&receipt.session_id)
+            .expect_root_authority(&receipt.session_id)
             .await
-            .unwrap()
-            .unwrap()
             .authority_identity,
         root.authority_identity
     );
@@ -2752,11 +2669,9 @@ async fn child_resident_and_guardian_reject_cross_project_workspace_without_side
         .create_with_bindings(
             "Workspace Owner",
             None,
-            vec![bamboo_domain::WorkspaceBinding {
-                path: workspace.path().to_string_lossy().into_owned(),
-                label: None,
-                git_common_dir: None,
-            }],
+            vec![bamboo_domain::WorkspaceBinding::path_only(
+                workspace.path().to_string_lossy().into_owned(),
+            )],
         )
         .expect("Workspace Owner");
     let mut parent = harness
@@ -2840,11 +2755,9 @@ async fn unassigned_child_rejects_stale_bound_workspace_without_persistence() {
         .create_with_bindings(
             "Former Workspace Owner",
             None,
-            vec![bamboo_domain::WorkspaceBinding {
-                path: stale_path.to_string_lossy().into_owned(),
-                label: None,
-                git_common_dir: None,
-            }],
+            vec![bamboo_domain::WorkspaceBinding::path_only(
+                stale_path.to_string_lossy().into_owned(),
+            )],
         )
         .expect("bind workspace while it exists");
     stale_workspace.close().expect("remove bound workspace");
@@ -2877,7 +2790,7 @@ async fn unassigned_child_rejects_stale_bound_workspace_without_persistence() {
             "workspace": stale_path,
             "auto_run": false
         }),
-        ctx_for(&harness.parent_session_id, "stale-workspace").to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "stale-workspace"),
     )
     .await
     .expect_err("server adapter must always use authoritative workspace validation");
@@ -2938,12 +2851,7 @@ async fn concurrent_parent_wait_registrations_all_land_in_wait_set() {
 
     // Every child must be durably present in the parent's wait set, with no
     // duplicates — regardless of how the concurrent calls coalesced.
-    let parent = harness
-        .storage
-        .load_session(&parent_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let parent = harness.storage.expect_session(&parent_id).await;
     let wait = parent
         .agent_runtime_state
         .expect("runtime state persisted")
@@ -2977,12 +2885,7 @@ async fn repeated_registration_of_same_child_is_idempotent() {
             .unwrap();
     }
 
-    let parent = harness
-        .storage
-        .load_session(&parent_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let parent = harness.storage.expect_session(&parent_id).await;
     let wait = parent
         .agent_runtime_state
         .unwrap()
@@ -3011,12 +2914,7 @@ async fn failed_launch_rollback_removes_only_its_child_from_the_parent_wait() {
         .await
         .expect("rollback should preserve the live sibling");
 
-    let parent = harness
-        .storage
-        .load_session(&parent_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let parent = harness.storage.expect_session(&parent_id).await;
     let wait = parent
         .agent_runtime_state
         .expect("runtime state")
@@ -3035,12 +2933,7 @@ async fn failed_launch_rollback_removes_only_its_child_from_the_parent_wait() {
         .rollback_parent_wait_for_child(&parent_id, "live-sibling")
         .await
         .expect("last-child rollback should clear the wait");
-    let parent = harness
-        .storage
-        .load_session(&parent_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let parent = harness.storage.expect_session(&parent_id).await;
     assert!(parent
         .agent_runtime_state
         .and_then(|state| state.waiting_for_children)
@@ -3098,20 +2991,10 @@ async fn parent_wait_slots_drain_after_concurrent_registrations() {
 // Decoupled create + explicit SubAgent.wait
 // -----------------------------------------------------------------------
 
-fn ctx_for<'a>(session_id: &'a str, tool_call_id: &'static str) -> ToolExecutionContext<'a> {
+fn ctx_for<'a>(session_id: &'a str, tool_call_id: &'a str) -> ToolExecutionContext<'a> {
     ToolExecutionContext {
-        executing_supervisor: None,
         session_id: Some(session_id),
-        root_session_id: None,
-        tool_call_id,
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
+        ..ToolExecutionContext::none(tool_call_id)
     }
 }
 
@@ -3128,7 +3011,7 @@ async fn create_without_subagent_type_defaults_to_worker_label() {
             "workspace": harness.workspace_path.to_string_lossy()
             // subagent_type intentionally omitted
         }),
-        ctx_for(&harness.parent_session_id, "tc_no_label").to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tc_no_label"),
     )
     .await
     .expect("create must succeed without subagent_type");
@@ -3148,7 +3031,7 @@ async fn create_refused_at_max_spawn_depth() {
     let err = invoke_completed(
         &harness.tool,
             json!({"action":"create","title":"X","responsibility":"Y","prompt":"Z","workspace":harness.workspace_path.to_string_lossy()}),
-            ctx_for(&parent.id, "tc_depth_cap").to_tool_ctx(),
+            subagent_test_ctx(&parent.id, "tc_depth_cap"),
         )
         .await
         .expect_err("create at the depth cap must be refused");
@@ -3168,7 +3051,7 @@ async fn create_allowed_just_below_max_spawn_depth() {
     let result = invoke_completed(
         &harness.tool,
             json!({"action":"create","title":"X","responsibility":"Y","prompt":"Z","workspace":harness.workspace_path.to_string_lossy()}),
-            ctx_for(&parent.id, "tc_depth_ok").to_tool_ctx(),
+            subagent_test_ctx(&parent.id, "tc_depth_ok"),
         )
         .await;
     assert!(
@@ -3180,10 +3063,8 @@ async fn create_allowed_just_below_max_spawn_depth() {
 async fn nested_parent_at_depth(harness: &TestHarness, depth: u32) -> Session {
     let mut parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     for level in 1..=depth {
         let child = Session::new_child_of(
             format!("depth-{level}"),
@@ -3230,10 +3111,8 @@ async fn new_subagent_starts_with_its_own_empty_task_plan() {
     let harness = build_test_harness_with_storage(None, None, true).await;
     let mut parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     parent.task_list = Some(
         bamboo_tools::TaskTool::task_list_from_args(
             &json!({"tasks":[{"content":"Root work", "status":"pending"}]}),
@@ -3252,10 +3131,8 @@ async fn new_subagent_starts_with_its_own_empty_task_plan() {
     .unwrap();
     let child = harness
         .storage
-        .load_session(&created.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&created.child_session_id)
+        .await;
     assert!(child.task_list.is_none());
     assert!(child.task_list_version_meta().is_none());
 }
@@ -3269,12 +3146,7 @@ async fn spawn_depth_zero_rejects_legacy_compact_and_direct_creation_before_effe
         .await
         .subagents_mut()
         .max_spawn_depth = Some(0);
-    let parent = h
-        .storage
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let parent = h.storage.expect_session(&h.parent_session_id).await;
     let before = h.adapter.session_store.list_index_entries().await.len();
     for (index, args) in [
         json!({"action":"create","title":"Child","responsibility":"Inspect","prompt":"Inspect","workspace":h.workspace_path,"auto_run":false}),
@@ -3283,7 +3155,7 @@ async fn spawn_depth_zero_rejects_legacy_compact_and_direct_creation_before_effe
         let error = invoke_completed(
             &h.tool,
             args,
-            ctx_for(&parent.id, "depth-zero").to_tool_ctx(),
+            subagent_test_ctx(&parent.id, "depth-zero"),
         )
         .await
         .unwrap_err();
@@ -3317,12 +3189,7 @@ async fn spawn_depth_zero_rejects_legacy_compact_and_direct_creation_before_effe
 #[tokio::test]
 async fn compact_create_with_unusable_parent_workspace_reports_it_without_side_effects() {
     let h = build_test_harness_with_storage(None, None, true).await;
-    let mut parent = h
-        .storage
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut parent = h.storage.expect_session(&h.parent_session_id).await;
     let before = h.adapter.session_store.list_index_entries().await.len();
 
     let file = tempfile::NamedTempFile::new().unwrap();
@@ -3339,7 +3206,7 @@ async fn compact_create_with_unusable_parent_workspace_reports_it_without_side_e
         let error = invoke_completed(
             &h.tool,
             json!({"message": "Inspect the assigned scope"}),
-            ctx_for(&parent.id, "unusable-workspace").to_tool_ctx(),
+            subagent_test_ctx(&parent.id, "unusable-workspace"),
         )
         .await
         .unwrap_err();
@@ -3386,12 +3253,7 @@ async fn spawn_depth_reload_changes_later_creation_without_rewriting_lineage() {
     )
     .await
     .unwrap();
-    let child = h
-        .storage
-        .load_session(&first.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = h.storage.expect_session(&first.child_session_id).await;
     assert_eq!(child.spawn_depth, 2);
     assert_eq!(child.parent_session_id.as_deref(), Some(parent.id.as_str()));
     assert_eq!(child.root_session_id, h.parent_session_id);
@@ -3411,7 +3273,7 @@ async fn spawn_depth_reload_changes_later_creation_without_rewriting_lineage() {
         let error = invoke_completed(
             &h.tool,
             args,
-            ctx_for(&child.id, "depth-lowered").to_tool_ctx(),
+            subagent_test_ctx(&child.id, "depth-lowered"),
         )
         .await
         .unwrap_err();
@@ -3427,7 +3289,7 @@ async fn spawn_depth_reload_changes_later_creation_without_rewriting_lineage() {
         before
     );
     assert_eq!(
-        serde_json::to_value(h.storage.load_session(&child.id).await.unwrap().unwrap()).unwrap(),
+        serde_json::to_value(h.storage.expect_session(&child.id).await).unwrap(),
         saved
     );
     // A lower creation cap cannot invalidate the existing child's visibility.
@@ -3449,17 +3311,15 @@ async fn spawn_depth_reload_changes_later_creation_without_rewriting_lineage() {
     let second = invoke_completed(
         &h.tool,
         json!({"intent":"chat","message":"Inspect the assigned scope"}),
-        ctx_for(&child.id, "depth-raised").to_tool_ctx(),
+        subagent_test_ctx(&child.id, "depth-raised"),
     )
     .await
     .unwrap();
     let payload: serde_json::Value = serde_json::from_str(&second.result).unwrap();
     let grandchild = h
         .storage
-        .load_session(payload["actor_id"].as_str().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(payload["actor_id"].as_str().unwrap())
+        .await;
     assert_eq!(grandchild.spawn_depth, 3);
     assert_eq!(
         grandchild.parent_session_id.as_deref(),
@@ -3569,7 +3429,7 @@ async fn create_with_wait_true_suspends_and_registers_wait() {
             "workspace": harness.workspace_path.to_string_lossy(),
             "wait": true
         }),
-        ctx_for(&harness.parent_session_id, "tc_create_wait").to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tc_create_wait"),
     )
     .await
     .expect("create should succeed");
@@ -3582,10 +3442,8 @@ async fn create_with_wait_true_suspends_and_registers_wait() {
 
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     let wait = parent
         .agent_runtime_state
         .expect("runtime state")
@@ -3610,7 +3468,7 @@ async fn compact_and_legacy_child_waits_reject_a_live_exec_without_consuming_it(
     let ToolOutcome::Completed(start) = bamboo_tools::tools::ExecCommandTool::new()
         .invoke(
             json!({"cmd":"cat","interactive":true,"yield_time_ms":250}),
-            ctx_for(owner, "exec-start").to_tool_ctx(),
+            subagent_test_ctx(owner, "exec-start"),
         )
         .await
         .unwrap()
@@ -3623,19 +3481,15 @@ async fn compact_and_legacy_child_waits_reject_a_live_exec_without_consuming_it(
         json!({"intent":"wait","target":handle}),
         json!({"action":"wait","child_session_ids":["other-child",handle]}),
     ] {
-        let error = invoke_completed(
-            &harness.tool,
-            args,
-            ctx_for(owner, "child-wait").to_tool_ctx(),
-        )
-        .await
-        .unwrap_err();
+        let error = invoke_completed(&harness.tool, args, subagent_test_ctx(owner, "child-wait"))
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("write_stdin"), "{error}");
     }
     let ToolOutcome::Completed(pulled) = bamboo_tools::tools::WriteStdinTool::new()
         .invoke(
             json!({"session_id":handle,"chars":"still here","eof":true,"yield_time_ms":5000}),
-            ctx_for(owner, "exec-finish").to_tool_ctx(),
+            subagent_test_ctx(owner, "exec-finish"),
         )
         .await
         .unwrap()
@@ -3645,7 +3499,7 @@ async fn compact_and_legacy_child_waits_reject_a_live_exec_without_consuming_it(
     let output: serde_json::Value = serde_json::from_str(&pulled.result).unwrap();
     assert_eq!(output["output"], "still here");
     assert_eq!(output["exit_code"], 0);
-    let parent = harness.storage.load_session(owner).await.unwrap().unwrap();
+    let parent = harness.storage.expect_session(owner).await;
     assert!(parent.agent_runtime_state.as_ref().is_none_or(|runtime| {
         runtime.waiting_for_children.is_none() && !runtime.has_background_wait()
     }));
@@ -3665,7 +3519,7 @@ async fn wait_action_with_explicit_children_suspends_and_registers() {
             "child_session_ids": ["k1", "k2", "k3"],
             "wait_for": "any"
         }),
-        ctx_for(&harness.parent_session_id, "tc_wait").to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tc_wait"),
     )
     .await
     .expect("wait should succeed");
@@ -3688,10 +3542,8 @@ async fn wait_action_with_explicit_children_suspends_and_registers() {
 
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     let mut stale_runner = parent.clone();
     let wait = parent
         .agent_runtime_state
@@ -3722,10 +3574,8 @@ async fn wait_action_with_explicit_children_suspends_and_registers() {
         .unwrap();
     let finalized = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     assert!(finalized
         .agent_runtime_state
         .as_ref()
@@ -3743,7 +3593,7 @@ async fn wait_action_is_noop_when_no_active_children() {
     let result = invoke_completed(
         &harness.tool,
         json!({ "action": "wait" }),
-        ctx_for(&harness.parent_session_id, "tc_wait_noop").to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tc_wait_noop"),
     )
     .await
     .expect("wait should succeed");
@@ -3758,10 +3608,8 @@ async fn wait_action_is_noop_when_no_active_children() {
 
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     assert!(parent
         .agent_runtime_state
         .and_then(|s| s.waiting_for_children)
@@ -3823,21 +3671,7 @@ async fn create_publishes_started_before_fast_completion_and_caches_latest() {
             "subagent_type": "general-purpose",
             "workspace": harness.workspace_path.to_string_lossy()
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_1",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_1"),
     )
     .await
     .expect("SubAgent should enqueue a child session");
@@ -3935,21 +3769,7 @@ async fn create_uses_async_subagent_model_resolver() {
             "workspace": harness.workspace_path.to_string_lossy(),
             "auto_run": false
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_async_resolver",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_async_resolver"),
     )
     .await
     .expect("SubAgent should create a child using async model resolver");
@@ -4045,10 +3865,8 @@ async fn runtime_model_admission_rejects_create_before_save_and_allows_custom_id
     let result: serde_json::Value = serde_json::from_str(&result.result).unwrap();
     let child = harness
         .storage
-        .load_session(result["child_session_id"].as_str().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(result["child_session_id"].as_str().unwrap())
+        .await;
     assert_eq!(child.model, "private/custom-child");
     assert_eq!(child.model_ref.unwrap().provider, "relay");
     assert_eq!(harness.activation.calls.load(Ordering::SeqCst), 0);
@@ -4082,10 +3900,8 @@ async fn runtime_model_admission_rejects_bare_child_override_under_parent_model_
     configure_test_runtime_models(&harness, &["gpt-5"]).await;
     let mut parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     parent.model_ref = Some(bamboo_domain::ProviderModelRef::new("relay", "gpt-5"));
     parent.set_provider_name("relay");
     harness.storage.save_session(&parent).await.unwrap();
@@ -4185,19 +4001,15 @@ async fn runtime_model_admission_rejects_update_run_and_send_without_mutation_or
     let before_child = serde_json::to_value(
         harness
             .storage
-            .load_session(&harness.child_session_id)
-            .await
-            .unwrap()
-            .unwrap(),
+            .expect_session(&harness.child_session_id)
+            .await,
     )
     .unwrap();
     let before_parent = serde_json::to_value(
         harness
             .storage
-            .load_session(&harness.parent_session_id)
-            .await
-            .unwrap()
-            .unwrap(),
+            .expect_session(&harness.parent_session_id)
+            .await,
     )
     .unwrap();
     let error = invoke_completed(
@@ -4229,10 +4041,8 @@ async fn runtime_model_admission_rejects_update_run_and_send_without_mutation_or
         serde_json::to_value(
             harness
                 .storage
-                .load_session(&harness.child_session_id)
+                .expect_session(&harness.child_session_id)
                 .await
-                .unwrap()
-                .unwrap()
         )
         .unwrap(),
         before_child
@@ -4241,10 +4051,8 @@ async fn runtime_model_admission_rejects_update_run_and_send_without_mutation_or
         serde_json::to_value(
             harness
                 .storage
-                .load_session(&harness.parent_session_id)
+                .expect_session(&harness.parent_session_id)
                 .await
-                .unwrap()
-                .unwrap()
         )
         .unwrap(),
         before_parent
@@ -4265,10 +4073,8 @@ async fn runtime_model_admission_rejects_revoked_resident_before_reuse_side_effe
     let harness = build_test_harness_with_storage(None, None, true).await;
     let mut child = harness
         .storage
-        .load_session(&harness.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.child_session_id)
+        .await;
     child.metadata.insert("lifecycle".into(), "resident".into());
     child
         .metadata
@@ -4292,10 +4098,8 @@ async fn runtime_model_admission_rejects_revoked_resident_before_reuse_side_effe
             serde_json::to_value(
                 harness
                     .storage
-                    .load_session(&harness.child_session_id)
+                    .expect_session(&harness.child_session_id)
                     .await
-                    .unwrap()
-                    .unwrap()
             )
             .unwrap(),
             before
@@ -4320,10 +4124,8 @@ async fn supervisor_resident_reset_and_accumulate_stay_ordinary_in_canonical_v2(
     assert_eq!(
         harness
             .storage
-            .load_session(&receipt.session_id)
+            .expect_session(&receipt.session_id)
             .await
-            .unwrap()
-            .unwrap()
             .authority_identity,
         expected_identity
     );
@@ -4367,7 +4169,7 @@ async fn supervisor_resident_reset_and_accumulate_stay_ordinary_in_canonical_v2(
         }
         // No manual index mirroring: the production V2 save must make the
         // resident discoverable by the next real SubAgent invocation.
-        let child = harness.storage.load_session(&id).await.unwrap().unwrap();
+        let child = harness.storage.expect_session(&id).await;
         assert!(child.authority_identity.is_ordinary(), "step {step}");
         assert_eq!(
             child.parent_session_id.as_deref(),
@@ -4394,10 +4196,8 @@ async fn supervisor_resident_reset_and_accumulate_stay_ordinary_in_canonical_v2(
         assert_eq!(
             harness
                 .storage
-                .load_root_authority(&receipt.session_id)
+                .expect_root_authority(&receipt.session_id)
                 .await
-                .unwrap()
-                .unwrap()
                 .authority_identity,
             expected_identity,
             "resident provisioning must preserve the parent incarnation"
@@ -4409,20 +4209,7 @@ async fn supervisor_resident_reset_and_accumulate_stay_ordinary_in_canonical_v2(
 async fn resident_create_reuses_same_child_session() {
     let harness = build_test_harness().await;
     let workspace = tempfile::tempdir().expect("workspace");
-    let ctx = |tcid: &'static str| ToolExecutionContext {
-        executing_supervisor: None,
-        session_id: Some(harness.parent_session_id.as_str()),
-        root_session_id: None,
-        tool_call_id: tcid,
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
-    };
+    let ctx = |tcid: &'static str| ctx_for(&harness.parent_session_id, tcid);
     let create = |name_task: &'static str, prompt: &'static str| {
         json!({
             "action": "create",
@@ -4729,12 +4516,7 @@ async fn resident_reuse_caller_cancel_after_stop_still_queues_replacement_task()
     })
     .await
     .expect("replacement resident task must be queued after caller abort");
-    let child = harness
-        .storage
-        .load_session(&child_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = harness.storage.expect_session(&child_id).await;
     assert_eq!(
         child.metadata.get("assignment_prompt").map(String::as_str),
         Some("Replacement task after stop")
@@ -4937,6 +4719,26 @@ async fn resident_create_reset_and_accumulate_share_complete_background_aware_fr
         .contains("forked-parent-background"));
 }
 
+async fn index_resident(harness: &TestHarness, resident_id: &str) -> Session {
+    let resident = harness
+        .storage
+        .load_session(resident_id)
+        .await
+        .expect("load resident")
+        .expect("resident");
+    harness
+        .adapter
+        .session_store
+        .save_session(&resident)
+        .await
+        .expect("index resident");
+    resident
+}
+
+fn workspace_binding(workspace: &tempfile::TempDir) -> bamboo_domain::WorkspaceBinding {
+    bamboo_domain::WorkspaceBinding::path_only(workspace.path().to_string_lossy().into_owned())
+}
+
 #[tokio::test]
 async fn resident_reuse_rejects_cross_project_workspace_before_mutating_resident() {
     let harness = build_test_harness().await;
@@ -4944,27 +4746,11 @@ async fn resident_reuse_rejects_cross_project_workspace_before_mutating_resident
     let workspace_b = tempfile::tempdir().expect("workspace B");
     let project_a = harness
         .project_store
-        .create_with_bindings(
-            "Project A",
-            None,
-            vec![bamboo_domain::WorkspaceBinding {
-                path: workspace_a.path().to_string_lossy().into_owned(),
-                label: None,
-                git_common_dir: None,
-            }],
-        )
+        .create_with_bindings("Project A", None, vec![workspace_binding(&workspace_a)])
         .expect("Project A");
     let project_b = harness
         .project_store
-        .create_with_bindings(
-            "Project B",
-            None,
-            vec![bamboo_domain::WorkspaceBinding {
-                path: workspace_b.path().to_string_lossy().into_owned(),
-                label: None,
-                git_common_dir: None,
-            }],
-        )
+        .create_with_bindings("Project B", None, vec![workspace_binding(&workspace_b)])
         .expect("Project B");
     let mut parent = harness
         .storage
@@ -4979,23 +4765,8 @@ async fn resident_reuse_rejects_cross_project_workspace_before_mutating_resident
         .save_session(&parent)
         .await
         .expect("save parent");
-    let ctx = |tool_call_id: &'static str| {
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id,
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx()
-    };
+    let ctx =
+        |tool_call_id: &'static str| subagent_test_ctx(&harness.parent_session_id, tool_call_id);
     let create_args = |workspace: &std::path::Path, title: &str| {
         json!({
             "action": "create",
@@ -5021,18 +4792,7 @@ async fn resident_reuse_rejects_cross_project_workspace_before_mutating_resident
         .as_str()
         .expect("resident id")
         .to_string();
-    let resident_before = harness
-        .storage
-        .load_session(&resident_id)
-        .await
-        .expect("load resident")
-        .expect("resident");
-    harness
-        .adapter
-        .session_store
-        .save_session(&resident_before)
-        .await
-        .expect("index resident");
+    let resident_before = index_resident(&harness, &resident_id).await;
     let runtime_before = bamboo_agent_core::workspace_state::get_workspace(&resident_id);
 
     let error = invoke_completed(
@@ -5088,55 +4848,22 @@ async fn resident_reuse_rejects_stale_project_after_root_reassignment_without_mu
     let workspace_b = tempfile::tempdir().expect("workspace B");
     let project_a = harness
         .project_store
-        .create_with_bindings(
-            "Project A",
-            None,
-            vec![bamboo_domain::WorkspaceBinding {
-                path: workspace_a.path().to_string_lossy().into_owned(),
-                label: None,
-                git_common_dir: None,
-            }],
-        )
+        .create_with_bindings("Project A", None, vec![workspace_binding(&workspace_a)])
         .expect("Project A");
     let project_b = harness
         .project_store
-        .create_with_bindings(
-            "Project B",
-            None,
-            vec![bamboo_domain::WorkspaceBinding {
-                path: workspace_b.path().to_string_lossy().into_owned(),
-                label: None,
-                git_common_dir: None,
-            }],
-        )
+        .create_with_bindings("Project B", None, vec![workspace_binding(&workspace_b)])
         .expect("Project B");
     let mut parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     parent.set_project_id_meta(project_a.id.to_string());
     parent.set_workspace_path_meta(workspace_a.path().to_string_lossy().into_owned());
     parent.workspace = Some(workspace_a.path().to_string_lossy().into_owned());
     harness.storage.save_session(&parent).await.unwrap();
-    let context = |tool_call_id: &'static str| {
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id,
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx()
-    };
+    let context =
+        |tool_call_id: &'static str| subagent_test_ctx(&harness.parent_session_id, tool_call_id);
     let args = |workspace: &std::path::Path, title: &str| {
         json!({
             "action": "create",
@@ -5159,18 +4886,7 @@ async fn resident_reuse_rejects_stale_project_after_root_reassignment_without_mu
     .expect("create Project A resident");
     let created: serde_json::Value = serde_json::from_str(&created.result).unwrap();
     let resident_id = created["child_session_id"].as_str().unwrap().to_string();
-    let before = harness
-        .storage
-        .load_session(&resident_id)
-        .await
-        .unwrap()
-        .unwrap();
-    harness
-        .adapter
-        .session_store
-        .save_session(&before)
-        .await
-        .expect("index resident");
+    let before = index_resident(&harness, &resident_id).await;
     let runtime_before = bamboo_agent_core::workspace_state::peek_workspace(&resident_id);
 
     parent.set_project_id_meta(project_b.id.to_string());
@@ -5188,12 +4904,7 @@ async fn resident_reuse_rejects_stale_project_after_root_reassignment_without_mu
     assert!(
         matches!(error, ToolError::InvalidArguments(ref message) if message.contains("resident_project_scope_conflict"))
     );
-    let after = harness
-        .storage
-        .load_session(&resident_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let after = harness.storage.expect_session(&resident_id).await;
     assert_eq!(
         serde_json::to_value(&after).unwrap(),
         serde_json::to_value(&before).unwrap()
@@ -5215,46 +4926,21 @@ async fn same_project_resident_reuse_persists_and_publishes_changed_workspace() 
             "Shared Project",
             None,
             vec![
-                bamboo_domain::WorkspaceBinding {
-                    path: workspace_a.path().to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                },
-                bamboo_domain::WorkspaceBinding {
-                    path: workspace_b.path().to_string_lossy().into_owned(),
-                    label: None,
-                    git_common_dir: None,
-                },
+                workspace_binding(&workspace_a),
+                workspace_binding(&workspace_b),
             ],
         )
         .expect("Project");
     let mut parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     parent.set_project_id_meta(project.id.to_string());
     parent.set_workspace_path_meta(workspace_a.path().to_string_lossy().into_owned());
     parent.workspace = Some(workspace_a.path().to_string_lossy().into_owned());
     harness.storage.save_session(&parent).await.unwrap();
-    let context = |tool_call_id: &'static str| {
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id,
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx()
-    };
+    let context =
+        |tool_call_id: &'static str| subagent_test_ctx(&harness.parent_session_id, tool_call_id);
     let args = |workspace: &std::path::Path, title: &str| {
         json!({
             "action": "create",
@@ -5277,18 +4963,7 @@ async fn same_project_resident_reuse_persists_and_publishes_changed_workspace() 
     .expect("create resident");
     let created: serde_json::Value = serde_json::from_str(&created.result).unwrap();
     let resident_id = created["child_session_id"].as_str().unwrap().to_string();
-    let initial = harness
-        .storage
-        .load_session(&resident_id)
-        .await
-        .unwrap()
-        .unwrap();
-    harness
-        .adapter
-        .session_store
-        .save_session(&initial)
-        .await
-        .expect("index resident");
+    index_resident(&harness, &resident_id).await;
 
     let reused = invoke_completed(
         &harness.tool,
@@ -5301,12 +4976,7 @@ async fn same_project_resident_reuse_persists_and_publishes_changed_workspace() 
     assert_eq!(reused["child_session_id"], resident_id);
     assert_eq!(reused["reused"], true);
 
-    let child = harness
-        .storage
-        .load_session(&resident_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = harness.storage.expect_session(&resident_id).await;
     let workspace_b = workspace_b.path().canonicalize().unwrap();
     let workspace_b_display = bamboo_config::paths::path_to_display_string(&workspace_b);
     assert_eq!(
@@ -5346,23 +5016,8 @@ async fn resident_reuse_publication_uses_the_validating_instance_workspace_root(
     let workspace_a = canonical_instance_root.join("workspace-a");
     std::fs::create_dir_all(&workspace_a).expect("workspace A");
     let workspace_b = tempfile::tempdir().expect("foreign workspace B");
-    let context = |tool_call_id: &'static str| {
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id,
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx()
-    };
+    let context =
+        |tool_call_id: &'static str| subagent_test_ctx(&harness.parent_session_id, tool_call_id);
     let args = |workspace: &std::path::Path, title: &str| {
         json!({
             "action": "create",
@@ -5385,18 +5040,7 @@ async fn resident_reuse_publication_uses_the_validating_instance_workspace_root(
     .expect("create instance-confined resident");
     let created: serde_json::Value = serde_json::from_str(&created.result).unwrap();
     let resident_id = created["child_session_id"].as_str().unwrap().to_string();
-    let initial = harness
-        .storage
-        .load_session(&resident_id)
-        .await
-        .unwrap()
-        .unwrap();
-    harness
-        .adapter
-        .session_store
-        .save_session(&initial)
-        .await
-        .expect("index resident");
+    index_resident(&harness, &resident_id).await;
 
     let reused = invoke_completed(
         &harness.tool,
@@ -5412,12 +5056,7 @@ async fn resident_reuse_publication_uses_the_validating_instance_workspace_root(
     let canonical_workspace_b = workspace_b.path().canonicalize().unwrap();
     let expected = resolver.preview_workspace_path(canonical_workspace_b);
     let expected_display = bamboo_config::paths::path_to_display_string(&expected);
-    let child = harness
-        .storage
-        .load_session(&resident_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = harness.storage.expect_session(&resident_id).await;
     assert!(expected.starts_with(&canonical_instance_root));
     assert!(
         expected.is_dir(),
@@ -5447,21 +5086,7 @@ async fn backward_compat_legacy_subagent_call_without_action_defaults_to_create(
             "subagent_type": "general-purpose",
             "workspace": harness.workspace_path.to_string_lossy()
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_legacy",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_legacy"),
     )
     .await
     .expect("legacy SubAgent call without action should default to create");
@@ -5553,21 +5178,7 @@ async fn send_message_appends_follow_up_without_replacing_history() {
             "message": raw_message,
             "auto_run": false
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_send_message",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_send_message"),
     )
     .await
     .expect("send_message should succeed");
@@ -5614,10 +5225,8 @@ async fn update_rejects_active_assignment_but_allows_transcript_safe_title() {
     let harness = build_test_harness().await;
     let mut active = harness
         .storage
-        .load_session(&harness.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.child_session_id)
+        .await;
     active.set_last_run_status("running");
     harness.storage.save_session(&active).await.unwrap();
     let original_messages = serde_json::to_value(&active.messages).unwrap();
@@ -5660,10 +5269,8 @@ async fn update_rejects_active_assignment_but_allows_transcript_safe_title() {
     .expect("title-only update is safe while running");
     let saved = harness
         .storage
-        .load_session(&harness.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.child_session_id)
+        .await;
     assert_eq!(saved.title, "Current analysis");
     assert_eq!(saved.title_version, active.title_version + 1);
     assert_eq!(saved.metadata_version, active.metadata_version + 1);
@@ -5679,10 +5286,8 @@ async fn title_update_and_draft_append_preserve_both_changes() {
     let harness = build_test_harness().await;
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
 
     let update = child_session::update_child_action(
         harness.adapter.as_ref(),
@@ -5713,10 +5318,8 @@ async fn title_update_and_draft_append_preserve_both_changes() {
 
     let saved = harness
         .storage
-        .load_session(&harness.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.child_session_id)
+        .await;
     assert_eq!(saved.title, "Renamed draft");
     assert!(saved
         .messages
@@ -5730,10 +5333,8 @@ async fn queued_child_update_waits_for_launch_fence_and_rejects_assignment_chang
     let harness = build_test_harness().await;
     let mut queued = harness
         .storage
-        .load_session(&harness.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.child_session_id)
+        .await;
     queued.set_last_run_status("pending");
     assert_eq!(queued.advance_child_launch_generation(), Some(1));
     queued.mark_child_auto_run_launch_intent();
@@ -5787,10 +5388,8 @@ async fn queued_child_update_waits_for_launch_fence_and_rejects_assignment_chang
     .expect("title-only metadata edit must remain available");
     let saved = harness
         .storage
-        .load_session(&harness.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.child_session_id)
+        .await;
     assert_eq!(saved.title, "Queued analysis");
     assert_eq!(saved.recoverable_child_launch_generation(), Some(1));
     assert_eq!(
@@ -5894,21 +5493,7 @@ async fn send_message_queues_on_running_child_without_interrupt() {
             "child_session_id": harness.child_session_id,
             "message": raw_message
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_running",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_running"),
     )
     .await
     .expect("send_message should queue message on running child");
@@ -5978,21 +5563,7 @@ async fn send_message_can_interrupt_running_child() {
             "auto_run": false,
             "interrupt_running": true
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_interrupt_running",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_interrupt_running"),
     )
     .await
     .expect("send_message should interrupt running child");
@@ -6158,15 +5729,13 @@ async fn install_interruptible_child_with_actor(
     let fence = if native {
         let now = chrono::Utc::now();
         let activation = actor_store
-            .claim_activation(&ActorActivationClaim {
-                actor_id: child.id.clone(),
-                run_id: runner.run_id.clone(),
-                lease_owner: "test-child-owner".into(),
-                lease_expires_at: now + chrono::Duration::minutes(2),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                child.id.clone(),
+                runner.run_id.clone(),
+                "test-child-owner".into(),
                 now,
-            })
+                chrono::Duration::minutes(2),
+            ))
             .await
             .unwrap();
         let fence = activation.fence();
@@ -6187,7 +5756,7 @@ async fn install_interruptible_child_with_actor(
     let child_id = harness.child_session_id.clone();
     tokio::spawn(async move {
         cancel.cancelled().await;
-        let mut child = store.load_session(&child_id).await.unwrap().unwrap();
+        let mut child = store.expect_session(&child_id).await;
         child.set_last_run_status("cancelled");
         store.save_session(&child).await.unwrap();
         if let Some(fence) = fence {
@@ -6544,9 +6113,7 @@ async fn child_steering_draft_cannot_overwrite_an_independent_host_save() {
     stop.await.unwrap();
 
     let store = &harness.adapter.session_store;
-    let independent = SessionStoreV2::new(store.bamboo_home_dir().to_path_buf())
-        .await
-        .unwrap();
+    let independent = SessionStoreV2::for_test(store.bamboo_home_dir().to_path_buf()).await;
     let mut successor = harness.child().await;
     successor.add_message(Message::user("newer Host draft"));
     successor.set_last_run_status("pending");
@@ -6643,18 +6210,11 @@ async fn child_steering_cannot_publish_to_a_successor_generation() {
 
 #[tokio::test]
 async fn child_steering_distinguishes_reused_provider_call_ids() {
-    use bamboo_agent_core::tools::{context::AssistantToolCallBatch, FunctionCall};
+    use bamboo_agent_core::tools::context::AssistantToolCallBatch;
 
     let harness = build_running_child_harness().await;
     let args = harness.steering_args("same draft text in two calls", false);
-    let call = ToolCall {
-        id: "gemini_0".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "SubAgent".into(),
-            arguments: args.to_string(),
-        },
-    };
+    let call = ToolCall::function("gemini_0", "SubAgent", args.to_string());
     let mut operation_ids = Vec::new();
     for _ in 0..2 {
         let stop = install_interruptible_child(&harness).await;
@@ -6767,21 +6327,7 @@ async fn send_message_can_queue_child_immediately() {
             "child_session_id": harness.child_session_id,
             "message": "retry with a narrower scope"
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_queue",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_queue"),
     )
     .await
     .expect("send_message should queue the child");
@@ -6832,23 +6378,7 @@ async fn send_message_same_tool_call_retries_activation_without_duplicate_delive
         "child_session_id": harness.child_session_id,
         "message": "retry the exact durable follow-up"
     });
-    let context = || {
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_activation_retry",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx()
-    };
+    let context = || subagent_test_ctx(&harness.parent_session_id, "tool_call_activation_retry");
 
     let first = invoke_completed(&harness.tool, args.clone(), context())
         .await
@@ -6860,10 +6390,8 @@ async fn send_message_same_tool_call_retries_activation_without_duplicate_delive
     assert!(first_payload.get("parent_wait_cleanup").is_none());
     let parent_after_pending = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     assert!(
         parent_after_pending
             .agent_runtime_state
@@ -7242,10 +6770,8 @@ async fn assert_wait_cleanup_failure_reports_delivery(compact: bool) {
     assert!(!port.fail_wait_rollback.load(Ordering::SeqCst));
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     assert_eq!(
         parent
             .agent_runtime_state
@@ -7397,10 +6923,8 @@ async fn send_message_coalesced_retry_preserves_prior_child_wait() {
 
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     let wait = parent
         .agent_runtime_state
         .as_ref()
@@ -7494,21 +7018,7 @@ async fn enqueue_child_run_starts_the_notification_relay_for_the_child() {
             "subagent_type": "general-purpose",
             "workspace": harness.workspace_path.to_string_lossy()
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_relay",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_relay"),
     )
     .await
     .expect("create should enqueue the child and start its relay");
@@ -7698,10 +7208,8 @@ async fn cancel_stops_running_child() {
     {
         let mut child = harness
             .storage
-            .load_session(&harness.child_session_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(&harness.child_session_id)
+            .await;
         child.set_last_run_status("running");
         harness.storage.save_session(&child).await.unwrap();
     }
@@ -7730,21 +7238,7 @@ async fn cancel_stops_running_child() {
             "action": "cancel",
             "child_session_id": harness.child_session_id
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_cancel",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_cancel"),
     )
     .await
     .expect("cancel should succeed");
@@ -7779,10 +7273,8 @@ async fn queued_child_cancel_fences_duplicate_deliveries_and_explicit_retry() {
     let harness = build_test_harness_with_hook(None, None, true, Some(hook), false).await;
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
 
     for id in ["queued-target", "queue-sentinel", "race-target"] {
         let mut child = Session::new_child(id, parent.id.clone(), "gpt-5", id);
@@ -7792,12 +7284,7 @@ async fn queued_child_cancel_fences_duplicate_deliveries_and_explicit_retry() {
         assert_eq!(child.advance_child_launch_generation(), Some(1));
         harness.storage.save_session(&child).await.unwrap();
     }
-    let target = harness
-        .storage
-        .load_session("queued-target")
-        .await
-        .unwrap()
-        .unwrap();
+    let target = harness.storage.expect_session("queued-target").await;
     // Duplicate delivery of one generation must never create a second run.
     harness
         .adapter
@@ -7819,24 +7306,14 @@ async fn queued_child_cancel_fences_duplicate_deliveries_and_explicit_retry() {
     .expect("cancel queued generation");
     let cancelled: serde_json::Value = serde_json::from_str(&cancelled.result).unwrap();
     assert_eq!(cancelled["status"], "cancelled");
-    let durable = harness
-        .storage
-        .load_session("queued-target")
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = harness.storage.expect_session("queued-target").await;
     assert_eq!(durable.child_launch_generation(), 1);
     assert!(durable.is_child_launch_cancelled(1));
     assert_eq!(durable.last_run_status().as_deref(), Some("cancelled"));
 
     // A later sentinel completing proves both stale queue copies were
     // dequeued. Neither copy may reserve the target's runner.
-    let sentinel = harness
-        .storage
-        .load_session("queue-sentinel")
-        .await
-        .unwrap()
-        .unwrap();
+    let sentinel = harness.storage.expect_session("queue-sentinel").await;
     harness
         .adapter
         .enqueue_child_run(&parent, &sentinel)
@@ -7847,10 +7324,8 @@ async fn queued_child_cancel_fences_duplicate_deliveries_and_explicit_retry() {
         loop {
             if harness
                 .storage
-                .load_session("queue-sentinel")
+                .expect_session("queue-sentinel")
                 .await
-                .unwrap()
-                .unwrap()
                 .last_run_status()
                 .as_deref()
                 == Some("completed")
@@ -7879,12 +7354,7 @@ async fn queued_child_cancel_fences_duplicate_deliveries_and_explicit_retry() {
     )
     .await
     .expect("prepare explicit retry");
-    let retry = harness
-        .storage
-        .load_session("queued-target")
-        .await
-        .unwrap()
-        .unwrap();
+    let retry = harness.storage.expect_session("queued-target").await;
     assert_eq!(retry.child_launch_generation(), 2);
     assert!(!retry.is_child_launch_cancelled(2));
     harness
@@ -7896,10 +7366,8 @@ async fn queued_child_cancel_fences_duplicate_deliveries_and_explicit_retry() {
         loop {
             if harness
                 .storage
-                .load_session("queued-target")
+                .expect_session("queued-target")
                 .await
-                .unwrap()
-                .unwrap()
                 .last_run_status()
                 .as_deref()
                 == Some("completed")
@@ -7915,12 +7383,7 @@ async fn queued_child_cancel_fences_duplicate_deliveries_and_explicit_retry() {
     // The dequeue hook now stops a second generation after eligibility was
     // checked while the launch guard is held. Cancellation must wait for the
     // reservation handoff, then stop the runner or retain its real terminal.
-    let racing = harness
-        .storage
-        .load_session("race-target")
-        .await
-        .unwrap()
-        .unwrap();
+    let racing = harness.storage.expect_session("race-target").await;
     harness
         .adapter
         .enqueue_child_run(&parent, &racing)
@@ -7941,12 +7404,7 @@ async fn queued_child_cancel_fences_duplicate_deliveries_and_explicit_retry() {
         .expect("racing cancellation must finish")
         .unwrap()
         .unwrap();
-    let racing = harness
-        .storage
-        .load_session("race-target")
-        .await
-        .unwrap()
-        .unwrap();
+    let racing = harness.storage.expect_session("race-target").await;
     assert!(matches!(
         racing.last_run_status().as_deref(),
         Some("cancelled" | "completed")
@@ -7958,10 +7416,8 @@ async fn startup_recovers_only_matching_pending_auto_run_intents() {
     let harness = build_test_harness_with_storage(None, None, true).await;
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     // Durable snapshots model a crash at the save-before-enqueue boundary.
     // A draft beside the accepted auto-run must remain inert.
     for (id, auto_run) in [("recover-saved", true), ("recover-draft", false)] {
@@ -7995,26 +7451,14 @@ async fn startup_recovers_only_matching_pending_auto_run_intents() {
         }
         harness.storage.save_session(&child).await.unwrap();
     }
-    let saved = harness
-        .storage
-        .load_session("recover-saved")
-        .await
-        .unwrap()
-        .unwrap();
+    let saved = harness.storage.expect_session("recover-saved").await;
     assert_eq!(saved.recoverable_child_launch_generation(), Some(1));
-    let draft = harness
-        .storage
-        .load_session("recover-draft")
-        .await
-        .unwrap()
-        .unwrap();
+    let draft = harness.storage.expect_session("recover-draft").await;
     assert_eq!(draft.recoverable_child_launch_generation(), None);
 
-    let reopened_store = Arc::new(
-        SessionStoreV2::new(harness.workspace_path.parent().unwrap().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let reopened_store =
+        SessionStoreV2::shared_for_test(harness.workspace_path.parent().unwrap().to_path_buf())
+            .await;
     let reopened_storage: Arc<dyn Storage> = reopened_store.clone();
     let reopened_adapter = ChildSessionAdapter::new(
         reopened_store,
@@ -8039,10 +7483,8 @@ async fn startup_recovers_only_matching_pending_auto_run_intents() {
         loop {
             if harness
                 .storage
-                .load_session("recover-saved")
+                .expect_session("recover-saved")
                 .await
-                .unwrap()
-                .unwrap()
                 .last_run_status()
                 .as_deref()
                 == Some("completed")
@@ -8071,10 +7513,8 @@ async fn startup_recovers_only_matching_pending_auto_run_intents() {
         assert_eq!(
             harness
                 .storage
-                .load_session(id)
+                .expect_session(id)
                 .await
-                .unwrap()
-                .unwrap()
                 .last_run_status()
                 .as_deref(),
             Some(status),
@@ -8113,10 +7553,8 @@ async fn repeated_reconcile_during_queued_launch_admits_one_recovery() {
 
     let parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     // The admission boundary itself must persist the launch promise before
     // acknowledging a queue entry (Plan promotes a draft this way).
     harness
@@ -8127,10 +7565,8 @@ async fn repeated_reconcile_during_queued_launch_admits_one_recovery() {
     assert_eq!(
         harness
             .storage
-            .load_session("recover-queued")
+            .expect_session("recover-queued")
             .await
-            .unwrap()
-            .unwrap()
             .recoverable_child_launch_generation(),
         Some(1)
     );
@@ -8173,10 +7609,8 @@ async fn repeated_reconcile_during_queued_launch_admits_one_recovery() {
         loop {
             if harness
                 .storage
-                .load_session("recover-queued")
+                .expect_session("recover-queued")
                 .await
-                .unwrap()
-                .unwrap()
                 .last_run_status()
                 .as_deref()
                 == Some("completed")
@@ -8238,21 +7672,7 @@ async fn get_returns_runner_diagnostics() {
             "action": "get",
             "child_session_id": harness.child_session_id
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_get_diagnostics",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_get_diagnostics"),
     )
     .await
     .expect("get should succeed");
@@ -8394,21 +7814,7 @@ async fn assert_child_overview_stop_guidance(lease_expired: bool) {
 }
 
 fn child_inspection_ctx(parent_session_id: &str) -> ToolCtx {
-    ToolExecutionContext {
-        executing_supervisor: None,
-        session_id: Some(parent_session_id),
-        root_session_id: None,
-        tool_call_id: "tool_call_inspect_child",
-        event_tx: None,
-        available_tool_schemas: None,
-        bypass_permissions: false,
-        auto_approve_permissions: false,
-        plan_read_only: false,
-        can_async_resume: false,
-        bash_completion_sink: None,
-        pre_parsed_args: None,
-    }
-    .to_tool_ctx()
+    subagent_test_ctx(parent_session_id, "tool_call_inspect_child")
 }
 
 async fn inspect_child(
@@ -8428,10 +7834,8 @@ async fn child_inspection_pages_long_utf8_result_after_storage_restart() {
     let answer = "汉字🙂résumé\n".repeat(1600);
     let mut child = harness
         .storage
-        .load_session(&harness.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.child_session_id)
+        .await;
     child.add_message(Message::assistant(answer.clone(), None));
     child
         .metadata
@@ -8494,7 +7898,7 @@ async fn child_inspection_pages_long_utf8_result_after_storage_restart() {
     // Re-open the durable V2 store with a fresh adapter/tool, as a server
     // restart would. The old in-memory cache cannot supply any next slice.
     let bamboo_home = harness.workspace_path.parent().unwrap().to_path_buf();
-    let reopened_store = Arc::new(SessionStoreV2::new(bamboo_home).await.unwrap());
+    let reopened_store = SessionStoreV2::shared_for_test(bamboo_home).await;
     let reopened_storage: Arc<dyn Storage> = reopened_store.clone();
     let reopened_adapter = Arc::new(ChildSessionAdapter {
         browser: None,
@@ -8555,10 +7959,8 @@ async fn child_inspection_allows_verified_ancestors_but_not_other_roots() {
     let harness = build_test_harness_with_storage(None, None, true).await;
     let root = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     let nested_parent = Session::new_child_of("nested-parent", &root, "gpt-5", "Nested parent");
     let mut grandchild = Session::new_child_of("grandchild", &nested_parent, "gpt-5", "Grandchild");
     grandchild.add_message(Message::assistant("nested answer", None));
@@ -8633,21 +8035,7 @@ async fn create_returns_duration_hint() {
             "subagent_type": "general-purpose",
             "workspace": harness.workspace_path.to_string_lossy()
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_create_hint",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_create_hint"),
     )
     .await
     .expect("create should succeed");
@@ -8689,21 +8077,7 @@ async fn create_persists_explicit_reasoning_effort_to_child_session() {
             "auto_run": false,
             "reasoning_effort": "high"
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_create_with_effort",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_create_with_effort"),
     )
     .await
     .expect("create should succeed");
@@ -8748,21 +8122,10 @@ async fn create_without_reasoning_effort_leaves_child_at_provider_default() {
             "workspace": harness.workspace_path.to_string_lossy(),
             "auto_run": false
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_create_default_effort",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(
+            &harness.parent_session_id,
+            "tool_call_create_default_effort",
+        ),
     )
     .await
     .expect("create should succeed");
@@ -8812,21 +8175,7 @@ async fn update_can_change_reasoning_effort_on_existing_child() {
             "child_session_id": harness.child_session_id,
             "reasoning_effort": "max"
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_update_effort",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_update_effort"),
     )
     .await
     .expect("update should succeed");
@@ -8854,21 +8203,7 @@ async fn delete_removes_child() {
             "action": "delete",
             "child_session_id": harness.child_session_id
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_delete",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_delete"),
     )
     .await
     .expect("delete should succeed");
@@ -8898,21 +8233,7 @@ async fn create_requires_workspace() {
             "prompt": "Do something",
             "subagent_type": "general-purpose"
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_no_workspace",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_no_workspace"),
     )
     .await
     .unwrap_err();
@@ -8964,21 +8285,10 @@ async fn assigned_child_without_parent_workspace_uses_project_path() {
             "prompt": "Inspect the Project.",
             "auto_run": false
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_project_default_workspace",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(
+            &harness.parent_session_id,
+            "tool_call_project_default_workspace",
+        ),
     )
     .await
     .expect("assigned child should use Project path");
@@ -9040,21 +8350,10 @@ async fn assigned_child_without_parent_workspace_uses_project_path() {
             "prompt": "Inspect the moved Project.",
             "auto_run": false
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_moved_project_default_workspace",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(
+            &harness.parent_session_id,
+            "tool_call_moved_project_default_workspace",
+        ),
     )
     .await
     .expect("child should follow Project path CAS");
@@ -9086,21 +8385,7 @@ async fn create_sets_child_workspace() {
             "workspace": harness.workspace_path.to_string_lossy(),
             "auto_run": false
         }),
-        ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some(harness.parent_session_id.as_str()),
-            root_session_id: None,
-            tool_call_id: "tool_call_workspace",
-            event_tx: None,
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        }
-        .to_tool_ctx(),
+        subagent_test_ctx(&harness.parent_session_id, "tool_call_workspace"),
     )
     .await
     .expect("create should succeed with workspace");
@@ -9133,15 +8418,68 @@ fn child_report_fixture() -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn compact_role_receipt_distinguishes_a_label_from_the_same_installed_profile() {
+    let label = "independent-reviewer";
+    for (role, install, bound) in [
+        ("reviewer", false, true),
+        (label, false, false),
+        (label, true, true),
+    ] {
+        let h = build_test_harness_with_storage(None, None, true).await;
+        configure_test_runtime_models(&h, &["gpt-5"]).await;
+        let mut parent = h.storage.expect_session(&h.parent_session_id).await;
+        parent.workspace = None;
+        parent.set_workspace_path_meta(h.workspace_path.to_string_lossy().into_owned());
+        parent.metadata_version += 1;
+        h.storage.save_session(&parent).await.unwrap();
+        if install {
+            let agents = h.adapter.session_store.bamboo_home_dir().join("agents");
+            tokio::fs::create_dir_all(&agents).await.unwrap();
+            tokio::fs::write(
+                agents.join(format!("{label}.md")),
+                format!("---\nschema_version: 1\nname: {label}\ndescription: Focused review\nmodel_hint: relay:gpt-5\ntools:\n  allow: [Read, Glob]\n---\nPRIVATE_REVIEW_INSTRUCTIONS\n"),
+            )
+            .await
+            .unwrap();
+        }
+        let port = Arc::new(WaitOrderPort::new(h.adapter.clone(), h.storage.clone()));
+        port.expect_wait_on_enqueue.store(false, Ordering::SeqCst);
+        port.skip_successful_enqueue.store(true, Ordering::SeqCst);
+        let tool = SubAgentTool::new(port, h.adapter.clone());
+        let result = invoke_completed(
+            &tool,
+            json!({"intent":"chat", "role":role, "message":"Review the proposed change."}),
+            subagent_test_ctx(&h.parent_session_id, "compact-bound-or-label"),
+        )
+        .await
+        .unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+        let child = h
+            .storage
+            .expect_session(receipt["actor_id"].as_str().unwrap())
+            .await;
+        assert_eq!(child.subagent_type().as_deref(), Some(role));
+        assert_eq!(
+            child_session::named_profile::named_profile_tool_names(&child)
+                .unwrap()
+                .is_some(),
+            bound
+        );
+        assert_eq!(
+            receipt.get("named_profile_applied"),
+            (!bound).then_some(&serde_json::Value::Bool(false))
+        );
+        assert!(!result.result.contains("PRIVATE_REVIEW_INSTRUCTIONS"));
+        assert!(receipt.get("subagent_type").is_none());
+        assert!(receipt.get("role").is_none());
+    }
+}
+
+#[tokio::test]
 async fn compact_chat_creates_a_durable_child_with_the_complete_message() {
     let h = build_test_harness_with_storage(None, None, true).await;
     configure_test_runtime_models(&h, &["gpt-5", "private/custom-child"]).await;
-    let mut parent = h
-        .storage
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut parent = h.storage.expect_session(&h.parent_session_id).await;
     let workspace = h.workspace_path.to_string_lossy().into_owned();
     parent.workspace = None;
     parent.set_workspace_path_meta(workspace);
@@ -9187,13 +8525,14 @@ async fn compact_chat_creates_a_durable_child_with_the_complete_message() {
         .await
         .unwrap_or_else(|error| panic!("compact create variant {index} failed: {error}"));
         let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+        assert!(payload.get("named_profile_applied").is_none());
         let child_id = payload["actor_id"].as_str().unwrap();
         assert_eq!(payload["observed_status"], "running_in_background");
         assert_eq!(
             port.last_admit_child_id.read().unwrap().as_deref(),
             Some(child_id)
         );
-        let child = h.storage.load_session(child_id).await.unwrap().unwrap();
+        let child = h.storage.expect_session(child_id).await;
         assert_eq!(
             child.metadata.get(bamboo_orchestration::work_lifetime::REQUESTED_CHILD_TOTAL_SECS).map(String::as_str),
             (index == 1).then_some("45"),
@@ -9336,12 +8675,7 @@ async fn compact_chat_creates_a_durable_child_with_the_complete_message() {
 #[tokio::test]
 async fn compact_named_child_preserves_a_large_assignment_without_counting_it_twice() {
     let h = build_test_harness_with_storage(None, None, true).await;
-    let mut parent = h
-        .storage
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut parent = h.storage.expect_session(&h.parent_session_id).await;
     parent.workspace = None;
     parent.set_workspace_path_meta(h.workspace_path.to_string_lossy().into_owned());
     parent.metadata_version += 1;
@@ -9349,73 +8683,85 @@ async fn compact_named_child_preserves_a_large_assignment_without_counting_it_tw
     let port = Arc::new(WaitOrderPort::new(h.adapter.clone(), h.storage.clone()));
     port.expect_wait_on_enqueue.store(false, Ordering::SeqCst);
     port.skip_successful_enqueue.store(true, Ordering::SeqCst);
-    let tool = SubAgentTool::new(port, h.adapter.clone());
+    let tool = SubAgentTool::new(port.clone(), h.adapter.clone());
 
-    // Match the incident's UTF-8 byte length while remaining below the
-    // per-line bound. A duplicate required brief exceeds the 16 KiB budget.
-    let message = format!(
-        "{}{}",
-        format!("{}\n", "界".repeat(333)).repeat(8),
-        "x".repeat(412)
-    );
-    assert_eq!(message.len(), 8412);
-    let result = invoke_completed(
-        &tool,
-        json!({"role":"implementer", "message":message}),
-        subagent_test_ctx(&h.parent_session_id, "compact-large-named-child"),
-    )
-    .await
-    .expect("the complete named-child assignment must fit once");
-    let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
-    let child = h
-        .storage
-        .load_session(payload["actor_id"].as_str().unwrap())
+    // Keep the original single-line incident. At 16,050 bytes the old
+    // accounting admitted an 80-byte title but rejected a 240-byte title.
+    // The default objective and acceptance leave exactly 16,252 task bytes.
+    for (role, bytes, mut message) in [
+        ("implementer", 8_412, "界".repeat(2804)),
+        ("explorer", 16_050, String::new()),
+        ("explorer", 16_050, "界".repeat(80)),
+        ("reviewer", 16_252, String::new()),
+        ("reviewer", 16_252, "界".repeat(80)),
+    ] {
+        message.push_str(&"x".repeat(bytes - message.len()));
+        assert_eq!(message.len(), bytes);
+        let call = format!("compact-large-{bytes}-{}", message.is_ascii());
+        let result = invoke_completed(
+            &tool,
+            json!({"role":role, "message":message}),
+            subagent_test_ctx(&h.parent_session_id, &call),
+        )
         .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(child.metadata["assignment_prompt"], message);
-    let binding = bamboo_domain::ChildContextBinding::from_session(&child)
-        .expect("the protected assignment remains valid")
-        .expect("named child has a protected assignment");
-    let encoded = serde_json::to_string(&message).unwrap();
-    assert_eq!(
-        binding
-            .payload
-            .required_assignment
-            .matches(&encoded)
-            .count(),
-        1
-    );
+        .unwrap_or_else(|error| panic!("{call} failed: {error}"));
+        let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+        let id = payload["actor_id"].as_str().unwrap();
+        assert_eq!(
+            port.last_admit_child_id.read().unwrap().as_deref(),
+            Some(id)
+        );
+        let child = h.storage.expect_session(id).await;
+        assert_eq!(child.title.len(), if message.is_ascii() { 80 } else { 240 });
+        assert_eq!(child.metadata["assignment_prompt"], message);
+        let binding = bamboo_domain::ChildContextBinding::from_session(&child)
+            .expect("the protected assignment remains valid")
+            .expect("named child has a protected assignment");
+        let encoded = serde_json::to_string(&message).unwrap();
+        assert_eq!(
+            binding
+                .payload
+                .required_assignment
+                .matches(&encoded)
+                .count(),
+            1
+        );
+    }
 }
 
 #[tokio::test]
 async fn compact_named_child_reports_a_real_budget_overflow_without_creating_a_child() {
     let h = build_test_harness_with_storage(None, None, true).await;
-    let mut parent = h
-        .storage
-        .load_session(&h.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut parent = h.storage.expect_session(&h.parent_session_id).await;
     parent.workspace = None;
     parent.set_workspace_path_meta(h.workspace_path.to_string_lossy().into_owned());
     parent.metadata_version += 1;
     h.storage.save_session(&parent).await.unwrap();
     let before = h.adapter.session_store.list_index_entries().await.len();
-    let message = format!("{}\n", "x".repeat(1000)).repeat(20);
-    let error = invoke_completed(
-        &h.tool,
-        json!({"role":"implementer", "message":message}),
-        subagent_test_ctx(&h.parent_session_id, "compact-over-budget-child"),
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(error, ToolError::InvalidArguments(message)
-        if message == bamboo_domain::ChildContextPacketError::Budget.to_string()));
-    assert_eq!(
-        h.adapter.session_store.list_index_entries().await.len(),
-        before
+    let escaped = format!("a{}b", "\t".repeat(12 * 1024));
+    assert!(escaped.len() < 16_252);
+    assert!(
+        serde_json::to_string(&escaped).unwrap().len() > bamboo_domain::MAX_CHILD_ASSIGNMENT_BYTES
     );
+    for (role, message) in [
+        ("implementer", format!("{}\n", "x".repeat(1000)).repeat(20)),
+        ("reviewer", "x".repeat(16_253)),
+        ("explorer", escaped),
+    ] {
+        let error = invoke_completed(
+            &h.tool,
+            json!({"role":role, "message":message}),
+            subagent_test_ctx(&h.parent_session_id, &format!("compact-over-budget-{role}")),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, ToolError::InvalidArguments(message)
+            if message == bamboo_domain::ChildContextPacketError::Budget.to_string()));
+        assert_eq!(
+            h.adapter.session_store.list_index_entries().await.len(),
+            before
+        );
+    }
 }
 
 #[tokio::test]
@@ -9550,12 +8896,7 @@ async fn compact_inspection_redacts_both_missing_and_foreign_children() {
 #[tokio::test]
 async fn compact_owned_inspection_correction_and_control_keep_one_logical_child() {
     let h = build_test_harness_with_storage(None, None, true).await;
-    let mut child = h
-        .storage
-        .load_session(&h.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut child = h.storage.expect_session(&h.child_session_id).await;
     child.metadata.insert(
         "external.agent_id".into(),
         "physical-worker-sentinel".into(),
@@ -9620,12 +8961,7 @@ async fn compact_owned_inspection_correction_and_control_keep_one_logical_child(
     )
     .await
     .is_err());
-    let before = h
-        .storage
-        .load_session(&h.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let before = h.storage.expect_session(&h.child_session_id).await;
     let rejection = invoke_completed(
         &h.tool,
         json!({"intent":"control", "target":h.child_session_id, "message":"cancel"}),
@@ -9639,12 +8975,7 @@ async fn compact_owned_inspection_correction_and_control_keep_one_logical_child(
         "{rejection}"
     );
     assert!(!rejection.contains(&h.child_session_id));
-    let after = h
-        .storage
-        .load_session(&h.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let after = h.storage.expect_session(&h.child_session_id).await;
     assert_eq!(
         serde_json::to_value(&after).unwrap(),
         serde_json::to_value(&before).unwrap()
@@ -9705,10 +9036,8 @@ async fn compact_owned_inspection_correction_and_control_keep_one_logical_child(
     assert_eq!(h.adapter.list_children(&h.parent_session_id).await.len(), 1);
     assert_eq!(
         h.storage
-            .load_session(&h.child_session_id)
+            .expect_session(&h.child_session_id)
             .await
-            .unwrap()
-            .unwrap()
             .created_at,
         child.created_at
     );
@@ -9717,12 +9046,7 @@ async fn compact_owned_inspection_correction_and_control_keep_one_logical_child(
 #[tokio::test]
 async fn compact_result_adapts_page_size_and_keeps_cursor_snapshot_checks() {
     let h = build_test_harness_with_storage(None, None, true).await;
-    let mut child = h
-        .storage
-        .load_session(&h.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut child = h.storage.expect_session(&h.child_session_id).await;
     let ordinary = "界".repeat(888);
     assert_eq!(ordinary.len(), 2664);
     child.add_message(Message::assistant(ordinary.clone(), None));
@@ -9838,12 +9162,7 @@ async fn compact_result_adapts_page_size_and_keeps_cursor_snapshot_checks() {
 async fn compact_messages_pack_snapshot_pages_within_wire_and_token_limits() {
     use bamboo_compression::TokenCounter;
     let h = build_test_harness_with_storage(None, None, true).await;
-    let mut child = h
-        .storage
-        .load_session(&h.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut child = h.storage.expect_session(&h.child_session_id).await;
     for _ in 0..18 {
         child.add_message(Message::assistant("\\".repeat(600), None));
     }
@@ -9918,12 +9237,7 @@ async fn compact_result_respects_dispatch_output_budget_without_losing_content()
     use bamboo_compression::TokenCounter;
 
     let h = build_test_harness_with_storage(None, None, true).await;
-    let mut child = h
-        .storage
-        .load_session(&h.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut child = h.storage.expect_session(&h.child_session_id).await;
     let text = "界🦀".repeat(400);
     child.add_message(Message::assistant(text.clone(), None));
     child.set_last_run_status("completed");
@@ -10028,12 +9342,7 @@ async fn compact_tree_bounds_owned_observations_without_physical_identity() {
 #[tokio::test]
 async fn compact_child_tree_reads_only_its_durable_owned_subtree() {
     let h = build_test_harness_with_storage(None, None, true).await;
-    let child = h
-        .storage
-        .load_session(&h.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = h.storage.expect_session(&h.child_session_id).await;
     let sibling = Session::new_child("tree-sibling", &h.parent_session_id, "gpt-5", "Sibling");
     let grandchild = Session::new_child_of("tree-grandchild", &child, "gpt-5", "Grandchild");
     let great_grandchild = Session::new_child_of(
@@ -10156,12 +9465,7 @@ async fn compact_child_tree_rejects_project_and_root_spoofing() {
 #[tokio::test]
 async fn compact_child_tree_cursor_rejects_recreated_descendant() {
     let h = build_test_harness_with_storage(None, None, true).await;
-    let child = h
-        .storage
-        .load_session(&h.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let child = h.storage.expect_session(&h.child_session_id).await;
     let mut descendants = Vec::new();
     for index in 0..35 {
         let grandchild = Session::new_child_of(
@@ -10206,10 +9510,8 @@ async fn required_result_harness() -> (
     let harness = build_test_harness_with_storage(None, None, true).await;
     let mut parent = harness
         .storage
-        .load_session(&harness.parent_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.parent_session_id)
+        .await;
     let mut user = Message::user("Do not expand scope");
     user.id = "required-source".into();
     let mut background = Message::assistant("optional facts", None);
@@ -10229,10 +9531,8 @@ async fn required_result_harness() -> (
     };
     let mut child = harness
         .storage
-        .load_session(&harness.child_session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&harness.child_session_id)
+        .await;
     let resolved = packet.resolve(&parent, "Produce report").unwrap();
     let binding = bamboo_domain::ChildContextBinding::new(
         &parent,
@@ -10454,14 +9754,9 @@ async fn typed_child_result_rejects_latest_nonfinal_without_older_winner() {
             }
             _ => {
                 changed.messages.last_mut().unwrap().tool_calls =
-                    Some(vec![bamboo_agent_core::tools::ToolCall {
-                        id: "call".into(),
-                        tool_type: "function".into(),
-                        function: bamboo_agent_core::tools::FunctionCall {
-                            name: "Read".into(),
-                            arguments: "{}".into(),
-                        },
-                    }])
+                    Some(vec![bamboo_agent_core::tools::ToolCall::function(
+                        "call", "Read", "{}",
+                    )])
             }
         }
         h.storage.save_session(&changed).await.unwrap();
@@ -10808,12 +10103,8 @@ async fn typed_child_result_enforces_actual_double_escaped_tool_budget() {
                 candidate.to_string().len() <= 8192,
                 "first compact JSON layer fits"
             );
-            let unbounded = ToolResult {
-                success: true,
-                result: candidate.to_string(),
-                display_preference: Some("Collapsible".into()),
-                images: vec![],
-            };
+            let unbounded = ToolResult::text(true, candidate.to_string())
+                .with_display_preference("Collapsible");
             assert!(serde_json::to_vec(&unbounded).unwrap().len() > 8192);
             double_escaped_rejected = true;
             break;

@@ -6,7 +6,7 @@ use crate::{
 };
 use thiserror::Error;
 
-use super::schema::{validate_schema, validate_schema_shape as validate_shape};
+use super::schema::{schema_at_pointer, validate_schema, validate_schema_shape as validate_shape};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum WorkflowCompileError {
@@ -239,7 +239,7 @@ fn validate_execution_bindings(
             message,
         };
         match reference {
-            ValueRef::Args { pointer } => schema_pointer(&definition.input_schema, pointer)
+            ValueRef::Args { pointer } => schema_at_pointer(&definition.input_schema, pointer)
                 .cloned()
                 .ok_or_else(|| invalid("args reference has an invalid schema pointer".to_string())),
             ValueRef::Step { step, pointer } => {
@@ -256,7 +256,7 @@ fn validate_execution_bindings(
                             "step reference '{step}' requires a declared output_schema"
                         ))
                     })?;
-                schema_pointer(schema, pointer).cloned().ok_or_else(|| {
+                schema_at_pointer(schema, pointer).cloned().ok_or_else(|| {
                     invalid(format!(
                         "step reference '{step}' has an invalid schema pointer"
                     ))
@@ -268,7 +268,7 @@ fn validate_execution_bindings(
                         "map item reference '{name}' is outside its map body"
                     ))
                 })?;
-                schema_pointer(schema, pointer).cloned().ok_or_else(|| {
+                schema_at_pointer(schema, pointer).cloned().ok_or_else(|| {
                     invalid(format!(
                         "map item reference '{name}' has an invalid schema pointer"
                     ))
@@ -425,25 +425,6 @@ fn schema_for_literal(value: &serde_json::Value) -> serde_json::Value {
         serde_json::Value::Object(_) => "object",
     };
     serde_json::json!({"type": kind})
-}
-
-fn schema_pointer<'a>(
-    schema: &'a serde_json::Value,
-    pointer: &str,
-) -> Option<&'a serde_json::Value> {
-    if pointer.is_empty() {
-        return Some(schema);
-    }
-    let mut current = schema;
-    for token in pointer.strip_prefix('/')?.split('/') {
-        let token = token.replace("~1", "/").replace("~0", "~");
-        current = if token.parse::<usize>().is_ok() {
-            current.get("items")?
-        } else {
-            current.get("properties")?.get(&token)?
-        };
-    }
-    Some(current)
 }
 
 fn validate_ref(

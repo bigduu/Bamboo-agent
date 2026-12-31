@@ -127,7 +127,7 @@ impl MessageDigests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_domain::{FunctionCall, MessagePart, MessagePhase};
+    use bamboo_domain::{MessagePart, MessagePhase};
 
     #[test]
     fn append_reuses_exact_provider_fields_and_same_id_edits_recompute() {
@@ -157,16 +157,7 @@ mod tests {
                 }])
             },
             |m| m.phase = Some(MessagePhase::Commentary),
-            |m| {
-                m.tool_calls = Some(vec![ToolCall {
-                    id: "call".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "Read".into(),
-                        arguments: "{}".into(),
-                    },
-                }])
-            },
+            |m| m.tool_calls = Some(vec![ToolCall::function("call", "Read", "{}")]),
             |m| m.tool_call_id = Some("result".into()),
             |m| m.tool_success = Some(false),
         ];

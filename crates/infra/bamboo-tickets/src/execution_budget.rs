@@ -1,5 +1,6 @@
 //! Token facts in the original Ticket HEAD transaction. No provider, clock,
 //! scheduler, sidecar wallet or recovered execution grant lives here.
+use bamboo_domain::is_lowercase_hex_64;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -166,7 +167,7 @@ impl WorkTokenBudget {
         now_ms: u64,
     ) -> Result<Option<WorkTokenBlock>> {
         if self.last_reservation_ms.is_some_and(|last| now_ms < last) {
-            return Err(Error::ResourceBlocked("Work token clock regressed".into()));
+            return Err(Error::blocked("Work token clock regressed"));
         }
         if self
             .reservations
@@ -200,36 +201,26 @@ impl WorkTokenBudget {
     }
 }
 
-fn invalid(message: &str) -> Error {
-    Error::InvalidTransition(message.into())
-}
 fn runtime(authority: &Authority) -> Result<()> {
     if matches!(authority.principal(), Principal::Runtime) {
         Ok(())
     } else {
-        Err(Error::ScopeDenied(
-            "trusted Runtime token accounting required".into(),
-        ))
+        Err(Error::denied("trusted Runtime token accounting required"))
     }
 }
-fn hash(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
+
 fn valid_request(request: &WorkTokenRequest) -> Result<()> {
     if request.operation_id.is_empty()
         || request.operation_id.len() > 256
         || request.work_id.is_empty()
         || request.work_id.len() > 256
-        || !hash(&request.request_hash)
+        || !is_lowercase_hex_64(&request.request_hash)
         || request.input_cap == 0
         || request.output_cap == 0
         || request.input_cap > 1_048_576
         || request.output_cap > 1_048_576
     {
-        return Err(invalid("invalid bounded Work token request"));
+        return Err(Error::invalid("invalid bounded Work token request"));
     }
     if (matches!(
         request.purpose,
@@ -242,7 +233,7 @@ fn valid_request(request: &WorkTokenRequest) -> Result<()> {
                 || attempt.authority_epoch == 0
         })
     {
-        return Err(invalid("invalid token attempt identity"));
+        return Err(Error::invalid("invalid token attempt identity"));
     }
     Ok(())
 }
@@ -254,15 +245,15 @@ fn current_attempt(snapshot: &Snapshot, request: &WorkTokenRequest) -> Result<()
     let work = snapshot
         .tickets
         .get(&request.work_id)
-        .ok_or_else(|| invalid("budget Work missing"))?;
+        .ok_or_else(|| Error::invalid("budget Work missing"))?;
     let assignment = snapshot
         .assignments
         .get(&attempt.assignment_id)
-        .ok_or_else(|| Error::ScopeDenied("budget Assignment missing".into()))?;
+        .ok_or_else(|| Error::denied("budget Assignment missing"))?;
     let intent = snapshot
         .intents
         .get(&assignment.dispatch_key)
-        .ok_or_else(|| Error::ScopeDenied("budget DispatchSpec missing".into()))?;
+        .ok_or_else(|| Error::denied("budget DispatchSpec missing"))?;
     let current_submission = work
         .current_submission
         .as_ref()
@@ -313,9 +304,7 @@ fn current_attempt(snapshot: &Snapshot, request: &WorkTokenRequest) -> Result<()
             crate::WorkState::Accepted | crate::WorkState::Cancelled
         )
     {
-        return Err(Error::ScopeDenied(
-            "token reservation attempt changed".into(),
-        ));
+        return Err(Error::denied("token reservation attempt changed"));
     }
     Ok(())
 }
@@ -330,11 +319,13 @@ fn charge(record: &WorkTokenReservation) -> Result<u64> {
             if input_tokens > u64::from(request.input_cap)
                 || output_tokens > u64::from(request.output_cap)
             {
-                return Err(invalid("measured token usage exceeds the reserved caps"));
+                return Err(Error::invalid(
+                    "measured token usage exceeds the reserved caps",
+                ));
             }
             input_tokens
                 .checked_add(output_tokens)
-                .ok_or_else(|| invalid("measured token overflow"))
+                .ok_or_else(|| Error::invalid("measured token overflow"))
         }
         None | Some(ExecutionTokenUsage::Unknown) => {
             Ok(u64::from(request.input_cap) + u64::from(request.output_cap))
@@ -359,7 +350,9 @@ fn limits_valid(limits: &Option<WorkTokenLimits>, snapshot: &Snapshot) -> Result
         || !(1..=MAX_LIMIT).contains(&limits.utc_day_tokens)
         || !(1..=MAX_LIMIT).contains(&limits.total_tokens)
     {
-        return Err(invalid("finite Work/day/total token limits are required"));
+        return Err(Error::invalid(
+            "finite Work/day/total token limits are required",
+        ));
     }
     for (work_id, limit) in &limits.work_tokens {
         if !(1..=MAX_LIMIT).contains(limit)
@@ -368,7 +361,7 @@ fn limits_valid(limits: &Option<WorkTokenLimits>, snapshot: &Snapshot) -> Result
                 .get(work_id)
                 .is_none_or(|ticket| ticket.kind != TicketKind::Work)
         {
-            return Err(invalid(
+            return Err(Error::invalid(
                 "budget limit needs an existing Work and finite cap",
             ));
         }
@@ -384,24 +377,26 @@ pub(crate) fn validate(snapshot: &Snapshot) -> Result<()> {
         .execution_facts_seq
         .is_some_and(|seq| snapshot.schema < 8 || seq > snapshot.seq)
     {
-        return Err(invalid("invalid execution-facts revision"));
+        return Err(Error::invalid("invalid execution-facts revision"));
     }
     let Some(budget) = &snapshot.execution_budget else {
         // Schema 8 denotes a budget. Later scopes can advance for other
         // features, but an existing accounting revision must retain its budget.
         if snapshot.schema == 8 || snapshot.execution_facts_seq.is_some() {
-            return Err(invalid("budget schema cannot erase its canonical ledger"));
+            return Err(Error::invalid(
+                "budget schema cannot erase its canonical ledger",
+            ));
         }
         return Ok(());
     };
     if snapshot.schema < 8 || budget.revision == 0 || budget.reservations.len() > MAX_RECORDS {
-        return Err(invalid(
+        return Err(Error::invalid(
             "invalid Work token budget schema/revision/capacity",
         ));
     }
     limits_valid(&budget.limits, snapshot)?;
     if budget.configurations.len() > 128 || budget.configurations.len() as u64 != budget.revision {
-        return Err(invalid(
+        return Err(Error::invalid(
             "budget configuration audit capacity/revision mismatch",
         ));
     }
@@ -409,13 +404,13 @@ pub(crate) fn validate(snapshot: &Snapshot) -> Result<()> {
         let configuration = budget
             .configurations
             .get(&revision)
-            .ok_or_else(|| invalid("budget configuration audit gap"))?;
+            .ok_or_else(|| Error::invalid("budget configuration audit gap"))?;
         if configuration.revision != revision
             || configuration.user_id.is_empty()
             || configuration.user_id.len() > 256
             || configuration.committed_seq > snapshot.seq
         {
-            return Err(invalid("invalid explicit User budget decision"));
+            return Err(Error::invalid("invalid explicit User budget decision"));
         }
         limits_valid(&configuration.limits, snapshot)?;
     }
@@ -424,7 +419,7 @@ pub(crate) fn validate(snapshot: &Snapshot) -> Result<()> {
         .get(&budget.revision)
         .is_none_or(|decision| decision.limits != budget.limits)
     {
-        return Err(invalid(
+        return Err(Error::invalid(
             "budget limits differ from their explicit User decision",
         ));
     }
@@ -440,13 +435,15 @@ pub(crate) fn validate(snapshot: &Snapshot) -> Result<()> {
             || snapshot.project.links.get(&record.request.work_id)
                 != Some(&record.request.project_id)
         {
-            return Err(invalid("Work token receipt lost its Work/Project identity"));
+            return Err(Error::invalid(
+                "Work token receipt lost its Work/Project identity",
+            ));
         }
         if record.over_cap_usage.is_some_and(|usage| {
             !usage.exceeds(&record.request)
                 || matches!(record.usage, Some(ExecutionTokenUsage::Known { .. }))
         }) {
-            return Err(invalid("invalid retained over-cap provider report"));
+            return Err(Error::invalid("invalid retained over-cap provider report"));
         }
         if id != &record.request.operation_id
             || record.receipt
@@ -455,20 +452,20 @@ pub(crate) fn validate(snapshot: &Snapshot) -> Result<()> {
                 .current_utc_day
                 .is_none_or(|day| record.utc_day > day)
         {
-            return Err(invalid("invalid immutable Work token receipt"));
+            return Err(Error::invalid("invalid immutable Work token receipt"));
         }
         let charged = charge(record)?;
         total = total
             .checked_add(charged)
-            .ok_or_else(|| invalid("token total overflow"))?;
+            .ok_or_else(|| Error::invalid("token total overflow"))?;
         let work = works.entry(record.request.work_id.clone()).or_default();
         *work = work
             .checked_add(charged)
-            .ok_or_else(|| invalid("Work tokens overflow"))?;
+            .ok_or_else(|| Error::invalid("Work tokens overflow"))?;
         if Some(record.utc_day) == budget.current_utc_day {
             daily = daily
                 .checked_add(charged)
-                .ok_or_else(|| invalid("daily tokens overflow"))?;
+                .ok_or_else(|| Error::invalid("daily tokens overflow"))?;
         }
     }
     if total != budget.total_charged
@@ -486,11 +483,20 @@ pub(crate) fn validate(snapshot: &Snapshot) -> Result<()> {
         })
         || budget.last_reservation_ms.map(|ms| ms / DAY_MS) != budget.current_utc_day
     {
-        return Err(invalid(
+        return Err(Error::invalid(
             "Work token counters/limits do not match canonical reservations",
         ));
     }
     Ok(())
+}
+
+impl crate::store::FileStore {
+    fn require_writable_ledger(&self) -> Result<()> {
+        if self.health != Health::Writable {
+            return Err(Error::unavailable("token ledger is not writable"));
+        }
+        Ok(())
+    }
 }
 
 impl TicketService {
@@ -551,15 +557,11 @@ impl TicketService {
         limits: Option<WorkTokenLimits>,
     ) -> Result<WorkTokenConfiguration> {
         let mut store = self.inner.lock().expect("store mutex");
-        let snapshot = &store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no Ticket snapshot".into()))?
-            .1;
+        let snapshot = &store.require_published("no Ticket snapshot")?.1;
         validate_authority(authority, snapshot)?;
         let Principal::User { user_id } = authority.principal() else {
-            return Err(Error::ScopeDenied(
-                "explicit User token-budget decision required".into(),
+            return Err(Error::denied(
+                "explicit User token-budget decision required",
             ));
         };
         if authority_epoch.is_some_and(|epoch| epoch != snapshot.authority_epoch) {
@@ -581,11 +583,7 @@ impl TicketService {
                 };
             }
         }
-        if store.health != Health::Writable {
-            return Err(Error::AuthorityUnavailable(
-                "token ledger is not writable".into(),
-            ));
-        }
+        store.require_writable_ledger()?;
         limits_valid(&limits, snapshot)?;
         if snapshot
             .execution_budget
@@ -610,9 +608,7 @@ impl TicketService {
                 configurations: BTreeMap::new(),
             });
         if budget.configurations.len() >= 128 {
-            return Err(Error::ResourceBlocked(
-                "budget configuration audit is full".into(),
-            ));
+            return Err(Error::blocked("budget configuration audit is full"));
         }
         budget.limits = limits;
         budget.revision = budget
@@ -641,11 +637,7 @@ impl TicketService {
 
     pub fn work_token_budget(&self, authority: &Authority) -> Result<Option<WorkTokenBudget>> {
         let store = self.inner.lock().expect("store mutex");
-        let snapshot = &store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no Ticket snapshot".into()))?
-            .1;
+        let snapshot = &store.require_published("no Ticket snapshot")?.1;
         validate_authority(authority, snapshot)?;
         runtime(authority)?;
         Ok(snapshot.execution_budget.clone())
@@ -678,33 +670,23 @@ impl TicketService {
         now_ms: u64,
     ) -> Result<WorkTokenSubmission> {
         let mut store = self.inner.lock().expect("store mutex");
-        let snapshot = &store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no Ticket snapshot".into()))?
-            .1;
+        let snapshot = &store.require_published("no Ticket snapshot")?.1;
         validate_authority(authority, snapshot)?;
         runtime(authority)?;
         valid_request(request)?;
-        if store.health != Health::Writable {
-            return Err(Error::AuthorityUnavailable(
-                "token ledger is not writable".into(),
-            ));
-        }
+        store.require_writable_ledger()?;
         if snapshot
             .tickets
             .get(&request.work_id)
             .is_none_or(|ticket| ticket.kind != TicketKind::Work)
             || snapshot.project.links.get(&request.work_id) != Some(&request.project_id)
         {
-            return Err(Error::ScopeDenied(
-                "token request Work/Project mismatch".into(),
-            ));
+            return Err(Error::denied("token request Work/Project mismatch"));
         }
         let budget = snapshot
             .execution_budget
             .as_ref()
-            .ok_or_else(|| Error::ResourceBlocked("Work token limits are not configured".into()))?;
+            .ok_or_else(|| Error::blocked("Work token limits are not configured"))?;
         if let Some(record) = budget.reservations.get(&request.operation_id) {
             return if record.request == *request {
                 Ok(WorkTokenSubmission::Existing(Box::new(record.clone())))
@@ -735,18 +717,18 @@ impl TicketService {
         budget.last_reservation_ms = Some(now_ms);
         budget.daily_charged = daily
             .checked_add(tokens)
-            .ok_or_else(|| invalid("daily token overflow"))?;
+            .ok_or_else(|| Error::invalid("daily token overflow"))?;
         budget.total_charged = budget
             .total_charged
             .checked_add(tokens)
-            .ok_or_else(|| invalid("total token overflow"))?;
+            .ok_or_else(|| Error::invalid("total token overflow"))?;
         let work_charge = budget
             .work_charged
             .entry(request.work_id.clone())
             .or_default();
         *work_charge = work_charge
             .checked_add(tokens)
-            .ok_or_else(|| invalid("Work token overflow"))?;
+            .ok_or_else(|| Error::invalid("Work token overflow"))?;
         budget
             .reservations
             .insert(request.operation_id.clone(), record.clone());
@@ -767,32 +749,24 @@ impl TicketService {
         usage: ExecutionTokenUsage,
     ) -> Result<WorkTokenReservation> {
         let mut store = self.inner.lock().expect("store mutex");
-        let snapshot = &store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no Ticket snapshot".into()))?
-            .1;
+        let snapshot = &store.require_published("no Ticket snapshot")?.1;
         validate_authority(authority, snapshot)?;
         runtime(authority)?;
-        if store.health != Health::Writable {
-            return Err(Error::AuthorityUnavailable(
-                "token ledger is not writable".into(),
-            ));
-        }
+        store.require_writable_ledger()?;
         let budget = snapshot
             .execution_budget
             .as_ref()
-            .ok_or_else(|| Error::ResourceBlocked("token ledger unavailable".into()))?;
+            .ok_or_else(|| Error::blocked("token ledger unavailable"))?;
         let old = budget
             .reservations
             .get(operation_id)
-            .ok_or_else(|| Error::ScopeDenied("unknown token receipt".into()))?;
+            .ok_or_else(|| Error::denied("unknown token receipt"))?;
         if old.receipt != receipt || old.request.request_hash != request_hash {
             return Err(Error::IdempotencyConflict);
         }
         if old.over_cap_usage.is_some() {
-            return Err(Error::ResourceBlocked(
-                "provider usage exceeded reserved ceilings; accounting halted".into(),
+            return Err(Error::blocked(
+                "provider usage exceeded reserved ceilings; accounting halted",
             ));
         }
         if old.usage == Some(usage) {
@@ -827,33 +801,33 @@ impl TicketService {
             next.seq = next.seq.checked_add(1).ok_or(Error::RevisionConflict)?;
             crate::service::validate_snapshot(&next)?;
             store.publish_accounting(next)?;
-            return Err(Error::ResourceBlocked(
-                "provider usage exceeded reserved ceilings; accounting halted".into(),
+            return Err(Error::blocked(
+                "provider usage exceeded reserved ceilings; accounting halted",
             ));
         }
         let mut record = old.clone();
         record.usage = Some(usage);
         let refund = charge(old)?
             .checked_sub(charge(&record)?)
-            .ok_or_else(|| invalid("token settlement increases a reservation"))?;
+            .ok_or_else(|| Error::invalid("token settlement increases a reservation"))?;
         let mut next = snapshot.clone();
         let budget = next.execution_budget.as_mut().expect("configured");
         budget.total_charged = budget
             .total_charged
             .checked_sub(refund)
-            .ok_or_else(|| invalid("total token refund underflow"))?;
+            .ok_or_else(|| Error::invalid("total token refund underflow"))?;
         let work_charge = budget
             .work_charged
             .get_mut(&record.request.work_id)
-            .ok_or_else(|| invalid("charged Work missing"))?;
+            .ok_or_else(|| Error::invalid("charged Work missing"))?;
         *work_charge = work_charge
             .checked_sub(refund)
-            .ok_or_else(|| invalid("Work token refund underflow"))?;
+            .ok_or_else(|| Error::invalid("Work token refund underflow"))?;
         if Some(record.utc_day) == budget.current_utc_day {
             budget.daily_charged = budget
                 .daily_charged
                 .checked_sub(refund)
-                .ok_or_else(|| invalid("daily token refund underflow"))?;
+                .ok_or_else(|| Error::invalid("daily token refund underflow"))?;
         }
         budget
             .reservations
@@ -875,23 +849,15 @@ impl TicketService {
         report: ExecutionTokenOverCapUsage,
     ) -> Result<WorkTokenReservation> {
         let mut store = self.inner.lock().expect("store mutex");
-        let snapshot = &store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no Ticket snapshot".into()))?
-            .1;
+        let snapshot = &store.require_published("no Ticket snapshot")?.1;
         validate_authority(authority, snapshot)?;
         runtime(authority)?;
-        if store.health != Health::Writable {
-            return Err(Error::AuthorityUnavailable(
-                "token ledger is not writable".into(),
-            ));
-        }
+        store.require_writable_ledger()?;
         let old = snapshot
             .execution_budget
             .as_ref()
             .and_then(|budget| budget.reservations.get(operation_id))
-            .ok_or_else(|| Error::ScopeDenied("unknown token receipt".into()))?;
+            .ok_or_else(|| Error::denied("unknown token receipt"))?;
         if old.receipt != receipt || old.request.request_hash != request_hash {
             return Err(Error::IdempotencyConflict);
         }
@@ -905,7 +871,7 @@ impl TicketService {
         if matches!(old.usage, Some(ExecutionTokenUsage::Known { .. }))
             || !report.exceeds(&old.request)
         {
-            return Err(invalid(
+            return Err(Error::invalid(
                 "report does not prove an unsettled reservation exceeded its ceilings",
             ));
         }

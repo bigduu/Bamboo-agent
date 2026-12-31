@@ -421,10 +421,7 @@ mod tests {
         let root = temp.path().join("skills");
         write(&root, "alpha", "first");
         write(&root, "beta", "other");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir: root.clone(),
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(root.clone()));
         #[cfg(not(target_os = "macos"))]
         tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
         store.refresh_current().await.unwrap();
@@ -483,10 +480,7 @@ mod tests {
         write(&root, "alpha", "first");
         write(&root, "beta", "other");
         write(&root, "gamma", "removed");
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir: root.clone(),
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(root.clone()));
         #[cfg(not(target_os = "macos"))]
         tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
         store.refresh_current().await.unwrap();
@@ -513,10 +507,9 @@ mod tests {
         write(&root, "alpha", "existing");
         write(&external, "linked", "outside");
         symlink(external.join("linked"), root.join("linked")).unwrap();
-        let store = Arc::new(SkillStore::new(SkillStoreConfig {
-            skills_dir: root.clone(),
-            ..Default::default()
-        }));
+        let store = Arc::new(SkillStore::new(SkillStoreConfig::for_directory(
+            root.clone(),
+        )));
         #[cfg(not(target_os = "macos"))]
         tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
         store.prepare_current_input_store(None).await.unwrap();
@@ -562,10 +555,7 @@ mod tests {
         // include links that would otherwise force a full reload.
         std::os::unix::fs::symlink("nowhere", package.join("unused")).unwrap();
         std::os::unix::fs::symlink("nowhere", dependency.join("skills/unused")).unwrap();
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir: root,
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(root));
         #[cfg(not(target_os = "macos"))]
         tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
         store.refresh_current().await.unwrap();
@@ -601,10 +591,7 @@ mod tests {
         // Discovery opens the literal lowercase path independently of the
         // spelling returned by read_dir on case-insensitive volumes.
         let aliased = plugins.join("node_modules").is_dir();
-        let store = SkillStore::new(SkillStoreConfig {
-            skills_dir: temp.path().join("skills"),
-            ..Default::default()
-        });
+        let store = SkillStore::new(SkillStoreConfig::for_directory(temp.path().join("skills")));
         store.refresh_current().await.unwrap();
         assert_eq!(store.get_skill("aliased").await.is_ok(), aliased);
         write(&package.join("skills"), "aliased", "after!");

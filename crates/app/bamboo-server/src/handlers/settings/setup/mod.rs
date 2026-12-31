@@ -131,9 +131,11 @@ where
         .await?;
     update(&mut exact.config)?;
     if let Some(setup) = exact.config.extra.get("setup") {
-        let core = exact.section.data.as_object_mut().ok_or_else(|| {
-            AppError::BadRequest("Core configuration must be a JSON object".to_string())
-        })?;
+        let core = exact
+            .section
+            .data
+            .as_object_mut()
+            .ok_or_else(|| AppError::bad_request("Core configuration must be a JSON object"))?;
         core.insert("setup".to_string(), setup.clone());
     }
     app_state

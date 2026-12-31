@@ -364,13 +364,7 @@ async fn seed_state(
             allowed_tools: BTreeSet::from(["Task".into()]),
         };
         operations.extend([
-            Operation::Create {
-                temp_id: role.into(),
-                kind: TicketKind::Work,
-                parent: None,
-                contract: contract.clone(),
-                depends_on: BTreeSet::new(),
-            },
+            Operation::create_work(role.into(), contract.clone()),
             Operation::AssociateProject {
                 ticket_id: role.into(),
                 project_id: project.id.clone(),
@@ -381,11 +375,7 @@ async fn seed_state(
                     project_id: project.id.clone(),
                     project_revision: project.revision,
                     resource_revision: project.resource_revision,
-                    workspace_binding: WorkspaceBinding {
-                        path: workspace.clone(),
-                        label: None,
-                        git_common_dir: None,
-                    },
+                    workspace_binding: WorkspaceBinding::path_only(workspace.clone()),
                     contract_revision: 1,
                     contract,
                     sources: BTreeMap::from([("synthetic-fixture-spec".into(), "v1".into())]),

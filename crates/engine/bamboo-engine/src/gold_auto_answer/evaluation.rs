@@ -146,11 +146,8 @@ pub(crate) async fn evaluate_gold_auto_answer_question_with_target(
     let request_options = LLMRequestOptions {
         session_id: Some(session_id.to_string()),
         reasoning_effort: session.reasoning_effort,
-        parallel_tool_calls: None,
-        required_tool: None,
-        responses: None,
         request_purpose: Some("gold_auto_answer".to_string()),
-        cache: None,
+        ..Default::default()
     };
 
     let cancel_token = CancellationToken::new();
@@ -224,8 +221,7 @@ async fn resolve_gold_provider_and_model(
         let explicit_model = gold_config
             .model_name
             .as_deref()
-            .map(str::trim)
-            .filter(|model| !model.is_empty());
+            .and_then(bamboo_domain::trim_nonempty);
         // Dedicated Gold is bound to the executing account. Otherwise retain
         // the complete Fast target and propagate a rejected explicit route.
         if explicit_model.is_none() {

@@ -93,25 +93,24 @@ impl LocalChildTools {
             legacy_allowed.retain(|name| SessionToolKind::from_execution_name(name).is_none());
         }
         allowed.retain(|name| SessionToolKind::from_execution_name(name).is_none());
-        let framework = if strict {
-            BTreeMap::new()
-        } else {
-            SessionToolKind::ALL
-                .into_iter()
-                .filter(|kind| !read_only || kind.is_reader())
-                .filter(|kind| !disabled_names.contains(kind.execution_name()))
-                .filter_map(|kind| {
-                    inner
-                        .framework_session_tool_for_exact(kind.execution_name())
-                        .filter(|proof| proof.kind() == kind && proof.is_current())
-                        // Keep every outer native permission restriction in the
-                        // current Host chain. The concrete instance remains the
-                        // same; its original factory chain is not a bypass.
-                        .and_then(|proof| proof.rebind(inner.clone()).ok())
-                        .map(|proof| (kind.execution_name().to_owned(), proof))
-                })
-                .collect()
-        };
+        // A peer channel is independent of native grants. Strict roles still
+        // have no framework history, delegation, board or coordination ports.
+        let framework = SessionToolKind::ALL
+            .into_iter()
+            .filter(|kind| !strict || *kind == SessionToolKind::Message)
+            .filter(|kind| !read_only || kind.is_reader())
+            .filter(|kind| !disabled_names.contains(kind.execution_name()))
+            .filter_map(|kind| {
+                inner
+                    .framework_session_tool_for_exact(kind.execution_name())
+                    .filter(|proof| proof.kind() == kind && proof.is_current())
+                    // Keep every outer native permission restriction in the
+                    // current Host chain. The concrete instance remains the
+                    // same; its original factory chain is not a bypass.
+                    .and_then(|proof| proof.rebind(inner.clone()).ok())
+                    .map(|proof| (kind.execution_name().to_owned(), proof))
+            })
+            .collect();
         Ok(Self {
             store,
             owner,
@@ -181,9 +180,7 @@ impl LocalChildTools {
         ctx: &ToolExecutionContext<'_>,
     ) -> Result<(), ToolError> {
         if ctx.session_id != Some(self.child_id.as_str()) || ctx.tool_call_id != call.id {
-            return Err(ToolError::Execution(
-                "local Child tool owner changed".into(),
-            ));
+            return Err(ToolError::execution("local Child tool owner changed"));
         }
         Ok(())
     }
@@ -195,13 +192,13 @@ impl LocalChildTools {
     }
     fn check_retained(&self, retained: &RetainedToolExecution) -> Result<(), ToolError> {
         if retained.execution_name() == "spawn_session" && !retained.contract_known() {
-            return Err(ToolError::Execution(
-                "retained Child spawn owner has unknown provenance; resend explicitly".into(),
+            return Err(ToolError::execution(
+                "retained Child spawn owner has unknown provenance; resend explicitly",
             ));
         }
         if !retained.owner_is_available(self) {
-            return Err(ToolError::Execution(
-                "retained Child exact owner/instance is unavailable; resend explicitly".into(),
+            return Err(ToolError::execution(
+                "retained Child exact owner/instance is unavailable; resend explicitly",
             ));
         }
         if SessionToolKind::from_execution_name(retained.execution_name()).is_some()
@@ -212,8 +209,8 @@ impl LocalChildTools {
                     != Some(bamboo_agent_core::tools::FRAMEWORK_ROOT_SPAWN_CONTRACT_V1)
                 && self.legacy_allowed.contains("spawn_session"))
         {
-            return Err(ToolError::Execution(
-                "retained Child framework instance is unavailable; resend explicitly".into(),
+            return Err(ToolError::execution(
+                "retained Child framework instance is unavailable; resend explicitly",
             ));
         }
         Ok(())
@@ -273,10 +270,7 @@ impl LocalChildTools {
         let invoke = async {
             if let Some(proof) = self.framework_for_call(call, name)? {
                 check_raw_tool_input(name, &call.function.arguments)?;
-                let args = ctx
-                    .pre_parsed_args
-                    .cloned()
-                    .unwrap_or_else(|| parse_tool_args_best_effort(&call.function.arguments).0);
+                let args = ctx.arguments_for(call);
                 check_parsed_tool_input(name, &args)?;
                 if let Some(outcome) = proof.check_permissions(call, &args, &ctx).await? {
                     return Ok(outcome);
@@ -286,14 +280,13 @@ impl LocalChildTools {
                     .await?;
                 self.check_exact(call, name, &ctx)?;
                 self.check_live().await?;
-                proof.invoke_after_checks(args, ctx.to_tool_ctx()).await
+                proof
+                    .invoke_after_checks(args.into_owned(), ctx.to_tool_ctx())
+                    .await
             } else if let Some(subagent) = self.subagent.as_ref().filter(|tool| tool.name() == name)
             {
                 check_raw_tool_input(name, &call.function.arguments)?;
-                let args = ctx
-                    .pre_parsed_args
-                    .cloned()
-                    .unwrap_or_else(|| parse_tool_args_best_effort(&call.function.arguments).0);
+                let args = ctx.arguments_for(call);
                 check_parsed_tool_input(name, &args)?;
                 if let Some(outcome) = self
                     .inner
@@ -305,7 +298,7 @@ impl LocalChildTools {
                 // A permission review can await a parent decision. Recheck the
                 // exact canonical owner immediately before invoking its Child port.
                 self.check_live().await?;
-                subagent.invoke(args, ctx.to_tool_ctx()).await
+                subagent.invoke(args.into_owned(), ctx.to_tool_ctx()).await
             } else {
                 self.inner
                     .execute_exact_with_context_outcome(call, name, ctx)
@@ -322,8 +315,8 @@ impl LocalChildTools {
 #[async_trait]
 impl ToolExecutor for LocalChildTools {
     async fn execute(&self, _: &ToolCall) -> Result<ToolResult, ToolError> {
-        Err(ToolError::Execution(
-            "local Child requires execution context".into(),
+        Err(ToolError::execution(
+            "local Child requires execution context",
         ))
     }
     async fn execute_with_context_outcome(
@@ -370,10 +363,7 @@ impl ToolExecutor for LocalChildTools {
         let mut ctx = *ctx;
         ctx.plan_read_only |= self.read_only;
         if let Some(proof) = self.framework_for_call(call, name)? {
-            let args = ctx
-                .pre_parsed_args
-                .cloned()
-                .unwrap_or_else(|| parse_tool_args_best_effort(&call.function.arguments).0);
+            let args = ctx.arguments_for(call);
             return proof.check_permissions(call, &args, &ctx).await;
         }
         if self
@@ -381,10 +371,7 @@ impl ToolExecutor for LocalChildTools {
             .as_ref()
             .is_some_and(|tool| tool.name() == name)
         {
-            let args = ctx
-                .pre_parsed_args
-                .cloned()
-                .unwrap_or_else(|| parse_tool_args_best_effort(&call.function.arguments).0);
+            let args = ctx.arguments_for(call);
             self.inner
                 .check_permissions_for_resolved(call, name, &args, &ctx)
                 .await
@@ -522,7 +509,7 @@ mod tests {
     mod permission_matrix;
 
     use super::*;
-    use bamboo_agent_core::tools::{FunctionCall, ToolCtx};
+    use bamboo_agent_core::tools::ToolCtx;
     use bamboo_domain::{ActorActivationClaim, ActorDirectoryPort};
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -597,12 +584,7 @@ mod tests {
         }
     }
     fn completed() -> ToolOutcome {
-        ToolOutcome::Completed(ToolResult {
-            success: true,
-            result: "fixture".into(),
-            display_preference: None,
-            images: vec![],
-        })
+        ToolOutcome::Completed(ToolResult::text(true, "fixture"))
     }
     struct Subagent(AtomicUsize);
     #[async_trait]
@@ -631,26 +613,20 @@ mod tests {
     impl Fixture {
         async fn new() -> Self {
             let home = tempfile::tempdir().unwrap();
-            let store = Arc::new(
-                bamboo_storage::SessionStoreV2::new(home.path().into())
-                    .await
-                    .unwrap(),
-            );
+            let store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
             let root = Session::new("tool-root", "model");
             store.save_session(&root).await.unwrap();
             let child = Session::new_child_of("tool-child", &root, "model", "Child");
             store.save_session(&child).await.unwrap();
             let now = chrono::Utc::now();
             let activation = store
-                .claim_activation(&ActorActivationClaim {
-                    actor_id: child.id.clone(),
-                    run_id: "tool-run".into(),
-                    lease_owner: "local-tool-host".into(),
-                    lease_expires_at: now + chrono::Duration::minutes(1),
-                    inbox_generation: 0,
-                    placement_ref: None,
+                .claim_activation(&ActorActivationClaim::local_for(
+                    child.id.clone(),
+                    "tool-run".into(),
+                    "local-tool-host".into(),
                     now,
-                })
+                    chrono::Duration::minutes(1),
+                ))
                 .await
                 .unwrap();
             store
@@ -679,14 +655,7 @@ mod tests {
         }
     }
     fn call(name: &str) -> ToolCall {
-        ToolCall {
-            id: "fixture-call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: name.into(),
-                arguments: "{}".into(),
-            },
-        }
+        ToolCall::function("fixture-call", name, "{}")
     }
 
     #[tokio::test]

@@ -102,6 +102,17 @@ Use `--stream-json` (or `--raw`) for an NDJSON event stream that ends with the
 same `result` object. Choose one output flag per invocation. Both modes write
 logs to stderr and preserve the process exit code.
 
+A run can finish with a partial answer. Check `finish_reason` for the last
+root model response and `truncated` for an explicit output limit. For example,
+`length` sets `truncated` to `true` even when the model returned text. Both
+fields are `null` when the reason is unavailable.
+
+`final_round_tool_call_count` counts calls in that response. For the current
+prompt, `tool_call_count` counts recorded calls across rounds and
+`pending_tool_calls` counts those without a matching result. A failed tool
+result also settles a call. A promise in text counts as zero calls. Counts
+are `null` when the corresponding response or prompt history is unavailable.
+
 After argument parsing, startup failures also produce a `result` with
 `status: "error"` and a null `session_id` when no session was opened. For success
 and failure, `result.usage` contains `input_tokens`, `output_tokens` and
@@ -672,6 +683,37 @@ its configured model to the client. Use Bamboo settings for permissions, skills
 and MCP.
 
 [Harbor ACP documentation](https://docs.harborframework.com/agents/acp)
+
+#### Read the ACP prompt result
+
+Keep the streamed text when `session/prompt` returns `stopReason: "max_tokens"`.
+The final model response reached its output limit. Let the user decide
+whether to continue. An ordinary final answer returns `"end_turn"`.
+
+Bamboo keeps `result.usage` as the running total for that ACP session.
+Replace the previous total for that session on each result. Summing these
+snapshots counts earlier prompts more than once. The optional Bamboo
+extension `result._meta["bamboo/turnUsage"]` counts just this prompt,
+including model calls around tools. Both objects report `inputTokens`,
+`outputTokens` and `totalTokens`.
+
+```js
+const totals = new Map()
+function record(sessionId, { result, error }) {
+  if (error || !result) return
+  if (result.usage) totals.set(sessionId, result.usage.totalTokens)
+  if (result.stopReason === "cancelled") return
+  return result._meta?.["bamboo/turnUsage"]?.totalTokens
+}
+```
+
+For two prompts in session A and one in B, each with 12 input tokens
+and 1 output token, `record` returns 13 each time, including the first
+prompt. The stored totals are 26 for A and 13 for B. Missing counts
+are unknown. An older agent may omit the extension. Avoid guessing a
+prompt's usage from a previous total or a gap between snapshots. An
+error supplies no result. A cancelled prompt can update the session
+total and omits the per-prompt extension.
 
 #### Compare outcomes across repeated Harbor jobs
 

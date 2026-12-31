@@ -24,9 +24,7 @@ use crate::tool_event_router::ToolEventSinkState;
 const NONEXISTENT_COMMAND: &str = "/nonexistent/bamboo-test-mcp-binary-does-not-exist";
 
 async fn new_installer(data_dir: &Path) -> (web::Data<AppState>, ServerPluginInstaller) {
-    let state = AppState::new(data_dir.to_path_buf())
-        .await
-        .expect("app state should initialize");
+    let state = AppState::for_test(data_dir.to_path_buf()).await;
     // `AppState::new` fires the boot-time service reconcile pass
     // (`plugin_installer::boot_reconcile_services`) in the background. It now
     // shares `PLUGIN_OP_LOCK` with installer mutations, preventing a stale
@@ -2031,9 +2029,7 @@ async fn boot_global_audit_blocks_duplicate_sink_backing_services_but_starts_saf
         .await
         .unwrap();
 
-    let state = AppState::new(data_dir.path().to_path_buf())
-        .await
-        .expect("app state");
+    let state = AppState::for_test(data_dir.path()).await;
     state.wait_for_boot_reconcile_services().await;
     assert!(!state.service_manager.is_running("first-service"));
     assert!(!state.service_manager.is_running("second-service"));
@@ -2089,9 +2085,7 @@ async fn boot_global_audit_blocks_duplicate_plugin_ids_with_distinct_capabilitie
         .await
         .unwrap();
 
-    let state = AppState::new(data_dir.path().to_path_buf())
-        .await
-        .expect("app state");
+    let state = AppState::for_test(data_dir.path()).await;
     state.wait_for_boot_reconcile_services().await;
     assert!(!state.service_manager.is_running("service-a"));
     assert!(!state.service_manager.is_running("service-b"));
@@ -2805,9 +2799,7 @@ async fn boot_rejects_corrupt_nonempty_grants_before_starting_plugin_service() {
         .await
         .unwrap();
 
-    let state = AppState::new(data_dir.path().to_path_buf())
-        .await
-        .expect("app state");
+    let state = AppState::for_test(data_dir.path()).await;
     state.wait_for_boot_reconcile_services().await;
     assert!(
         !state.service_manager.is_running("must-not-start-service"),

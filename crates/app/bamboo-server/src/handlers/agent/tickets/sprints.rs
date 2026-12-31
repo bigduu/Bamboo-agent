@@ -19,7 +19,7 @@ pub async fn list(
     state
         .project_store
         .get(&body.project_id)
-        .map_err(|e| Error::InvalidTransition(e.to_string()))?;
+        .map_err(Error::invalid)?;
     Ok(HttpResponse::Ok().json(service.list_sprints(&authority, &body)?))
 }
 
@@ -32,7 +32,7 @@ pub async fn inspect(
     state
         .project_store
         .get(&body.project_id)
-        .map_err(|e| Error::InvalidTransition(e.to_string()))?;
+        .map_err(Error::invalid)?;
     Ok(HttpResponse::Ok().json(service.inspect_sprint(&authority, &body)?))
 }
 

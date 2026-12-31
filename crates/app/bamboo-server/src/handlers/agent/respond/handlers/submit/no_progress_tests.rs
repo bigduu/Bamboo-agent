@@ -1,12 +1,13 @@
 use super::*;
+use crate::test_http::TestApp as _;
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
 };
 
-use actix_web::{test, App};
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolSchema};
+use actix_web::test;
+use bamboo_agent_core::tools::{ToolCall, ToolSchema};
 use bamboo_agent_core::{Message, PendingQuestionSource, Session};
 use bamboo_domain::{AgentRuntimeState, AgentStatusState};
 use bamboo_llm::{LLMChunk, LLMError, LLMProvider, LLMStream};
@@ -68,14 +69,11 @@ async fn save_paused(state: &AppState, id: &str) -> Session {
     session.set_workspace_path_meta(state.app_data_dir.to_string_lossy());
     session.add_message(Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "read-before-pause".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Read".into(),
-                arguments: r#"{"path":"file"}"#.into(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "read-before-pause",
+            "Read",
+            r#"{"path":"file"}"#,
+        )]),
     ));
     session.add_message(Message::tool_result_with_status(
         "read-before-pause",
@@ -124,7 +122,7 @@ async fn wait_completed(state: &AppState, id: &str) -> Session {
                         bamboo_engine::AgentStatus::Pending | bamboo_engine::AgentStatus::Running
                     )
                 });
-            let durable = state.storage.load_session(id).await.unwrap().unwrap();
+            let durable = state.storage.expect_session(id).await;
             if !running && durable.last_run_status().as_deref() == Some("completed") {
                 break durable;
             }
@@ -143,27 +141,16 @@ async fn no_progress_registered_http_stop_is_consumed_once_with_zero_provider_ca
     let paused = save_paused(&state, "http-progress-stop").await;
     let evidence = serde_json::to_value(&paused.messages[..2]).unwrap();
     let question_id = paused.pending_question.unwrap().tool_call_id;
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     // Subscribe through the registered SSE route while the Root is paused.
     // The Stop response must reach this live stream before releasing ownership.
-    let events = test::call_service(
-        &app,
-        test::TestRequest::get()
-            .uri("/api/v1/sessions/http-progress-stop/events")
-            .to_request(),
-    )
-    .await;
+    let events = app.get("/api/v1/sessions/http-progress-stop/events").await;
     assert_eq!(events.status(), actix_web::http::StatusCode::OK);
     let request = || {
-        test::TestRequest::post()
-            .uri("/api/v1/sessions/http-progress-stop/respond")
-            .set_json(serde_json::json!({"response": "Stop", "expected_tool_call_id": question_id}))
-            .to_request()
+        crate::test_http::post_json(
+            "/api/v1/sessions/http-progress-stop/respond",
+            serde_json::json!({"response": "Stop", "expected_tool_call_id": question_id}),
+        )
     };
     let response = test::call_service(&app, request()).await;
     assert_eq!(response.status(), actix_web::http::StatusCode::OK);
@@ -182,12 +169,7 @@ async fn no_progress_registered_http_stop_is_consumed_once_with_zero_provider_ca
     assert_eq!(stream.matches("[DONE]").count(), 1);
     let duplicate = test::call_service(&app, request()).await;
     assert_eq!(duplicate.status(), actix_web::http::StatusCode::BAD_REQUEST);
-    let durable = state
-        .storage
-        .load_session("http-progress-stop")
-        .await
-        .unwrap()
-        .unwrap();
+    let durable = state.storage.expect_session("http-progress-stop").await;
     assert!(durable.pending_question.is_none());
     assert_eq!(durable.last_run_status().as_deref(), Some("cancelled"));
     assert_eq!(
@@ -247,13 +229,8 @@ async fn no_progress_registered_http_continue_and_custom_input_resume_once() {
         let state = state_with_provider(dir.path(), provider.clone()).await;
         let paused = save_paused(&state, id).await;
         let evidence = serde_json::to_value(&paused.messages[..2]).unwrap();
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
-        let response = test::call_service(&app, test::TestRequest::post().uri(&format!("/api/v1/sessions/{id}/respond")).set_json(serde_json::json!({"response": direction, "expected_tool_call_id": paused.pending_question.unwrap().tool_call_id})).to_request()).await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
+        let response = app.post_json(&format!("/api/v1/sessions/{id}/respond"), serde_json::json!({"response": direction, "expected_tool_call_id": paused.pending_question.unwrap().tool_call_id})).await;
         assert_eq!(response.status(), actix_web::http::StatusCode::OK);
         let durable = wait_completed(&state, id).await;
         assert!(durable.pending_question.is_none());
@@ -279,12 +256,7 @@ async fn no_progress_registered_http_ordinary_chat_message_resumes_runtime_quest
     let paused = save_paused(&state, "http-progress-chat").await;
     let evidence_messages = paused.messages[..2].to_vec();
     let evidence = serde_json::to_value(&evidence_messages).unwrap();
-    let app = test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let chat = test::call_service(
         &app,
         test::TestRequest::post()

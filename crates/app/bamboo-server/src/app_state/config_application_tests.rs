@@ -1,6 +1,67 @@
 use super::*;
 
 #[test]
+fn keyword_masking_relative_file_reference_uses_saved_revision_after_reopen() {
+    with_application_runtime(async {
+        use actix_web::{
+            http::{header, StatusCode},
+            test, web,
+        };
+        let (dir, state) = application_state().await;
+        let mut section = application_section(&state, SectionId::ModelPolicy);
+        let stale = section.data.clone();
+        section.data["keyword_masking"] = json!({"entries": [], "presets_v2":{
+            "actions":{"path":"mask"}, "folder_names":["Demo Space"]
+        }});
+        let saved = state
+            .put_ordinary_section(SectionId::ModelPolicy, section.revision, section.data)
+            .await
+            .unwrap();
+        assert_ne!(saved.revision, section.revision);
+        assert!(state
+            .put_ordinary_section(SectionId::ModelPolicy, section.revision, stale)
+            .await
+            .is_err());
+
+        let check = async |state: AppState| {
+            assert_eq!(
+                application_section(&state, SectionId::ModelPolicy).revision,
+                saved.revision
+            );
+            let app =
+                crate::test_http::app(web::Data::new(state), crate::routes::configure_routes).await;
+            let request = |body: Value| {
+                test::TestRequest::post()
+                    .uri("/api/v1/bamboo/keyword-masking/preview")
+                    .peer_addr("127.0.0.1:1234".parse().unwrap())
+                    .insert_header((header::HOST, "localhost:9562"))
+                    .set_json(body)
+                    .to_request()
+            };
+            let text = "Check @Demo Space/资料/note.md";
+            let legacy = test::call_service(&app, request(json!({"text":text}))).await;
+            assert_eq!(legacy.status(), StatusCode::CONFLICT);
+            let result: Value =
+                test::call_and_read_body_json(&app, request(json!({"version":2, "text":text})))
+                    .await;
+            assert_eq!(result["source"], "published");
+            assert_eq!(result["matches_published"], true);
+            assert_eq!(result["provider_runtime"]["state"], "applied");
+            for field in ["applied_revision", "published_revision"] {
+                assert_eq!(result["provider_runtime"][field], saved.revision);
+            }
+            assert_eq!(result["categories"]["path"]["count"], 1);
+            assert_eq!(result["replacements"], 1);
+            let masked = result["text"].as_str().unwrap();
+            assert!(masked.starts_with("Check @[PATH_") && masked.ends_with("]/资料/note.md"));
+            assert!(!result.to_string().contains("Demo Space"));
+        };
+        check(state).await;
+        check(AppState::for_test(dir.path()).await).await;
+    });
+}
+
+#[test]
 fn masking_runtime_tracks_publication_and_never_reports_unapplied_rules() {
     with_application_runtime(async {
         let (_dir, state) = application_state().await;
@@ -197,7 +258,7 @@ async fn application_state_with_core(document: Value) -> (tempfile::TempDir, App
         "api_key_encrypted": bamboo_config::encryption::encrypt("application-secret-sentinel").unwrap(),
         "base_url": "http://127.0.0.1:9876/v1", "model": "old-model"
     }})).unwrap()).unwrap();
-    let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+    let mut state = AppState::for_test(dir.path()).await;
     state.stop_config_watcher_for_test();
     let mcp = application_section(&state, SectionId::Mcp);
     state
@@ -271,7 +332,7 @@ fn environment_backed_inputs_remain_available_without_hiding_other_missing_crede
                 serde_json::to_vec(&document).unwrap(),
             )
             .unwrap();
-            let mut state = AppState::new(dir.path().to_path_buf()).await.unwrap();
+            let mut state = AppState::for_test(dir.path()).await;
             state.stop_config_watcher_for_test();
             let report = application_report(&state).await;
             let provider = consumer(&report, "provider-runtime");
@@ -1040,14 +1101,9 @@ fn safe_observed_receipts_exclude_digests_and_credential_bindings() {
 fn changed_connect_platform_requires_restart_while_defaults_are_ready_for_the_next_run() {
     with_application_runtime(async {
         let (_dir, state) = application_state().await;
-        use actix_web::{test, web, App};
+        use actix_web::{test, web};
         let state = web::Data::new(state);
-        let app = test::init_service(
-            App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
         let request = || {
             test::TestRequest::get()
                 .uri("/api/v1/bamboo/config/live-health")

@@ -47,6 +47,41 @@ fn local_path_segments_preserve_shape() {
 }
 
 #[test]
+fn private_folders_in_relative_file_mentions_keep_token_boundaries() {
+    let mut p = policy(&[Category::Path]);
+    for (text, expected) in [
+        ("@Demo Space/docs/note.md", "@[PATH]/docs/note.md"),
+        (r"读取 @示例项目\资料.txt", r"读取 @[PATH]\资料.txt"),
+        (
+            "@Demo Space/docs/示例项目/图.png",
+            "@[PATH]/docs/[PATH]/图.png",
+        ),
+        (
+            "@./Demo Space/a @docs/Demo Space/b",
+            "@./[PATH]/a @docs/[PATH]/b",
+        ),
+        ("Demo Space 及 @Demo Space", "Demo Space 及 @Demo Space"),
+        (
+            "@Demo Space-other/note @示例项目二/a",
+            "@Demo Space-other/note @示例项目二/a",
+        ),
+        ("user@示例项目/docs", "user@示例项目/docs"),
+    ] {
+        assert_eq!(redact(&p, text), expected, "{text}");
+    }
+    // The preceding prose can overlap the start of a valid reference.
+    p.folder_names.push("dev @dev".into());
+    assert_eq!(redact(&p, "dev @dev @dev/note.md"), "dev @[PATH]/note.md");
+    for action in [Action::Warn, Action::Block] {
+        p.actions.insert(Category::Path, action);
+        let findings = p.detect("Read @Demo Space/a").unwrap();
+        assert_eq!(findings.counts[&Category::Path], 1);
+        assert!(findings.masks.is_empty());
+        assert_eq!(findings.blocked, action == Action::Block);
+    }
+}
+
+#[test]
 fn configured_account_and_explicit_names_are_separate() {
     let p = policy(&[Category::Username]);
     assert_eq!(

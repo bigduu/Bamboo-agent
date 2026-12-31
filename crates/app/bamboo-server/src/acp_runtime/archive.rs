@@ -198,12 +198,11 @@ mod tests {
         });
         let dir = tempfile::tempdir().unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let mut file = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+        let mut file = bamboo_infrastructure::test_support::within_secs(
+            10,
             download(&client, &artifact, dir.path()),
         )
         .await
-        .unwrap()
         .unwrap();
         server.await.unwrap();
         std::io::Seek::rewind(&mut file).unwrap();

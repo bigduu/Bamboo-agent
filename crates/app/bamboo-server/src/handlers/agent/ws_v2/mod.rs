@@ -1096,6 +1096,7 @@ mod tests {
     use super::*;
     use crate::app_state::AppState;
     use bamboo_config::{AccessControlConfig, DeviceCredential};
+    use bamboo_infrastructure::test_support::{await_within, within_secs};
     use tempfile::tempdir;
 
     fn hello(device_id: Option<&str>, token: Option<&str>) -> ClientFrame {
@@ -1213,19 +1214,16 @@ mod tests {
 
     async fn app_state_with_device() -> (web::Data<AppState>, DeviceCredential, String) {
         let dir = tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let (cred, token) = crate::handlers::settings::issue_device_token("test-device");
         {
             let mut config = state.config.write().await;
             config.access_control = Some(AccessControlConfig {
                 password_enabled: false,
                 repair_required: false,
-                password_hash: None,
-                password_salt: None,
-                password_credential_ref: None,
                 password_configured: false,
-                updated_at: None,
                 devices: vec![cred.clone()],
+                ..Default::default()
             });
         }
         (state, cred, token)
@@ -1546,11 +1544,7 @@ mod tests {
         use bamboo_engine::execution::reserve_runner_core;
 
         let dir = tempdir().unwrap();
-        let state = web::Data::new(
-            AppState::new(dir.path().canonicalize().unwrap())
-                .await
-                .unwrap(),
-        );
+        let state = AppState::test_data(dir.path().canonicalize().unwrap()).await;
         let mut session = Session::new("late-agent-subscriber", "test-model");
         session.add_message(Message::user("Run identity fixture"));
         state.storage.save_session(&session).await.unwrap();
@@ -1583,10 +1577,7 @@ mod tests {
             Some(binding.owner.clone()),
         );
         let wait = std::time::Duration::from_secs(5);
-        let started = tokio::time::timeout(wait, existing.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let started = await_within(wait, existing.recv()).await.unwrap();
         assert!(
             matches!(&started, AgentEvent::ExecutionStarted { run_id: id, .. } if id == &run_id)
         );
@@ -1612,10 +1603,7 @@ mod tests {
         };
         input.send(token.clone()).await.unwrap();
         for (seq, event) in [(1, started), (2, token)] {
-            let (channel, OutFrame::Text(frame)) = tokio::time::timeout(wait, queues.next())
-                .await
-                .unwrap()
-                .unwrap()
+            let (channel, OutFrame::Text(frame)) = await_within(wait, queues.next()).await.unwrap()
             else {
                 panic!("expected an agent JSON frame");
             };
@@ -1631,11 +1619,7 @@ mod tests {
     async fn actor_resume_requires_existing_host_scope_and_does_not_start_a_runner() {
         use bamboo_agent_core::Storage;
         let dir = tempdir().unwrap();
-        let state = web::Data::new(
-            AppState::new(dir.path().canonicalize().unwrap())
-                .await
-                .unwrap(),
-        );
+        let state = AppState::test_data(dir.path().canonicalize().unwrap()).await;
         let session = bamboo_agent_core::Session::new("resume-root", "test-model");
         state.session_store.save_session(&session).await.unwrap();
         let ch = format!("actor.{}", session.id);
@@ -1682,12 +1666,7 @@ mod tests {
         .await;
         let mut observed = Vec::new();
         for _ in 0..2 {
-            let (_, OutFrame::Text(raw)) =
-                tokio::time::timeout(Duration::from_secs(5), queues.next())
-                    .await
-                    .unwrap()
-                    .unwrap()
-            else {
+            let (_, OutFrame::Text(raw)) = within_secs(5, queues.next()).await.unwrap() else {
                 panic!("JSON Actor frame");
             };
             observed.push(serde_json::from_str::<serde_json::Value>(&raw).unwrap());
@@ -1748,11 +1727,7 @@ mod tests {
             true,
         )
         .await;
-        let (_, OutFrame::Text(raw)) = tokio::time::timeout(Duration::from_secs(5), queues.next())
-            .await
-            .unwrap()
-            .unwrap()
-        else {
+        let (_, OutFrame::Text(raw)) = within_secs(5, queues.next()).await.unwrap() else {
             panic!("JSON replay proof");
         };
         let resumed: serde_json::Value = serde_json::from_str(&raw).unwrap();
@@ -1780,7 +1755,7 @@ mod tests {
         use bamboo_agent_core::Storage;
         let dir = tempdir().unwrap();
         let home = dir.path().canonicalize().unwrap();
-        let state = web::Data::new(AppState::new(home.clone()).await.unwrap());
+        let state = AppState::test_data(home.clone()).await;
         let mut root = bamboo_agent_core::Session::new("sidecar-boundary-root", "model");
         let cap = ActorSnapshotLimits::default().file_bytes;
         root.metadata
@@ -1807,20 +1782,13 @@ mod tests {
         .await;
         // Read the initial control as the deterministic barrier: the forwarder
         // has observed the original cursor before the private-only write.
-        let (_, OutFrame::Text(initial)) =
-            tokio::time::timeout(Duration::from_secs(5), queues.next())
-                .await
-                .unwrap()
-                .unwrap()
-        else {
+        let (_, OutFrame::Text(initial)) = within_secs(5, queues.next()).await.unwrap() else {
             panic!("expected initial JSON control")
         };
         let initial: serde_json::Value = serde_json::from_str(&initial).unwrap();
         assert_eq!(initial["control"]["reason"], "initial");
         assert_eq!(initial["control"]["cursor"], before.0);
-        let other = bamboo_storage::SessionStoreV2::new(home.clone())
-            .await
-            .unwrap();
+        let other = bamboo_storage::SessionStoreV2::for_test(home.clone()).await;
         for (bytes, runtime_only) in [
             (cap - 64 * 1024, false),
             (cap + 64 * 1024, true),
@@ -1893,7 +1861,7 @@ mod tests {
 
         let dir = tempdir().expect("temporary app data");
         let home = dir.path().canonicalize().unwrap();
-        let state = web::Data::new(AppState::new(home).await.unwrap());
+        let state = AppState::test_data(home).await;
         let mut root = bamboo_agent_core::Session::new("ws-tree-root", "test-model");
         if oversized {
             root.metadata
@@ -1945,11 +1913,10 @@ mod tests {
 
         // A second Store stands in for a different process sharing the same
         // durable Bamboo home. The WS process has no local Hub notification.
-        let other = bamboo_storage::SessionStoreV2::new(
+        let other = bamboo_storage::SessionStoreV2::for_test(
             state.session_store.bamboo_home_dir().to_path_buf(),
         )
-        .await
-        .unwrap();
+        .await;
         let mut changed = root.clone();
         changed.title = "remote writer".into();
         changed.metadata_version += 1;
@@ -1998,7 +1965,7 @@ mod tests {
         }
 
         let dir = tempdir().expect("temporary app data");
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         {
             let mut config = state.config.write().await;
             config.notifications.desktop.enabled = Some(false);

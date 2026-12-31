@@ -5,9 +5,7 @@ use std::sync::{
 };
 
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{
-    FunctionCall, FunctionSchema, ToolCall, ToolExecutor, ToolResult, ToolSchema,
-};
+use bamboo_agent_core::tools::{ToolCall, ToolExecutor, ToolResult, ToolSchema};
 use bamboo_agent_core::{AgentEvent, Message, Role, Session};
 use bamboo_llm::{LLMChunk, LLMError, LLMProvider, LLMStream};
 use futures::stream;
@@ -107,24 +105,20 @@ impl LLMProvider for ModelProgressProvider {
             };
             let count = if self.mixed_batch { 3 } else { 1 };
             let mut calls = (0..count)
-                .map(|index| ToolCall {
-                    id: format!("model-progress-{}", round + index),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: self.tool_name.into(),
-                        arguments: arguments.to_string(),
-                    },
+                .map(|index| {
+                    ToolCall::function(
+                        format!("model-progress-{}", round + index),
+                        self.tool_name,
+                        arguments.to_string(),
+                    )
                 })
                 .collect::<Vec<_>>();
             if self.mixed_batch {
-                calls.push(ToolCall {
-                    id: "model-progress-other".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "Glob".into(),
-                        arguments: json!({"pattern":"*.rs"}).to_string(),
-                    },
-                });
+                calls.push(ToolCall::function(
+                    "model-progress-other",
+                    "Glob",
+                    json!({"pattern":"*.rs"}).to_string(),
+                ));
             }
             vec![Ok(LLMChunk::ToolCalls(calls)), Ok(LLMChunk::Done)]
         };
@@ -160,13 +154,12 @@ impl ToolExecutor for UnchangedToolExecutor {
     fn list_tools(&self) -> Vec<ToolSchema> {
         self.names
             .iter()
-            .map(|name| ToolSchema {
-                schema_type: "function".into(),
-                function: FunctionSchema {
-                    name: (*name).into(),
-                    description: "Return the same observation".into(),
-                    parameters: json!({"type":"object"}),
-                },
+            .map(|name| {
+                ToolSchema::function(
+                    *name,
+                    "Return the same observation",
+                    json!({"type":"object"}),
+                )
             })
             .collect()
     }
@@ -211,13 +204,7 @@ async fn run_scripted_feedback(
             "Read only what is useful; change approach when evidence stops changing.".into(),
         ),
         model_name: Some("model".into()),
-        prompt_memory_flags: PromptMemoryFlags {
-            project_prompt_injection: false,
-            relevant_recall: false,
-            relevant_recall_rerank: false,
-            project_first_dream: false,
-            ledger_agenda: false,
-        },
+        prompt_memory_flags: PromptMemoryFlags::default(),
         ..Default::default()
     };
     assert!(config.run_budget.max_rounds.is_none());

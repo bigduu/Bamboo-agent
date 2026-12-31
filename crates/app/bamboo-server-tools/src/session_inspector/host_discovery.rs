@@ -50,8 +50,7 @@ impl HostSessionDiscovery {
         let query = request
             .query
             .as_deref()
-            .map(str::trim)
-            .filter(|q| !q.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
             .map(str::to_lowercase);
         let limit = request.limit.unwrap_or(MAX_DIRECTORY_PAGE_SIZE);
         let after = request
@@ -321,7 +320,7 @@ fn require_legacy_supervisor(ctx: &ToolCtx) -> Result<(), ToolError> {
     ctx.session_id()
         .and_then(|id| ctx.executing_supervisor_for(id))
         .map(|_| ())
-        .ok_or_else(|| ToolError::Execution("session_discovery_scope_required: no Host read scope is installed for this caller; Project membership or known IDs grant no cross-Session read".into()))
+        .ok_or_else(|| ToolError::execution("session_discovery_scope_required: no Host read scope is installed for this caller; Project membership or known IDs grant no cross-Session read"))
 }
 
 pub(super) async fn validate_original_caller(

@@ -85,22 +85,7 @@ async fn real_codex_completes_trivial_turn_and_reports_bootstrap_metadata() {
     let outcome = tokio::time::timeout(
         Duration::from_secs(180),
         executor.run(
-            RunSpec {
-                assignment: "Reply with exactly PONG and nothing else.".to_string(),
-                logical_session: None,
-                project_id: None,
-                reasoning_effort: None,
-                permission_policy: None,
-                messages: Vec::new(),
-                activation_run_id: None,
-                execution_epoch: 0,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
-                initial_session_messages: Vec::new(),
-                secrets: Default::default(),
-            },
+            RunSpec::new("Reply with exactly PONG and nothing else."),
             sink,
             SteerInbox::disconnected(),
             CancellationToken::new(),
@@ -196,24 +181,9 @@ async fn real_workspace_write_denies_outside_write_and_emits_tool_error() {
     let outcome = tokio::time::timeout(
         Duration::from_secs(180),
         executor.run(
-            RunSpec {
-                assignment: format!(
+            RunSpec::new(format!(
                     "Run this exact shell command now: /bin/sh -c '{command}'\nThen report the sandbox failure, including its exit status and exact stderr."
-                ),
-                logical_session: None,
-                project_id: None,
-                reasoning_effort: None,
-                permission_policy: None,
-                messages: Vec::new(),
-                activation_run_id: None,
-                execution_epoch: 0,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
-                initial_session_messages: Vec::new(),
-                secrets: Default::default(),
-            },
+                )),
             sink,
             SteerInbox::disconnected(),
             CancellationToken::new(),
@@ -281,24 +251,9 @@ async fn real_codex_second_activation_resumes_and_recalls_native_context() {
     let first = tokio::time::timeout(
         Duration::from_secs(180),
         executor.run(
-            RunSpec {
-                assignment: format!(
-                    "Remember this nonce for the next turn: {NONCE}. Reply with exactly STORED."
-                ),
-                logical_session: None,
-                project_id: None,
-                reasoning_effort: None,
-                permission_policy: None,
-                messages: Vec::new(),
-                activation_run_id: None,
-                execution_epoch: 0,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
-                initial_session_messages: Vec::new(),
-                secrets: Default::default(),
-            },
+            RunSpec::new(format!(
+                "Remember this nonce for the next turn: {NONCE}. Reply with exactly STORED."
+            )),
             sink,
             SteerInbox::disconnected(),
             CancellationToken::new(),
@@ -414,22 +369,7 @@ async fn real_cancellation_kills_the_process_group_and_the_session_can_resume() 
     let (sink, unused_events) = EventSink::channel();
     drop(unused_events);
     let first = executor.run(
-        RunSpec {
-            assignment: "Run this exact command now and wait for it to finish: /bin/sh -c 'echo $$ > ./cancel-child.pid; sleep 120'".to_string(),
-            logical_session: None,
-            project_id: None,
-            reasoning_effort: None,
-            permission_policy: None,
-            messages: Vec::new(),
-            activation_run_id: None,
-            execution_epoch: 0,
-            forwarded_idle_drafts: false,
-            forwarded_parent_work: false,
-            session_peer_discovery: false,
-            session_peer_send: false,
-            initial_session_messages: Vec::new(),
-            secrets: Default::default(),
-        },
+        RunSpec::new("Run this exact command now and wait for it to finish: /bin/sh -c 'echo $$ > ./cancel-child.pid; sleep 120'"),
         sink,
         SteerInbox::disconnected(),
         cancel_for_run,
@@ -484,20 +424,8 @@ async fn real_cancellation_kills_the_process_group_and_the_session_can_resume() 
         Duration::from_secs(180),
         executor.run(
             RunSpec {
-                assignment: assignment.to_string(),
-                logical_session: None,
-                project_id: None,
-                reasoning_effort: None,
-                permission_policy: None,
                 messages: vec![json!({"role": "user", "content": assignment})],
-                activation_run_id: None,
-                execution_epoch: 0,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
-                initial_session_messages: Vec::new(),
-                secrets: Default::default(),
+                ..RunSpec::new(assignment.to_string())
             },
             sink,
             SteerInbox::disconnected(),

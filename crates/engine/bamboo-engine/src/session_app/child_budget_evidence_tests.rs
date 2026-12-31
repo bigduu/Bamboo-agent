@@ -54,7 +54,7 @@ mod budget_evidence {
     async fn sealed_overflow_crosses_two_inboxes_without_forwarding_grandchild_data() {
         let (_tmp, store, inbox, coordinator, _, _) = completion_inbox_fixture().await;
         save_waiting_test_parent(&store, "root", vec!["middle".into()], ChildWaitPolicy::All).await;
-        let mut root = store.load_session("root").await.unwrap().unwrap();
+        let mut root = store.expect_session("root").await;
         root.add_message(Message::user("scope for middle"));
         store.save_session(&root).await.unwrap();
         let mut middle = member(&root, "middle", "worker");
@@ -78,7 +78,7 @@ mod budget_evidence {
         assert!(fits_child_result_budget(&note));
         let value = check_gap(&note, &first, &text);
         assert_eq!(value["reported_text"], text);
-        let mut middle = store.load_session("middle").await.unwrap().unwrap();
+        let mut middle = store.expect_session("middle").await;
         middle.add_message(note);
         let mut report = typed_test_report();
         report["summary"] = json!("Found 73. Pending approval.");
@@ -319,7 +319,7 @@ mod budget_evidence {
             ChildWaitPolicy::All,
         )
         .await;
-        let mut parent = store.load_session("parent").await.unwrap().unwrap();
+        let mut parent = store.expect_session("parent").await;
         parent.add_message(Message::user("No raw fragments"));
         store.save_session(&parent).await.unwrap();
         let mut done = Vec::new();

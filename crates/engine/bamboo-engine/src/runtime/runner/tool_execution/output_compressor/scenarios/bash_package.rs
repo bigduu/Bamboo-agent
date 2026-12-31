@@ -12,8 +12,9 @@ use crate::runtime::runner::tool_execution::output_compressor::filters;
 use crate::runtime::runner::tool_execution::output_compressor::CompressionResult;
 use crate::runtime::runner::tool_execution::output_compressor::CompressionTier;
 
-/// Minimum result length (chars) before compression kicks in.
-const MIN_COMPRESS_LEN: usize = 1500;
+#[cfg(test)]
+use super::bash::MIN_COMPRESS_LEN;
+use super::bash::{self, BashOutput};
 
 /// Max lines for compressed package output.
 const MAX_OUTPUT_LINES: usize = 80;
@@ -127,112 +128,52 @@ static DOTNET_PKG_RESTORE_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 // ── Public Entry Point ─────────────────────────────────────────────────────
 
-pub(crate) fn compress(raw_result: &str, tier: CompressionTier) -> CompressionResult {
-    if raw_result.len() < MIN_COMPRESS_LEN {
-        return CompressionResult {
-            compressed: raw_result.to_string(),
-            was_compressed: false,
-        };
-    }
-
-    // Parse the Bash JSON envelope
-    let parsed: serde_json::Value = match serde_json::from_str(raw_result) {
-        Ok(v) => v,
-        Err(_) => return compress_plain_package_text(raw_result),
-    };
-
-    let stdout = parsed.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
-    let stderr = parsed.get("stderr").and_then(|v| v.as_str()).unwrap_or("");
-    let exit_code = parsed
-        .get("exit_code")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(-1);
-    let command = parsed.get("command").and_then(|v| v.as_str()).unwrap_or("");
-
-    let clean_stdout = filters::strip_ansi(stdout);
-    let clean_stderr = filters::strip_ansi(stderr);
-    let combined = format!("{}\n{}", clean_stdout, clean_stderr);
-
-    // Try package-manager-specific compression
-    if command.contains("npm") {
-        if let Some(result) = compress_npm(&combined, exit_code, &parsed) {
-            return result;
-        }
-    }
-    if command.contains("cargo build") || command.contains("cargo install") {
-        if let Some(result) = compress_cargo_build(&combined, exit_code, &parsed) {
-            return result;
-        }
-    }
-    if command.contains("pip") {
-        if let Some(result) = compress_pip(&combined, exit_code, &parsed) {
-            return result;
-        }
-    }
-    if command.contains("yarn") || command.contains("pnpm") {
-        if let Some(result) = compress_yarn_pnpm(&combined, exit_code, &parsed) {
-            return result;
-        }
-    }
-    if command.contains("go mod") || command.contains("go get") {
-        if let Some(result) = compress_go_mod(&combined, exit_code, &parsed) {
-            return result;
-        }
-    }
-    if command.contains("composer") {
-        if let Some(result) = compress_composer(&combined, exit_code, &parsed) {
-            return result;
-        }
-    }
-    if command.contains("bundle") || command.contains("gem install") {
-        if let Some(result) = compress_bundler(&combined, exit_code, &parsed) {
-            return result;
-        }
-    }
-    if command.contains("gradle dep") || command.contains("gradlew dep") {
-        if let Some(result) = compress_gradle_deps(&combined, exit_code, &parsed) {
-            return result;
-        }
-    }
-    if command.contains("dotnet restore") || command.contains("nuget") {
-        if let Some(result) = compress_dotnet_restore(&combined, exit_code, &parsed) {
-            return result;
-        }
-    }
-
-    // Auto-detect from output
-    if NPM_ADDED_RE.is_match(&combined) {
-        if let Some(result) = compress_npm(&combined, exit_code, &parsed) {
-            return result;
-        }
-    }
-    if CARGO_FINISHED_RE.is_match(&combined) {
-        if let Some(result) = compress_cargo_build(&combined, exit_code, &parsed) {
-            return result;
-        }
-    }
-    if GO_DOWNLOAD_RE.is_match(&combined) {
-        if let Some(result) = compress_go_mod(&combined, exit_code, &parsed) {
-            return result;
-        }
-    }
-    if BUNDLER_DONE_RE.is_match(&combined) {
-        if let Some(result) = compress_bundler(&combined, exit_code, &parsed) {
-            return result;
-        }
-    }
-
-    // Fallback: generic compression
-    super::bash_generic::compress(raw_result, tier)
+pub(crate) fn compress(raw_result: &str, _tier: CompressionTier) -> CompressionResult {
+    bash::compress(raw_result, compress_plain_package_text, compress_json)
 }
 
-// ── npm ─────────────────────────────────────────────────────────────────────
+fn compress_json(output: BashOutput<'_>) -> CompressionResult {
+    let command = output.original("command");
+    let combined = output.combined();
+    let exit = output.exit_code();
+    type Handler = fn(&str, i64) -> Option<String>;
+    // Command matches take precedence over content signatures. Keep these in order:
+    // e.g. a pnpm invocation can fall through from the npm rule.
+    let commands: [(&[&str], Handler); 9] = [
+        (&["npm"], compress_npm),
+        (&["cargo build", "cargo install"], compress_cargo_build),
+        (&["pip"], compress_pip),
+        (&["yarn", "pnpm"], compress_yarn_pnpm),
+        (&["go mod", "go get"], compress_go_mod),
+        (&["composer"], compress_composer),
+        (&["bundle", "gem install"], compress_bundler),
+        (&["gradle dep", "gradlew dep"], compress_gradle_deps),
+        (&["dotnet restore", "nuget"], compress_dotnet_restore),
+    ];
+    for (words, handler) in commands {
+        if words.iter().any(|word| command.contains(word)) {
+            if let Some(summary) = handler(&combined, exit) {
+                return output.replace((summary, String::new()));
+            }
+        }
+    }
+    let signatures: [(&LazyLock<Regex>, Handler); 4] = [
+        (&NPM_ADDED_RE, compress_npm),
+        (&CARGO_FINISHED_RE, compress_cargo_build),
+        (&GO_DOWNLOAD_RE, compress_go_mod),
+        (&BUNDLER_DONE_RE, compress_bundler),
+    ];
+    for (pattern, handler) in signatures {
+        if pattern.is_match(&combined) {
+            if let Some(summary) = handler(&combined, exit) {
+                return output.replace((summary, String::new()));
+            }
+        }
+    }
+    super::bash_generic::compress_json(output)
+}
 
-fn compress_npm(
-    combined: &str,
-    exit_code: i64,
-    original: &serde_json::Value,
-) -> Option<CompressionResult> {
+fn compress_npm(combined: &str, exit_code: i64) -> Option<String> {
     if !NPM_ADDED_RE.is_match(combined) && !NPM_AUDIT_RE.is_match(combined) {
         return None;
     }
@@ -274,20 +215,16 @@ fn compress_npm(
             result.push_str(&warnings);
         }
 
-        return Some(rebuild_json(original, &result, ""));
+        return Some(result);
     }
 
     // Failed npm install: keep error lines, drop noise
-    Some(compress_keeping_important_lines(combined, original))
+    Some(compress_keeping_important_lines(combined))
 }
 
 // ── cargo build ─────────────────────────────────────────────────────────────
 
-fn compress_cargo_build(
-    combined: &str,
-    exit_code: i64,
-    original: &serde_json::Value,
-) -> Option<CompressionResult> {
+fn compress_cargo_build(combined: &str, exit_code: i64) -> Option<String> {
     if !CARGO_FINISHED_RE.is_match(combined) && !CARGO_COMPILE_RE.is_match(combined) {
         return None;
     }
@@ -317,20 +254,16 @@ fn compress_cargo_build(
             summary.push_str(&warnings);
         }
 
-        return Some(rebuild_json(original, &summary, ""));
+        return Some(summary);
     }
 
     // Failed build: keep error lines
-    Some(compress_keeping_important_lines(combined, original))
+    Some(compress_keeping_important_lines(combined))
 }
 
 // ── pip ─────────────────────────────────────────────────────────────────────
 
-fn compress_pip(
-    combined: &str,
-    exit_code: i64,
-    original: &serde_json::Value,
-) -> Option<CompressionResult> {
+fn compress_pip(combined: &str, exit_code: i64) -> Option<String> {
     if !PIP_INSTALLED_RE.is_match(combined) && !PIP_NOISE_RE.is_match(combined) {
         return None;
     }
@@ -345,19 +278,15 @@ fn compress_pip(
         let pkg_count = installed.split_whitespace().count();
         let summary = format!("✅ pip install: {} packages installed", pkg_count);
 
-        return Some(rebuild_json(original, &summary, ""));
+        return Some(summary);
     }
 
-    Some(compress_keeping_important_lines(combined, original))
+    Some(compress_keeping_important_lines(combined))
 }
 
 // ── yarn / pnpm ─────────────────────────────────────────────────────────────
 
-fn compress_yarn_pnpm(
-    combined: &str,
-    exit_code: i64,
-    original: &serde_json::Value,
-) -> Option<CompressionResult> {
+fn compress_yarn_pnpm(combined: &str, exit_code: i64) -> Option<String> {
     if exit_code == 0 {
         let time = YARN_DONE_RE
             .captures(combined)
@@ -367,12 +296,12 @@ fn compress_yarn_pnpm(
 
         if !time.is_empty() {
             let summary = format!("✅ install completed in {}", time);
-            return Some(rebuild_json(original, &summary, ""));
+            return Some(summary);
         }
     }
 
     // Fallback
-    Some(compress_keeping_important_lines(combined, original))
+    Some(compress_keeping_important_lines(combined))
 }
 
 // ── Shared Helpers ──────────────────────────────────────────────────────────
@@ -408,7 +337,7 @@ fn extract_rust_warnings(text: &str) -> String {
 }
 
 /// For failed installs: keep error/warning lines, drop progress noise.
-fn compress_keeping_important_lines(text: &str, original: &serde_json::Value) -> CompressionResult {
+fn compress_keeping_important_lines(text: &str) -> String {
     let mut result = String::new();
 
     for line in text.lines() {
@@ -443,20 +372,16 @@ fn compress_keeping_important_lines(text: &str, original: &serde_json::Value) ->
     if result.is_empty() {
         // Nothing important extracted — fall back to capped full output
         let (capped, _) = filters::cap_lines(text, MAX_OUTPUT_LINES);
-        return rebuild_json(original, &capped, "");
+        return capped;
     }
 
     let (capped, _) = filters::cap_lines(&result, MAX_OUTPUT_LINES);
-    rebuild_json(original, &capped, "")
+    capped
 }
 
 // ── Go mod ──────────────────────────────────────────────────────────────────
 
-fn compress_go_mod(
-    combined: &str,
-    exit_code: i64,
-    original: &serde_json::Value,
-) -> Option<CompressionResult> {
+fn compress_go_mod(combined: &str, exit_code: i64) -> Option<String> {
     let download_count = GO_DOWNLOAD_RE.captures_iter(combined).count();
     let added_count = GO_ADDED_RE.captures_iter(combined).count();
 
@@ -484,16 +409,12 @@ fn compress_go_mod(
     }
 
     let (capped, _) = filters::cap_lines(&result, MAX_OUTPUT_LINES);
-    Some(rebuild_json(original, &capped, ""))
+    Some(capped)
 }
 
 // ── Composer ────────────────────────────────────────────────────────────────
 
-fn compress_composer(
-    combined: &str,
-    exit_code: i64,
-    original: &serde_json::Value,
-) -> Option<CompressionResult> {
+fn compress_composer(combined: &str, exit_code: i64) -> Option<String> {
     let install_count = COMPOSER_INSTALL_RE.captures_iter(combined).count();
     let noise_count = COMPOSER_NOISE_RE.captures_iter(combined).count();
 
@@ -525,16 +446,12 @@ fn compress_composer(
     }
 
     let (capped, _) = filters::cap_lines(&result, MAX_OUTPUT_LINES);
-    Some(rebuild_json(original, &capped, ""))
+    Some(capped)
 }
 
 // ── Bundler ─────────────────────────────────────────────────────────────────
 
-fn compress_bundler(
-    combined: &str,
-    exit_code: i64,
-    original: &serde_json::Value,
-) -> Option<CompressionResult> {
+fn compress_bundler(combined: &str, exit_code: i64) -> Option<String> {
     let fetch_count = BUNDLER_FETCH_RE.captures_iter(combined).count();
 
     let mut result = String::new();
@@ -565,16 +482,12 @@ fn compress_bundler(
     }
 
     let (capped, _) = filters::cap_lines(&result, MAX_OUTPUT_LINES);
-    Some(rebuild_json(original, &capped, ""))
+    Some(capped)
 }
 
 // ── Gradle dependencies ─────────────────────────────────────────────────────
 
-fn compress_gradle_deps(
-    combined: &str,
-    _exit_code: i64,
-    original: &serde_json::Value,
-) -> Option<CompressionResult> {
+fn compress_gradle_deps(combined: &str, _exit_code: i64) -> Option<String> {
     let dep_count = GRADLE_DEP_RE.captures_iter(combined).count();
     if dep_count == 0 {
         return None;
@@ -586,16 +499,12 @@ fn compress_gradle_deps(
     );
 
     let (capped, _) = filters::cap_lines(&result, MAX_OUTPUT_LINES);
-    Some(rebuild_json(original, &capped, ""))
+    Some(capped)
 }
 
 // ── dotnet restore ──────────────────────────────────────────────────────────
 
-fn compress_dotnet_restore(
-    combined: &str,
-    exit_code: i64,
-    original: &serde_json::Value,
-) -> Option<CompressionResult> {
+fn compress_dotnet_restore(combined: &str, exit_code: i64) -> Option<String> {
     let restore_count = DOTNET_PKG_RESTORE_RE.captures_iter(combined).count();
     if restore_count == 0 {
         return None;
@@ -624,45 +533,12 @@ fn compress_dotnet_restore(
     }
 
     let (capped, _) = filters::cap_lines(&result, MAX_OUTPUT_LINES);
-    Some(rebuild_json(original, &capped, ""))
-}
-
-fn rebuild_json(
-    original: &serde_json::Value,
-    new_stdout: &str,
-    new_stderr: &str,
-) -> CompressionResult {
-    let mut obj = original.clone();
-    if let Some(map) = obj.as_object_mut() {
-        map.insert(
-            "stdout".to_string(),
-            serde_json::Value::String(new_stdout.to_string()),
-        );
-        map.insert(
-            "stderr".to_string(),
-            serde_json::Value::String(new_stderr.to_string()),
-        );
-    }
-
-    let compressed = serde_json::to_string(&obj).unwrap_or_else(|_| new_stdout.to_string());
-
-    CompressionResult {
-        compressed,
-        was_compressed: true,
-    }
+    Some(capped)
 }
 
 fn compress_plain_package_text(text: &str) -> CompressionResult {
     let clean = filters::strip_ansi(text);
-    let (capped, was_capped) = filters::cap_lines(&clean, MAX_OUTPUT_LINES);
-    let (final_text, was_byte_capped) = filters::cap_bytes(&capped, filters::DEFAULT_MAX_BYTES);
-
-    let any_change = was_capped || was_byte_capped || final_text.len() != text.len();
-
-    CompressionResult {
-        compressed: final_text,
-        was_compressed: any_change,
-    }
+    bash::cap_text(text, &clean, MAX_OUTPUT_LINES)
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────

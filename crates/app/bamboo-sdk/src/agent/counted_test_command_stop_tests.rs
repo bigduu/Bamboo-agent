@@ -1,5 +1,5 @@
 use super::*;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolSchema};
+use bamboo_agent_core::tools::{ToolCall, ToolSchema};
 use bamboo_engine::runtime::counted_loop::{read_loop_state, LoopStatus};
 use bamboo_llm::{LLMChunk, LLMProvider, LLMStream};
 use futures::stream;
@@ -49,14 +49,11 @@ impl LLMProvider for ShellProvider {
         let round = self.calls.fetch_add(1, Ordering::SeqCst);
         let shell_call = |name: &str, args: Value| {
             assert!(tools.iter().any(|tool| tool.function.name == name));
-            LLMChunk::ToolCalls(vec![ToolCall {
-                id: format!("shell-{round}"),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: name.into(),
-                    arguments: args.to_string(),
-                },
-            }])
+            LLMChunk::ToolCalls(vec![ToolCall::function(
+                format!("shell-{round}"),
+                name,
+                args.to_string(),
+            )])
         };
         let chunk = match self.steps.get(round).expect("unexpected loop round") {
             Step::Exec(args) => shell_call("exec_command", args.clone()),

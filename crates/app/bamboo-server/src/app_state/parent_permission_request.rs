@@ -2,9 +2,8 @@
 //! a ParentRequest resolution/wait-cycle protocol.
 use bamboo_agent_core::{storage::Storage, Session};
 use bamboo_domain::{
-    ActorDirectoryPort, ActorLogicalState, ActorSession, SessionKind, SessionMessageBody,
-    SessionMessageContent, SessionMessageEnvelope, SessionMessageId, SessionMessageKind,
-    SessionMessageSource, SessionProviderMessage, SessionRuntimeInstruction,
+    ActorDirectoryPort, ActorLogicalState, ActorSession, SessionKind, SessionMessageContent,
+    SessionMessageEnvelope, SessionMessageId, SessionProviderMessage, SessionRuntimeInstruction,
 };
 use bamboo_subagent::proto::LogicalSessionIdentity;
 use bamboo_tools::permission::{PermissionReasonCode, PermissionRequest, PermissionType};
@@ -243,14 +242,11 @@ pub(super) fn envelope(
         }),
     );
     let display = format!("Child {} asks to use {tool} ({}) on {resource}. Direct parent: reply SubAgent(reply_to=\"{}\", message=\"approve_once\") or message=\"deny\" by deadline. No grant.", child.actor_id, request.permission_type.description(), id);
-    let envelope = SessionMessageEnvelope {
+    let envelope = SessionMessageEnvelope::runtime_instruction(
         id,
-        source: SessionMessageSource::Runtime {
-            subsystem: "direct_parent_permission_review".into(),
-        },
-        target_session_id: parent.id.clone(),
-        kind: SessionMessageKind::RuntimeInstruction,
-        body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
+        "direct_parent_permission_review".into(),
+        parent.id.clone(),
+        SessionRuntimeInstruction {
             instruction: "direct_parent_forced_permission_request_v1".into(),
             content: Some(SessionMessageContent::text(display.clone())),
             data: Some(data),
@@ -259,13 +255,10 @@ pub(super) fn envelope(
                 metadata: Default::default(),
                 never_compress: true,
             }),
-        }),
-        created_at: chrono::Utc::now(),
-        thread_id: None,
-        in_reply_to: None,
-        attempt: None,
-        correlation_id: None,
-    };
+        },
+        chrono::Utc::now(),
+        None,
+    );
     (serde_json::to_vec(&envelope).ok()?.len() <= MAX_REQUEST_BYTES).then_some((envelope, display))
 }
 

@@ -102,25 +102,19 @@ impl ProgressCheck {
             "Child {} remains outstanding. {} Advance independent tasks, then wait for any remaining results. Do not start a replacement on this observation.",
             self.child_id, self.action.guidance()));
         let presentation = session_provider_message(&message);
-        Ok(SessionMessageEnvelope {
+        Ok(SessionMessageEnvelope::runtime_instruction(
             id,
-            source: SessionMessageSource::Runtime {
-                subsystem: CHILD_WAIT_WATCHDOG_SUBSYSTEM.into(),
-            },
-            target_session_id: parent.id.clone(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
+            CHILD_WAIT_WATCHDOG_SUBSYSTEM.into(),
+            parent.id.clone(),
+            SessionRuntimeInstruction {
                 instruction: CHILD_PROGRESS_INSTRUCTION.into(),
                 content: Some(presentation.content.clone()),
                 data: None,
                 provider_message: Some(presentation),
-            }),
-            created_at: self.activity,
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
-        })
+            },
+            self.activity,
+            None,
+        ))
     }
 }
 

@@ -955,9 +955,7 @@ fn insert_message_metadata(message: &mut Message, key: &str, value: serde_json::
 
 fn permission_request_generation(message: &Message) -> Option<String> {
     message
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("permission_request"))
+        .metadata_value("permission_request")
         .and_then(|request| request.get("request_generation"))
         .and_then(serde_json::Value::as_str)
         .map(ToOwned::to_owned)
@@ -1025,9 +1023,7 @@ fn extract_exit_plan_from_tool_result_message(
     payload
         .get("plan")
         .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
+        .and_then(bamboo_domain::trim_nonempty_owned)
 }
 
 /// Detect whether the user response approves a pending permission request.
@@ -1894,7 +1890,7 @@ mod receipt_persistence_tests {
     };
     use crate::{read_cached_session, SessionCache, SessionRepository};
     use bamboo_agent_core::storage::Storage;
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use bamboo_agent_core::tools::ToolCall;
     use bamboo_storage::{LockedSessionStore, SessionStoreV2};
     use bamboo_tools::permission::{
         PermissionConfig, PermissionDecision, PermissionMode, PermissionReasonCode,
@@ -1935,14 +1931,11 @@ mod receipt_persistence_tests {
         ] {
             session.add_message(Message::assistant(
                 "",
-                Some(vec![ToolCall {
-                    id: request.request_id.clone(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: request.tool_name.clone(),
-                        arguments: serde_json::json!({"command": request.resource}).to_string(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(
+                    request.request_id.clone(),
+                    request.tool_name.clone(),
+                    serde_json::json!({"command": request.resource}).to_string(),
+                )]),
             ));
             let mut result = Message::tool_result_with_status(
                 &request.request_id,
@@ -1989,11 +1982,7 @@ mod receipt_persistence_tests {
         session: &mut Session,
     ) -> (tempfile::TempDir, Arc<SessionStoreV2>, SessionRepository) {
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            SessionStoreV2::new(directory.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = SessionStoreV2::shared_for_test(directory.path()).await;
         let storage: Arc<dyn Storage> = store.clone();
         let repo = SessionRepository::new(
             SessionCache::default(),
@@ -2031,7 +2020,7 @@ mod receipt_persistence_tests {
         )
         .await
         .expect("public typed response accepts the current occurrence");
-        let durable = store.load_session(&session.id).await.unwrap().unwrap();
+        let durable = store.expect_session(&session.id).await;
         let restarted: Session =
             serde_json::from_slice(&serde_json::to_vec(&durable).unwrap()).unwrap();
         assert!(accepted.pending_question.is_none() && restarted.pending_question.is_none());
@@ -2165,7 +2154,7 @@ mod receipt_persistence_tests {
         .expect("typed deny accepts display text without granting permission");
         assert_eq!(display_response, "Approve");
         assert!(grants.is_empty());
-        let durable = store.load_session(&session.id).await.unwrap().unwrap();
+        let durable = store.expect_session(&session.id).await;
         let restarted: Session =
             serde_json::from_slice(&serde_json::to_vec(&durable).unwrap()).unwrap();
         assert!(restarted.pending_question.is_none());
@@ -2204,7 +2193,7 @@ mod receipt_persistence_tests {
             "generation-conflicting-payload".into();
         current.content = payload.to_string();
         let (_directory, store, repo) = repository(&mut session).await;
-        let durable_before = store.load_session(&session.id).await.unwrap().unwrap();
+        let durable_before = store.expect_session(&session.id).await;
         // The real preflight reads metadata A, while display migration will
         // preserve payload B. This reaches a failed receipt write without a
         // test-only writer hook or a new storage failure protocol.
@@ -2229,7 +2218,7 @@ mod receipt_persistence_tests {
             "failed receipt persistence must be an explicit response error: {result:?}"
         );
         assert_eq!(
-            serde_json::to_value(store.load_session(&session.id).await.unwrap().unwrap()).unwrap(),
+            serde_json::to_value(store.expect_session(&session.id).await).unwrap(),
             durable_before,
             "pending question, result and all durable markers stay unchanged"
         );
@@ -2249,8 +2238,7 @@ mod receipt_persistence_tests {
             serde_json::json!({"version":1});
         current.content = payload.to_string();
         let (_directory, store, repo) = repository(&mut session).await;
-        let before =
-            serde_json::to_value(store.load_session(&session.id).await.unwrap().unwrap()).unwrap();
+        let before = serde_json::to_value(store.expect_session(&session.id).await).unwrap();
         let guard = acquire_pending_response_guard(&session.id).await;
         let result = submit_pending_permission_response_checked_guarded(
             &repo,
@@ -2265,7 +2253,7 @@ mod receipt_persistence_tests {
             "{result:?}"
         );
         assert_eq!(
-            serde_json::to_value(store.load_session(&session.id).await.unwrap().unwrap()).unwrap(),
+            serde_json::to_value(store.expect_session(&session.id).await).unwrap(),
             before
         );
         assert_eq!(

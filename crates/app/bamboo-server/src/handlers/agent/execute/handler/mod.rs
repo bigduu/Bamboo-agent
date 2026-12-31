@@ -1,3 +1,4 @@
+use crate::error::json_error;
 use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse, ResponseError};
 use bamboo_domain::future::boxed_for_debug;
 use chrono::{DateTime, Utc};
@@ -585,10 +586,13 @@ async fn handle_execute_inner(
                 return response;
             }
         }
-        Ok(None) => {},
-        Err(error) => return HttpResponse::InternalServerError().json(serde_json::json!({
-            "error": crate::error::error_value(format!("Failed to inspect session compatibility: {error}")),
-        })),
+        Ok(None) => {}
+        Err(error) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to inspect session compatibility: {error}"),
+            )
+        }
     }
     // Linearize startup ownership against an abandoned-turn reconciliation.
     // Reconciliation holds the same persistence lock through its durable CAS
@@ -1042,11 +1046,9 @@ async fn handle_reserved_execute(
                 ) => {
                     let err_msg = load_err.to_string();
                     tracing::error!("[{session_id}] Execute session load error: {err_msg}");
-                    HttpResponse::InternalServerError().json(serde_json::json!({
-                        "error": crate::error::error_value(format!(
+                    json_error(StatusCode::INTERNAL_SERVER_ERROR, format!(
                             "Failed to load session: {err_msg}"
                         ))
-                    }))
                 }
                 _ => internal_server_error_response(format!("Execute preparation failed: {error}")),
             };

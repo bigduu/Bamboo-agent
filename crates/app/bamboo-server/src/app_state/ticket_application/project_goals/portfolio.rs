@@ -116,6 +116,16 @@ pub(super) struct Counts {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CheckResult {
+    Checking,
+    Checked,
+    Deferred,
+    Blocked,
+    Interrupted,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Goal {
     pub id: Uuid,
     #[serde(flatten)]
@@ -126,8 +136,14 @@ pub(super) struct Goal {
     pub created_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
     pub last_check_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_check_result: Option<CheckResult>,
     pub next_check_at: Option<DateTime<Utc>>,
     pub steps: Vec<Step>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposed_plan: Vec<plan::Item>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planned_tickets: Vec<String>,
     pub evidence: Option<Counts>,
     pub progress: Option<String>,
     pub blocker: Option<String>,
@@ -146,8 +162,11 @@ impl Goal {
             created_at: now,
             expires_at: None,
             last_check_at: None,
+            last_check_result: None,
             next_check_at: None,
             steps: vec![],
+            proposed_plan: vec![],
+            planned_tickets: vec![],
             evidence: None,
             progress: None,
             blocker: None,
@@ -197,8 +216,16 @@ pub(super) struct Entry {
     pub last_report: Option<String>,
     pub last_attention: Option<String>,
     pub failures: u8,
-    // Never deserialize authority. Even a crash just after saving a reservation
-    // cannot cause a model request, dispatch or replay in the next process.
+    // Scoped to this goal and its immutable identity. A persisted preference
+    // is never itself a live lease or a grant to start work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_until: Option<DateTime<Utc>>,
+    // Invalidate old owner dialogs without invalidating a manual check
+    // already in flight. The Host instance fences dialogs across restarts.
+    #[serde(skip)]
+    pub policy_revision: Uuid,
+    #[serde(skip)]
+    pub monitor_only: bool,
     #[serde(skip)]
     pub lease: Option<CancellationToken>,
 }
@@ -215,15 +242,22 @@ impl Entry {
             last_report: None,
             last_attention: None,
             failures: 0,
+            resume_until: None,
+            policy_revision: Uuid::nil(),
+            monitor_only: false,
             lease: None,
         }
     }
 
     pub fn running(&self) -> bool {
-        self.goal.status == Status::Active && self.lease.as_ref().is_some_and(|v| !v.is_cancelled())
+        self.goal.status == Status::Active
+            && self.lease.as_ref().is_some_and(|v| !v.is_cancelled())
+            && (!self.monitor_only || self.can_recover(Utc::now()))
     }
 
     pub fn revoke(&mut self) {
+        self.monitor_only = false;
+        self.interrupt_check();
         if let Some(old) = self.lease.take() {
             old.cancel();
         }
@@ -231,6 +265,7 @@ impl Entry {
 
     pub fn arm(&mut self, identity: Identity, shutdown: &CancellationToken, now: DateTime<Utc>) {
         self.revoke();
+        self.resume_until = None;
         self.lease = Some(shutdown.child_token());
         self.identity = Some(identity);
         self.failures = 0;
@@ -239,7 +274,15 @@ impl Entry {
         if self.goal.expires_at.is_none_or(|t| t <= now) {
             self.goal.expires_at = Some(now + Duration::days(30));
         }
-        // Resume never bypasses the per-project budget or outstanding reservation.
+        if !self.goal.proposed_plan.is_empty() {
+            self.goal.hold(Status::Active, Some(Reason::Owner));
+            return;
+        }
+        self.schedule_check(now);
+    }
+
+    // Neither approving a plan nor resuming bypasses a model reservation.
+    pub fn schedule_check(&mut self, now: DateTime<Utc>) {
         let at = self
             .goal
             .last_check_at
@@ -250,6 +293,11 @@ impl Entry {
 
     pub fn snapshot(&self, now: DateTime<Utc>) -> Goal {
         let mut goal = self.goal.clone();
+        if (!self.running() || goal.expired(now))
+            && matches!(goal.last_check_result, Some(CheckResult::Checking))
+        {
+            goal.last_check_result = Some(CheckResult::Interrupted);
+        }
         if goal.expired(now) {
             goal.hold(Status::Expired, None);
         } else if goal.status == Status::Active && !self.running() {

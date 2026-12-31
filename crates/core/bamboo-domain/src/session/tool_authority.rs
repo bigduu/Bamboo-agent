@@ -117,11 +117,12 @@ pub const TICKET_CREATOR_ROLE: &str = "ticket-creator";
 /// Project workspace directly. Delegation stays available but auxiliary — the
 /// facade, not a narrow allow-list, decides which child roles are admitted, so
 /// an exposed `SubAgent` can never become a tool that is shown but unusable.
-pub const PROJECT_MANAGER_TOOLS: [&str; 16] = [
+pub const PROJECT_MANAGER_TOOLS: [&str; 17] = [
     "project_manager_work",
     "SubAgent",
     "session_history_current",
     "session_history",
+    "session_message",
     "Read",
     "Grep",
     "Glob",
@@ -216,11 +217,7 @@ impl Session {
 
     /// Check the prerequisites for a delegation-only Supervisor execution.
     pub fn validate_root_orchestration_compatibility(&self) -> Result<(), RootToolAuthorityError> {
-        if self
-            .agent_runtime_state
-            .as_ref()
-            .is_some_and(|state| state.plan_mode.is_some())
-        {
+        if self.has_plan_overlay() {
             return Err(RootToolAuthorityError::LegacyPlanActive);
         }
         if self.selected_skill_ids().is_some_and(|ids| !ids.is_empty()) {
@@ -802,6 +799,7 @@ mod tests {
             "exec_command",
             "write_stdin",
             "session_history_current",
+            "session_message",
         ] {
             assert!(
                 manager.allows_model_tool_execution(name),

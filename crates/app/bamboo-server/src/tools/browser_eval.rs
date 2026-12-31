@@ -28,23 +28,21 @@ fn validated_args(args: &Value) -> Result<(&str, u64, &str), ToolError> {
         .and_then(Value::as_str)
         .filter(|code| !code.trim().is_empty() && code.len() <= MAX_CODE_BYTES)
         .ok_or_else(|| {
-            ToolError::InvalidArguments(
-                "browser_eval code must be nonempty and at most 8 KiB".into(),
-            )
+            ToolError::invalid_arguments("browser_eval code must be nonempty and at most 8 KiB")
         })?;
     let epoch = args
         .get("expected_epoch")
         .and_then(Value::as_u64)
         .filter(|epoch| *epoch < ISOLATED_BROWSER_EPOCH)
         .ok_or_else(|| {
-            ToolError::InvalidArguments("browser_eval requires a safe expected_epoch".into())
+            ToolError::invalid_arguments("browser_eval requires a safe expected_epoch")
         })?;
     let expected_url = args
         .get("expected_url")
         .and_then(Value::as_str)
         .filter(|url| !url.is_empty() && url.len() <= MAX_URL_BYTES)
         .ok_or_else(|| {
-            ToolError::InvalidArguments("browser_eval requires a bounded expected_url".into())
+            ToolError::invalid_arguments("browser_eval requires a bounded expected_url")
         })?;
     if expected_url != "about:blank" {
         let parsed = url::Url::parse(expected_url).map_err(|error| {
@@ -54,8 +52,8 @@ fn validated_args(args: &Value) -> Result<(&str, u64, &str), ToolError> {
             || !parsed.username().is_empty()
             || parsed.password().is_some()
         {
-            return Err(ToolError::InvalidArguments(
-                "browser_eval requires an http(s) URL without credentials or about:blank".into(),
+            return Err(ToolError::invalid_arguments(
+                "browser_eval requires an http(s) URL without credentials or about:blank",
             ));
         }
     }
@@ -91,13 +89,13 @@ impl Tool for BrowserEvalTool {
 
     async fn invoke(&self, args: Value, ctx: ToolCtx) -> Result<ToolOutcome, ToolError> {
         if args.get("session_id").is_some() || args.get("instance").is_some() {
-            return Err(ToolError::InvalidArguments(
-                "browser_eval is bound to the current chat workbench".into(),
+            return Err(ToolError::invalid_arguments(
+                "browser_eval is bound to the current chat workbench",
             ));
         }
         let session_id = ctx
             .session_id()
-            .ok_or_else(|| ToolError::Execution("browser_eval requires a chat session".into()))?;
+            .ok_or_else(|| ToolError::execution("browser_eval requires a chat session"))?;
         let (code, expected_epoch, expected_url) = validated_args(&args)?;
         let result = self
             .browser
@@ -106,7 +104,7 @@ impl Tool for BrowserEvalTool {
                 json!({"code":code,"expected_epoch":expected_epoch,"expected_url":expected_url}),
             )
             .await
-            .map_err(|error| ToolError::Execution(error.to_string()))?;
+            .map_err(ToolError::execution)?;
         Ok(ToolOutcome::Completed(ToolResult::text(
             true,
             result.to_string(),

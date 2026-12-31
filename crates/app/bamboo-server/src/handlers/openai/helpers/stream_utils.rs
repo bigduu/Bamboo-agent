@@ -4,7 +4,7 @@ use bamboo_llm::api::models::{
     ChatCompletionStreamChunk, StreamChoice, StreamDelta, StreamFunctionCall, StreamToolCall,
 };
 
-pub(super) fn now_unix_ts() -> u64 {
+pub(in crate::handlers::openai) fn now_unix_ts() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -43,9 +43,8 @@ pub(crate) fn tool_call_stream_chunk(
         choices: vec![StreamChoice {
             index: 0,
             delta: StreamDelta {
-                role: None,
-                content: None,
                 tool_calls: Some(stream_tool_calls),
+                ..Default::default()
             },
             finish_reason: None,
         }],
@@ -53,7 +52,7 @@ pub(crate) fn tool_call_stream_chunk(
     }
 }
 
-pub(super) fn convert_chunk_to_openai(
+pub(in crate::handlers) fn convert_chunk_to_openai(
     chunk: bamboo_llm::types::LLMChunk,
     model: &str,
 ) -> Option<ChatCompletionStreamChunk> {
@@ -67,9 +66,8 @@ pub(super) fn convert_chunk_to_openai(
             choices: vec![StreamChoice {
                 index: 0,
                 delta: StreamDelta {
-                    role: None,
                     content: Some(text),
-                    tool_calls: None,
+                    ..Default::default()
                 },
                 finish_reason: None,
             }],
@@ -100,11 +98,7 @@ pub(super) fn convert_chunk_to_openai(
             model: Some(model.to_string()),
             choices: vec![StreamChoice {
                 index: 0,
-                delta: StreamDelta {
-                    role: None,
-                    content: None,
-                    tool_calls: None,
-                },
+                delta: StreamDelta::default(),
                 finish_reason: Some("stop".to_string()),
             }],
             usage: None,
@@ -123,18 +117,11 @@ pub(super) fn convert_chunk_to_openai(
 #[cfg(test)]
 mod tests {
     use super::{convert_chunk_to_openai, now_unix_ts};
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use bamboo_agent_core::tools::ToolCall;
     use bamboo_llm::types::LLMChunk;
 
     fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
-        ToolCall {
-            id: id.to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: name.to_string(),
-                arguments: arguments.to_string(),
-            },
-        }
+        ToolCall::function(id.to_string(), name.to_string(), arguments.to_string())
     }
 
     #[test]

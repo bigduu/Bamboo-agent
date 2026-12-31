@@ -5,6 +5,7 @@ use super::super::{
 use super::*;
 use crate::runtime::config::AuxiliaryModelConfig;
 use bamboo_domain::{ProviderModelRef, ReasoningEffort};
+use bamboo_infrastructure::test_support::within_secs;
 use bamboo_llm::prompt_ir::PromptIR;
 use bamboo_llm::provider::{
     LLMRequestOptions, ProviderVisibleToolFootprint, ProviderVisibleToolSegment,
@@ -28,14 +29,11 @@ fn message_summary_session() -> Session {
     session.add_message(Message::user("OLDER_USER_PROSE: keep the chosen design"));
     let mut assistant = Message::assistant(
         "ASSISTANT_WITH_CALL_PROSE: checking the implementation",
-        Some(vec![ToolCall {
-            id: "private-tool-call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "PRIVATE_TOOL_NAME".into(),
-                arguments: "{\"path\":\"PRIVATE_TOOL_ARGUMENT\"}".into(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "private-tool-call",
+            "PRIVATE_TOOL_NAME",
+            "{\"path\":\"PRIVATE_TOOL_ARGUMENT\"}",
+        )]),
     );
     assistant.reasoning = Some("PRIVATE_REASONING".into());
     assistant.reasoning_signature = Some("PRIVATE_SIGNATURE".into());
@@ -219,14 +217,7 @@ async fn background_message_summary_keeps_rounds_running_and_commits_only_its_pr
     );
     session.add_message(Message::assistant(
         "New tool call after the checkpoint",
-        Some(vec![ToolCall {
-            id: "later-call".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "later_tool".into(),
-                arguments: "{}".into(),
-            },
-        }]),
+        Some(vec![ToolCall::function("later-call", "later_tool", "{}")]),
     ));
     session.add_message(Message::tool_result("later-call", "New raw tool result"));
     let suffix = serde_json::to_value(&session.messages[prefix_len..]).unwrap();
@@ -388,15 +379,11 @@ async fn background_message_summary_reuses_only_completed_maps_after_restart() {
     let home = tempfile::tempdir().unwrap();
     let original = automatic_message_summary_session();
     for expected in [2, 1] {
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(home.path().into())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(home.path()).await;
         if expected == 2 {
             store.save_session(&original).await.unwrap();
         }
-        let mut session = store.load_session(&original.id).await.unwrap().unwrap();
+        let mut session = store.expect_session(&original.id).await;
         // Root budgets are resolved afresh at run startup and omitted on load.
         session.token_budget = original.token_budget.clone();
         let summary = Arc::new(GatedBackgroundSummary::default());
@@ -425,7 +412,7 @@ async fn background_message_summary_reuses_only_completed_maps_after_restart() {
         .await
         .unwrap();
         wait_for_background_result(&jobs, &session).await;
-        let saved = store.load_session(&session.id).await.unwrap().unwrap();
+        let saved = store.expect_session(&session.id).await;
         assert!(saved.compression_events.is_empty());
         assert!(saved.conversation_summary.is_none());
         let requests = summary.requests.lock().unwrap();
@@ -505,9 +492,7 @@ async fn stopping_the_originating_run_cancels_background_message_summary() {
     )
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), summary.started.notified())
-        .await
-        .unwrap();
+    within_secs(5, summary.started.notified()).await;
     cancel.cancel();
     tokio::time::timeout(Duration::from_secs(5), summary.dropped.notified())
         .await
@@ -536,9 +521,7 @@ async fn background_message_summary_yields_to_blocking_recovery_without_headroom
     prepare_round_context(&mut session, &config, "test-model", &id, &[], &llm, None)
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), summary.started.notified())
-        .await
-        .unwrap();
+    within_secs(5, summary.started.notified()).await;
     // A completed tool result exhausts the measured input budget. It must be
     // included in the blocking recovery, outside the original checkpoint.
     let mut call = session.messages[2].tool_calls.as_ref().unwrap()[0].clone();
@@ -875,14 +858,11 @@ async fn automatic_summary_rejected_by_the_complete_provider_request_is_not_repe
         last_effort: Mutex::new(None),
     }));
     let llm: Arc<dyn LLMProvider> = Arc::new(OversizedSummaryProjection::default());
-    let original_tools = [ToolSchema {
-        schema_type: "function".into(),
-        function: FunctionSchema {
-            name: "document_lookup".into(),
-            description: "Extended document lookup".into(),
-            parameters: serde_json::json!({"type":"object","properties":{}}),
-        },
-    }];
+    let original_tools = [ToolSchema::function(
+        "document_lookup",
+        "Extended document lookup",
+        serde_json::json!({"type":"object","properties":{}}),
+    )];
     let mut session = automatic_message_summary_session();
     let before = archive_state(&session);
     let (events, mut received) = mpsc::channel(32);
@@ -1204,18 +1184,16 @@ async fn equivalent_size_task_edit_allows_a_new_summary_projection() {
     }));
     let mut session = automatic_message_summary_session();
     let now = chrono::Utc::now();
-    session.task_list = Some(TaskList {
-        session_id: session.id.clone(),
-        title: String::new(),
-        items: vec![TaskItem {
-            id: "current-task".into(),
-            description: "Document the chosen approach".into(),
-            status: TaskItemStatus::InProgress,
-            ..TaskItem::default()
-        }],
-        created_at: now,
-        updated_at: now,
-    });
+    session.task_list = Some(TaskList::at(
+        session.id.clone(),
+        String::new(),
+        vec![TaskItem::new(
+            "current-task".into(),
+            "Document the chosen approach".into(),
+            TaskItemStatus::InProgress,
+        )],
+        now,
+    ));
     // Event framing can vary the estimated cost of equal-width titles.
     // Use the real preflight and the fixed projection to find an actual tie.
     let probe: Arc<dyn LLMProvider> = Arc::new(OversizedSummaryProjection::default());
@@ -2244,14 +2222,7 @@ async fn message_summary_waits_for_every_result_in_the_active_batch() {
     let mut session = message_summary_session();
     let mut calls = session.messages[2].tool_calls.clone().unwrap();
     calls[0].id = "first-call".into();
-    calls.push(ToolCall {
-        id: "second-call".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "Read".into(),
-            arguments: "{}".into(),
-        },
-    });
+    calls.push(ToolCall::function("second-call", "Read", "{}"));
     session.add_message(Message::assistant("", Some(calls)));
     session.add_message(Message::tool_result("first-call", "FIRST_PRIVATE_RESULT"));
     let before = archive_state(&session);
@@ -2296,14 +2267,11 @@ async fn automatic_message_summary_compresses_once_after_the_last_tool_result() 
     let mut calls = session.messages[2].tool_calls.clone().unwrap();
     let abandoned_poll = Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "abandoned-poll".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "write_stdin".into(),
-                arguments: r#"{"session_id":"previous-shell","chars":""}"#.into(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "abandoned-poll",
+            "write_stdin",
+            r#"{"session_id":"previous-shell","chars":""}"#,
+        )]),
     );
     let previous_turn_end = session.messages.len() - 1;
     session
@@ -2331,11 +2299,7 @@ async fn automatic_message_summary_compresses_once_after_the_last_tool_result() 
     let (provider, requests) = prompt_capture_llm();
     let mut config = message_summary_config(provider);
     let directory = tempfile::tempdir().unwrap();
-    let storage = Arc::new(
-        bamboo_storage::SessionStoreV2::new(directory.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let storage = bamboo_storage::SessionStoreV2::shared_for_test(directory.path()).await;
     storage.save_session(&session).await.unwrap();
     config.persistence = Some(Arc::new(bamboo_storage::LockedSessionStore::new(
         storage.clone(),
@@ -2411,10 +2375,8 @@ async fn automatic_message_summary_compresses_once_after_the_last_tool_result() 
         .collect::<Vec<_>>();
     assert_eq!(statuses, ["started", "completed"]);
 
-    let reopened = bamboo_storage::SessionStoreV2::new(directory.path().to_path_buf())
-        .await
-        .unwrap();
-    let saved = reopened.load_session(&session.id).await.unwrap().unwrap();
+    let reopened = bamboo_storage::SessionStoreV2::for_test(directory.path()).await;
+    let saved = reopened.expect_session(&session.id).await;
     assert_eq!(saved.compression_events.len(), 1);
     assert_eq!(saved.compression_events[0].id, applied.id);
     assert_eq!(saved.messages.len(), session.messages.len());
@@ -3065,11 +3027,7 @@ async fn assert_chat_failed_reduce_preserves_history(
     )
     .await
     .unwrap();
-    let storage = Arc::new(
-        bamboo_storage::SessionStoreV2::new(directory.path().to_path_buf())
-            .await
-            .unwrap(),
-    );
+    let storage = bamboo_storage::SessionStoreV2::shared_for_test(directory.path()).await;
     storage.save_session(&session).await.unwrap();
     let provider = bamboo_llm::OpenAIProvider::new("test-key")
         .with_base_url(server.uri())
@@ -3098,7 +3056,7 @@ async fn assert_chat_failed_reduce_preserves_history(
         }
     }
     assert_eq!(last_status.as_deref(), Some("failed_empty_summary"));
-    let saved = storage.load_session(&session.id).await.unwrap().unwrap();
+    let saved = storage.expect_session(&session.id).await;
 
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 3, "one catalog lookup and two completions");
@@ -3178,14 +3136,11 @@ async fn automatic_message_summary_keeps_a_paired_pinned_batch_in_the_next_reque
     session.messages[3].content = "old unpinned tool output ".repeat(12_000);
     let mut discovery = Message::assistant(
         "Pinned assistant prose",
-        Some(vec![ToolCall {
-            id: "pinned-discovery".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "discover_capabilities".into(),
-                arguments: "{}".into(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "pinned-discovery",
+            "discover_capabilities",
+            "{}",
+        )]),
     );
     discovery.never_compress = true;
     let result = Message::tool_result("pinned-discovery", "Pinned discovery output");
@@ -3524,11 +3479,7 @@ async fn idle_segment_warmup_is_optional_cancellable_and_only_supplies_history_m
     use bamboo_domain::storage::{Storage, SummarySegmentScope};
     use std::time::Duration;
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        bamboo_storage::SessionStoreV2::new(dir.path().into())
-            .await
-            .unwrap(),
-    );
+    let store = bamboo_storage::SessionStoreV2::shared_for_test(dir.path()).await;
     let mut session = automatic_message_summary_session();
     session.messages[1]
         .content
@@ -3563,14 +3514,10 @@ async fn idle_segment_warmup_is_optional_cancellable_and_only_supplies_history_m
     let schedule = || on_success_with_slots(&config, &SLOTS).unwrap()(&session, &stop);
     schedule();
     schedule();
-    tokio::time::timeout(Duration::from_secs(8), provider.started.notified())
-        .await
-        .unwrap();
+    within_secs(8, provider.started.notified()).await;
     assert_eq!(provider.requests.lock().unwrap().len(), 1);
     stop.cancel();
-    tokio::time::timeout(Duration::from_secs(3), provider.dropped.notified())
-        .await
-        .unwrap();
+    within_secs(3, provider.dropped.notified()).await;
     assert!(store
         .load_summary_segments(&scope)
         .await
@@ -3578,7 +3525,7 @@ async fn idle_segment_warmup_is_optional_cancellable_and_only_supplies_history_m
         .is_empty());
     provider.release.add_permits(1);
     on_success_with_slots(&config, &SLOTS).unwrap()(&session, &CancellationToken::new());
-    tokio::time::timeout(Duration::from_secs(8), async {
+    within_secs(8, async {
         while store
             .load_summary_segments(&scope)
             .await
@@ -3588,10 +3535,9 @@ async fn idle_segment_warmup_is_optional_cancellable_and_only_supplies_history_m
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(provider.requests.lock().unwrap().len(), 2);
-    let saved = store.load_session(&session.id).await.unwrap().unwrap();
+    let saved = store.expect_session(&session.id).await;
     assert!(saved.conversation_summary.is_none() && saved.compression_events.is_empty());
     session.force_manual_compression = Some(String::new());
     provider.release.add_permits(1);

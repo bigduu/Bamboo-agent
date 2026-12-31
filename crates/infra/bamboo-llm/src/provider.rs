@@ -317,8 +317,7 @@ pub(crate) fn required_tool_from_options<'a>(
 ) -> Result<Option<&'a str>> {
     let Some(name) = options
         .and_then(|options| options.required_tool.as_deref())
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
+        .and_then(bamboo_domain::trim_nonempty)
     else {
         return Ok(None);
     };
@@ -901,18 +900,15 @@ mod tests {
     #[tokio::test]
     async fn default_tool_footprint_is_one_compact_openai_compat_position() {
         let provider = RecordingProvider::default();
-        let tools = vec![ToolSchema {
-            schema_type: "function".to_string(),
-            function: bamboo_domain::FunctionSchema {
-                name: "lookup".to_string(),
-                description: "Look up a value".to_string(),
-                parameters: serde_json::json!({
-                    "type": "object",
-                    "properties": {"key": {"type": "string"}},
-                    "oneOf": [{"required": ["key"]}]
-                }),
-            },
-        }];
+        let tools = vec![ToolSchema::function(
+            "lookup",
+            "Look up a value",
+            serde_json::json!({
+                "type": "object",
+                "properties": {"key": {"type": "string"}},
+                "oneOf": [{"required": ["key"]}]
+            }),
+        )];
 
         let footprint = provider
             .provider_visible_tool_footprint(&PromptIR::default(), &tools, "model", None)

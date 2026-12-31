@@ -514,10 +514,7 @@ impl ChildSessionAdapter {
                     )
                 },
                 |saved| {
-                    self.sessions_cache.insert(
-                        saved.id.clone(),
-                        Arc::new(bamboo_engine::SessionSnapshot::new(saved.clone())),
-                    );
+                    self.sessions_cache.publish(saved.clone());
                 },
             )
             .await

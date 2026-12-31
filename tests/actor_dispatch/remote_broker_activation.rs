@@ -9,6 +9,7 @@ use bamboo_domain::{
     SessionInboxLimits, SessionInboxPort, SessionMessageEnvelope, SessionMessageKind,
     SessionMessageSource, WorkerSlotLease,
 };
+use bamboo_infrastructure::test_support::{await_within, within_secs};
 use bamboo_storage::v2::{BrokerTerminalReceipt, FileHostRegistry};
 use bamboo_storage::{FileSessionInbox, RootChildBudget, SessionStoreV2};
 use bamboo_subagent::{
@@ -444,13 +445,10 @@ async fn response(body: web::Json<Value>, p: web::Data<Probe>) -> HttpResponse {
     completion_response(delta, finish)
 }
 async fn cold(data: &Path, id: &str) -> Session {
-    SessionStoreV2::new(data.to_path_buf())
+    SessionStoreV2::for_test(data.to_path_buf())
         .await
-        .unwrap()
-        .load_session(id)
+        .expect_session(id)
         .await
-        .unwrap()
-        .unwrap()
 }
 /// A killed Host's Root can only be replaced after its real activation lease
 /// lapses. Derive the wait budget from the lease that Host actually claimed so a
@@ -471,12 +469,12 @@ async fn wait_child(data: &Path, id: &str, status: &str) -> Session {
 async fn wait_child_after(data: &Path, id: &str, status: &str, since: SystemTime) -> Session {
     tokio::time::timeout(Duration::from_secs(45), async {
         loop {
-            let reader = SessionStoreV2::new(data.to_path_buf()).await.unwrap();
+            let reader = SessionStoreV2::for_test(data.to_path_buf()).await;
             let runtime = data
                 .join(reader.resolve_rel_path(id).await.unwrap())
                 .join("runtime.json");
             let before = std::fs::metadata(&runtime).unwrap().modified().unwrap();
-            let child = reader.load_session(id).await.unwrap().unwrap();
+            let child = reader.expect_session(id).await;
             if child.last_run_status().as_deref() == Some(status)
                 && before >= since
                 && std::fs::metadata(&runtime).unwrap().modified().unwrap() == before
@@ -528,7 +526,7 @@ async fn submit_turn(
 }
 async fn turn(client: &reqwest::Client, base: &str, p: &Probe, op: usize, target: usize) -> usize {
     let existing_wait = if op == 0 && p.hold.load(Ordering::SeqCst) {
-        let reader = SessionStoreV2::new(p.data.clone()).await.unwrap();
+        let reader = SessionStoreV2::for_test(p.data.clone()).await;
         reader
             .load_session("remote-root")
             .await
@@ -538,7 +536,7 @@ async fn turn(client: &reqwest::Client, base: &str, p: &Probe, op: usize, target
         None
     };
     let number = submit_turn(client, base, p, op, target).await;
-    tokio::time::timeout(lease_headroom(&p.data, "remote-root"), async {
+    await_within(lease_headroom(&p.data, "remote-root"), async {
         loop {
             let root = cold(&p.data, "remote-root").await;
             let call_id = format!("remote-op-{number}");
@@ -650,14 +648,12 @@ async fn turn(client: &reqwest::Client, base: &str, p: &Probe, op: usize, target
             );
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
-    })
-    .await
-    .unwrap();
+    }).await;
     // This fixture intentionally kills and replaces Hosts between operations.
     // A transcript checkpoint precedes actual Root owner finalization; wait
     // for that durable finish before killing this successful Host. Hard-kill
     // recovery across a still-live Root lease has its own ownership fixture.
-    let root = SessionStoreV2::new(p.data.clone()).await.unwrap();
+    let root = SessionStoreV2::for_test(p.data.clone()).await;
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let current = bamboo_domain::ActorDirectoryPort::inspect_actor(&root, "remote-root")
@@ -841,7 +837,7 @@ fn mailbox_messages(data: &Path, mailbox: &str) -> Vec<(PathBuf, bamboo_subagent
     messages
 }
 async fn placement(data: &Path, id: &str) -> (ActorActivation, WorkerSlotLease) {
-    let store = SessionStoreV2::new(data.to_path_buf()).await.unwrap();
+    let store = SessionStoreV2::for_test(data.to_path_buf()).await;
     let activation = store.inspect_actor(id).await.unwrap().activation.unwrap();
     assert_eq!(activation.status, ActorActivationStatus::Running);
     let reference = activation.placement_ref.as_ref().unwrap();
@@ -875,7 +871,7 @@ async fn terminal_ack(
     activation: &ActorActivation,
     status: &str,
 ) -> BrokerTerminalReceipt {
-    let store = SessionStoreV2::new(data.to_path_buf()).await.unwrap();
+    let store = SessionStoreV2::for_test(data.to_path_buf()).await;
     let path = data
         .join(store.resolve_rel_path(&session.id).await.unwrap())
         .join("broker-terminal-receipts.v1.json");
@@ -997,7 +993,7 @@ async fn cancelled_slot_reuse(context: RemoteProofContext<'_>) {
     turn(client, base, p, 2, 0).await;
     let cancelled = wait_child(data, child_id, "cancelled").await;
     let registry = FileHostRegistry::new(data.clone()).await.unwrap();
-    let authority = SessionStoreV2::new(data.clone()).await.unwrap();
+    let authority = SessionStoreV2::for_test(data.clone()).await;
     let finished = authority
         .inspect_actor(child_id)
         .await
@@ -1193,6 +1189,60 @@ async fn cancelled_slot_reuse(context: RemoteProofContext<'_>) {
     wait_runs_settled(data).await;
 }
 
+// Provider entry on the Worker can precede the Host's durable Inbox ACK.
+// Killing in that window tests automatic redelivery: cold wake can finish the
+// turn and protect its reply before control/retry tries to reset the Child.
+async fn confirm_held_delivery(p: &Probe, child: &str, turn: usize) {
+    let root = cold(&p.data, "remote-root").await;
+    let call = format!("remote-op-{turn}");
+    let result = root
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.tool_call_id.as_deref() == Some(&call))
+        .expect("held follow-up receipt");
+    let receipt: Value = serde_json::from_str(&result.content).unwrap();
+    assert_eq!(receipt["actor_id"], child);
+    let id = bamboo_domain::SessionMessageId::parse(
+        receipt["delivery_message_id"]
+            .as_str()
+            .expect("held follow-up message ID"),
+    )
+    .unwrap();
+    let store = SessionStoreV2::shared_for_test(p.data.clone()).await;
+    let inbox = FileSessionInbox::new(store, SessionInboxLimits::default());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !inbox.was_admitted(child, &id).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Host must acknowledge the held input before explicit retry takeover");
+}
+
+async fn assert_no_cold_wake(p: &Probe, child: &str, phase: &str) {
+    let store = SessionStoreV2::shared_for_test(p.data.clone()).await;
+    let inbox = FileSessionInbox::new(store.clone(), SessionInboxLimits::default());
+    let queue = inbox.inspect(child).await.unwrap();
+    let entry = store.inspect_actor(child).await.unwrap();
+    let generation = store.expect_session(child).await.child_launch_generation();
+    let calls = p.calls.load(Ordering::SeqCst);
+    eprintln!(
+        "explicit retry {phase}: pending={} claimed={} activation_pending={} generation={generation} actor={:?} activation={:?} calls={calls}",
+        queue.pending, queue.claimed, queue.activation_pending(), entry.actor.state, entry.activation.map(|a| a.status),
+    );
+    assert_eq!(
+        (
+            queue.pending,
+            queue.claimed,
+            queue.activation_pending(),
+            calls
+        ),
+        (0, 0, false, 5),
+        "{phase}: a cold Inbox wake would race explicit retry"
+    );
+}
+
 async fn assert_remote_root_budget(
     data: &Path,
     parent: &Session,
@@ -1214,15 +1264,13 @@ async fn assert_remote_root_budget(
     store.save_session(&nested).await.unwrap();
     let now = Utc::now();
     let local = store
-        .claim_activation(&ActorActivationClaim {
-            actor_id: nested.id,
-            run_id: "local-budget-run".into(),
-            lease_owner: "local-budget-host".into(),
-            lease_expires_at: now + ChronoDuration::minutes(2),
-            inbox_generation: 0,
-            placement_ref: None,
+        .claim_activation(&ActorActivationClaim::local_for(
+            nested.id,
+            "local-budget-run".into(),
+            "local-budget-host".into(),
             now,
-        })
+            ChronoDuration::minutes(2),
+        ))
         .await
         .unwrap();
     let requested_at = SystemTime::now();
@@ -1661,7 +1709,7 @@ async fn fixture(scenario: Scenario) {
     .await
     .unwrap();
     legacy_worker.subscribe().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    within_secs(10, async {
         loop {
             if observer
                 .observe_host("remote-worker", "worker")
@@ -1674,8 +1722,7 @@ async fn fixture(scenario: Scenario) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     let unsupported = bamboo_broker::BrokerChildLink::connect_strict_with_tls_environment_lease(
         &url,
         AgentRef {
@@ -1698,7 +1745,7 @@ async fn fixture(scenario: Scenario) {
     assert_eq!(p.calls.load(Ordering::SeqCst), 0);
     drop(legacy_worker);
     let mut resident = worker(&data, &spec, &url, &cert, "first");
-    tokio::time::timeout(Duration::from_secs(30), async {
+    within_secs(30, async {
         while !observer
             .observe_host("remote-worker", "worker")
             .await
@@ -1708,8 +1755,7 @@ async fn fixture(scenario: Scenario) {
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     let _other = if independent {
         replacement_spec.identity.child_id = "second-worker".into();
         replacement_spec.bus.as_mut().unwrap().token = SECOND_WORKER.into();
@@ -2176,7 +2222,7 @@ async fn fixture(scenario: Scenario) {
     )
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
+    within_secs(30, async {
         while !replacement_observer
             .list_connected("worker")
             .await
@@ -2186,8 +2232,7 @@ async fn fixture(scenario: Scenario) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
     drop(replacement_observer);
     let mismatched_requested_at = SystemTime::now();
     // Same-resident reuse has completed and ACKed this answer. A new durable
@@ -2226,8 +2271,10 @@ async fn fixture(scenario: Scenario) {
     wait_calls(&p, 4).await;
     wait_child(&data, &child_id, "completed").await;
     p.hold.store(true, Ordering::SeqCst);
-    turn(&client, &base, &p, 4, 0).await;
+    let held = turn(&client, &base, &p, 4, 0).await;
     wait_calls(&p, 5).await;
+    confirm_held_delivery(&p, &child_id, held).await;
+    assert_no_cold_wake(&p, &child_id, "before kill").await;
     h.stop();
     // Disconnection is not worker Run anti-replay. Settle the actual old Run
     // before explicit quiescent replacement; stale parent frames remain queued.
@@ -2239,9 +2286,8 @@ async fn fixture(scenario: Scenario) {
     // broker Outcome is still queued, but cannot alone retire the Actor fence.
     // Use the recorded lease deadline for safe cold takeover; the new link
     // must still ignore the stale Event/Outcome frames from that old Run.
-    let orphaned = SessionStoreV2::new(data.to_path_buf())
+    let orphaned = SessionStoreV2::for_test(data.to_path_buf())
         .await
-        .unwrap()
         .inspect_actor(&child_id)
         .await
         .unwrap()
@@ -2258,6 +2304,7 @@ async fn fixture(scenario: Scenario) {
     tokio::time::sleep(remaining + Duration::from_millis(200)).await;
     resident = worker(&data, &replacement_spec, &url, &cert, "cold");
     let (mut h, base) = host(&data, &config, "cold").await;
+    assert_no_cold_wake(&p, &child_id, "after restart").await;
     turn(&client, &base, &p, 1, 0).await;
     wait_calls(&p, 6).await;
     let final_child = wait_child(&data, &child_id, "completed").await;
@@ -2366,7 +2413,7 @@ async fn assert_remote_peer_send(client: &reqwest::Client, base: &str, data: &Pa
     assert_eq!(first["inbox_generation"], retry["inbox_generation"]);
     let child_id = p.ids.lock().unwrap()[0].clone();
     wait_child(data, &child_id, "completed").await;
-    let store = Arc::new(SessionStoreV2::new(data.to_path_buf()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(data.to_path_buf()).await;
     let inbox = FileSessionInbox::new(store.clone(), SessionInboxLimits::default());
     let delivery_turn = turn(client, base, p, PEER_DELIVERY_OPERATION, 0).await;
     {

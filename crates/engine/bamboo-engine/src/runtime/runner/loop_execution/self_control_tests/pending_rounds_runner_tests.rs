@@ -171,12 +171,7 @@ async fn self_control_pending_round_reservation_keeps_both_real_provider_admissi
                     .count(),
                 1
             );
-            let durable = fixture
-                .storage
-                .load_session(SESSION_ID)
-                .await
-                .unwrap()
-                .unwrap();
+            let durable = fixture.storage.expect_session(SESSION_ID).await;
             assert_eq!(read_loop_state(&durable).unwrap(), Some(state));
             let durable_pair = durable
                 .messages

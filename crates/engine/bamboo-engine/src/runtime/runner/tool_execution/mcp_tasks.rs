@@ -235,8 +235,8 @@ mod tests {
     use super::*;
     use bamboo_agent_core::tools::{ToolCall, ToolResult};
     use bamboo_domain::{
-        FunctionCall, RuntimeSessionPersistence, SessionInboxLimits, SessionInboxPort,
-        SessionMessageEnvelope, Storage,
+        RuntimeSessionPersistence, SessionInboxLimits, SessionInboxPort, SessionMessageEnvelope,
+        Storage,
     };
     use bamboo_storage::{FileSessionInbox, SessionStoreV2};
     use std::{io, time::Duration};
@@ -297,18 +297,11 @@ mod tests {
         const TARGET: &str = "mcp-checkpoint-cancel";
         const CALL: &str = "same-wire-call";
         let home = tempfile::TempDir::new().unwrap();
-        let storage = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let storage = SessionStoreV2::shared_for_test(home.path()).await;
         let mut session = Session::new(TARGET, "test-model");
         session.add_message(Message::assistant_with_reasoning(
             String::new(),
-            Some(vec![ToolCall {
-                id: CALL.into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "mcp__test__lookup".into(),
-                    arguments: "{}".into(),
-                },
-            }]),
+            Some(vec![ToolCall::function(CALL, "mcp__test__lookup", "{}")]),
             None,
         ));
         storage.save_session(&session).await.unwrap();
@@ -390,7 +383,7 @@ mod tests {
             _ => assert!(matches!(result, Err(AgentError::Tool(_)))),
         }
 
-        let canonical = storage.load_session(TARGET).await.unwrap().unwrap();
+        let canonical = storage.expect_session(TARGET).await;
         let pair = canonical.messages.last().unwrap();
         if case == CheckpointCase::FailureBeforeReplace {
             assert_eq!(pair.role, Role::Assistant);

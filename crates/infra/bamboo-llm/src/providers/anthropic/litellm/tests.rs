@@ -1,8 +1,8 @@
 use bamboo_config::RequestOverridesConfig;
 use bamboo_domain::{
-    CapabilityLoadingMode, ContextBlockType, FunctionCall, FunctionSchema, Message, PromptBlock,
-    ProviderFamily, ProviderProtocol, ProviderTranscriptAuthor, ProviderTranscriptItem,
-    ProviderTranscriptOrigin, Session, ToolCall, ToolSchema,
+    CapabilityLoadingMode, ContextBlockType, Message, PromptBlock, ProviderFamily,
+    ProviderProtocol, ProviderTranscriptAuthor, ProviderTranscriptItem, ProviderTranscriptOrigin,
+    Session, ToolCall, ToolSchema,
 };
 use futures::TryStreamExt;
 use serde_json::{json, Value};
@@ -41,25 +41,15 @@ fn configured_override(path: &str, value: Value) -> RequestOverridesConfig {
 }
 
 fn tool_schema(name: &str) -> ToolSchema {
-    ToolSchema {
-        schema_type: "function".into(),
-        function: FunctionSchema {
-            name: name.into(),
-            description: "Fetch the weather for a city".into(),
-            parameters: json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}),
-        },
-    }
+    ToolSchema::function(
+        name,
+        "Fetch the weather for a city",
+        json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}),
+    )
 }
 
 fn forecast_call(id: &str) -> ToolCall {
-    ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "get_weather".into(),
-            arguments: json!({"city": id}).to_string(),
-        },
-    }
+    ToolCall::function(id, "get_weather", json!({"city": id}).to_string())
 }
 
 fn semantic_chunks(chunks: &[LLMChunk]) -> Vec<String> {
@@ -88,14 +78,8 @@ async fn native_messages_matches_tools_cache_and_stream_usage() {
         ttl: CacheTtl::Extended,
         ..Default::default()
     };
-    let previous_tool = ToolCall {
-        id: "toolu_previous".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "get_weather".into(),
-            arguments: r#"{"city":"Shanghai"}"#.into(),
-        },
-    };
+    let previous_tool =
+        ToolCall::function("toolu_previous", "get_weather", r#"{"city":"Shanghai"}"#);
     let assistant = Message::assistant_with_reasoning(
         "",
         Some(vec![previous_tool]),

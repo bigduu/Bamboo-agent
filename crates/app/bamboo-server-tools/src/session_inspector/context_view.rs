@@ -343,7 +343,7 @@ pub(super) async fn publish_filtered_scoped_context(
     }
     let mut result = publish_source(tool, caller, target, source, true).await?;
     let mut value: serde_json::Value =
-        serde_json::from_str(&result.result).map_err(|e| ToolError::Execution(e.to_string()))?;
+        serde_json::from_str(&result.result).map_err(ToolError::execution)?;
     value["source_fingerprint"] = json!(fingerprint);
     value["observed_kinds"] = json!(filter);
     result.result = value.to_string();
@@ -376,8 +376,8 @@ pub(super) async fn publish_filtered_scoped_root_outcome(
     let fingerprint = bamboo_domain::observer_filtered_fingerprint(filter, &fingerprints)
         .map_err(|error| ToolError::InvalidArguments(error.into()))?;
     let mut result = publish_source(tool, caller, target, source, true).await?;
-    let mut value: serde_json::Value = serde_json::from_str(&result.result)
-        .map_err(|error| ToolError::Execution(error.to_string()))?;
+    let mut value: serde_json::Value =
+        serde_json::from_str(&result.result).map_err(ToolError::execution)?;
     value["source_fingerprint"] = json!(fingerprint);
     value["observed_kinds"] = json!(filter);
     value["root_outcome"] = json!({
@@ -451,8 +451,7 @@ async fn publish_source(
     } else {
         BTreeMap::new()
     };
-    let source_bytes =
-        serde_json::to_vec(&source).map_err(|e| ToolError::Execution(e.to_string()))?;
+    let source_bytes = serde_json::to_vec(&source).map_err(ToolError::execution)?;
     let source_digest = digest(&source_bytes);
     let source_revision = if scoped {
         source_digest.clone()
@@ -467,8 +466,8 @@ async fn publish_source(
             .chain(brief.lines())
             .any(|line| line.len() > MAX_LINE_BYTES)
     {
-        return Err(ToolError::Execution(
-            "export_context: rendered file exceeded line budget".to_string(),
+        return Err(ToolError::execution(
+            "export_context: rendered file exceeded line budget",
         ));
     }
     let files = json!({ "status": file_info(&status), "brief": file_info(&brief) });
@@ -488,13 +487,11 @@ async fn publish_source(
                 "root_created_at":outcome.target_created_at,
                 "sequence":outcome.sequence,
                 "sha256":digest(&bamboo_domain::canonical_json_bytes(
-                    &serde_json::to_value(outcome).map_err(|error| ToolError::Execution(error.to_string()))?,
+                    &serde_json::to_value(outcome).map_err(ToolError::execution)?,
                 )),
             });
         }
-        let revision = digest(
-            &serde_json::to_vec(&manifest).map_err(|e| ToolError::Execution(e.to_string()))?,
-        );
+        let revision = digest(&serde_json::to_vec(&manifest).map_err(ToolError::execution)?);
         manifest["revision"] = json!(revision);
         (revision, manifest)
     } else {
@@ -513,8 +510,7 @@ async fn publish_source(
         &caller.id,
         &revision,
         ContextSnapshotFiles {
-            manifest: serde_json::to_vec_pretty(&manifest)
-                .map_err(|e| ToolError::Execution(e.to_string()))?,
+            manifest: serde_json::to_vec_pretty(&manifest).map_err(ToolError::execution)?,
             status: status.into_bytes(),
             brief: brief.into_bytes(),
         },
@@ -532,10 +528,5 @@ async fn publish_source(
     if scoped {
         receipt["fingerprints"] = json!(fingerprints);
     }
-    Ok(ToolResult {
-        success: true,
-        result: receipt.to_string(),
-        display_preference: Some("Collapsible".to_string()),
-        images: Vec::new(),
-    })
+    Ok(ToolResult::text(true, receipt.to_string()).with_display_preference("Collapsible"))
 }

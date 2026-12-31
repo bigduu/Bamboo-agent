@@ -245,8 +245,7 @@ impl LlmSummarizer {
     ) -> Self {
         let context_blocks = task_list_prompt
             .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .and_then(bamboo_domain::trim_nonempty)
             .map(|task_list| {
                 vec![ContextBlock::new(
                     ContextBlockType::TaskSnapshot,
@@ -394,10 +393,7 @@ impl LlmSummarizer {
     /// sender/subsystem strings must never be copied into compression prompts.
     /// This is an evidence projection, not an authorization check.
     fn summary_message_provenance(message: &Message) -> &'static str {
-        let marker = message
-            .metadata
-            .as_ref()
-            .and_then(|value| value.get("session_message"));
+        let marker = message.metadata_value("session_message");
         let source = marker
             .and_then(|value| value.get("source"))
             .and_then(|value| SessionMessageSource::deserialize(value).ok());
@@ -1301,10 +1297,7 @@ impl LlmSummarizer {
         shared_context_capsule: Option<&str>,
     ) -> String {
         let mut sections = Vec::new();
-        if let Some(capsule) = shared_context_capsule
-            .map(str::trim)
-            .filter(|capsule| !capsule.is_empty())
-        {
+        if let Some(capsule) = shared_context_capsule.and_then(bamboo_domain::trim_nonempty) {
             sections.push(capsule.to_string());
         }
         sections.extend(
@@ -1842,13 +1835,9 @@ impl LlmSummarizer {
         model_window_limit: Option<u32>,
     ) -> Result<(String, &'static str), LLMError> {
         let options = LLMRequestOptions {
-            session_id: None,
             reasoning_effort: self.llm.default_compression_reasoning_effort(&self.model),
-            parallel_tool_calls: None,
-            required_tool: None,
-            responses: None,
             request_purpose: Some("compression".to_string()),
-            cache: None,
+            ..Default::default()
         };
         let completion =
             CompletionDiagnostics::default().with_model_window_limit(model_window_limit);
@@ -1929,8 +1918,8 @@ impl Summarizer for LlmSummarizer {
 mod tests {
     use super::*;
     use bamboo_domain::{
-        FunctionCall, ReasoningEffort, SessionMessageBody, SessionMessageEnvelope,
-        SessionMessageId, SessionRuntimeInstruction, ToolCall,
+        ReasoningEffort, SessionMessageBody, SessionMessageEnvelope, SessionMessageId,
+        SessionRuntimeInstruction, ToolCall,
     };
     use bamboo_llm::{LLMChunk, LLMError, LLMRequestOptions, LLMStream};
     use futures::stream;
@@ -2250,12 +2239,12 @@ mod tests {
             subsystem: "RUNTIME_SUBSYSTEM_SECRET".into(),
         };
         runtime_envelope.kind = SessionMessageKind::RuntimeInstruction;
-        runtime_envelope.body = SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-            instruction: "RUNTIME_INSTRUCTION_SECRET".into(),
-            content: Some(bamboo_domain::SessionMessageContent::text(BODY)),
-            data: Some(serde_json::json!({"credential":"METADATA_SECRET"})),
-            provider_message: None,
-        });
+        runtime_envelope.body =
+            SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction::with_content(
+                "RUNTIME_INSTRUCTION_SECRET".into(),
+                bamboo_domain::SessionMessageContent::text(BODY),
+                Some(serde_json::json!({"credential":"METADATA_SECRET"})),
+            ));
         let runtime = runtime_envelope.to_provider_message().unwrap();
         let mut non_chat_runtime = runtime.clone();
         non_chat_runtime.metadata.as_mut().unwrap()["session_message"]["body"]["instruction"] =
@@ -3748,22 +3737,8 @@ mod tests {
             .collect::<Vec<_>>();
         let mut chain = Message::assistant("CHAIN_ASSISTANT_763", None);
         chain.tool_calls = Some(vec![
-            ToolCall {
-                id: "chain-call-a-763".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "search".to_string(),
-                    arguments: r#"{"query":"a"}"#.to_string(),
-                },
-            },
-            ToolCall {
-                id: "chain-call-b-763".to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: "read".to_string(),
-                    arguments: r#"{"path":"b"}"#.to_string(),
-                },
-            },
+            ToolCall::function("chain-call-a-763", "search", r#"{"query":"a"}"#),
+            ToolCall::function("chain-call-b-763", "read", r#"{"path":"b"}"#),
         ]);
         messages.push(chain);
         messages.push(Message::tool_result(

@@ -17,6 +17,7 @@ use completion_metrics::record_session_resolution;
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finalize_session(
     task_context: Option<TaskLoopContext>,
+    completed_version_at_start: Option<u64>,
     session: &mut Session,
     event_tx: &mpsc::Sender<AgentEvent>,
     session_id: &str,
@@ -27,6 +28,7 @@ pub(crate) async fn finalize_session(
 ) {
     super::task_lifecycle::finalize_task_context(
         task_context,
+        completed_version_at_start,
         session,
         event_tx,
         session_id,

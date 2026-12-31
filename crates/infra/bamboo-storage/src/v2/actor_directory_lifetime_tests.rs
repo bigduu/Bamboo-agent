@@ -124,15 +124,13 @@ impl Drop for ReleaseOnDrop {
 }
 
 fn claim(run: &str, now: chrono::DateTime<Utc>) -> ActorActivationClaim {
-    ActorActivationClaim {
-        actor_id: ACTOR.into(),
-        run_id: run.into(),
-        lease_owner: run.into(),
-        lease_expires_at: now + ChronoDuration::minutes(5),
-        inbox_generation: 0,
-        placement_ref: None,
+    ActorActivationClaim::local_for(
+        ACTOR.into(),
+        run.into(),
+        run.into(),
         now,
-    }
+        ChronoDuration::minutes(5),
+    )
 }
 
 async fn stores(home: &Path) -> io::Result<(Arc<SessionStoreV2>, Arc<SessionStoreV2>)> {

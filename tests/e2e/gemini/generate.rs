@@ -315,16 +315,13 @@ async fn mismatched_function_response_is_rejected_before_provider_dispatch() {
 
 #[actix_web::test]
 async fn generated_function_call_keeps_its_id_on_both_transports() {
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use bamboo_agent_core::tools::ToolCall;
     let mut provider = RecordingProvider::new(MODEL);
-    provider.reply = bamboo_llm::LLMChunk::ToolCalls(vec![ToolCall {
-        id: "call-42".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "lookup".into(),
-            arguments: r#"{"q":"rust"}"#.into(),
-        },
-    }]);
+    provider.reply = bamboo_llm::LLMChunk::ToolCalls(vec![ToolCall::function(
+        "call-42",
+        "lookup",
+        r#"{"q":"rust"}"#,
+    )]);
     let state = create_gemini_state(&provider, false).await;
     for (method, stream) in [("generateContent", false), ("streamGenerateContent", true)] {
         let uri = format!("/gemini/v1beta/models/{MODEL}:{method}");

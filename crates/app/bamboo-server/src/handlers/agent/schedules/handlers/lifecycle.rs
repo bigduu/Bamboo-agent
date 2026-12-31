@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use crate::app_state::AppState;
 use crate::error::json_error_with_code;
 use crate::schedule_app::manager::ScheduleSubmissionError;
-use crate::schedule_app::store::{ScheduleClockKind, SchedulePatchRejection};
+use crate::schedule_app::store::{ScheduleClockKind, ScheduleEntry, SchedulePatchRejection};
 use crate::schedule_app::ScheduleRunStatus;
 
 use super::super::types::{
@@ -24,25 +24,26 @@ pub async fn create_schedule(
     state: web::Data<AppState>,
     req: web::Json<CreateScheduleRequest>,
 ) -> Result<HttpResponse> {
+    let req = req.into_inner();
     let name = match validate_schedule_name(&req.name) {
         Ok(name) => name,
         Err(response) => return Ok(*response),
     };
-    let resolved = match resolve_create_schedule_definition(&req) {
+    let definition = match resolve_create_schedule_definition(&req) {
         Ok(value) => value,
         Err(response) => return Ok(*response),
     };
     if let Err(response) = validate_workflow_target(&req.trigger, &req.run_config) {
         return Ok(*response);
     }
-    let run_config = match validate_auto_execute_run_config(&state, &req.run_config).await {
+    let run_config = match validate_auto_execute_run_config(&state, req.run_config).await {
         Ok(run_config) => run_config,
         Err(response) => return Ok(*response),
     };
 
     let created = state
         .schedule_store
-        .create_schedule_with_definition(name, req.enabled, run_config, resolved.definition)
+        .create_schedule_with_definition(name, req.enabled, run_config, definition)
         .await
         .map_err(|error| internal_server_error("create schedule", error))?;
 
@@ -67,9 +68,9 @@ pub async fn patch_schedule(
         return Ok(*response);
     }
 
-    let run_config = match req.run_config.as_ref() {
-        Some(run_config) => {
-            let mut run_config = run_config.clone();
+    let mut req = req.into_inner();
+    let run_config = match req.run_config.take() {
+        Some(mut run_config) => {
             // `project_id` predates many PATCH clients. Its serde default is
             // `None`, so an omitted nested field is indistinguishable from
             // explicit null in the legacy DTO. Preserve membership until the
@@ -77,7 +78,7 @@ pub async fn patch_schedule(
             if run_config.project_id.is_none() {
                 run_config.project_id = existing.run_config.project_id;
             }
-            match validate_auto_execute_run_config(&state, &run_config).await {
+            match validate_auto_execute_run_config(&state, run_config).await {
                 Ok(run_config) => Some(run_config),
                 Err(response) => return Ok(*response),
             }
@@ -85,14 +86,14 @@ pub async fn patch_schedule(
         None => None,
     };
 
-    let resolved = match resolve_patch_schedule_definition(&req) {
+    let definition = match resolve_patch_schedule_definition(&req) {
         Ok(value) => value,
         Err(response) => return Ok(*response),
     };
 
     match state
         .schedule_store
-        .patch_schedule_with_definition(&id, name, req.enabled, run_config, resolved.definition)
+        .patch_schedule_with_definition(&id, name, req.enabled, run_config, definition)
         .await
     {
         Ok(Some(schedule)) => Ok(HttpResponse::Ok().json(ScheduleView::from(schedule))),
@@ -128,20 +129,48 @@ fn schedule_no_future_occurrence() -> HttpResponse {
     )
 }
 
+// Only malformed JSON (400) becomes a field-specific diagnostic. Preserve
+// extraction errors such as unsupported media types and oversized bodies.
+fn edit_body<T>(req: Result<web::Json<T>>) -> Result<Option<T>> {
+    match req {
+        Ok(req) => Ok(Some(req.into_inner())),
+        Err(error) if error.as_response_error().status_code() == StatusCode::BAD_REQUEST => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+// Single-field edits have a stable error code for missing schedules. The
+// general PATCH endpoint instead includes the schedule ID in its 404 body.
+fn edit_response(
+    operation: &str,
+    result: std::io::Result<Option<ScheduleEntry>>,
+    rejection: impl FnOnce(&SchedulePatchRejection) -> Option<HttpResponse>,
+) -> Result<HttpResponse> {
+    match result {
+        Ok(Some(schedule)) => Ok(HttpResponse::Ok().json(ScheduleView::from(schedule))),
+        Ok(None) => Ok(schedule_edit_not_found()),
+        Err(error) => error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<SchedulePatchRejection>())
+            .and_then(rejection)
+            .ok_or_else(|| internal_server_error(operation, error)),
+    }
+}
+
+fn trigger_changed(message: &str) -> HttpResponse {
+    json_error_with_code(StatusCode::CONFLICT, "schedule_trigger_changed", message)
+}
+
 /// `PATCH /api/v1/schedules/{schedule_id}/name`
 pub async fn rename_schedule(
     state: web::Data<AppState>,
     path: web::Path<String>,
     req: Result<web::Json<RenameScheduleRequest>>,
 ) -> Result<HttpResponse> {
-    let name = match req {
-        Ok(req) => {
-            let RenameScheduleRequest::Title { name } = req.into_inner();
-            normalize_optional_name(Some(&name))
-        }
-        Err(error) if error.as_response_error().status_code() == StatusCode::BAD_REQUEST => None,
-        Err(error) => return Err(error),
-    };
+    let name = edit_body(req)?
+        .and_then(|RenameScheduleRequest::Title { name }| normalize_optional_name(Some(&name)));
     let Some(name) = name else {
         return Ok(json_error_with_code(
             StatusCode::BAD_REQUEST,
@@ -154,12 +183,8 @@ pub async fn rename_schedule(
     let updated = state
         .schedule_store
         .patch_schedule(&id, Some(name), None, None, None)
-        .await
-        .map_err(|error| internal_server_error("rename schedule", error))?;
-    match updated {
-        Some(schedule) => Ok(HttpResponse::Ok().json(ScheduleView::from(schedule))),
-        None => Ok(schedule_edit_not_found()),
-    }
+        .await;
+    edit_response("rename schedule", updated, |_| None)
 }
 
 fn invalid_schedule_interval() -> HttpResponse {
@@ -176,36 +201,23 @@ pub async fn set_schedule_interval(
     path: web::Path<String>,
     req: Result<web::Json<SetScheduleIntervalRequest>>,
 ) -> Result<HttpResponse> {
-    let SetScheduleIntervalRequest::Period { every_seconds } = match req {
-        Ok(req) => req.into_inner(),
-        Err(error) if error.as_response_error().status_code() == StatusCode::BAD_REQUEST => {
-            return Ok(invalid_schedule_interval());
-        }
-        Err(error) => return Err(error),
+    let Some(SetScheduleIntervalRequest::Period { every_seconds }) = edit_body(req)? else {
+        return Ok(invalid_schedule_interval());
     };
-    match state
+    let updated = state
         .schedule_store
         .patch_interval_period(&path, every_seconds)
-        .await
-    {
-        Ok(Some(schedule)) => Ok(HttpResponse::Ok().json(ScheduleView::from(schedule))),
-        Ok(None) => Ok(schedule_edit_not_found()),
-        Err(error) => match error
-            .get_ref()
-            .and_then(|cause| cause.downcast_ref::<SchedulePatchRejection>())
-        {
-            Some(SchedulePatchRejection::InvalidInterval) => Ok(invalid_schedule_interval()),
-            Some(SchedulePatchRejection::TriggerChanged) => Ok(json_error_with_code(
-                StatusCode::CONFLICT,
-                "schedule_trigger_changed",
-                "Schedule no longer uses an Interval trigger",
-            )),
-            Some(
-                SchedulePatchRejection::NoFutureOccurrence | SchedulePatchRejection::InvalidWindow,
-            ) => Ok(schedule_no_future_occurrence()),
-            _ => Err(internal_server_error("change schedule interval", error)),
-        },
-    }
+        .await;
+    edit_response("change schedule interval", updated, |reason| match reason {
+        SchedulePatchRejection::InvalidInterval => Some(invalid_schedule_interval()),
+        SchedulePatchRejection::TriggerChanged => Some(trigger_changed(
+            "Schedule no longer uses an Interval trigger",
+        )),
+        SchedulePatchRejection::NoFutureOccurrence | SchedulePatchRejection::InvalidWindow => {
+            Some(schedule_no_future_occurrence())
+        }
+        _ => None,
+    })
 }
 
 fn invalid_schedule_cron() -> HttpResponse {
@@ -222,37 +234,25 @@ pub async fn set_schedule_cron_expression(
     path: web::Path<String>,
     req: Result<web::Json<SetScheduleCronExpressionRequest>>,
 ) -> Result<HttpResponse> {
-    let SetScheduleCronExpressionRequest::Expression { expr } = match req {
-        Ok(req) => req.into_inner(),
-        Err(error) if error.as_response_error().status_code() == StatusCode::BAD_REQUEST => {
-            return Ok(invalid_schedule_cron());
-        }
-        Err(error) => return Err(error),
+    let Some(SetScheduleCronExpressionRequest::Expression { expr }) = edit_body(req)? else {
+        return Ok(invalid_schedule_cron());
     };
-    match state
+    let updated = state
         .schedule_store
         .patch_cron_expression(&path, expr)
-        .await
-    {
-        Ok(Some(schedule)) => Ok(HttpResponse::Ok().json(ScheduleView::from(schedule))),
-        Ok(None) => Ok(schedule_edit_not_found()),
-        Err(error) => match error
-            .get_ref()
-            .and_then(|cause| cause.downcast_ref::<SchedulePatchRejection>())
-        {
-            Some(SchedulePatchRejection::InvalidCronExpression) => Ok(invalid_schedule_cron()),
-            Some(SchedulePatchRejection::TriggerChanged) => Ok(json_error_with_code(
-                StatusCode::CONFLICT,
-                "schedule_trigger_changed",
+        .await;
+    edit_response(
+        "change schedule Cron expression",
+        updated,
+        |reason| match reason {
+            SchedulePatchRejection::InvalidCronExpression => Some(invalid_schedule_cron()),
+            SchedulePatchRejection::TriggerChanged => Some(trigger_changed(
                 "Schedule no longer uses an editable Cron trigger",
             )),
-            Some(SchedulePatchRejection::NoFutureOccurrence) => Ok(schedule_no_future_occurrence()),
-            _ => Err(internal_server_error(
-                "change schedule Cron expression",
-                error,
-            )),
+            SchedulePatchRejection::NoFutureOccurrence => Some(schedule_no_future_occurrence()),
+            _ => None,
         },
-    }
+    )
 }
 
 fn invalid_schedule_once_at() -> HttpResponse {
@@ -269,44 +269,32 @@ pub async fn set_schedule_once_at(
     path: web::Path<String>,
     req: Result<web::Json<SetScheduleOnceAtRequest>>,
 ) -> Result<HttpResponse> {
-    let SetScheduleOnceAtRequest::Instant { at } = match req {
-        Ok(req) => req.into_inner(),
-        Err(error) if error.as_response_error().status_code() == StatusCode::BAD_REQUEST => {
-            return Ok(invalid_schedule_once_at());
-        }
-        Err(error) => return Err(error),
+    let Some(SetScheduleOnceAtRequest::Instant { at }) = edit_body(req)? else {
+        return Ok(invalid_schedule_once_at());
     };
     let Ok(at) = DateTime::parse_from_rfc3339(&at) else {
         return Ok(invalid_schedule_once_at());
     };
-    match state
+    let updated = state
         .schedule_store
         .patch_once_at(&path, at.with_timezone(&Utc))
-        .await
-    {
-        Ok(Some(schedule)) => Ok(HttpResponse::Ok().json(ScheduleView::from(schedule))),
-        Ok(None) => Ok(schedule_edit_not_found()),
-        Err(error) => match error
-            .get_ref()
-            .and_then(|cause| cause.downcast_ref::<SchedulePatchRejection>())
-        {
-            Some(SchedulePatchRejection::TriggerChanged) => Ok(json_error_with_code(
-                StatusCode::CONFLICT,
-                "schedule_trigger_changed",
+        .await;
+    edit_response(
+        "change schedule once timestamp",
+        updated,
+        |reason| match reason {
+            SchedulePatchRejection::TriggerChanged => Some(trigger_changed(
                 "Schedule no longer uses an editable Once trigger",
             )),
-            Some(SchedulePatchRejection::OnceNotPending) => Ok(json_error_with_code(
+            SchedulePatchRejection::OnceNotPending => Some(json_error_with_code(
                 StatusCode::CONFLICT,
                 "schedule_once_not_pending",
                 "One-time occurrence is no longer pending",
             )),
-            Some(SchedulePatchRejection::NoFutureOccurrence) => Ok(schedule_no_future_occurrence()),
-            _ => Err(internal_server_error(
-                "change schedule once timestamp",
-                error,
-            )),
+            SchedulePatchRejection::NoFutureOccurrence => Some(schedule_no_future_occurrence()),
+            _ => None,
         },
-    }
+    )
 }
 
 /// `PATCH /api/v1/schedules/{schedule_id}/daily-time`
@@ -364,38 +352,24 @@ async fn set_schedule_clock_time(
     };
     let invalid_time =
         || json_error_with_code(StatusCode::BAD_REQUEST, invalid_code, invalid_message);
-    let SetScheduleClockTimeRequest::Clock {
+    let Some(SetScheduleClockTimeRequest::Clock {
         hour,
         minute,
         second,
-    } = match req {
-        Ok(req) => req.into_inner(),
-        Err(error) if error.as_response_error().status_code() == StatusCode::BAD_REQUEST => {
-            return Ok(invalid_time());
-        }
-        Err(error) => return Err(error),
+    }) = edit_body(req)?
+    else {
+        return Ok(invalid_time());
     };
-    match state
+    let updated = state
         .schedule_store
         .patch_calendar_time(&path, kind, hour, minute, second)
-        .await
-    {
-        Ok(Some(schedule)) => Ok(HttpResponse::Ok().json(ScheduleView::from(schedule))),
-        Ok(None) => Ok(schedule_edit_not_found()),
-        Err(error) => match error
-            .get_ref()
-            .and_then(|cause| cause.downcast_ref::<SchedulePatchRejection>())
-        {
-            Some(SchedulePatchRejection::InvalidClockTime) => Ok(invalid_time()),
-            Some(SchedulePatchRejection::TriggerChanged) => Ok(json_error_with_code(
-                StatusCode::CONFLICT,
-                "schedule_trigger_changed",
-                changed_message,
-            )),
-            Some(SchedulePatchRejection::NoFutureOccurrence) => Ok(schedule_no_future_occurrence()),
-            _ => Err(internal_server_error(operation, error)),
-        },
-    }
+        .await;
+    edit_response(operation, updated, |reason| match reason {
+        SchedulePatchRejection::InvalidClockTime => Some(invalid_time()),
+        SchedulePatchRejection::TriggerChanged => Some(trigger_changed(changed_message)),
+        SchedulePatchRejection::NoFutureOccurrence => Some(schedule_no_future_occurrence()),
+        _ => None,
+    })
 }
 
 fn invalid_schedule_prompt() -> HttpResponse {
@@ -412,33 +386,22 @@ pub async fn set_schedule_prompt(
     path: web::Path<String>,
     req: Result<web::Json<SetSchedulePromptRequest>>,
 ) -> Result<HttpResponse> {
-    let SetSchedulePromptRequest::Prompt { task_message } = match req {
-        Ok(req) => req.into_inner(),
-        Err(error) if error.as_response_error().status_code() == StatusCode::BAD_REQUEST => {
-            return Ok(invalid_schedule_prompt());
-        }
-        Err(error) => return Err(error),
+    let Some(SetSchedulePromptRequest::Prompt { task_message }) = edit_body(req)? else {
+        return Ok(invalid_schedule_prompt());
     };
-    match state
+    let updated = state
         .schedule_store
         .patch_task_prompt(&path, task_message)
-        .await
-    {
-        Ok(Some(schedule)) => Ok(HttpResponse::Ok().json(ScheduleView::from(schedule))),
-        Ok(None) => Ok(schedule_edit_not_found()),
-        Err(error) => match error
-            .get_ref()
-            .and_then(|cause| cause.downcast_ref::<SchedulePatchRejection>())
-        {
-            Some(SchedulePatchRejection::InvalidPrompt) => Ok(invalid_schedule_prompt()),
-            Some(SchedulePatchRejection::PromptChanged) => Ok(json_error_with_code(
-                StatusCode::CONFLICT,
-                "schedule_prompt_changed",
-                "Schedule no longer has an editable task prompt",
-            )),
-            _ => Err(internal_server_error("change schedule prompt", error)),
-        },
-    }
+        .await;
+    edit_response("change schedule prompt", updated, |reason| match reason {
+        SchedulePatchRejection::InvalidPrompt => Some(invalid_schedule_prompt()),
+        SchedulePatchRejection::PromptChanged => Some(json_error_with_code(
+            StatusCode::CONFLICT,
+            "schedule_prompt_changed",
+            "Schedule no longer has an editable task prompt",
+        )),
+        _ => None,
+    })
 }
 
 /// `DELETE /api/v1/schedules/{schedule_id}`
@@ -469,7 +432,9 @@ pub async fn run_now(state: web::Data<AppState>, path: web::Path<String>) -> Res
     if let Err(response) = validate_workflow_target(&schedule.trigger, &schedule.run_config) {
         return Ok(*response);
     }
-    if let Err(response) = validate_auto_execute_run_config(&state, &schedule.run_config).await {
+    if let Err(response) =
+        validate_auto_execute_run_config(&state, schedule.run_config.clone()).await
+    {
         return Ok(*response);
     }
     let submitted = match state
@@ -556,10 +521,7 @@ pub async fn cancel_schedule_run(
 pub(in crate::handlers::agent::schedules) fn normalize_optional_name(
     value: Option<&str>,
 ) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(ToString::to_string)
+    value.and_then(bamboo_domain::trim_nonempty_owned)
 }
 
 #[cfg(test)]
@@ -574,10 +536,11 @@ mod tests {
 
     #[cfg(test)]
     mod http_tests {
+        use crate::test_http::TestApp as _;
         use actix_web::{
             dev::{Service, ServiceResponse},
             http::StatusCode,
-            test, web, App,
+            test,
         };
         use serde_json::Value;
         use tempfile::tempdir;
@@ -606,14 +569,9 @@ mod tests {
             let records = store.list_run_records_for_schedule(schedule_id).await;
             let mut expected = serde_json::to_value(ScheduleView::from(previous)).unwrap();
             let uri = format!("/api/v1/schedules/{schedule_id}");
-            let response = test::call_service(
-                app,
-                test::TestRequest::patch()
-                    .uri(&uri)
-                    .set_json(serde_json::json!({ "name": format!("  {name}\t") }))
-                    .to_request(),
-            )
-            .await;
+            let response = app
+                .patch_json(&uri, serde_json::json!({ "name": format!("  {name}\t") }))
+                .await;
             assert_eq!(response.status(), StatusCode::OK);
             let renamed: Value = test::read_body_json(response).await;
             assert!(renamed["updated_at"].is_string());
@@ -622,25 +580,14 @@ mod tests {
             assert_eq!(renamed, expected);
             let persisted = tokio::fs::read(store.index_path()).await.unwrap();
 
-            let repeated = test::call_service(
-                app,
-                test::TestRequest::patch()
-                    .uri(&uri)
-                    .set_json(serde_json::json!({ "name": name }))
-                    .to_request(),
-            )
-            .await;
+            let repeated = app
+                .patch_json(&uri, serde_json::json!({ "name": name }))
+                .await;
             assert_eq!(repeated.status(), StatusCode::OK);
             let repeated: Value = test::read_body_json(repeated).await;
             assert_eq!(repeated, renamed);
 
-            let listed: Value = test::call_and_read_body_json(
-                app,
-                test::TestRequest::get()
-                    .uri("/api/v1/schedules")
-                    .to_request(),
-            )
-            .await;
+            let listed: Value = app.get_json("/api/v1/schedules").await;
             assert_eq!(listed["schedules"][0], renamed);
             assert_eq!(
                 store.list_run_records_for_schedule(schedule_id).await,
@@ -667,7 +614,7 @@ mod tests {
         async fn rename_schedule_route_changes_only_the_exact_saved_title() {
             let temp_dir = tempdir().unwrap();
             bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-            let state = web::Data::new(AppState::new(temp_dir.path().to_path_buf()).await.unwrap());
+            let state = AppState::test_data(temp_dir.path()).await;
             let store = &state.schedule_store;
             let at = chrono::Utc::now() + chrono::Duration::hours(2);
             let trigger = ScheduleTrigger::Once { at };
@@ -693,12 +640,7 @@ mod tests {
                 .create_schedule(schedule.name.clone(), trigger, false, config)
                 .await
                 .unwrap();
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
             let uri = format!("/api/v1/schedules/{}/name", schedule.id);
             let saved = tokio::fs::read(store.index_path()).await.unwrap();
 
@@ -710,28 +652,19 @@ mod tests {
                 serde_json::json!({ "name": "Mixed update", "enabled": true }),
                 serde_json::json!(["Positional title"]),
             ] {
-                let response = test::call_service(
-                    &app,
-                    test::TestRequest::patch()
-                        .uri(&uri)
-                        .set_json(payload)
-                        .to_request(),
-                )
-                .await;
+                let response = app.patch_json(&uri, payload).await;
                 assert_eq!(response.status(), StatusCode::BAD_REQUEST);
                 let body: Value = test::read_body_json(response).await;
                 assert_eq!(body["error"]["type"], "api_error");
                 assert_eq!(body["error"]["code"], "invalid_schedule_name");
             }
 
-            let missing = test::call_service(
-                &app,
-                test::TestRequest::patch()
-                    .uri("/api/v1/schedules/unknown-schedule/name")
-                    .set_json(serde_json::json!({ "name": "Valid title" }))
-                    .to_request(),
-            )
-            .await;
+            let missing = app
+                .patch_json(
+                    "/api/v1/schedules/unknown-schedule/name",
+                    serde_json::json!({ "name": "Valid title" }),
+                )
+                .await;
             assert_eq!(missing.status(), StatusCode::NOT_FOUND);
             let body: Value = test::read_body_json(missing).await;
             assert_eq!(body["error"]["type"], "api_error");
@@ -743,14 +676,9 @@ mod tests {
             );
             assert_eq!(tokio::fs::read(store.index_path()).await.unwrap(), saved);
 
-            let response = test::call_service(
-                &app,
-                test::TestRequest::patch()
-                    .uri(&uri)
-                    .set_json(serde_json::json!({ "name": "  新しい名前  \t" }))
-                    .to_request(),
-            )
-            .await;
+            let response = app
+                .patch_json(&uri, serde_json::json!({ "name": "  新しい名前  \t" }))
+                .await;
             assert_eq!(response.status(), StatusCode::OK);
             let renamed: Value = test::read_body_json(response).await;
             assert!(renamed["updated_at"].is_string());
@@ -776,7 +704,7 @@ mod tests {
         async fn set_schedule_interval_preserves_saved_fields_and_queued_run() {
             let temp_dir = tempdir().unwrap();
             bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-            let state = web::Data::new(AppState::new(temp_dir.path().to_path_buf()).await.unwrap());
+            let state = AppState::test_data(temp_dir.path()).await;
             let store = &state.schedule_store;
             let anchor = chrono::Utc::now() - chrono::Duration::hours(1);
             let occurrence = anchor + chrono::Duration::hours(2);
@@ -819,20 +747,13 @@ mod tests {
             assert_eq!(records[0].status, ScheduleRunStatus::Queued);
             assert_eq!(records[0].run_id, claimed[0].run_id);
 
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
-            let response = test::call_service(
-                &app,
-                test::TestRequest::patch()
-                    .uri(&format!("/api/v1/schedules/{}/interval", schedule.id))
-                    .set_json(serde_json::json!({ "every_seconds": 1800 }))
-                    .to_request(),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
+            let response = app
+                .patch_json(
+                    &format!("/api/v1/schedules/{}/interval", schedule.id),
+                    serde_json::json!({ "every_seconds": 1800 }),
+                )
+                .await;
             assert_eq!(response.status(), StatusCode::OK);
             let edited: Value = test::read_body_json(response).await;
             let mut expected = serde_json::to_value(ScheduleView::from(before)).unwrap();
@@ -865,7 +786,7 @@ mod tests {
         async fn set_schedule_interval_keeps_exhausted_and_incompatible_rows_intact() {
             let temp_dir = tempdir().unwrap();
             bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-            let state = web::Data::new(AppState::new(temp_dir.path().to_path_buf()).await.unwrap());
+            let state = AppState::test_data(temp_dir.path()).await;
             let store = &state.schedule_store;
             let occurrence = chrono::Utc::now() + chrono::Duration::hours(2);
             let schedule = store
@@ -895,12 +816,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
             let saved = tokio::fs::read(store.index_path()).await.unwrap();
             let cases = [
                 (
@@ -941,39 +857,30 @@ mod tests {
                 ),
             ];
             for (id, payload, status, code) in cases {
-                let response = test::call_service(
-                    &app,
-                    test::TestRequest::patch()
-                        .uri(&format!("/api/v1/schedules/{id}/interval"))
-                        .set_json(payload)
-                        .to_request(),
-                )
-                .await;
+                let response = app
+                    .patch_json(&format!("/api/v1/schedules/{id}/interval"), payload)
+                    .await;
                 assert_eq!(response.status(), status);
                 let body: Value = test::read_body_json(response).await;
                 assert_eq!(body["error"]["type"], "api_error");
                 assert_eq!(body["error"]["code"], code);
             }
-            let missing = test::call_service(
-                &app,
-                test::TestRequest::patch()
-                    .uri("/api/v1/schedules/missing/interval")
-                    .set_json(serde_json::json!({"every_seconds": 30}))
-                    .to_request(),
-            )
-            .await;
+            let missing = app
+                .patch_json(
+                    "/api/v1/schedules/missing/interval",
+                    serde_json::json!({"every_seconds": 30}),
+                )
+                .await;
             assert_eq!(missing.status(), StatusCode::NOT_FOUND);
             let body: Value = test::read_body_json(missing).await;
             assert_eq!(body["error"]["code"], "schedule_not_found");
 
-            let repeated = test::call_service(
-                &app,
-                test::TestRequest::patch()
-                    .uri(&format!("/api/v1/schedules/{}/interval", schedule.id))
-                    .set_json(serde_json::json!({"every_seconds": 900}))
-                    .to_request(),
-            )
-            .await;
+            let repeated = app
+                .patch_json(
+                    &format!("/api/v1/schedules/{}/interval", schedule.id),
+                    serde_json::json!({"every_seconds": 900}),
+                )
+                .await;
             assert_eq!(repeated.status(), StatusCode::OK);
             let repeated: Value = test::read_body_json(repeated).await;
             assert_eq!(
@@ -991,7 +898,7 @@ mod tests {
 
             let temp_dir = tempdir().unwrap();
             bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-            let state = web::Data::new(AppState::new(temp_dir.path().to_path_buf()).await.unwrap());
+            let state = AppState::test_data(temp_dir.path()).await;
             let store = &state.schedule_store;
             let day = (Utc::now() + Duration::days(3)).date_naive();
             let occurrence = day.and_hms_opt(2, 0, 0).unwrap().and_utc();
@@ -1038,21 +945,11 @@ mod tests {
             assert_eq!(records[0].run_id, claims[0].run_id);
             assert_eq!(records[0].status, ScheduleRunStatus::Queued);
 
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
             let uri = format!("/api/v1/schedules/{}/daily-time", entry.id);
-            let response = test::call_service(
-                &app,
-                test::TestRequest::patch()
-                    .uri(&uri)
-                    .set_json(serde_json::json!({"hour":9,"minute":45,"second":7}))
-                    .to_request(),
-            )
-            .await;
+            let response = app
+                .patch_json(&uri, serde_json::json!({"hour":9,"minute":45,"second":7}))
+                .await;
             assert_eq!(response.status(), StatusCode::OK);
             let view: Value = test::read_body_json(response).await;
             let saved = store.get_schedule(&entry.id).await.unwrap();
@@ -1141,14 +1038,9 @@ mod tests {
                 .unwrap();
             drop(seed);
 
-            let state = web::Data::new(AppState::new(temp_dir.path().to_path_buf()).await.unwrap());
+            let state = AppState::test_data(temp_dir.path()).await;
             let store = &state.schedule_store;
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
             for (id, (start, expected_fire)) in ids.into_iter().zip(windows) {
                 let saved = store.get_schedule(&id).await.unwrap();
                 assert_eq!(
@@ -1162,14 +1054,9 @@ mod tests {
                 assert_eq!(saved.state.next_fire_at, Some(start));
                 let uri = format!("/api/v1/schedules/{id}/daily-time");
                 let before = tokio::fs::read(store.index_path()).await.unwrap();
-                let noop = test::call_service(
-                    &app,
-                    test::TestRequest::patch()
-                        .uri(&uri)
-                        .set_json(serde_json::json!({"hour":9,"minute":0,"second":0}))
-                        .to_request(),
-                )
-                .await;
+                let noop = app
+                    .patch_json(&uri, serde_json::json!({"hour":9,"minute":0,"second":0}))
+                    .await;
                 assert_eq!(noop.status(), StatusCode::OK);
                 assert_eq!(
                     test::read_body_json::<Value, _>(noop).await,
@@ -1177,14 +1064,9 @@ mod tests {
                 );
                 assert_eq!(tokio::fs::read(store.index_path()).await.unwrap(), before);
 
-                let edited = test::call_service(
-                    &app,
-                    test::TestRequest::patch()
-                        .uri(&uri)
-                        .set_json(serde_json::json!({"hour":10,"minute":15,"second":19}))
-                        .to_request(),
-                )
-                .await;
+                let edited = app
+                    .patch_json(&uri, serde_json::json!({"hour":10,"minute":15,"second":19}))
+                    .await;
                 assert_eq!(edited.status(), StatusCode::OK);
                 let view: Value = test::read_body_json(edited).await;
                 let mut expected = serde_json::to_value(ScheduleView::from(saved)).unwrap();
@@ -1295,14 +1177,9 @@ mod tests {
                 .unwrap();
             drop(seed);
 
-            let state = web::Data::new(AppState::new(temp_dir.path().to_path_buf()).await.unwrap());
+            let state = AppState::test_data(temp_dir.path()).await;
             let store = &state.schedule_store;
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
             let saved = tokio::fs::read(store.index_path()).await.unwrap();
             let ended_uri = format!("/api/v1/schedules/{}/daily-time", ended.id);
             for payload in [
@@ -1352,27 +1229,23 @@ mod tests {
                 ),
                 ("missing", StatusCode::NOT_FOUND, "schedule_not_found"),
             ] {
-                let response = test::call_service(
-                    &app,
-                    test::TestRequest::patch()
-                        .uri(&format!("/api/v1/schedules/{id}/daily-time"))
-                        .set_json(serde_json::json!({"hour":9,"minute":0,"second":0}))
-                        .to_request(),
-                )
-                .await;
+                let response = app
+                    .patch_json(
+                        &format!("/api/v1/schedules/{id}/daily-time"),
+                        serde_json::json!({"hour":9,"minute":0,"second":0}),
+                    )
+                    .await;
                 assert_eq!(response.status(), status, "{id}");
                 let body: Value = test::read_body_json(response).await;
                 assert_eq!(body["error"]["type"], "api_error");
                 assert_eq!(body["error"]["code"], code);
             }
-            let noop = test::call_service(
-                &app,
-                test::TestRequest::patch()
-                    .uri(&ended_uri)
-                    .set_json(serde_json::json!({"hour":10,"minute":0,"second":0}))
-                    .to_request(),
-            )
-            .await;
+            let noop = app
+                .patch_json(
+                    &ended_uri,
+                    serde_json::json!({"hour":10,"minute":0,"second":0}),
+                )
+                .await;
             assert_eq!(noop.status(), StatusCode::OK);
             assert_eq!(
                 test::read_body_json::<Value, _>(noop).await,
@@ -1391,7 +1264,7 @@ mod tests {
 
             let temp_dir = tempdir().unwrap();
             bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-            let state = web::Data::new(AppState::new(temp_dir.path().to_path_buf()).await.unwrap());
+            let state = AppState::test_data(temp_dir.path()).await;
             let store = &state.schedule_store;
             let day = (Utc::now() + Duration::days(3)).date_naive();
             let until_monday = i64::from((7 - day.weekday().num_days_from_monday()) % 7);
@@ -1445,20 +1318,13 @@ mod tests {
             assert_eq!(records[0].run_id, claims[0].run_id);
             assert_eq!(records[0].status, ScheduleRunStatus::Queued);
 
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
-            let response = test::call_service(
-                &app,
-                test::TestRequest::patch()
-                    .uri(&format!("/api/v1/schedules/{}/weekly-time", entry.id))
-                    .set_json(serde_json::json!({"hour":9,"minute":45,"second":7}))
-                    .to_request(),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
+            let response = app
+                .patch_json(
+                    &format!("/api/v1/schedules/{}/weekly-time", entry.id),
+                    serde_json::json!({"hour":9,"minute":45,"second":7}),
+                )
+                .await;
             assert_eq!(response.status(), StatusCode::OK);
             let view: Value = test::read_body_json(response).await;
             let saved = store.get_schedule(&entry.id).await.unwrap();
@@ -1566,14 +1432,9 @@ mod tests {
                 .unwrap();
             drop(seed);
 
-            let state = web::Data::new(AppState::new(temp_dir.path().to_path_buf()).await.unwrap());
+            let state = AppState::test_data(temp_dir.path()).await;
             let store = &state.schedule_store;
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
             let saved = tokio::fs::read(store.index_path()).await.unwrap();
             let ended = store.get_schedule(&ended.id).await.unwrap();
             let uri = |id| format!("/api/v1/schedules/{id}/weekly-time");
@@ -1627,27 +1488,23 @@ mod tests {
                 ),
                 ("missing", 10, StatusCode::NOT_FOUND, "schedule_not_found"),
             ] {
-                let response = test::call_service(
-                    &app,
-                    test::TestRequest::patch()
-                        .uri(&uri(id))
-                        .set_json(serde_json::json!({"hour":hour,"minute":0,"second":0}))
-                        .to_request(),
-                )
-                .await;
+                let response = app
+                    .patch_json(
+                        &uri(id),
+                        serde_json::json!({"hour":hour,"minute":0,"second":0}),
+                    )
+                    .await;
                 assert_eq!(response.status(), status, "{id}");
                 let body: Value = test::read_body_json(response).await;
                 assert_eq!(body["error"]["type"], "api_error");
                 assert_eq!(body["error"]["code"], code);
             }
-            let noop = test::call_service(
-                &app,
-                test::TestRequest::patch()
-                    .uri(&uri(ended.id.as_str()))
-                    .set_json(serde_json::json!({"hour":10,"minute":0,"second":0}))
-                    .to_request(),
-            )
-            .await;
+            let noop = app
+                .patch_json(
+                    &uri(ended.id.as_str()),
+                    serde_json::json!({"hour":10,"minute":0,"second":0}),
+                )
+                .await;
             assert_eq!(noop.status(), StatusCode::OK);
             assert_eq!(
                 test::read_body_json::<Value, _>(noop).await,
@@ -1665,7 +1522,7 @@ mod tests {
 
             let temp_dir = tempdir().unwrap();
             bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-            let state = web::Data::new(AppState::new(temp_dir.path().to_path_buf()).await.unwrap());
+            let state = AppState::test_data(temp_dir.path()).await;
             let store = &state.schedule_store;
             let year = Utc::now().year() + 1;
             let january = Utc.with_ymd_and_hms(year, 1, 31, 2, 0, 0).single().unwrap();
@@ -1717,20 +1574,13 @@ mod tests {
             assert_eq!(records[0].run_id, claims[0].run_id);
             assert_eq!(records[0].status, ScheduleRunStatus::Queued);
 
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
-            let response = test::call_service(
-                &app,
-                test::TestRequest::patch()
-                    .uri(&format!("/api/v1/schedules/{}/monthly-time", entry.id))
-                    .set_json(serde_json::json!({"hour":9,"minute":45,"second":7}))
-                    .to_request(),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
+            let response = app
+                .patch_json(
+                    &format!("/api/v1/schedules/{}/monthly-time", entry.id),
+                    serde_json::json!({"hour":9,"minute":45,"second":7}),
+                )
+                .await;
             assert_eq!(response.status(), StatusCode::OK);
             let view: Value = test::read_body_json(response).await;
             let saved = store.get_schedule(&entry.id).await.unwrap();
@@ -1866,14 +1716,9 @@ mod tests {
                 .unwrap();
             drop(seed);
 
-            let state = web::Data::new(AppState::new(temp_dir.path().to_path_buf()).await.unwrap());
+            let state = AppState::test_data(temp_dir.path()).await;
             let store = &state.schedule_store;
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
             let saved = tokio::fs::read(store.index_path()).await.unwrap();
             let ended = store.get_schedule(&ended.id).await.unwrap();
             let uri = |id| format!("/api/v1/schedules/{id}/monthly-time");
@@ -1937,27 +1782,23 @@ mod tests {
                         )
                     }))
             {
-                let response = test::call_service(
-                    &app,
-                    test::TestRequest::patch()
-                        .uri(&uri(id))
-                        .set_json(serde_json::json!({"hour":hour,"minute":0,"second":0}))
-                        .to_request(),
-                )
-                .await;
+                let response = app
+                    .patch_json(
+                        &uri(id),
+                        serde_json::json!({"hour":hour,"minute":0,"second":0}),
+                    )
+                    .await;
                 assert_eq!(response.status(), status, "{id}");
                 let body: Value = test::read_body_json(response).await;
                 assert_eq!(body["error"]["type"], "api_error");
                 assert_eq!(body["error"]["code"], code);
             }
-            let noop = test::call_service(
-                &app,
-                test::TestRequest::patch()
-                    .uri(&uri(ended.id.as_str()))
-                    .set_json(serde_json::json!({"hour":10,"minute":0,"second":0}))
-                    .to_request(),
-            )
-            .await;
+            let noop = app
+                .patch_json(
+                    &uri(ended.id.as_str()),
+                    serde_json::json!({"hour":10,"minute":0,"second":0}),
+                )
+                .await;
             assert_eq!(noop.status(), StatusCode::OK);
             assert_eq!(
                 test::read_body_json::<Value, _>(noop).await,
@@ -1996,7 +1837,7 @@ mod tests {
             let temp_dir = tempdir().unwrap();
             let home = temp_dir.path().to_path_buf();
             bamboo_config::paths::init_bamboo_dir(home.clone());
-            let state = web::Data::new(AppState::new(home.clone()).await.unwrap());
+            let state = AppState::test_data(home.clone()).await;
             let store = &state.schedule_store;
             let start = (chrono::Utc::now() + Duration::days(3))
                 .date_naive()
@@ -2062,12 +1903,7 @@ mod tests {
                     .any(|record| { &record.run_id == run_id && record.status == status }));
             }
 
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
             let before_edit = tokio::fs::read(store.index_path()).await.unwrap();
             let (status, exhausted) =
                 patch_cron_expression_request(&app, &entry.id, r#"{"expr":"  0 0 10 * * *\t"}"#)
@@ -2131,7 +1967,7 @@ mod tests {
             let temp_dir = tempdir().unwrap();
             let home = temp_dir.path().to_path_buf();
             bamboo_config::paths::init_bamboo_dir(home.clone());
-            let state = web::Data::new(AppState::new(home.clone()).await.unwrap());
+            let state = AppState::test_data(home.clone()).await;
             let store = &state.schedule_store;
             let start = (chrono::Utc::now() + Duration::days(3))
                 .date_naive()
@@ -2185,12 +2021,7 @@ mod tests {
                 .unwrap();
             assert_eq!(bounded.state.next_fire_at, Some(start));
 
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
             let persisted = tokio::fs::read(store.index_path()).await.unwrap();
             for body in [
                 "{",
@@ -2337,7 +2168,7 @@ mod tests {
                 .unwrap();
             drop(seed);
 
-            let state = web::Data::new(AppState::new(home.clone()).await.unwrap());
+            let state = AppState::test_data(home.clone()).await;
             let store = &state.schedule_store;
             let before = store.get_schedule(&entry.id).await.unwrap();
             assert!(!before.enabled);
@@ -2345,12 +2176,7 @@ mod tests {
             assert_eq!(before.state.next_fire_at, Some(start));
             let overdue = store.get_schedule(overdue_id).await.unwrap();
             assert_eq!(overdue.state.next_fire_at, Some(legacy_at));
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
 
             let previous_bytes = tokio::fs::read(store.index_path()).await.unwrap();
             let (status, body) =
@@ -2450,7 +2276,7 @@ mod tests {
             drop(seed);
 
             for run_status in [ScheduleRunStatus::Queued, ScheduleRunStatus::Running] {
-                let state = web::Data::new(AppState::new(home.clone()).await.unwrap());
+                let state = AppState::test_data(home.clone()).await;
                 let store = &state.schedule_store;
                 let before = store.get_schedule(&entry.id).await.unwrap();
                 assert!(Utc::now() < original_at);
@@ -2463,12 +2289,7 @@ mod tests {
                 assert_eq!(records[0].status, run_status);
                 let bytes = tokio::fs::read(store.index_path()).await.unwrap();
 
-                let app = test::init_service(
-                    App::new()
-                        .app_data(state.clone())
-                        .configure(configure_routes),
-                )
-                .await;
+                let app = crate::test_http::app(state.clone(), configure_routes).await;
                 for at in [original_at, original_at + Duration::hours(1)] {
                     let (status, body) = patch_once_at_request(
                         &app,
@@ -2499,7 +2320,7 @@ mod tests {
             let temp_dir = tempdir().unwrap();
             let home = temp_dir.path().to_path_buf();
             bamboo_config::paths::init_bamboo_dir(home.clone());
-            let state = web::Data::new(AppState::new(home).await.unwrap());
+            let state = AppState::test_data(home).await;
             let store = &state.schedule_store;
             let at = Utc::now() + Duration::hours(2);
             let interval = store
@@ -2514,12 +2335,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
             let bytes = tokio::fs::read(store.index_path()).await.unwrap();
             for payload in [
                 "[]",
@@ -2561,7 +2377,7 @@ mod tests {
 
             let temp_dir = tempdir().unwrap();
             bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-            let state = web::Data::new(AppState::new(temp_dir.path().to_path_buf()).await.unwrap());
+            let state = AppState::test_data(temp_dir.path()).await;
             let store = &state.schedule_store;
             let config = ScheduleRunConfig {
                 task_message: Some(OLD_PROMPT.into()),
@@ -2611,12 +2427,7 @@ mod tests {
             assert_eq!(claims.len(), 2);
             assert!(claims.iter().all(|claim| claim.run_config == config));
 
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
             for (id, previous_next) in [
                 (&once.id, None),
                 (&ended.id, None),
@@ -2637,10 +2448,10 @@ mod tests {
 
                 let uri = format!("/api/v1/schedules/{id}/prompt");
                 let request = || {
-                    test::TestRequest::patch()
-                        .uri(&uri)
-                        .set_json(serde_json::json!({ "task_message": NEW_PROMPT }))
-                        .to_request()
+                    crate::test_http::patch_json(
+                        &uri,
+                        serde_json::json!({ "task_message": NEW_PROMPT }),
+                    )
                 };
                 let response = test::call_service(&app, request()).await;
                 assert_eq!(response.status(), StatusCode::OK);
@@ -2691,7 +2502,7 @@ mod tests {
         async fn set_schedule_prompt_rejects_bad_payloads_and_uneditable_rows_without_writes() {
             let temp_dir = tempdir().unwrap();
             bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-            let state = web::Data::new(AppState::new(temp_dir.path().to_path_buf()).await.unwrap());
+            let state = AppState::test_data(temp_dir.path()).await;
             let store = &state.schedule_store;
             let trigger = ScheduleTrigger::Once {
                 at: chrono::Utc::now() + chrono::Duration::hours(2),
@@ -2737,12 +2548,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
             let saved = tokio::fs::read(store.index_path()).await.unwrap();
             let uri = format!("/api/v1/schedules/{}/prompt", task.id);
             for payload in [
@@ -2785,14 +2591,12 @@ mod tests {
                 ),
                 ("missing", StatusCode::NOT_FOUND, "schedule_not_found"),
             ] {
-                let response = test::call_service(
-                    &app,
-                    test::TestRequest::patch()
-                        .uri(&format!("/api/v1/schedules/{id}/prompt"))
-                        .set_json(serde_json::json!({ "task_message": "Edited prompt" }))
-                        .to_request(),
-                )
-                .await;
+                let response = app
+                    .patch_json(
+                        &format!("/api/v1/schedules/{id}/prompt"),
+                        serde_json::json!({ "task_message": "Edited prompt" }),
+                    )
+                    .await;
                 assert_eq!(response.status(), status);
                 let body: Value = test::read_body_json(response).await;
                 assert_eq!(body["error"]["type"], "api_error");
@@ -2808,7 +2612,7 @@ mod tests {
         async fn patch_schedule_disables_and_resumes_an_upcoming_schedule() {
             let temp_dir = tempdir().unwrap();
             bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-            let state = web::Data::new(AppState::new(temp_dir.path().to_path_buf()).await.unwrap());
+            let state = AppState::test_data(temp_dir.path()).await;
             let schedule = state
                 .schedule_store
                 .create_schedule(
@@ -2822,19 +2626,13 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let app =
-                test::init_service(App::new().app_data(state).configure(configure_routes)).await;
+            let app = crate::test_http::app(state, configure_routes).await;
             let uri = format!("/api/v1/schedules/{}", schedule.id);
 
             for enabled in [false, true, true] {
-                let response = test::call_service(
-                    &app,
-                    test::TestRequest::patch()
-                        .uri(&uri)
-                        .set_json(serde_json::json!({ "enabled": enabled }))
-                        .to_request(),
-                )
-                .await;
+                let response = app
+                    .patch_json(&uri, serde_json::json!({ "enabled": enabled }))
+                    .await;
                 assert_eq!(response.status(), StatusCode::OK);
                 let body: Value = test::read_body_json(response).await;
                 assert_eq!(body["id"], schedule.id);
@@ -2891,52 +2689,31 @@ mod tests {
                 schedule.id
             };
 
-            let state = web::Data::new(AppState::new(home.clone()).await.unwrap());
+            let state = AppState::test_data(home.clone()).await;
             let store = &state.schedule_store;
             let before = store.get_schedule(&schedule_id).await.unwrap();
             assert!(!before.enabled);
             assert_eq!(before.state.next_fire_at, None);
             assert_eq!(before.state.last_scheduled_at, Some(end_at));
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
             let uri = format!("/api/v1/schedules/{schedule_id}");
-            let disable = test::call_service(
-                &app,
-                test::TestRequest::patch()
-                    .uri(&uri)
-                    .set_json(serde_json::json!({ "enabled": false }))
-                    .to_request(),
-            )
-            .await;
+            let disable = app
+                .patch_json(&uri, serde_json::json!({ "enabled": false }))
+                .await;
             assert_eq!(disable.status(), StatusCode::OK);
             let disabled: Value = test::read_body_json(disable).await;
             let expected = serde_json::to_value(ScheduleView::from(before)).unwrap();
             assert_eq!(disabled, expected);
             let persisted = tokio::fs::read(store.index_path()).await.unwrap();
 
-            let enable = test::call_service(
-                &app,
-                test::TestRequest::patch()
-                    .uri(&uri)
-                    .set_json(serde_json::json!({ "enabled": true }))
-                    .to_request(),
-            )
-            .await;
+            let enable = app
+                .patch_json(&uri, serde_json::json!({ "enabled": true }))
+                .await;
             assert_eq!(enable.status(), StatusCode::CONFLICT);
             let error: Value = test::read_body_json(enable).await;
             assert_eq!(error["error"]["code"], "schedule_no_future_occurrence");
 
-            let listed: Value = test::call_and_read_body_json(
-                &app,
-                test::TestRequest::get()
-                    .uri("/api/v1/schedules")
-                    .to_request(),
-            )
-            .await;
+            let listed: Value = app.get_json("/api/v1/schedules").await;
             assert_eq!(listed["schedules"][0], disabled);
             let reopened = ScheduleStore::new(home).await.unwrap();
             let entry = reopened.get_schedule(&schedule_id).await.unwrap();
@@ -2956,7 +2733,7 @@ mod tests {
         async fn patch_schedule_cannot_reenable_a_consumed_once_schedule() {
             let temp_dir = tempdir().unwrap();
             bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-            let state = web::Data::new(AppState::new(temp_dir.path().to_path_buf()).await.unwrap());
+            let state = AppState::test_data(temp_dir.path()).await;
             let store = &state.schedule_store;
             let at = chrono::Utc::now() + chrono::Duration::hours(1);
             let schedule = store
@@ -2986,45 +2763,24 @@ mod tests {
                 .state
                 .next_fire_at
                 .is_none());
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
             let uri = format!("/api/v1/schedules/{}", schedule.id);
-            let disabled = test::call_service(
-                &app,
-                test::TestRequest::patch()
-                    .uri(&uri)
-                    .set_json(serde_json::json!({ "enabled": false }))
-                    .to_request(),
-            )
-            .await;
+            let disabled = app
+                .patch_json(&uri, serde_json::json!({ "enabled": false }))
+                .await;
             assert_eq!(disabled.status(), StatusCode::OK);
             let disabled_view: Value = test::read_body_json(disabled).await;
             assert_eq!(disabled_view["enabled"], false);
             assert!(disabled_view["state"]["next_fire_at"].is_null());
             let persisted = tokio::fs::read(store.index_path()).await.unwrap();
 
-            let enable = test::call_service(
-                &app,
-                test::TestRequest::patch()
-                    .uri(&uri)
-                    .set_json(serde_json::json!({ "enabled": true }))
-                    .to_request(),
-            )
-            .await;
+            let enable = app
+                .patch_json(&uri, serde_json::json!({ "enabled": true }))
+                .await;
             assert_eq!(enable.status(), StatusCode::CONFLICT);
             let error: Value = test::read_body_json(enable).await;
             assert_eq!(error["error"]["code"], "schedule_no_future_occurrence");
-            let listed: Value = test::call_and_read_body_json(
-                &app,
-                test::TestRequest::get()
-                    .uri("/api/v1/schedules")
-                    .to_request(),
-            )
-            .await;
+            let listed: Value = app.get_json("/api/v1/schedules").await;
             assert_eq!(listed["schedules"][0], disabled_view);
             let reopened = ScheduleStore::new(temp_dir.path().to_path_buf())
                 .await
@@ -3046,7 +2802,7 @@ mod tests {
         async fn patch_schedule_rejects_an_invalid_merged_window_without_changes() {
             let temp_dir = tempdir().unwrap();
             bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-            let state = web::Data::new(AppState::new(temp_dir.path().to_path_buf()).await.unwrap());
+            let state = AppState::test_data(temp_dir.path()).await;
             let store = &state.schedule_store;
             let start_at = chrono::Utc::now() + chrono::Duration::hours(4);
             let schedule = store
@@ -3066,26 +2822,19 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
             let persisted = tokio::fs::read(store.index_path()).await.unwrap();
 
-            let rejected = test::call_service(
-                &app,
-                test::TestRequest::patch()
-                    .uri(&format!("/api/v1/schedules/{}", schedule.id))
-                    .set_json(serde_json::json!({
+            let rejected = app
+                .patch_json(
+                    &format!("/api/v1/schedules/{}", schedule.id),
+                    serde_json::json!({
                         "end_at": start_at,
                         "enabled": false,
                         "name": "Rejected schedule"
-                    }))
-                    .to_request(),
-            )
-            .await;
+                    }),
+                )
+                .await;
             assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
             let error: Value = test::read_body_json(rejected).await;
             assert_eq!(error["error"]["code"], "invalid_schedule_window");
@@ -3093,13 +2842,7 @@ mod tests {
                 error["error"]["message"],
                 "start_at must be earlier than end_at"
             );
-            let listed: Value = test::call_and_read_body_json(
-                &app,
-                test::TestRequest::get()
-                    .uri("/api/v1/schedules")
-                    .to_request(),
-            )
-            .await;
+            let listed: Value = app.get_json("/api/v1/schedules").await;
             let reopened = ScheduleStore::new(temp_dir.path().to_path_buf())
                 .await
                 .unwrap();
@@ -3124,17 +2867,8 @@ mod tests {
         async fn delete_schedule_not_found_uses_canonical_error_envelope() {
             let temp_dir = tempdir().expect("tempdir");
             bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-            let state = web::Data::new(
-                AppState::new(temp_dir.path().to_path_buf())
-                    .await
-                    .expect("app state"),
-            );
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let state = AppState::test_data(temp_dir.path()).await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
 
             let resp = test::call_service(
                 &app,
@@ -3155,11 +2889,7 @@ mod tests {
         async fn cancel_schedule_run_reports_recorded_outcomes_and_rejects_unowned_runs() {
             let temp_dir = tempdir().expect("tempdir");
             bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-            let state = web::Data::new(
-                AppState::new(temp_dir.path().to_path_buf())
-                    .await
-                    .expect("app state"),
-            );
+            let state = AppState::test_data(temp_dir.path()).await;
             let store = &state.schedule_store;
             let schedule = store
                 .create_schedule(
@@ -3225,12 +2955,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
             let cancel = |schedule_id: &str, run_id: &str| {
                 test::TestRequest::post()
                     .uri(&format!(
@@ -3337,11 +3062,7 @@ mod tests {
             bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
             let project_path = tempdir().expect("Project path");
             let foreign_default = tempdir().expect("foreign global default");
-            let state = web::Data::new(
-                AppState::new(temp_dir.path().to_path_buf())
-                    .await
-                    .expect("app state"),
-            );
+            let state = AppState::test_data(temp_dir.path()).await;
             let project = state
                 .project_store
                 .create_with_project_path(
@@ -3355,28 +3076,21 @@ mod tests {
                 Some(bamboo_config::DefaultWorkAreaConfig {
                     path: Some(foreign_default.path().to_string_lossy().into_owned()),
                 });
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-            let response = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri("/api/v1/schedules")
-                    .set_json(serde_json::json!({
+            let response = app
+                .post_json(
+                    "/api/v1/schedules",
+                    serde_json::json!({
                         "name": "Project default",
                         "trigger": {"type": "interval", "every_seconds": 3600},
                         "run_config": {
                             "project_id": project.id,
                             "auto_execute": false
                         }
-                    }))
-                    .to_request(),
-            )
-            .await;
+                    }),
+                )
+                .await;
             assert_eq!(response.status(), StatusCode::OK);
             let schedules = state.schedule_store.list_schedules().await;
             assert_eq!(schedules.len(), 1);
@@ -3394,11 +3108,7 @@ mod tests {
         async fn run_now_rejects_archived_or_missing_project_before_run_creation() {
             let temp_dir = tempdir().expect("tempdir");
             bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-            let state = web::Data::new(
-                AppState::new(temp_dir.path().to_path_buf())
-                    .await
-                    .expect("app state"),
-            );
+            let state = AppState::test_data(temp_dir.path()).await;
             let project_path = tempdir().expect("Project path");
             let project = state
                 .project_store
@@ -3445,12 +3155,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
 
             for (schedule_id, expected) in [
                 (archived_schedule.id, StatusCode::CONFLICT),
@@ -3480,11 +3185,7 @@ mod tests {
             let temp_dir = tempdir().expect("tempdir");
             bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
             let project_path = tempdir().expect("Project path");
-            let state = web::Data::new(
-                AppState::new(temp_dir.path().to_path_buf())
-                    .await
-                    .expect("app state"),
-            );
+            let state = AppState::test_data(temp_dir.path()).await;
             let project = state
                 .project_store
                 .create_with_project_path(
@@ -3511,26 +3212,19 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
 
-            let response = test::call_service(
-                &app,
-                test::TestRequest::patch()
-                    .uri(&format!("/api/v1/schedules/{}", schedule.id))
-                    .set_json(serde_json::json!({
+            let response = app
+                .patch_json(
+                    &format!("/api/v1/schedules/{}", schedule.id),
+                    serde_json::json!({
                         "run_config": {
                             "task_message": "updated by an old client",
                             "auto_execute": false
                         }
-                    }))
-                    .to_request(),
-            )
-            .await;
+                    }),
+                )
+                .await;
             assert_eq!(response.status(), StatusCode::OK);
             let persisted = state
                 .schedule_store
@@ -3550,11 +3244,7 @@ mod tests {
             let temp_dir = tempdir().expect("tempdir");
             bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
             let workspace = tempdir().expect("workspace");
-            let state = web::Data::new(
-                AppState::new(temp_dir.path().to_path_buf())
-                    .await
-                    .expect("app state"),
-            );
+            let state = AppState::test_data(temp_dir.path()).await;
             let session_project = state
                 .project_store
                 .create("Schedule Project", None)
@@ -3564,37 +3254,28 @@ mod tests {
                 .create_with_bindings(
                     "Workspace Owner",
                     None,
-                    vec![bamboo_domain::WorkspaceBinding {
-                        path: workspace.path().to_string_lossy().into_owned(),
-                        label: None,
-                        git_common_dir: None,
-                    }],
+                    vec![bamboo_domain::WorkspaceBinding::path_only(
+                        workspace.path().to_string_lossy().into_owned(),
+                    )],
                 )
                 .expect("Workspace Owner");
-            let app = test::init_service(
-                App::new()
-                    .app_data(state.clone())
-                    .configure(configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state.clone(), configure_routes).await;
             let conflicting_run_config = serde_json::json!({
                 "project_id": session_project.id,
                 "workspace_path": workspace.path(),
                 "auto_execute": false
             });
 
-            let create = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri("/api/v1/schedules")
-                    .set_json(serde_json::json!({
+            let create = app
+                .post_json(
+                    "/api/v1/schedules",
+                    serde_json::json!({
                         "name": "Must not persist",
                         "trigger": {"type": "interval", "every_seconds": 3600},
                         "run_config": conflicting_run_config
-                    }))
-                    .to_request(),
-            )
-            .await;
+                    }),
+                )
+                .await;
             assert_eq!(create.status(), StatusCode::CONFLICT);
             assert!(state.schedule_store.list_schedules().await.is_empty());
 
@@ -3614,16 +3295,14 @@ mod tests {
                 )
                 .await
                 .expect("schedule");
-            let patch = test::call_service(
-                &app,
-                test::TestRequest::patch()
-                    .uri(&format!("/api/v1/schedules/{}", schedule.id))
-                    .set_json(serde_json::json!({
+            let patch = app
+                .patch_json(
+                    &format!("/api/v1/schedules/{}", schedule.id),
+                    serde_json::json!({
                         "run_config": conflicting_run_config
-                    }))
-                    .to_request(),
-            )
-            .await;
+                    }),
+                )
+                .await;
             assert_eq!(patch.status(), StatusCode::CONFLICT);
             let unchanged = state
                 .schedule_store

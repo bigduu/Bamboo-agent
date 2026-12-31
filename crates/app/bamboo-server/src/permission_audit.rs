@@ -26,16 +26,8 @@ fn record_bamboo_runtime_permission_metadata_at(
     config: &PermissionConfig,
     transitioned_at: Option<&str>,
 ) -> Result<(), bamboo_domain::PermissionAuditRevisionExhausted> {
-    let requested = session
-        .agent_runtime_state
-        .as_ref()
-        .map(|state| state.effective_permission_mode())
-        .unwrap_or_default();
-    let configured = if session
-        .agent_runtime_state
-        .as_ref()
-        .is_some_and(|state| state.plan_mode.is_some())
-    {
+    let requested = session.runtime_permission_mode();
+    let configured = if session.has_plan_overlay() {
         bamboo_domain::PermissionMode::Plan
     } else {
         config.mode()

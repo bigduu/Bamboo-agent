@@ -27,12 +27,7 @@ async fn supervisor_facade_reuses_identity_without_replacing_model_or_history() 
         .unwrap();
     assert!(first.created);
     assert_eq!(first.session_id, DEFAULT_SUPERVISOR_SESSION_ID);
-    let mut session = agent
-        .storage()
-        .load_session(&first.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut session = agent.storage().expect_session(&first.session_id).await;
     assert_eq!(session.model, "initial-model");
     assert!(session.project_id_meta().is_none());
     session.add_message(bamboo_sdk::agent::Message::user("preserved history"));
@@ -46,12 +41,7 @@ async fn supervisor_facade_reuses_identity_without_replacing_model_or_history() 
     assert!(!again.created);
     assert_eq!(again.session_id, first.session_id);
     assert_eq!(again.incarnation_id, first.incarnation_id);
-    let loaded = agent
-        .storage()
-        .load_session(&again.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let loaded = agent.storage().expect_session(&again.session_id).await;
     assert_eq!(loaded.model, "initial-model");
     assert_eq!(loaded.messages.last().unwrap().content, "preserved history");
     assert_eq!(
@@ -113,12 +103,7 @@ async fn supervisor_facade_reuses_identity_without_replacing_model_or_history() 
             .unwrap()
             .authorized
     );
-    let unchanged = agent
-        .storage()
-        .load_session(&target.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let unchanged = agent.storage().expect_session(&target.id).await;
     assert_eq!(
         serde_json::to_value(&unchanged).unwrap(),
         serde_json::to_value(&target).unwrap()

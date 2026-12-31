@@ -30,14 +30,11 @@ fn append(session: &mut Session, i: usize) {
     if i == 1 {
         let mut call = Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "diag".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "verify_batch".into(),
-                    arguments: r#"{"batch":2}"#.into(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "diag",
+                "verify_batch",
+                r#"{"batch":2}"#,
+            )]),
         );
         call.id = "check".into();
         session.add_message(call);
@@ -64,7 +61,7 @@ fn append(session: &mut Session, i: usize) {
 async fn magpie_summary_quality() {
     assert_eq!(std::env::var("BAMBOO_SYNTHETIC_MAGPIE").as_deref(), Ok(URL));
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionStoreV2::new(dir.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(dir.path()).await;
     let mut session = Session::new("synthetic-quality", "chat");
     let client = reqwest::Client::builder()
         .no_proxy()

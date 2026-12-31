@@ -1,7 +1,7 @@
 #![cfg(unix)]
 use super::*;
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolSchema};
+use bamboo_agent_core::tools::{ToolCall, ToolSchema};
 use bamboo_domain::{Message, WorkspaceBinding};
 use bamboo_llm::{Config, LLMChunk, LLMError, LLMProvider, LLMStream, ProviderRegistry};
 use bamboo_orchestration::patrol::{program::ProgramPatrol, Clock, Policy, Scope};
@@ -42,8 +42,7 @@ impl LLMProvider for Provider {
             self.resume.notified().await;
         }
         let chunk = if call == 0 {
-            LLMChunk::ToolCalls(vec![ToolCall{id:"bounded-status-task".into(),tool_type:"function".into(),function:FunctionCall{name:"Task".into(),
-            arguments:json!({"tasks":[{"id":"result","content":"Produce a bounded result","status":"completed"}]}).to_string()}}])
+            LLMChunk::ToolCalls(vec![ToolCall::function("bounded-status-task", "Task", json!({"tasks":[{"id":"result","content":"Produce a bounded result","status":"completed"}]}).to_string())])
         } else {
             LLMChunk::Token("A bounded result for owner review.".into())
         };
@@ -208,11 +207,7 @@ async fn seed(root: &Path) {
         .bind_workspace(
             &project.id,
             project.revision,
-            WorkspaceBinding {
-                path: execution.repo.clone(),
-                label: None,
-                git_common_dir: None,
-            },
+            WorkspaceBinding::path_only(execution.repo.clone()),
         )
         .unwrap();
     let (service, authority) = state.tickets.authority(owner()).await.unwrap();
@@ -229,13 +224,7 @@ async fn seed(root: &Path) {
             &authority,
             "create",
             vec![
-                Operation::Create {
-                    temp_id: "work".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract.clone(),
-                    depends_on: BTreeSet::new(),
-                },
+                Operation::create_work("work".into(), contract.clone()),
                 Operation::AssociateProject {
                     ticket_id: "work".into(),
                     project_id: project.id.clone(),
@@ -289,12 +278,7 @@ async fn seed(root: &Path) {
     let (commit, current) = service.published().unwrap();
     let attempt = current.tickets[&work].active_assignment.as_ref().unwrap();
     let running = &current.assignments[attempt];
-    let app = actix_web::test::init_service(
-        actix_web::App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let request = actix_web::test::TestRequest::post()
         .uri("/api/v1/tickets/patrol/observation")
         .peer_addr("127.0.0.1:43210".parse().unwrap())
@@ -370,12 +354,7 @@ async fn exercise(
     scope: &Scope,
     decision: Option<WorkState>,
 ) {
-    let app = actix_web::test::init_service(
-        actix_web::App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let request = body(scope);
     let calls = provider.calls.load(Ordering::SeqCst);
     let service = state.tickets.service().unwrap();
@@ -592,12 +571,7 @@ fn reopen_and_decide(decision: WorkState) {
 async fn status_rejects_worker_remote_unauthenticated_and_malformed_selectors() {
     let root = tempfile::tempdir().unwrap();
     let (state, provider) = host(root.path(), 0).await;
-    let app = actix_web::test::init_service(
-        actix_web::App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let body = json!({"project_id":"project","work_id":"work","assignment_id":"assignment"});
     let before = files(root.path());
     for route in [

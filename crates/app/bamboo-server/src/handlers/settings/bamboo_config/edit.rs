@@ -47,9 +47,7 @@ pub async fn patch_typed_section(
     let id = section_id(&path)?;
     super::sections::require_policy_owner(&state, &req, id).await?;
     if !id.allows_generic_edit() {
-        return Err(AppError::BadRequest(
-            "use the dedicated settings endpoint".into(),
-        ));
+        return Err(AppError::bad_request("use the dedicated settings endpoint"));
     }
     let current = state
         .refresh_for_edit(id)
@@ -57,8 +55,8 @@ pub async fn patch_typed_section(
         .map_err(map_mutation_error)?;
     super::sections::require_policy_owner(&state, &req, id).await?;
     if current.status != SectionStatus::Healthy {
-        return Err(AppError::BadRequest(
-            "repair the settings file before editing".into(),
+        return Err(AppError::bad_request(
+            "repair the settings file before editing",
         ));
     }
     let mut candidate = current.data.clone();
@@ -79,6 +77,7 @@ pub async fn patch_typed_section(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::TestApp as _;
     #[test]
     fn independent_fields_merge_and_same_field_requires_review() {
         let base = json!({"memory":{"enabled":true,"seconds":1800}});
@@ -98,7 +97,7 @@ mod tests {
         use actix_web::{test, App};
         let _key = bamboo_config::encryption::set_test_encryption_key([0x44; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().into()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
@@ -106,11 +105,7 @@ mod tests {
                 .route("/sections/{section}", web::patch().to(patch_typed_section)),
         )
         .await;
-        let mut base: Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get().uri("/config").to_request(),
-        )
-        .await;
+        let mut base: Value = app.get_json("/config").await;
         assert_eq!(base["context_management"]["strategy"], "retrieval_window");
         for enabled in [true, false] {
             let rounds = enabled.then_some(3u16);
@@ -120,21 +115,17 @@ mod tests {
             }});
             let response: Value = test::call_and_read_body_json(
                 &app,
-                test::TestRequest::patch()
-                    .uri("/sections/core")
-                    .set_json(json!({"base":base,"changes":changes}))
-                    .to_request(),
+                crate::test_http::patch_json(
+                    "/sections/core",
+                    json!({"base":base,"changes":changes}),
+                ),
             )
             .await;
             base = response["data"].clone();
             let disk: Value =
                 serde_json::from_slice(&std::fs::read(dir.path().join("core.json")).unwrap())
                     .unwrap();
-            let readback: Value = test::call_and_read_body_json(
-                &app,
-                test::TestRequest::get().uri("/config").to_request(),
-            )
-            .await;
+            let readback: Value = app.get_json("/config").await;
             for data in [&base, &disk, &readback] {
                 assert_eq!(data["context_management"]["strategy"], "retrieval_window");
                 let window = &data["context_management"]["retrieval_window"];
@@ -161,7 +152,7 @@ mod tests {
         use actix_web::{test, App};
         let _key = bamboo_config::encryption::set_test_encryption_key([0x44; 32]);
         let dir = tempfile::tempdir().unwrap();
-        let mut state = AppState::new(dir.path().into()).await.unwrap();
+        let mut state = AppState::for_test(dir.path()).await;
         state.stop_config_watcher_for_test();
         let state = web::Data::new(state);
         let app = test::init_service(
@@ -177,10 +168,10 @@ mod tests {
         )
         .unwrap();
         let request = |section: &str, base: Value, changes: Value| {
-            test::TestRequest::patch()
-                .uri(&format!("/sections/{section}"))
-                .set_json(json!({"base":base,"changes":changes}))
-                .to_request()
+            crate::test_http::patch_json(
+                &format!("/sections/{section}"),
+                json!({"base":base,"changes":changes}),
+            )
         };
         let response = test::call_service(
             &app,

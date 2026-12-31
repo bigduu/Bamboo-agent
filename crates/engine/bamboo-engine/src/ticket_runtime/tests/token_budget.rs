@@ -25,7 +25,7 @@ enum Script {
     Partial,
     BootstrapError,
     StreamError,
-    Pending,
+    Pending(tokio::sync::Notify),
     OverCap,
     PartialOverCap,
     InconsistentOverCap,
@@ -222,7 +222,10 @@ impl LLMProvider for Provider {
             Script::BootstrapError => {
                 return Err(LLMError::Api("controlled bootstrap error".into()))
             }
-            Script::Pending => return std::future::pending().await,
+            Script::Pending(ref entered) => {
+                entered.notify_one();
+                return std::future::pending().await;
+            }
             Script::StreamError => vec![
                 Ok(usage(Some(20), Some(10))),
                 Err(LLMError::Stream("controlled stream error".into())),
@@ -512,36 +515,41 @@ async fn token_budget_missing_error_cancel_and_dropped_stream_keep_the_full_char
         Script::Partial,
         Script::BootstrapError,
         Script::StreamError,
-        Script::Pending,
+        Script::Pending(tokio::sync::Notify::new()),
         Script::Known,
     ] {
         let (f, _registration) = admitted().await;
         configure(&f, 140);
         let inner = Provider::new(script);
         let decorated = provider(&f, inner.clone()).await;
-        let result = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            decorated.chat_stream(&[], &[], None, "fixture-model"),
-        )
-        .await;
-        if let Ok(Ok(mut stream)) = result {
-            if matches!(inner.script, Script::Known) {
-                drop(stream);
-            } else {
-                while let Some(chunk) = stream.next().await {
-                    if chunk.is_err() {
-                        break;
+        // The watchdog fails a hung case. Only provider entry triggers cancellation.
+        bamboo_infrastructure::test_support::within_secs(10, async {
+            let request = || decorated.chat_stream(&[], &[], None, "fixture-model");
+            match &inner.script {
+                Script::Pending(entered) => tokio::select! {
+                    biased;
+                    _ = request() => panic!("pending provider returned before cancellation"),
+                    _ = entered.notified() => {}
+                },
+                Script::BootstrapError => assert!(matches!(request().await, Err(LLMError::Api(_)))),
+                Script::Known => drop(request().await.unwrap()),
+                Script::Partial | Script::StreamError => {
+                    use futures::TryStreamExt;
+                    let chunks = request().await.unwrap().try_collect::<Vec<_>>().await;
+                    if matches!(inner.script, Script::StreamError) {
+                        assert!(matches!(chunks, Err(LLMError::Stream(_))));
+                    } else {
+                        assert!(matches!(chunks.unwrap().last(), Some(LLMChunk::Done)));
                     }
                 }
+                _ => unreachable!(),
             }
-        }
-        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(ledger(&f).total_charged, 140);
-        assert!(decorated
-            .chat_stream(&[], &[], None, "fixture-model")
-            .await
-            .is_err());
-        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(ledger(&f).total_charged, 140);
+            assert!(request().await.is_err());
+            assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+        })
+        .await;
     }
 }
 
@@ -737,9 +745,7 @@ async fn token_budget_unknown_model_and_revoked_root_block_before_provider() {
         .is_err());
     // A valid historical service in another canonical namespace cannot lend
     // its binding to this Native ancestry, even when the Supervisor id matches.
-    let foreign_storage = SessionStoreV2::new(f.dir.path().join("foreign-host"))
-        .await
-        .unwrap();
+    let foreign_storage = SessionStoreV2::for_test(f.dir.path().join("foreign-host")).await;
     let bootstrap = foreign_storage
         .get_or_create_default_supervisor("fixture-model")
         .await
@@ -818,12 +824,7 @@ async fn token_budget_native_descendant_uses_original_work_and_rejects_lost_ance
 #[tokio::test]
 async fn token_budget_unconfigured_ordinary_child_preserves_legacy_and_later_config_fails_closed() {
     let f = Fixture::with_project(true).await;
-    let mut root = f
-        .storage
-        .load_root_authority(&f.supervisor.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut root = f.storage.expect_root_authority(&f.supervisor.id).await;
     root.set_root_orchestration_only(false).unwrap();
     f.storage.save_session(&root).await.unwrap();
     let child = Session::new_child_of(

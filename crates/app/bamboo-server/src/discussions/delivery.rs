@@ -1,8 +1,7 @@
 use std::time::Duration;
 
 use bamboo_domain::{
-    SessionMessageBody, SessionMessageContent, SessionMessageEnvelope, SessionMessageId,
-    SessionMessageKind, SessionMessageSource, SessionRuntimeInstruction,
+    SessionMessageContent, SessionMessageEnvelope, SessionMessageId, SessionRuntimeInstruction,
 };
 use chrono::Utc;
 use futures::{stream, StreamExt};
@@ -228,25 +227,18 @@ impl Discussions {
             ),
             _ => return Ok(false),
         };
-        let envelope = SessionMessageEnvelope {
+        let envelope = SessionMessageEnvelope::runtime_instruction(
             id,
-            source: SessionMessageSource::Runtime {
-                subsystem: "discussion".into(),
-            },
-            target_session_id: binding.session_id.clone(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-                instruction: instruction.into(),
-                content: Some(SessionMessageContent::text(format!("{guidance}\n{data}"))),
-                data: Some(json!({"group_id":group_id,"sequence":data.get("sequence")})),
-                provider_message: None,
-            }),
+            "discussion".into(),
+            binding.session_id.clone(),
+            SessionRuntimeInstruction::with_content(
+                instruction.into(),
+                SessionMessageContent::text(format!("{guidance}\n{data}")),
+                Some(json!({"group_id":group_id,"sequence":data.get("sequence")})),
+            ),
             created_at,
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
-        };
+            None,
+        );
         if wake {
             self.inbox
                 .trigger_runtime_for_target(&envelope, binding.session_birth)

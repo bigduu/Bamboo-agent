@@ -203,6 +203,14 @@ impl ResolvedChildProfile {
         )
     }
 
+    pub(super) fn builtin_chat_member(&self) -> bool {
+        self.identity.source == NamedAgentProfileSource::Builtin
+            && matches!(
+                self.identity.name.as_str(),
+                "implementer" | "explorer" | "reviewer" | "independent-reviewer"
+            )
+    }
+
     pub(super) fn bind(
         self,
         child: &mut Session,
@@ -399,12 +407,7 @@ pub(super) fn default_read_context(parent: &Session, child: &Session) -> Option<
     let resolved = default_context()
         .resolve(parent, child.metadata.get("assignment_prompt")?)
         .ok()?;
-    let assignment = super::helpers::format_child_assignment(
-        &child.title,
-        child.metadata.get("responsibility")?,
-        &role,
-        &resolved.required_brief,
-    );
+    let assignment = super::opening::reconstruct(child, &resolved.required_brief)?;
     let mut expected =
         bamboo_domain::ChildContextBinding::new(parent, &child.id, assignment, resolved).ok()?;
     expected.bind_host_budget(child).ok()?;
@@ -599,6 +602,38 @@ mod tests {
     }
 
     #[test]
+    fn compact_chat_reconstructs_only_the_bound_default_task() {
+        use super::super::opening::{chat_title, Opening, CHAT_RESPONSIBILITY};
+        let parent = Session::new("parent", "model");
+        let task = "Read ledger.log";
+        let mut child = builtin(&parent, "explorer", task);
+        child.title = chat_title(task);
+        child
+            .metadata
+            .insert("responsibility".into(), CHAT_RESPONSIBILITY.into());
+        Opening::Member.record(&mut child);
+        let data = default_context().resolve(&parent, task).unwrap();
+        let text = format!(
+            "Delegated child assignment\n\n<task-brief>\n{}\n</task-brief>",
+            data.required_brief
+        );
+        let mut binding =
+            bamboo_domain::ChildContextBinding::new(&parent, &child.id, text.clone(), data)
+                .unwrap();
+        binding.bind_host_budget(&child).unwrap();
+        binding.install(&mut child).unwrap();
+        child.add_message(binding.assignment_message());
+        assert_eq!(default_read_context(&parent, &child).unwrap(), text);
+        let mut changed = child.clone();
+        changed
+            .metadata
+            .insert("responsibility".into(), "unrelated".into());
+        assert!(default_read_context(&parent, &changed).is_none());
+        child.messages.last_mut().unwrap().content.push('!');
+        assert!(default_read_context(&parent, &child).is_none());
+    }
+
+    #[test]
     fn direct_read_requires_the_exact_default_builtin_packet() {
         let parent = Session::new("parent", "model");
         for name in ["implementer", "explorer", "reviewer"] {
@@ -765,6 +800,7 @@ mod tests {
         .unwrap();
         let parent = Session::new("profile-parent", "parent-model");
         let profile = selected(&home, "implementer", &parent);
+        assert!(!profile.builtin_chat_member());
         assert!(!format!("{profile:?}").contains("PRIVATE_ROLE_BODY"));
         let child = bound(profile, &parent);
         assert!(child.messages[0].content.contains("GLOBAL_CUSTOM_BASE"));
@@ -1028,11 +1064,11 @@ mod tests {
         )
         .unwrap();
         let parent = Session::new("parent", "model");
-        for replaced in [Session::new("parent", "model"), {
-            let mut changed = parent.clone();
-            changed.set_project_id_meta("different-project");
-            changed
-        }] {
+        let mut reborn = parent.clone();
+        reborn.created_at += chrono::Duration::nanoseconds(1);
+        let mut moved = parent.clone();
+        moved.set_project_id_meta("different-project");
+        for replaced in [reborn, moved] {
             let profile = selected(&home, "reviewer", &parent);
             let mut child = Session::new_child_of("child", &replaced, "model", "role");
             child

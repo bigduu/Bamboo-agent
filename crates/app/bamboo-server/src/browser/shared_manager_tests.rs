@@ -1,5 +1,6 @@
 //! Synthetic host contract tests. No Chromium, site data, model or credentials.
 use super::*;
+use bamboo_infrastructure::test_support::within_secs;
 
 const FIXTURE: &str = "BAMBOO_BROWSER_SHARED_MANAGER_FIXTURE";
 
@@ -296,22 +297,20 @@ fn cancelling_a_chat_mutation_closes_its_scope_without_killing_the_sibling_host(
                             .command("canonical-chat-a", "synthetic_slow_mutation", json!({}))
                             .await
                     });
-                    tokio::time::timeout(Duration::from_secs(3), async {
+                    within_secs(3, async {
                         while !home.join("slow-started").exists() {
                             tokio::time::sleep(Duration::from_millis(5)).await;
                         }
                     })
-                    .await
-                    .unwrap();
+                    .await;
                     mutation.abort();
                     assert!(mutation.await.unwrap_err().is_cancelled());
-                    tokio::time::timeout(Duration::from_secs(3), async {
+                    within_secs(3, async {
                         while manager.shared.contains("canonical-chat-a") {
                             tokio::time::sleep(Duration::from_millis(5)).await;
                         }
                     })
-                    .await
-                    .unwrap();
+                    .await;
                     assert_eq!(
                         manager.state("canonical-chat-b").await.unwrap()["profile_mode"],
                         "shared"
@@ -430,22 +429,18 @@ fn cancelled_startup_is_owned_and_shutdown_cannot_admit_another_writer() {
                     let owned = manager.clone();
                     let opening =
                         tokio::spawn(async move { owned.open("canonical-startup-chat").await });
-                    tokio::time::timeout(Duration::from_secs(3), async {
+                    within_secs(3, async {
                         while !home.join("handshake-started").exists() {
                             tokio::time::sleep(Duration::from_millis(5)).await;
                         }
                     })
-                    .await
-                    .unwrap();
+                    .await;
                     let owned = manager.clone();
                     let shutdown = tokio::spawn(async move { owned.shutdown().await });
                     tokio::task::yield_now().await;
                     opening.abort();
                     assert!(opening.await.unwrap_err().is_cancelled());
-                    tokio::time::timeout(Duration::from_secs(4), shutdown)
-                        .await
-                        .unwrap()
-                        .unwrap();
+                    within_secs(4, shutdown).await.unwrap();
                     assert!(manager.open("canonical-second-chat").await.is_err());
                     assert_eq!(
                         std::fs::read_to_string(home.join("launches"))
@@ -488,13 +483,12 @@ fn pending_scope_close_joins_a_global_drain_without_killing_the_checkpoint() {
                         .unwrap();
                     let owned = manager.clone();
                     let closing = tokio::spawn(async move { owned.close("canonical-chat").await });
-                    tokio::time::timeout(Duration::from_secs(3), async {
+                    within_secs(3, async {
                         while !home.join("scope-close-started").exists() {
                             tokio::time::sleep(Duration::from_millis(5)).await;
                         }
                     })
-                    .await
-                    .unwrap();
+                    .await;
                     let reset = manager.reset_profiles().await.unwrap();
                     closing.await.unwrap().unwrap();
                     assert!(core
@@ -549,7 +543,7 @@ fn a_scoped_mutation_waiting_for_stdin_cannot_run_after_its_chat_is_retired() {
                     let owned = manager.clone();
                     let closing =
                         tokio::spawn(async move { owned.close("canonical-chat-a").await });
-                    tokio::time::timeout(Duration::from_secs(1), async {
+                    within_secs(1, async {
                         loop {
                             let mut state =
                                 Box::pin(chat.call("state", json!({}), BROWSER_COMMAND_DEADLINE));
@@ -562,8 +556,7 @@ fn a_scoped_mutation_waiting_for_stdin_cannot_run_after_its_chat_is_retired() {
                             tokio::task::yield_now().await;
                         }
                     })
-                    .await
-                    .unwrap();
+                    .await;
                     drop(pipe);
                     let (mutation, closed) = tokio::join!(queued, closing);
                     assert!(matches!(mutation, Err(BrowserError::NotOpen)));
@@ -605,11 +598,11 @@ fn ordinary_backpressure_is_nonfatal_and_scope_cleanup_keeps_reserved_admission(
                 let owned = manager.clone();
                 tokio::spawn(async move { owned.state("canonical-chat-a").await })
             }).collect();
-            tokio::time::timeout(Duration::from_secs(3), async {
+            within_secs(3, async {
                 while std::fs::read_to_string(home.join("held-reads")).unwrap_or_default().lines().count() < 48 {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-            }).await.unwrap();
+            }).await;
             let refusal = tokio::time::timeout(Duration::from_millis(200), manager.state("canonical-chat-b")).await;
             let nonfatal = !core.kill_issued.load(Ordering::Acquire)
                 && !manager.lifecycle.unconfirmed_writers.load(Ordering::Acquire);

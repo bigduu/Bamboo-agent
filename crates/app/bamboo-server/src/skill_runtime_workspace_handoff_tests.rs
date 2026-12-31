@@ -6,6 +6,7 @@
 
 use super::*;
 use bamboo_agent_core::tools::Tool;
+use bamboo_agent_core::ToolMutability;
 use bamboo_domain::ActorDirectoryPort;
 use bamboo_server_tools::project_tools::WorkspaceHandoffHook;
 use std::sync::OnceLock;
@@ -174,14 +175,11 @@ pub(super) async fn after_completed_call(
         "the ordinary fixture must retain its real permission gate"
     );
     let state = probe.state.lock().unwrap().as_ref().unwrap().clone();
-    let host = ToolCall {
-        id: format!("host-workspace-after-{}", call.id),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "Workspace".into(),
-            arguments: json!({"path":target}).to_string(),
-        },
-    };
+    let host = ToolCall::function(
+        format!("host-workspace-after-{}", call.id),
+        "Workspace",
+        json!({"path":target}).to_string(),
+    );
     // This is a distinct Host call. Reusing the completed Read/exec's parsed
     // arguments would silently turn Workspace(set) into Workspace(get).
     let context = ToolExecutionContext {
@@ -203,10 +201,8 @@ pub(super) async fn after_completed_call(
     );
     let durable = state
         .storage
-        .load_session(&executor.run.policy.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&executor.run.policy.session_id)
+        .await;
     let expected = if probe.case == Case::FailedSet {
         &probe.a
     } else {
@@ -236,12 +232,7 @@ pub(super) async fn after_completed_call(
             StatusCode::OK,
             "actual title PATCH after the Host commit"
         );
-        let titled = state
-            .storage
-            .load_session(&durable.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let titled = state.storage.expect_session(&durable.id).await;
         assert_eq!(titled.metadata_version, durable.metadata_version + 1);
         assert_eq!(titled.title_version, durable.title_version + 1);
         assert_eq!(titled.workspace_path_meta(), durable.workspace_path_meta());
@@ -362,7 +353,7 @@ impl LLMProvider for HandoffProvider {
             .find(|(_, value)| Arc::ptr_eq(value, &self.probe))
             .map(|(id, _)| id.clone())
             .unwrap();
-        let durable = state.storage.load_session(&id).await.unwrap().unwrap();
+        let durable = state.storage.expect_session(&id).await;
         let expected = self
             .probe
             .observed
@@ -527,14 +518,11 @@ impl LLMProvider for HandoffProvider {
         );
         current.pending = Some((step, id.clone()));
         Ok(Box::pin(futures::stream::iter([
-            Ok(LLMChunk::ToolCalls(vec![ToolCall {
+            Ok(LLMChunk::ToolCalls(vec![ToolCall::function(
                 id,
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: step.tool().into(),
-                    arguments: args.to_string(),
-                },
-            }])),
+                step.tool(),
+                args.to_string(),
+            )])),
             Ok(LLMChunk::Done),
         ])))
     }
@@ -585,12 +573,7 @@ async fn run_case(case: Case) {
         *probe.title_patch.lock().unwrap() = Some(requests);
         let state = state.clone();
         Some(actix_web::rt::spawn(async move {
-            let app = test::init_service(
-                App::new()
-                    .app_data(state)
-                    .configure(crate::configure_routes),
-            )
-            .await;
+            let app = crate::test_http::app(state, crate::configure_routes).await;
             while let Some((id, reply)) = incoming.recv().await {
                 let request = test::TestRequest::patch()
                     .uri(&format!("/api/v1/sessions/{id}"))
@@ -610,11 +593,9 @@ async fn run_case(case: Case) {
             "Native workspace handoff",
             None,
             a.to_string_lossy(),
-            vec![bamboo_domain::WorkspaceBinding {
-                path: b.to_string_lossy().into_owned(),
-                label: None,
-                git_common_dir: None,
-            }],
+            vec![bamboo_domain::WorkspaceBinding::path_only(
+                b.to_string_lossy().into_owned(),
+            )],
         )
         .unwrap();
     let id = format!("native-workspace-handoff-{}", uuid::Uuid::new_v4());
@@ -651,7 +632,7 @@ async fn run_case(case: Case) {
     })
     .await
     .expect("actual terminal Root must release before fixture cleanup");
-    let durable = state.storage.load_session(&id).await.unwrap().unwrap();
+    let durable = state.storage.expect_session(&id).await;
     {
         let facts = probe.observed.lock().unwrap();
         let (plan_consumed, diagnostic) = {
@@ -871,12 +852,7 @@ async fn native_workspace_handoff_drop_after_revocation_keeps_source_unavailable
             .persistence()
             .acquire_lock(&session.id)
             .await;
-        let before = state
-            .storage
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let before = state.storage.expect_session(&session.id).await;
         let mut candidate = before.clone();
         candidate.set_workspace_path_meta(b.to_string_lossy());
         candidate.metadata_version = before.metadata_version.checked_add(1).unwrap();
@@ -904,12 +880,7 @@ async fn native_workspace_handoff_drop_after_revocation_keeps_source_unavailable
         )
         .await
         .expect("Source write boundary releases even on uncertain completion");
-        let actual = state
-            .storage
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let actual = state.storage.expect_session(&session.id).await;
         assert_eq!(
             actual.workspace_path_meta(),
             if persist_before_drop {
@@ -968,14 +939,11 @@ async fn native_workspace_handoff_pending_without_run_fences_new_bind() {
         .unwrap()
         .upgrade()
         .unwrap();
-    let call = ToolCall {
-        id: "controlled-host-set-before-first-q".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "Workspace".into(),
-            arguments: json!({"path":b}).to_string(),
-        },
-    };
+    let call = ToolCall::function(
+        "controlled-host-set-before-first-q",
+        "Workspace",
+        json!({"path":b}).to_string(),
+    );
     let result = state
         .tools_for(ToolSurface::Root)
         .execute_exact_with_context_outcome(
@@ -994,12 +962,7 @@ async fn native_workspace_handoff_pending_without_run_fences_new_bind() {
         "actual Host commit before first Q: {}",
         result.result
     );
-    let mut live = state
-        .storage
-        .load_session(&session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut live = state.storage.expect_session(&session.id).await;
     let host = NativeHost {
         run: executor.run.clone(),
     };
@@ -1063,14 +1026,11 @@ async fn native_workspace_handoff_idle_expired_actor_observes_both_switches_befo
         .into_iter()
         .enumerate()
     {
-        let call = ToolCall {
-            id: format!("controlled-idle-workspace-{offset}"),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Workspace".into(),
-                arguments: json!({"path":workspace}).to_string(),
-            },
-        };
+        let call = ToolCall::function(
+            format!("controlled-idle-workspace-{offset}"),
+            "Workspace",
+            json!({"path":workspace}).to_string(),
+        );
         let result = state
             .tools_for(ToolSurface::Root)
             .execute_exact_with_context_outcome(
@@ -1086,12 +1046,7 @@ async fn native_workspace_handoff_idle_expired_actor_observes_both_switches_befo
             .into_tool_result();
         assert!(result.success, "actual idle Host setter: {}", result.result);
     }
-    let current = state
-        .storage
-        .load_session(&session.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let current = state.storage.expect_session(&session.id).await;
     // Do not inspect between the two writes: inspect itself observes a
     // revision and would repair the very production omission being tested.
     let actor = state.session_store.ensure_actor(&session.id).await.unwrap();
@@ -1272,12 +1227,7 @@ impl LegacyAfterRead {
                 .workspace_handoffs
                 .retain_legacy_execution(&self.probe.id),
         );
-        let before = state
-            .storage
-            .load_session(&self.probe.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let before = state.storage.expect_session(&self.probe.id).await;
         assert_eq!(
             before
                 .messages
@@ -1302,14 +1252,11 @@ impl LegacyAfterRead {
             assert!(!runner.cancel_token.is_cancelled());
             runner.cancel_token.clone()
         };
-        let host = ToolCall {
-            id: LEGACY_SET.into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Workspace".into(),
-                arguments: json!({"path":self.probe.b}).to_string(),
-            },
-        };
+        let host = ToolCall::function(
+            LEGACY_SET,
+            "Workspace",
+            json!({"path":self.probe.b}).to_string(),
+        );
         let result = self
             .inner
             .execute_exact_with_context_outcome(
@@ -1328,12 +1275,7 @@ impl LegacyAfterRead {
                     result.success && !self.probe.uncertain,
                     "the controlled Host setter must confirm the actual commit"
                 );
-                let actual = state
-                    .storage
-                    .load_session(&self.probe.id)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let actual = state.storage.expect_session(&self.probe.id).await;
                 assert_eq!(
                     actual.workspace_path_meta().as_deref(),
                     self.probe.b.to_str()
@@ -1493,12 +1435,7 @@ impl LLMProvider for LegacyProvider {
             "legacy Main must retain the same Host-only Workspace catalog boundary"
         );
         let state = probe.state.lock().unwrap().as_ref().unwrap().clone();
-        let actual = state
-            .storage
-            .load_session(&probe.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let actual = state.storage.expect_session(&probe.id).await;
         assert!(
             state.workspace_handoffs.prepare(&probe.id).await.is_err(),
             "a provider callback has no actual per_call Root proof"
@@ -1612,14 +1549,11 @@ impl LLMProvider for LegacyProvider {
             "actual legacy callable {name}"
         );
         Ok(Box::pin(futures::stream::iter([
-            Ok(LLMChunk::ToolCalls(vec![ToolCall {
-                id: id.into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: name.into(),
-                    arguments: arguments.to_string(),
-                },
-            }])),
+            Ok(LLMChunk::ToolCalls(vec![ToolCall::function(
+                id,
+                name,
+                arguments.to_string(),
+            )])),
             Ok(LLMChunk::Done),
         ])))
     }
@@ -1684,11 +1618,9 @@ async fn legacy_case(uncertain: bool) {
             "Controlled legacy Workspace handoff",
             None,
             a.to_string_lossy(),
-            vec![bamboo_domain::WorkspaceBinding {
-                path: b.to_string_lossy().into_owned(),
-                label: None,
-                git_common_dir: None,
-            }],
+            vec![bamboo_domain::WorkspaceBinding::path_only(
+                b.to_string_lossy().into_owned(),
+            )],
         )
         .unwrap();
     let mut session = Session::new(&id, "test-model");
@@ -1709,7 +1641,7 @@ async fn legacy_case(uncertain: bool) {
         "session_id":id,"message":"Inspect the controlled legacy workspace proof","message_id":message_id
     })).await;
     assert_eq!(status, StatusCode::CREATED, "{response}");
-    let queued = state.storage.load_session(&id).await.unwrap().unwrap();
+    let queued = state.storage.expect_session(&id).await;
     assert_eq!(
         queued.metadata.get("chat.queued_ingress.v1"),
         Some(&message_id),
@@ -1736,7 +1668,7 @@ async fn legacy_case(uncertain: bool) {
     })
     .await
     .expect("actual legacy owner must release before cleanup");
-    let durable = state.storage.load_session(&id).await.unwrap().unwrap();
+    let durable = state.storage.expect_session(&id).await;
     assert_eq!(durable.project_id_meta(), session.project_id_meta());
     assert_eq!(
         durable.workspace_path_meta().as_deref(),
@@ -1832,7 +1764,7 @@ async fn legacy_case(uncertain: bool) {
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{response}");
-        let queued = state.storage.load_session(&id).await.unwrap().unwrap();
+        let queued = state.storage.expect_session(&id).await;
         assert_eq!(
             queued.metadata.get("chat.queued_ingress.v1"),
             Some(&successor_message_id),
@@ -1858,7 +1790,7 @@ async fn legacy_case(uncertain: bool) {
             "hold the old Arc through successor"
         );
         assert_eq!(probe.trace.lock().unwrap().successor_requests, 1);
-        let current = state.storage.load_session(&id).await.unwrap().unwrap();
+        let current = state.storage.expect_session(&id).await;
         assert_eq!(current.workspace_path_meta().as_deref(), b.to_str());
         for call_id in [LEGACY_READ, LEGACY_TRIGGER, LEGACY_CWD] {
             assert_eq!(
@@ -1928,14 +1860,11 @@ async fn legacy_workspace_handoff_missing_or_wrong_dispatch_proof_has_zero_mutat
     .into_iter()
     .enumerate()
     {
-        let call = ToolCall {
-            id: format!("legacy-unproven-workspace-{ordinal}"),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Workspace".into(),
-                arguments: json!({"path":b}).to_string(),
-            },
-        };
+        let call = ToolCall::function(
+            format!("legacy-unproven-workspace-{ordinal}"),
+            "Workspace",
+            json!({"path":b}).to_string(),
+        );
         let dispatch = tools.execute_exact_with_context_outcome(
             &call,
             "Workspace",
@@ -1955,12 +1884,7 @@ async fn legacy_workspace_handoff_missing_or_wrong_dispatch_proof_has_zero_mutat
             result.is_err(),
             "unproven dispatch must reject before mutation"
         );
-        let after = state
-            .storage
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let after = state.storage.expect_session(&session.id).await;
         assert_eq!(
             serde_json::to_value(&before).unwrap(),
             serde_json::to_value(&after).unwrap()

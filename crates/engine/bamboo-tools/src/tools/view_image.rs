@@ -69,9 +69,7 @@ async fn read_image_reference(ctx: &ToolCtx, reference: &str) -> Result<Vec<u8>,
         .ok()
         .flatten()
         .ok_or_else(|| {
-            ToolError::Execution(
-                "Image reference is unavailable outside its executing conversation. Use the exact reference from the current conversation or an authorized local image path.".into(),
-            )
+            ToolError::execution("Image reference is unavailable outside its executing conversation. Use the exact reference from the current conversation or an authorized local image path.")
         })?;
     reader(reference.to_string()).await
 }
@@ -133,8 +131,8 @@ impl Tool for ViewImageTool {
         })?;
         let raw_path = parsed.path.trim();
         if raw_path.is_empty() {
-            return Err(ToolError::InvalidArguments(
-                "path must be a non-empty absolute path".to_string(),
+            return Err(ToolError::invalid_arguments(
+                "path must be a non-empty absolute path",
             ));
         }
 
@@ -144,9 +142,8 @@ impl Tool for ViewImageTool {
         } else {
             let path = Path::new(raw_path);
             if !path.is_absolute() {
-                return Err(ToolError::InvalidArguments(
-                    "path must be an absolute local path or a current conversation image reference"
-                        .to_string(),
+                return Err(ToolError::invalid_arguments(
+                    "path must be an absolute local path or a current conversation image reference",
                 ));
             }
 
@@ -184,8 +181,8 @@ impl Tool for ViewImageTool {
             )));
         }
         let mime_type = Self::supported_mime(bytes).ok_or_else(|| {
-            ToolError::InvalidArguments(
-                "Unsupported image format; expected PNG, JPEG, GIF, or WebP content".to_string(),
+            ToolError::invalid_arguments(
+                "Unsupported image format; expected PNG, JPEG, GIF, or WebP content",
             )
         })?;
 

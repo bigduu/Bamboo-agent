@@ -87,15 +87,13 @@ pub async fn verified_scope_binding(
     let supervisor = storage
         .load_root_authority(supervisor_id)
         .await?
-        .ok_or_else(|| Error::ScopeDenied("Supervisor missing".into()))?;
+        .ok_or_else(|| Error::denied("Supervisor missing"))?;
     let SessionAuthorityIdentity::Supervisor { incarnation_id } = supervisor.authority_identity
     else {
-        return Err(Error::ScopeDenied("canonical Supervisor required".into()));
+        return Err(Error::denied("canonical Supervisor required"));
     };
     let Some(orchestration_revision) = supervisor.supervisor_orchestration_revision() else {
-        return Err(Error::ScopeDenied(
-            "Supervisor orchestration authority required".into(),
-        ));
+        return Err(Error::denied("Supervisor orchestration authority required"));
     };
     let binding = ScopeBinding {
         scope_id: format!("supervisor/{incarnation_id}"),
@@ -119,9 +117,7 @@ pub async fn verified_scope_binding_for_service(
         || actual.supervisor_session_id != expected.supervisor_session_id
         || actual.binding_revision == 0
     {
-        return Err(Error::ScopeDenied(
-            "Supervisor scope binding changed".into(),
-        ));
+        return Err(Error::denied("Supervisor scope binding changed"));
     }
     Ok((actual, supervisor))
 }
@@ -135,7 +131,7 @@ pub fn dispatch_binding(
     let intent = snapshot
         .intents
         .get(key)
-        .ok_or_else(|| Error::InvalidTransition("dispatch intent missing".into()))?;
+        .ok_or_else(|| Error::invalid("dispatch intent missing"))?;
     let spec_hash = content_hash(&canonical_bytes(spec)?);
     if snapshot.binding != spec.binding || intent.spec_hash != spec_hash {
         return Err(Error::IdempotencyConflict);
@@ -157,15 +153,13 @@ pub fn require_dispatch_permission(
     dispatch: &TicketDispatchBinding,
 ) -> Result<()> {
     if service.health() != bamboo_tickets::Health::Writable {
-        return Err(Error::AuthorityUnavailable(
-            "dispatch requires writable authority".into(),
-        ));
+        return Err(Error::unavailable("dispatch requires writable authority"));
     }
     let (_, snapshot) = service.published()?;
     let assignment = snapshot
         .assignments
         .get(&dispatch.assignment_id)
-        .ok_or_else(|| Error::ScopeDenied("Assignment missing".into()))?;
+        .ok_or_else(|| Error::denied("Assignment missing"))?;
     let work = &snapshot.tickets[&assignment.work_id];
     if assignment.process_stopped
         || snapshot.binding != dispatch.binding
@@ -184,9 +178,7 @@ pub fn require_dispatch_permission(
             AssignmentState::DispatchPending | AssignmentState::Admitted | AssignmentState::Running
         )
     {
-        return Err(Error::ScopeDenied(
-            "dispatch permission is stale or inactive".into(),
-        ));
+        return Err(Error::denied("dispatch permission is stale or inactive"));
     }
     Ok(())
 }
@@ -197,7 +189,7 @@ pub fn read_dispatch(session: &Session) -> Result<Option<TicketDispatchBinding>>
         .get(TICKET_DISPATCH_KEY)
         .map(|raw| {
             if raw.len() > 4096 {
-                return Err(Error::ScopeDenied("dispatch binding exceeds limit".into()));
+                return Err(Error::denied("dispatch binding exceeds limit"));
             }
             Ok(serde_json::from_str(raw)?)
         })
@@ -316,7 +308,7 @@ pub async fn query_dispatch(
     )
     .await?;
     if binding != expected.binding {
-        return Err(Error::ScopeDenied("Supervisor binding changed".into()));
+        return Err(Error::denied("Supervisor binding changed"));
     }
     if let Some(target) = &spec.managed_root {
         let session_id = target
@@ -420,8 +412,8 @@ pub async fn query_dispatch(
             },
         );
     };
-    let actual = read_dispatch(&child)?
-        .ok_or_else(|| Error::ScopeDenied("Child lacks dispatch binding".into()))?;
+    let actual =
+        read_dispatch(&child)?.ok_or_else(|| Error::denied("Child lacks dispatch binding"))?;
     if !actual.matches_dispatch_intent(&expected)
         || child.kind != SessionKind::Child
         || child.parent_session_id.as_deref() != Some(&binding.supervisor_session_id)
@@ -430,9 +422,7 @@ pub async fn query_dispatch(
             .get(crate::ticket_worker_plan::TICKET_LOCAL_PLAN_KEY)
             != Some(&expected.assignment_id)
     {
-        return Err(Error::ScopeDenied(
-            "canonical Child dispatch changed".into(),
-        ));
+        return Err(Error::denied("canonical Child dispatch changed"));
     }
     if let Some(receipt) = actual.receipt {
         if receipt.dispatch_key != key
@@ -441,9 +431,7 @@ pub async fn query_dispatch(
             || receipt.run_id.is_empty()
             || actual.receipt_created_at != Some(child.created_at)
         {
-            return Err(Error::ScopeDenied(
-                "canonical receipt identity changed".into(),
-            ));
+            return Err(Error::denied("canonical receipt identity changed"));
         }
         let snapshot = service.published()?.1;
         if snapshot.assignments[&spec.assignment_id].runtime.as_ref() != Some(&receipt) {
@@ -462,8 +450,9 @@ pub async fn query_dispatch(
             });
         }
         let status = child.last_run_status();
-        if let Some(status @ ("completed" | "error" | "timeout" | "cancelled" | "skipped")) =
-            status.as_deref()
+        if let Some(status) = status
+            .as_deref()
+            .filter(|status| bamboo_domain::is_terminal_child_status(status))
         {
             return Ok(DispatchObservation::Terminal {
                 receipt,
@@ -513,8 +502,8 @@ pub async fn admit_ticket_run(
     session: &mut Session,
     run_id: &str,
 ) -> Result<()> {
-    let dispatch = read_dispatch(session)?
-        .ok_or_else(|| Error::ScopeDenied("dispatch binding missing".into()))?;
+    let dispatch =
+        read_dispatch(session)?.ok_or_else(|| Error::denied("dispatch binding missing"))?;
     require_dispatch_permission(service, &dispatch)?;
     let (binding, _) = verified_scope_binding_for_service(
         runtime.storage.as_ref(),
@@ -523,13 +512,12 @@ pub async fn admit_ticket_run(
     )
     .await?;
     if binding != dispatch.binding || !runtime.router.owns_run(&session.id, run_id).await {
-        return Err(Error::ScopeDenied(
-            "canonical activation ownership changed".into(),
-        ));
+        return Err(Error::denied("canonical activation ownership changed"));
     }
-    let store = runtime.parent_question_lock.as_ref().ok_or_else(|| {
-        Error::AuthorityUnavailable("canonical write coordinator unavailable".into())
-    })?;
+    let store = runtime
+        .parent_question_lock
+        .as_ref()
+        .ok_or_else(|| Error::unavailable("canonical write coordinator unavailable"))?;
     let receipt = RuntimeReceipt {
         dispatch_key: dispatch.dispatch_key.clone(),
         spec_hash: dispatch.spec_hash.clone(),
@@ -542,7 +530,7 @@ pub async fn admit_ticket_run(
             || None,
             |latest| {
                 let current = read_dispatch(latest)?
-                    .ok_or_else(|| Error::ScopeDenied("canonical dispatch missing".into()))?;
+                    .ok_or_else(|| Error::denied("canonical dispatch missing"))?;
                 let mut comparable = current.clone();
                 comparable.receipt = None;
                 comparable.receipt_created_at = None;
@@ -557,9 +545,7 @@ pub async fn admit_ticket_run(
                     || current.receipt.is_some()
                         && current.receipt_created_at != Some(latest.created_at)
                 {
-                    return Err(Error::ScopeDenied(
-                        "dispatch birth or receipt changed".into(),
-                    ));
+                    return Err(Error::denied("dispatch birth or receipt changed"));
                 }
                 if current.receipt.is_none() {
                     latest.metadata.insert(
@@ -570,17 +556,17 @@ pub async fn admit_ticket_run(
                             latest.created_at,
                         ))?,
                     );
-                    latest.metadata_version =
-                        latest.metadata_version.checked_add(1).ok_or_else(|| {
-                            Error::AuthorityUnavailable("metadata revision overflow".into())
-                        })?;
+                    latest.metadata_version = latest
+                        .metadata_version
+                        .checked_add(1)
+                        .ok_or_else(|| Error::unavailable("metadata revision overflow"))?;
                 }
                 Ok::<_, Error>(())
             },
             |_| {},
         )
         .await??
-        .ok_or_else(|| Error::ScopeDenied("canonical Child missing".into()))?;
+        .ok_or_else(|| Error::denied("canonical Child missing"))?;
     // Preserve the same Host-owned receipt in the eventual final checkpoint.
     session.metadata.insert(
         TICKET_DISPATCH_KEY.into(),

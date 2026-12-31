@@ -77,7 +77,7 @@ impl Fixture {
 
     async fn new_with_mode(owned: bool, ultra: bool) -> Self {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let reference: SupervisorReference = (&store
             .get_or_create_default_supervisor("model")
             .await
@@ -112,11 +112,7 @@ impl Fixture {
             })
             .await
             .unwrap();
-        let source = store
-            .load_session(&reference.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let source = store.expect_session(&reference.session_id).await;
         let binding = ScopedLoopControlBinding {
             grant_id: Uuid::new_v4(),
             supervisor: reference,
@@ -146,15 +142,13 @@ impl Fixture {
         let owner = if owned {
             let now = Utc::now();
             let activation = store
-                .claim_activation(&ActorActivationClaim {
-                    actor_id: target.id.clone(),
-                    run_id: binding.owner_run_id.clone(),
-                    lease_owner: "test-host".into(),
-                    lease_expires_at: now + chrono::Duration::minutes(5),
-                    inbox_generation: 0,
-                    placement_ref: None,
+                .claim_activation(&ActorActivationClaim::local_for(
+                    target.id.clone(),
+                    binding.owner_run_id.clone(),
+                    "test-host".into(),
                     now,
-                })
+                    chrono::Duration::minutes(5),
+                ))
                 .await
                 .unwrap();
             store
@@ -464,10 +458,8 @@ async fn scoped_canonical_permissions_and_pipeline_identity_fail_closed() {
         let mut target = fixture.target.clone();
         let mut source = fixture
             .store
-            .load_session(&fixture.binding.supervisor.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(&fixture.binding.supervisor.session_id)
+            .await;
         match variant {
             0 => {
                 source

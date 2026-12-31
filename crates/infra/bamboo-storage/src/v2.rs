@@ -206,6 +206,7 @@ mod root_context_tests;
 mod root_lifetime;
 mod session_list_index;
 mod session_metadata;
+mod session_peer_directory;
 mod session_projection_changes;
 use session_list_index::{SessionListIndex, Write as IndexWrite};
 use session_projection_changes::ProjectionChanges;
@@ -263,11 +264,7 @@ fn reject_regressing_direct_parent_terminals(
     const PERMISSION_TERMINAL: &str = "direct_parent_forced_permission_terminal_v1";
     const CLARIFICATION_TERMINAL: &str = "direct_parent_clarification_terminal_v1";
     for (terminal_index, terminal_message) in durable.messages.iter().enumerate() {
-        let Some(marker) = terminal_message
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("session_message"))
-        else {
+        let Some(marker) = terminal_message.metadata_value("session_message") else {
             continue;
         };
         let instruction = marker
@@ -276,8 +273,7 @@ fn reject_regressing_direct_parent_terminals(
         if instruction != Some(PERMISSION_TERMINAL) && instruction != Some(CLARIFICATION_TERMINAL) {
             continue;
         }
-        let invalid_proof =
-            || io::Error::new(io::ErrorKind::InvalidData, DirectParentTerminalProofError);
+        let invalid_proof = || crate::invalid_data(DirectParentTerminalProofError);
         let terminal: SessionMessageEnvelope =
             serde_json::from_value(marker.clone()).map_err(|_| invalid_proof())?;
         if !canonical_session_message(terminal_message, &terminal)
@@ -305,9 +301,7 @@ fn reject_regressing_direct_parent_terminals(
             return Err(invalid_proof());
         }
         let request_marker = request_message
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("session_message"))
+            .metadata_value("session_message")
             .ok_or_else(invalid_proof)?;
         let request: SessionMessageEnvelope =
             serde_json::from_value(request_marker.clone()).map_err(|_| invalid_proof())?;
@@ -345,10 +339,7 @@ fn reject_regressing_direct_parent_terminals(
             if matching.next().is_some()
                 || serde_json::to_value(matched).ok() != serde_json::to_value(durable_message).ok()
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    DirectParentTerminalProofError,
-                ));
+                return Err(crate::invalid_data(DirectParentTerminalProofError));
             }
         }
     }
@@ -645,6 +636,7 @@ pub(crate) struct PeerDeliveryGuard {
     sessions: Vec<SessionWriteGuard>,
     _task: RuntimeTaskTransactionReadGuard,
     _lifecycle: SessionLifecycleReadGuard,
+    _reply_scope: Option<crate::host_session_scope::HostSessionScopeAbsence>,
 }
 
 impl Drop for PeerDeliveryGuard {
@@ -693,17 +685,11 @@ fn reject_incompatible_session_write(session: &Session) -> io::Result<()> {
     session.check_execution_compatibility().map_err(|error| {
         // Existing publisher fences already suppress cache publication of a
         // rejected Session snapshot; do not turn this refusal into a checkpoint.
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            bamboo_domain::SessionAuthorityConflict(error.to_string()),
-        )
+        bamboo_domain::SessionAuthorityConflict::unsupported(error.to_string())
     })?;
-    session.validate_conversation_state().map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            bamboo_domain::SessionAuthorityConflict(error.to_string()),
-        )
-    })
+    session
+        .validate_conversation_state()
+        .map_err(|error| bamboo_domain::SessionAuthorityConflict::unsupported(error.to_string()))
 }
 
 fn reject_conversation_generation_change(
@@ -712,12 +698,7 @@ fn reject_conversation_generation_change(
 ) -> io::Result<()> {
     incoming
         .check_conversation_generation(canonical)
-        .map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::WouldBlock,
-                bamboo_domain::SessionAuthorityConflict(error.to_string()),
-            )
-        })
+        .map_err(|error| bamboo_domain::SessionAuthorityConflict::would_block(error.to_string()))
 }
 
 fn reject_session_version_change(incoming: &Session, durable: &Session) -> io::Result<()> {
@@ -733,9 +714,7 @@ fn reject_session_version_change(incoming: &Session, durable: &Session) -> io::R
     if incoming.created_at == durable.created_at
         && incoming.session_version != durable.session_version
     {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, bamboo_domain::SessionAuthorityConflict(
-            "session_version_change_requires_new_session: existing behavior stamps are not migrated by ordinary saves".into(),
-        )));
+        return Err(bamboo_domain::SessionAuthorityConflict::unsupported("session_version_change_requires_new_session: existing behavior stamps are not migrated by ordinary saves"));
     }
     Ok(())
 }
@@ -887,6 +866,121 @@ fn overlay_runtime_sidecar(main: Session, sidecar: Option<Session>) -> Session {
     }
 }
 
+/// Validate tracked inputs against both transcripts, then borrow only the
+/// messages that would be inserted. A restore preview uses the same plan
+/// without making or mutating a copy of the Session.
+fn supervised_input_insertions<'a>(
+    incoming: &[Message],
+    durable: &'a Session,
+    outcomes: &bamboo_domain::SupervisedRootOutcomes,
+) -> io::Result<Vec<(usize, &'a Message)>> {
+    let conflict = bamboo_domain::SessionAuthorityConflict::would_block;
+    let mut tracked: HashMap<&str, Vec<_>> = HashMap::new();
+    for input in outcomes.facts.iter().flat_map(|fact| &fact.inputs) {
+        tracked
+            .entry(input.receipt_id.as_str())
+            .or_default()
+            .push(input);
+    }
+    let mut durable_tracked = HashMap::new();
+    for message in &durable.messages {
+        if tracked.contains_key(message.id.as_str())
+            && durable_tracked
+                .insert(message.id.as_str(), message)
+                .is_some()
+        {
+            return Err(conflict("tracked Root input is ambiguous"));
+        }
+    }
+    let mut existing = HashMap::new();
+    for (index, message) in incoming.iter().enumerate() {
+        match existing.entry(message.id.as_str()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(index);
+            }
+            std::collections::hash_map::Entry::Occupied(_)
+                if tracked.contains_key(message.id.as_str()) =>
+            {
+                return Err(conflict("tracked Root input changed"));
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {}
+        }
+    }
+    for (id, inputs) in &tracked {
+        let message = durable_tracked
+            .get(id)
+            .ok_or_else(|| conflict("tracked Root input is missing"))?;
+        let envelope: SessionMessageEnvelope = serde_json::from_value(
+            message
+                .metadata_value("session_message")
+                .cloned()
+                .ok_or_else(|| conflict("tracked Root input marker is missing"))?,
+        )
+        .map_err(|_| conflict("invalid tracked Root input"))?;
+        if envelope.target_session_id != durable.id
+            || !bamboo_domain::is_matching_session_message(message, &envelope)
+            || inputs.iter().any(|input| {
+                input
+                    .supervisor_origin
+                    .as_ref()
+                    .is_some_and(|origin| !origin.matches_input_envelope(&envelope))
+            })
+        {
+            return Err(conflict("tracked Root input marker differs"));
+        }
+        if let Some(index) = existing.get(id) {
+            if !bamboo_domain::is_matching_session_message(&incoming[*index], &envelope) {
+                return Err(conflict("tracked Root input changed"));
+            }
+        }
+    }
+
+    // Reproduce the ordinary admitted-input rebase without its repeated
+    // transcript scans. Existing neighbours anchor missing messages in
+    // durable order; a contradictory anchor order fails closed.
+    let admission = durable.session_inbox_admission();
+    let is_admitted = |message: &bamboo_domain::Message| {
+        let typed = message
+            .metadata_value("session_message")
+            .is_some_and(|marker| {
+                marker.get("id").and_then(serde_json::Value::as_str) == Some(message.id.as_str())
+                    && marker
+                        .get("target_session_id")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(durable.id.as_str())
+                    && bamboo_domain::SessionMessageId::parse(message.id.clone()).is_ok()
+            });
+        typed || admission.is_some_and(|state| state.contains_str(&message.id))
+    };
+
+    // Before the first shared message there is no left anchor. Initially
+    // append those inputs, then move the entire prefix before the first
+    // shared message if we encounter one. Later inputs follow their left
+    // anchor. Preserve durable order within each group.
+    let mut previous = None;
+    let mut reordered = false;
+    let mut restored = HashSet::new();
+    let mut insertions: Vec<(usize, &Message)> = Vec::new();
+    for message in &durable.messages {
+        if let Some(&position) = existing.get(message.id.as_str()) {
+            if let Some(prior) = previous {
+                reordered |= prior > position;
+            } else {
+                for (anchor, _) in &mut insertions {
+                    *anchor = position;
+                }
+            }
+            previous = Some(position);
+        } else if is_admitted(message) && restored.insert(message.id.as_str()) {
+            insertions.push((previous.map_or(incoming.len(), |prior| prior + 1), message));
+        }
+    }
+    if reordered && !insertions.is_empty() {
+        return Err(conflict("Root transcript anchor order changed"));
+    }
+    Ok(insertions)
+}
+
 /// A same-owner full save may race another Store's Main+Inbox checkpoint.
 /// Retain each already tracked typed input and its admission cursor under the
 /// physical Root lock; a conflicting same-ID message must never be rebased.
@@ -895,130 +989,7 @@ fn rebase_supervised_input_transcript(
     durable: &Session,
     outcomes: &bamboo_domain::SupervisedRootOutcomes,
 ) -> io::Result<()> {
-    let conflict = |message: &str| {
-        io::Error::new(
-            io::ErrorKind::WouldBlock,
-            bamboo_domain::SessionAuthorityConflict(message.into()),
-        )
-    };
-    let insertions = {
-        let mut tracked: std::collections::HashMap<&str, Vec<_>> = std::collections::HashMap::new();
-        for input in outcomes.facts.iter().flat_map(|fact| &fact.inputs) {
-            tracked
-                .entry(input.receipt_id.as_str())
-                .or_default()
-                .push(input);
-        }
-        let mut durable_tracked = std::collections::HashMap::new();
-        for message in &durable.messages {
-            if tracked.contains_key(message.id.as_str())
-                && durable_tracked
-                    .insert(message.id.as_str(), message)
-                    .is_some()
-            {
-                return Err(conflict("tracked Root input is ambiguous"));
-            }
-        }
-        let mut existing = std::collections::HashMap::new();
-        for (index, message) in incoming.messages.iter().enumerate() {
-            match existing.entry(message.id.as_str()) {
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(index);
-                }
-                std::collections::hash_map::Entry::Occupied(_)
-                    if tracked.contains_key(message.id.as_str()) =>
-                {
-                    return Err(conflict("tracked Root input changed"));
-                }
-                std::collections::hash_map::Entry::Occupied(_) => {}
-            }
-        }
-        for (id, inputs) in &tracked {
-            let message = durable_tracked
-                .get(id)
-                .ok_or_else(|| conflict("tracked Root input is missing"))?;
-            let envelope: SessionMessageEnvelope = serde_json::from_value(
-                message
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.get("session_message"))
-                    .cloned()
-                    .ok_or_else(|| conflict("tracked Root input marker is missing"))?,
-            )
-            .map_err(|_| conflict("invalid tracked Root input"))?;
-            if envelope.target_session_id != durable.id
-                || !bamboo_domain::is_matching_session_message(message, &envelope)
-                || inputs.iter().any(|input| {
-                    input
-                        .supervisor_origin
-                        .as_ref()
-                        .is_some_and(|origin| !origin.matches_input_envelope(&envelope))
-                })
-            {
-                return Err(conflict("tracked Root input marker differs"));
-            }
-            if let Some(index) = existing.get(id) {
-                if !bamboo_domain::is_matching_session_message(
-                    &incoming.messages[*index],
-                    &envelope,
-                ) {
-                    return Err(conflict("tracked Root input changed"));
-                }
-            }
-        }
-
-        // Reproduce the ordinary admitted-input rebase without its repeated
-        // transcript scans. Existing neighbours anchor missing messages in
-        // durable order; a contradictory anchor order fails closed.
-        let admission = durable.session_inbox_admission();
-        let is_admitted = |message: &bamboo_domain::Message| {
-            let typed = message
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("session_message"))
-                .is_some_and(|marker| {
-                    marker.get("id").and_then(serde_json::Value::as_str)
-                        == Some(message.id.as_str())
-                        && marker
-                            .get("target_session_id")
-                            .and_then(serde_json::Value::as_str)
-                            == Some(durable.id.as_str())
-                        && bamboo_domain::SessionMessageId::parse(message.id.clone()).is_ok()
-                });
-            typed || admission.is_some_and(|state| state.contains_str(&message.id))
-        };
-        let mut next = None;
-        let mut next_anchor = std::collections::HashMap::new();
-        for (index, message) in durable.messages.iter().enumerate().rev() {
-            if let Some(position) = existing.get(message.id.as_str()) {
-                next = Some(*position);
-            } else if is_admitted(message) {
-                next_anchor.insert(index, next);
-            }
-        }
-        let mut previous = None;
-        let mut anchors_reordered = false;
-        let mut restored = std::collections::HashSet::new();
-        let mut insertions = Vec::new();
-        for (index, message) in durable.messages.iter().enumerate() {
-            if let Some(position) = existing.get(message.id.as_str()) {
-                if previous.is_some_and(|prior| prior > *position) {
-                    anchors_reordered = true;
-                }
-                previous = Some(*position);
-            } else if is_admitted(message) && restored.insert(message.id.as_str()) {
-                let position = previous
-                    .map(|prior| prior + 1)
-                    .or_else(|| next_anchor.get(&index).copied().flatten())
-                    .unwrap_or(incoming.messages.len());
-                insertions.push((position, index, message.clone()));
-            }
-        }
-        if anchors_reordered && !insertions.is_empty() {
-            return Err(conflict("Root transcript anchor order changed"));
-        }
-        insertions
-    };
+    let insertions = supervised_input_insertions(&incoming.messages, durable, outcomes)?;
     if !insertions.is_empty() {
         let original = std::mem::take(&mut incoming.messages);
         let mut merged = Vec::with_capacity(original.len() + insertions.len());
@@ -1026,13 +997,13 @@ fn rebase_supervised_input_transcript(
         for (index, message) in original.into_iter().enumerate() {
             while pending
                 .peek()
-                .is_some_and(|(position, _, _)| *position == index)
+                .is_some_and(|(position, _)| *position == index)
             {
-                merged.push(pending.next().expect("checked insertion").2);
+                merged.push(pending.next().expect("checked insertion").1.clone());
             }
             merged.push(message);
         }
-        merged.extend(pending.map(|(_, _, message)| message));
+        merged.extend(pending.map(|(_, message)| message.clone()));
         incoming.messages = merged;
     }
     bamboo_domain::merge_session_inbox_admission(incoming, durable);
@@ -2260,6 +2231,9 @@ pub struct SessionStoreV2 {
     index_path: PathBuf,
     search_index: SessionSearchIndex,
     search_index_queue: SearchIndexQueue,
+    // Publication failures, including startup rebuild failures. These hints
+    // can only trigger a retry from a matching, revalidated canonical birth.
+    pending_pin_indexes: DashMap<String, DateTime<Utc>>,
     session_list_index: SessionListIndex,
     current_user_directory: Mutex<Option<Arc<supervisor_management::DirectorySnapshot>>>,
     projection_changes: ProjectionChanges,
@@ -2566,6 +2540,21 @@ fn rewrite_attachment_session_urls(
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+impl SessionStoreV2 {
+    /// Open a real store at a test-owned home, requiring startup to succeed.
+    pub async fn for_test(home: impl Into<PathBuf>) -> Self {
+        Self::new(home.into())
+            .await
+            .expect("open test session store")
+    }
+
+    /// Share a single store across test clients.
+    pub async fn shared_for_test(home: impl Into<PathBuf>) -> Arc<Self> {
+        Arc::new(Self::for_test(home).await)
+    }
+}
+
 impl SessionStoreV2 {
     /// Open (or create) the V2 session store rooted at `bamboo_home_dir`.
     ///
@@ -2652,6 +2641,7 @@ impl SessionStoreV2 {
             index_path,
             search_index,
             search_index_queue,
+            pending_pin_indexes: DashMap::new(),
             session_list_index,
             current_user_directory: Mutex::new(None),
             index,
@@ -3087,8 +3077,7 @@ impl SessionStoreV2 {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        let raw = std::str::from_utf8(&bytes)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let raw = std::str::from_utf8(&bytes).map_err(crate::invalid_data)?;
         let main = Self::decode_strict_main(raw, control_only)?;
         boxed_for_debug(|| {
             self.finish_strict_view(
@@ -3111,12 +3100,7 @@ impl SessionStoreV2 {
         } else {
             serde_json::from_str::<Session>(raw)
         }
-        .map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid source session.json: {error}"),
-            )
-        })
+        .map_err(|error| crate::invalid_data(format!("invalid source session.json: {error}")))
     }
 
     async fn finish_strict_view(
@@ -3135,8 +3119,7 @@ impl SessionStoreV2 {
             || main.kind != expected_kind
             || (!canonical_legacy_root && main.root_session_id != expected_root_id)
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(crate::invalid_data(
                 "session identity does not match its expected canonical path",
             ));
         }
@@ -3169,10 +3152,7 @@ impl SessionStoreV2 {
                     serde_json::from_str::<Session>(raw)
                 }
                 .map_err(|error| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("invalid source runtime.json: {error}"),
-                    )
+                    crate::invalid_data(format!("invalid source runtime.json: {error}"))
                 })?;
                 if expected_kind == SessionKind::Root
                     && expected_root_id == id
@@ -3188,8 +3168,7 @@ impl SessionStoreV2 {
                     || sidecar.spawn_depth != main.spawn_depth
                     || sidecar.created_at != main.created_at
                 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
+                    return Err(crate::invalid_data(
                         "source runtime sidecar identity does not match session.json",
                     ));
                 }
@@ -3252,8 +3231,7 @@ impl SessionStoreV2 {
                 validate_session_id(root_id)?;
                 Ok((SessionKind::Child, (*root_id).to_string()))
             }
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            _ => Err(crate::invalid_data(
                 "source session index path is not canonical",
             )),
         }
@@ -3278,17 +3256,14 @@ impl SessionStoreV2 {
         let Some(session_json) = self.session_json_path(session_id).await? else {
             return Ok(None);
         };
-        let session_dir = session_json.parent().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "session path has no parent")
-        })?;
+        let session_dir = session_json
+            .parent()
+            .ok_or_else(|| crate::invalid_data("session path has no parent"))?;
         match fs::read_to_string(session_dir.join(SEARCH_INDEX_REVISION_FILE)).await {
             Ok(revision) => {
                 let revision = revision.trim();
                 if revision.is_empty() {
-                    Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "empty search-index revision marker",
-                    ))
+                    Err(crate::invalid_data("empty search-index revision marker"))
                 } else {
                     Ok(Some(revision.to_string()))
                 }
@@ -3887,6 +3862,17 @@ impl SessionStoreV2 {
         for id in [&source.actor_id, &target.actor_id, &source.root_actor_id] {
             validate_session_id(id)?;
         }
+        // A same-tree reply may reference a message delivered via another
+        // channel. Receiving one never bypasses a Host grant or revocation.
+        let reply_scope = if reply_to.is_some() {
+            Some(
+                self.host_scope_registry
+                    .retain_never_installed(&source.actor_id)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let matches = |current: &bamboo_domain::ActorSession,
                        expected: &bamboo_domain::ActorSession| {
             current.schema_version == expected.schema_version
@@ -3936,6 +3922,7 @@ impl SessionStoreV2 {
             sessions,
             _task: task,
             _lifecycle: lifecycle,
+            _reply_scope: reply_scope,
         };
         for expected in [source, target] {
             let mut current = {
@@ -3945,6 +3932,15 @@ impl SessionStoreV2 {
                 // A Child may observe its parent before the owner binds a
                 // Ticket. Use the target read protected through Inbox commit.
                 if expected.actor_id == target.actor_id {
+                    if reply_to.is_some_and(|proof| {
+                        session
+                            .conversation_reset
+                            .as_ref()
+                            .and_then(|reset| reset.receipts.last())
+                            .is_some_and(|receipt| proof.created_at <= receipt.reset_at)
+                    }) {
+                        return Err(denied());
+                    }
                     guard.ticket_bound = session
                         .metadata
                         .contains_key(bamboo_domain::session::inbox::TICKET_DISPATCH_KEY);
@@ -3981,22 +3977,31 @@ impl SessionStoreV2 {
             }
         }
         if let Some(proof) = reply_to {
-            // Use a private canonical read while the source Session writer and
-            // lifecycle locks are retained. Reentering the public loader could
-            // deadlock behind a queued lifecycle writer. The same guard keeps
-            // this received proof present through the physical Inbox commit.
-            let current = self
-                .peer_delivery_session(&source.actor_id, &source.root_actor_id)
+            self.check_peer_reply_proof(&source.actor_id, &source.root_actor_id, proof)
                 .await?;
-            if !current
-                .messages
-                .iter()
-                .any(|message| is_matching_session_message(message, proof))
-            {
-                return Err(other_io_error("peer reply proof changed before admission"));
-            }
         }
         Ok(guard)
+    }
+
+    async fn check_peer_reply_proof(
+        &self,
+        source: &str,
+        root: &str,
+        proof: &bamboo_domain::SessionMessageEnvelope,
+    ) -> io::Result<()> {
+        // Use a private canonical read while the source Session writer and
+        // lifecycle locks are retained. Reentering the public loader could
+        // deadlock behind a queued lifecycle writer. The same guard keeps
+        // this received proof present through the physical Inbox commit.
+        let current = self.peer_delivery_session(source, root).await?;
+        if !current
+            .messages
+            .iter()
+            .any(|message| is_matching_session_message(message, proof))
+        {
+            return Err(other_io_error("peer reply proof changed before admission"));
+        }
+        Ok(())
     }
 
     pub(crate) async fn lock_child_steering_delivery(
@@ -4018,12 +4023,7 @@ impl SessionStoreV2 {
         let stopped = current_child
             .last_run_status()
             .as_deref()
-            .is_some_and(|status| {
-                matches!(
-                    status,
-                    "completed" | "error" | "timeout" | "cancelled" | "skipped"
-                )
-            });
+            .is_some_and(bamboo_domain::is_terminal_child_status);
         guard.child_steering_admission_matches = Some(
             current_child.child_launch_generation() == record.predecessor_generation
                 && stopped
@@ -4147,6 +4147,7 @@ impl SessionStoreV2 {
             let index = self.index.read().await;
             index.sessions.keys().cloned().collect::<Vec<_>>()
         };
+        let mut publication_error = None;
         for session_id in session_ids {
             // Use the same lock order as foreground saves. Serializing the
             // load+enqueue pair with that session's durable commit prevents a
@@ -4175,16 +4176,28 @@ impl SessionStoreV2 {
                 let Some(session_path) = self.session_json_path(&session_id).await? else {
                     continue;
                 };
-                let abs_dir = session_path.parent().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "session path has no parent")
-                })?;
-                let (revision_path, revision) = self.publish_search_revision(abs_dir).await?;
+                let abs_dir = session_path
+                    .parent()
+                    .ok_or_else(|| crate::invalid_data("session path has no parent"))?;
+                let (revision_path, revision) = match self.publish_search_revision(abs_dir).await {
+                    Ok(published) => published,
+                    Err(error) => {
+                        // The list may already reflect a pin committed before
+                        // restart. Remember each failed session independently
+                        // and finish the others before reporting the error.
+                        self.pending_pin_indexes
+                            .insert(session_id, session.created_at);
+                        publication_error.get_or_insert(error);
+                        continue;
+                    }
+                };
                 self.search_index_queue
                     .enqueue_upsert(&session, revision_path, revision);
+                self.pending_pin_indexes.remove(&session_id);
             }
         }
         self.flush_search_index().await;
-        Ok(())
+        publication_error.map_or(Ok(()), Err)
     }
 
     pub fn sessions_root_dir(&self) -> &Path {
@@ -5204,13 +5217,10 @@ impl SessionStoreV2 {
             || session.kind != expected_kind
             || session.root_session_id != expected_root_id
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
+            return Err(crate::invalid_data(format!(
                     "runtime Task recovery identity mismatch for {session_id}: found id={}, kind={:?}, root={}",
                     session.id, session.kind, session.root_session_id
-                ),
-            ));
+                )));
         }
         Ok(())
     }
@@ -5222,13 +5232,10 @@ impl SessionStoreV2 {
             Err(error) => return Err(error),
         };
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "runtime Task recovery candidate is not a real directory: {}",
-                    path.display()
-                ),
-            ));
+            return Err(crate::invalid_data(format!(
+                "runtime Task recovery candidate is not a real directory: {}",
+                path.display()
+            )));
         }
         Ok(true)
     }
@@ -5240,13 +5247,10 @@ impl SessionStoreV2 {
             Err(error) => return Err(error),
         };
         if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "runtime Task recovery candidate is not a real file: {}",
-                    path.display()
-                ),
-            ));
+            return Err(crate::invalid_data(format!(
+                "runtime Task recovery candidate is not a real file: {}",
+                path.display()
+            )));
         }
         Ok(true)
     }
@@ -5267,13 +5271,10 @@ impl SessionStoreV2 {
         let raw = cold_main::read_text(&path).await?;
         compact_main::validate_full_main(raw.as_bytes())?;
         let session: Session = serde_json::from_str(&raw).map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "invalid authoritative session.json for runtime Task recovery at {}: {error}",
-                    path.display()
-                ),
-            )
+            crate::invalid_data(format!(
+                "invalid authoritative session.json for runtime Task recovery at {}: {error}",
+                path.display()
+            ))
         })?;
         Self::validate_runtime_task_recovery_identity(
             &session,
@@ -5364,12 +5365,9 @@ impl SessionStoreV2 {
                 .await?
                 .is_none()
                 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
+                    return Err(crate::invalid_data(format!(
                             "runtime Task recovery child {session_id} has no authoritative root {root_id}"
-                        ),
-                    ));
+                        )));
                 }
                 candidates.push((child_dir, session));
             }
@@ -5378,12 +5376,9 @@ impl SessionStoreV2 {
         match candidates.len() {
             0 => Ok(None),
             1 => Ok(candidates.pop()),
-            count => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
+            count => Err(crate::invalid_data(format!(
                     "runtime Task recovery target {session_id} is ambiguous across {count} authoritative directories"
-                ),
-            )),
+                ))),
         }
     }
 
@@ -5407,14 +5402,11 @@ impl SessionStoreV2 {
                 .join(&current.id),
         };
         if abs_dir != expected_dir {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "runtime Task recovery path mismatch for {}: {}",
-                    current.id,
-                    abs_dir.display()
-                ),
-            ));
+            return Err(crate::invalid_data(format!(
+                "runtime Task recovery path mismatch for {}: {}",
+                current.id,
+                abs_dir.display()
+            )));
         }
 
         if current.kind == SessionKind::Child {
@@ -5428,13 +5420,10 @@ impl SessionStoreV2 {
             .await?
             .is_none()
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "runtime Task recovery child {} lost authoritative root {}",
-                        current.id, current.root_session_id
-                    ),
-                ));
+                return Err(crate::invalid_data(format!(
+                    "runtime Task recovery child {} lost authoritative root {}",
+                    current.id, current.root_session_id
+                )));
             }
             let children_dir = root_dir.join("children");
             if !Self::runtime_task_recovery_real_directory(&children_dir).await? {
@@ -5466,13 +5455,10 @@ impl SessionStoreV2 {
         if main.parent_session_id != current.parent_session_id
             || main.parent_created_at != current.parent_created_at
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "runtime Task recovery parent identity changed for {}",
-                    current.id
-                ),
-            ));
+            return Err(crate::invalid_data(format!(
+                "runtime Task recovery parent identity changed for {}",
+                current.id
+            )));
         }
         reject_conversation_generation_change(current, &main)?;
 
@@ -5506,10 +5492,9 @@ impl SessionStoreV2 {
             if sidecar.parent_session_id != main.parent_session_id
                 || sidecar.parent_created_at != main.parent_created_at
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("runtime Task recovery parent identity mismatch for {session_id}"),
-                ));
+                return Err(crate::invalid_data(format!(
+                    "runtime Task recovery parent identity mismatch for {session_id}"
+                )));
             }
         }
         supervisor::validate_overlay(&main, sidecar.as_ref())?;
@@ -5569,35 +5554,29 @@ impl SessionStoreV2 {
         journal: &RuntimeTaskTransactionJournal,
     ) -> io::Result<()> {
         if !matches!(journal.version, 1 | RUNTIME_TASK_TRANSACTION_VERSION) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "unsupported runtime Task transaction journal version {}",
-                    journal.version
-                ),
-            ));
+            return Err(crate::invalid_data(format!(
+                "unsupported runtime Task transaction journal version {}",
+                journal.version
+            )));
         }
         let file_id = path
             .file_stem()
             .and_then(|value| value.to_str())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid journal name"))?;
+            .ok_or_else(|| crate::invalid_data("invalid journal name"))?;
         Uuid::parse_str(file_id).map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid runtime Task transaction journal UUID: {error}"),
-            )
+            crate::invalid_data(format!(
+                "invalid runtime Task transaction journal UUID: {error}"
+            ))
         })?;
         if journal.transaction_id != file_id {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(crate::invalid_data(
                 "runtime Task transaction journal id does not match its filename",
             ));
         }
         validate_session_id(&journal.first.session_id)?;
         validate_session_id(&journal.second.session_id)?;
         if journal.first.session_id >= journal.second.session_id {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(crate::invalid_data(
                 "runtime Task transaction journal pair is not lexically ordered",
             ));
         }
@@ -5605,8 +5584,7 @@ impl SessionStoreV2 {
             if (journal.version == RUNTIME_TASK_TRANSACTION_VERSION)
                 != undo.conversation_witness.is_some()
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
+                return Err(crate::invalid_data(
                     "Task journal version and conversation witness disagree",
                 ));
             }
@@ -5621,10 +5599,7 @@ impl SessionStoreV2 {
         let raw = fs::read_to_string(path).await?;
         let journal: RuntimeTaskTransactionJournal =
             serde_json::from_str(&raw).map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid runtime Task transaction journal: {error}"),
-                )
+                crate::invalid_data(format!("invalid runtime Task transaction journal: {error}"))
             })?;
         Self::validate_runtime_task_journal(path, &journal)?;
         Ok(journal)
@@ -5827,12 +5802,8 @@ impl SessionStoreV2 {
         journal: &RuntimeTaskTransactionJournal,
         guard: &RuntimeTaskTransactionWriteGuard,
     ) -> io::Result<()> {
-        let state = RuntimeTaskJournalMarkerState::from_path(path).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid runtime Task journal marker extension",
-            )
-        })?;
+        let state = RuntimeTaskJournalMarkerState::from_path(path)
+            .ok_or_else(|| crate::invalid_data("invalid runtime Task journal marker extension"))?;
         if state != RuntimeTaskJournalMarkerState::Committed {
             let guard = self
                 .lock_task_pair_sessions(
@@ -5905,37 +5876,27 @@ impl SessionStoreV2 {
         journal: &SessionCopyTransactionJournal,
     ) -> io::Result<()> {
         if journal.version != SESSION_COPY_TRANSACTION_VERSION {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "unsupported session copy transaction journal version {}",
-                    journal.version
-                ),
-            ));
+            return Err(crate::invalid_data(format!(
+                "unsupported session copy transaction journal version {}",
+                journal.version
+            )));
         }
         let file_id = path
             .file_stem()
             .and_then(|value| value.to_str())
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid copy journal name")
-            })?;
+            .ok_or_else(|| crate::invalid_data("invalid copy journal name"))?;
         Uuid::parse_str(file_id).map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid session copy transaction UUID: {error}"),
-            )
+            crate::invalid_data(format!("invalid session copy transaction UUID: {error}"))
         })?;
         if journal.transaction_id != file_id {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(crate::invalid_data(
                 "session copy transaction id does not match its filename",
             ));
         }
         validate_session_id(&journal.source_id)?;
         validate_session_id(&journal.target_id)?;
         if journal.source_id == journal.target_id {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(crate::invalid_data(
                 "session copy transaction source and target must differ",
             ));
         }
@@ -5948,10 +5909,7 @@ impl SessionStoreV2 {
     ) -> io::Result<SessionCopyTransactionJournal> {
         let raw = fs::read_to_string(path).await?;
         let journal = serde_json::from_str(&raw).map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid session copy transaction journal: {error}"),
-            )
+            crate::invalid_data(format!("invalid session copy transaction journal: {error}"))
         })?;
         Self::validate_session_copy_journal(path, &journal)?;
         Ok(journal)
@@ -5997,9 +5955,8 @@ impl SessionStoreV2 {
         journal: &SessionCopyTransactionJournal,
         guard: &(impl Clone + Send + Sync + 'static),
     ) -> io::Result<PathBuf> {
-        let state = SessionCopyJournalMarkerState::from_path(marker_path).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "invalid copy rollback marker")
-        })?;
+        let state = SessionCopyJournalMarkerState::from_path(marker_path)
+            .ok_or_else(|| crate::invalid_data("invalid copy rollback marker"))?;
         if state == SessionCopyJournalMarkerState::Committed {
             return Err(other_io_error("copy rollback decision is not durable"));
         }
@@ -6176,12 +6133,8 @@ impl SessionStoreV2 {
         path: &Path,
         journal: &SessionCopyTransactionJournal,
     ) -> io::Result<()> {
-        let state = SessionCopyJournalMarkerState::from_path(path).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid session copy journal marker extension",
-            )
-        })?;
+        let state = SessionCopyJournalMarkerState::from_path(path)
+            .ok_or_else(|| crate::invalid_data("invalid session copy journal marker extension"))?;
         let guard = Arc::new(
             self.acquire_session_maintenance_lock(&journal.target_id)
                 .await?,
@@ -6203,8 +6156,7 @@ impl SessionStoreV2 {
                     )
                 })?;
             if target.kind != SessionKind::Root || target.root_session_id != target.id {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
+                return Err(crate::invalid_data(
                     "committed copied session is not an independent root",
                 ));
             }
@@ -6404,9 +6356,8 @@ impl SessionStoreV2 {
             validate_task_status_update_base(&current.id, Some(&durable))?;
         }
         if edit.is_some_and(|guard| !guard.matches(&durable)) {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                bamboo_domain::SessionAuthorityConflict("Task approval changed".into()),
+            return Err(bamboo_domain::SessionAuthorityConflict::would_block(
+                "Task approval changed",
             ));
         }
         Ok((directory, durable))
@@ -6449,8 +6400,7 @@ impl SessionStoreV2 {
             return Ok(None);
         };
         if current.id != original.id {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(crate::invalid_data(
                 "Task snapshot does not match its Session ID",
             ));
         }
@@ -6793,6 +6743,24 @@ impl SessionStoreV2 {
         Ok(())
     }
 
+    fn actor_tree_write_root(session: &Session) -> &str {
+        if session.kind == SessionKind::Root {
+            session.id.as_str()
+        } else {
+            session.root_session_id.as_str()
+        }
+    }
+
+    fn runtime_snapshot_for_write(
+        session: &Session,
+        previous: Option<&Session>,
+        writer: Option<&root_actor_runtime::RootActorWriteProof>,
+    ) -> Session {
+        let mut snapshot = runtime_sidecar_snapshot(session);
+        Self::adopt_managed_task_blocker(&mut snapshot, previous, writer);
+        snapshot
+    }
+
     /// Recompute provenance under the same physical guard as the Task write.
     /// The caller's snapshot never grants itself attribution, and a full save
     /// may only carry forward a matching sidecar revision.
@@ -7041,10 +7009,7 @@ impl SessionStoreV2 {
         validate_session_id(&entry.id)?;
         let (kind, root) = Self::copy_source_identity_from_rel(&entry.id, &entry.rel_path)?;
         if entry.kind != kind || entry.root_session_id != root {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "migration index identity mismatch",
-            ));
+            return Err(crate::invalid_data("migration index identity mismatch"));
         }
         let lifecycle = self.lock_session_lifecycle_shared().await?;
         let task = self.lock_runtime_task_sidecar_shared().await?;
@@ -7056,8 +7021,7 @@ impl SessionStoreV2 {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
             Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
+                return Err(crate::invalid_data(
                     "migration target is not a real directory",
                 ))
             }
@@ -7068,8 +7032,7 @@ impl SessionStoreV2 {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
             Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
+                return Err(crate::invalid_data(
                     "migration sidecar is not a regular file",
                 ))
             }
@@ -7079,12 +7042,7 @@ impl SessionStoreV2 {
             Ok(meta) if meta.file_type().is_file() => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "migration main is not a regular file",
-                ))
-            }
+            Ok(_) => return Err(crate::invalid_data("migration main is not a regular file")),
         }
         let raw = match cold_main::read(&main).await {
             Ok(raw) => raw,
@@ -7117,26 +7075,20 @@ impl SessionStoreV2 {
             || session.created_at != entry.created_at
             || Self::default_writer_rel_path(&session)? != entry.rel_path
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(crate::invalid_data(
                 "migration main creation identity mismatch",
             ));
         }
         // Local typed identity validation; no Actor ensure, repair or lineage
         // enumeration. Existing Root/Supervisor proof checks retain their gate.
-        bamboo_domain::ActorSession::from_session(&session).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "migration main lineage is invalid",
-            )
-        })?;
+        bamboo_domain::ActorSession::from_session(&session)
+            .map_err(|_| crate::invalid_data("migration main lineage is invalid"))?;
         supervisor::validate_identity(&session)?;
         if !matches!(
             session.authority_identity,
             SessionAuthorityIdentity::Ordinary
         ) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
+            return Err(crate::invalid_data(
                 "cannot reconstruct missing Supervisor authority from session.json",
             ));
         }
@@ -7229,8 +7181,7 @@ impl SessionStoreV2 {
         let decoded = if joint_runtime::linked(&raw) {
             Ok(joint_runtime::projected(path, raw).await?)
         } else {
-            let raw = std::str::from_utf8(&raw)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let raw = std::str::from_utf8(&raw).map_err(crate::invalid_data)?;
             serde_json::from_str::<Box<Session>>(raw)
         };
         match decoded {
@@ -7433,11 +7384,7 @@ impl SessionStoreV2 {
             .agent_runtime_state
             .as_ref()
             .and_then(|state| state.plan_mode.clone());
-        let permission_mode = session
-            .agent_runtime_state
-            .as_ref()
-            .map(|state| state.effective_permission_mode())
-            .unwrap_or_default();
+        let permission_mode = session.runtime_permission_mode();
         let last_human_input = session
             .agent_runtime_state
             .as_ref()
@@ -8077,9 +8024,7 @@ impl SessionStoreV2 {
             ));
         }
         if session.conversation_reset.is_some() {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, bamboo_domain::SessionAuthorityConflict(
-                "conversation generation requires a fenced reset transaction; legacy clear is unavailable".into(),
-            )));
+            return Err(bamboo_domain::SessionAuthorityConflict::unsupported("conversation generation requires a fenced reset transaction; legacy clear is unavailable"));
         }
         if session
             .runtime_metadata
@@ -8087,9 +8032,7 @@ impl SessionStoreV2 {
             .and_then(|metadata| metadata.supervised_root_outcomes.as_ref())
             .is_some()
         {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, bamboo_domain::SessionAuthorityConflict(
-                "Root outcome facts require a fenced reset transaction; legacy clear is unavailable".into(),
-            )));
+            return Err(bamboo_domain::SessionAuthorityConflict::unsupported("Root outcome facts require a fenced reset transaction; legacy clear is unavailable"));
         }
         // Keep only the first System message if present; drop all other messages.
         let system_msg = session
@@ -9586,19 +9529,13 @@ impl SessionStoreV2 {
                 self.load_authoritative_root_session(&session.id)
                     .await
                     .map_err(|error| {
-                        io::Error::new(
-                            io::ErrorKind::WouldBlock,
-                            bamboo_domain::SessionAuthorityConflict(format!(
-                                "Root canonical index recovery unavailable: {error}"
-                            )),
-                        )
+                        bamboo_domain::SessionAuthorityConflict::would_block(format!(
+                            "Root canonical index recovery unavailable: {error}"
+                        ))
                     })?
                     .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::WouldBlock,
-                            bamboo_domain::SessionAuthorityConflict(
-                                "Root canonical index recovery is missing".into(),
-                            ),
+                        bamboo_domain::SessionAuthorityConflict::would_block(
+                            "Root canonical index recovery is missing",
                         )
                     })?;
             }
@@ -9606,21 +9543,13 @@ impl SessionStoreV2 {
         let abs_dir = self.abs_path_from_rel(rel);
         let mut stages = SaveStageDurations::default();
         let serialization_started = Instant::now();
-        let mut runtime_snapshot = runtime_sidecar_snapshot(session);
-        Self::adopt_managed_task_blocker(
-            &mut runtime_snapshot,
-            previous,
-            guards.root_actor.as_ref(),
-        );
+        let runtime_snapshot =
+            Self::runtime_snapshot_for_write(session, previous, guards.root_actor.as_ref());
         let runtime_bytes = serde_json::to_vec_pretty(&runtime_snapshot)
             .map_err(|error| other_io_error(error.to_string()))?;
         stages.serialization = serialization_started.elapsed();
         let serialized_bytes = runtime_bytes.len();
-        let root_id = if session.kind == SessionKind::Root {
-            session.id.as_str()
-        } else {
-            session.root_session_id.as_str()
-        };
+        let root_id = Self::actor_tree_write_root(session);
         let tree = self.acquire_actor_tree_write_guard(root_id).await?;
         guards.hold_tree(tree);
         let tree_projection_changed = previous
@@ -9681,12 +9610,9 @@ impl SessionStoreV2 {
                     .load_authoritative_root_session(&session.id)
                     .await
                     .map_err(|error| {
-                        io::Error::new(
-                            io::ErrorKind::WouldBlock,
-                            bamboo_domain::SessionAuthorityConflict(format!(
-                                "Root canonical index recovery unavailable: {error}"
-                            )),
-                        )
+                        bamboo_domain::SessionAuthorityConflict::would_block(format!(
+                            "Root canonical index recovery unavailable: {error}"
+                        ))
                     })?
                     .ok_or_else(|| {
                         other_io_error("runtime Root disappeared during index repair")
@@ -10062,11 +9988,8 @@ impl SessionStoreV2 {
 
         if let Some(root_actor) = guards.root_actor.as_ref() {
             let durable = previous_main.as_ref().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    bamboo_domain::SessionAuthorityConflict(
-                        "Root outcome source Main is missing".into(),
-                    ),
+                bamboo_domain::SessionAuthorityConflict::would_block(
+                    "Root outcome source Main is missing",
                 )
             })?;
             let (mut outcomes, workspace_binding) = if let Some(input) = guards.input.clone() {
@@ -10136,19 +10059,11 @@ impl SessionStoreV2 {
                         fact.result.is_none() && fact.run_id != owner.fence.run_id
                     }) {
                         let reset = durable.conversation_reset_sha256().map_err(|error| {
-                            io::Error::new(
-                                io::ErrorKind::WouldBlock,
-                                bamboo_domain::SessionAuthorityConflict(error.to_string()),
-                            )
+                            bamboo_domain::SessionAuthorityConflict::would_block(error.to_string())
                         })?;
                         outcomes
                             .mark_predecessor_interrupted(&owner.fence, reset.as_deref())
-                            .map_err(|error| {
-                                io::Error::new(
-                                    io::ErrorKind::WouldBlock,
-                                    bamboo_domain::SessionAuthorityConflict(error.into()),
-                                )
-                            })?;
+                            .map_err(bamboo_domain::SessionAuthorityConflict::would_block)?;
                     }
                     if outcomes
                         .facts
@@ -10167,11 +10082,8 @@ impl SessionStoreV2 {
                                 bamboo_domain::SupervisedRootOutcomeResult::Suspended
                             }
                             _ => {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::WouldBlock,
-                                    bamboo_domain::SessionAuthorityConflict(
-                                        "final Root status is unavailable".into(),
-                                    ),
+                                return Err(bamboo_domain::SessionAuthorityConflict::would_block(
+                                    "final Root status is unavailable",
                                 ));
                             }
                         };
@@ -10191,12 +10103,7 @@ impl SessionStoreV2 {
                         }
                         outcomes
                             .finalize_from_main(&owner.fence, result, final_main)
-                            .map_err(|error| {
-                                io::Error::new(
-                                    io::ErrorKind::WouldBlock,
-                                    bamboo_domain::SessionAuthorityConflict(error.into()),
-                                )
-                            })?;
+                            .map_err(bamboo_domain::SessionAuthorityConflict::would_block)?;
                     }
                 }
             }
@@ -10230,10 +10137,7 @@ impl SessionStoreV2 {
                 .provider_transcript
                 .adopt_retention_floor(&previous.provider_transcript)
                 .map_err(|error| {
-                    io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        bamboo_domain::SessionAuthorityConflict(error.to_string()),
-                    )
+                    bamboo_domain::SessionAuthorityConflict::would_block(error.to_string())
                 })?;
         }
         Ok(())
@@ -10293,19 +10197,15 @@ impl SessionStoreV2 {
             (main, Some(rows))
         };
         let session = save.candidate.as_ref();
-        let mut runtime_snapshot = runtime_sidecar_snapshot(session);
-        Self::adopt_managed_task_blocker(&mut runtime_snapshot, previous_sidecar.as_ref(), None);
+        let runtime_snapshot =
+            Self::runtime_snapshot_for_write(session, previous_sidecar.as_ref(), None);
         let runtime_bytes = serde_json::to_vec_pretty(&runtime_snapshot)?;
         let serialized_bytes = runtime_bytes
             .len()
             .saturating_add(session_bytes.len())
             .saturating_add(rows.as_ref().map_or(0, |rows| rows.len().saturating_sub(1)));
         stages.serialization = serialization_started.elapsed();
-        let root_id = if session.kind == SessionKind::Root {
-            session.id.as_str()
-        } else {
-            session.root_session_id.as_str()
-        };
+        let root_id = Self::actor_tree_write_root(session);
         if !profile && !guards.retains_tree_for(root_id) {
             let tree = self.acquire_actor_tree_write_guard(root_id).await?;
             guards.hold_tree(tree);
@@ -10365,19 +10265,13 @@ impl SessionStoreV2 {
             for (path, bytes) in observations {
                 self.write_default_bytes(&path, bytes, guards).await?;
             }
-            let (revision_path, revision) = self
-                .publish_default_search_revision(&abs_dir, guards)
-                .await?;
-            self.upsert_index_from_session_inner(
+            self.publish_presentation_indexes(
                 session,
                 rel_path,
-                false,
-                None,
-                Some(guards.clone()),
+                guards,
+                mutation == Some(SessionPresentationMutation::Pinned),
             )
             .await?;
-            self.search_index_queue
-                .enqueue_upsert(session, revision_path, revision);
             return Ok(presentation_candidate);
         }
         // Refresh the runtime sidecar BEFORE session.json. If the process
@@ -10646,20 +10540,13 @@ impl SessionStoreV2 {
         }
         if root_proof_prepared {
             self.maybe_fail_root_tool_proof(root_context::RootToolProofFault::Main)?;
-        }
-        self.commit_root_tool_proof_after_full_save(&abs_dir, session, root_proof_prepared, guards)
-            .await?;
-        if root_proof_prepared {
+            self.commit_root_tool_proof_after_full_save(&abs_dir, session, guards)
+                .await?;
             self.maybe_fail_root_tool_proof(root_context::RootToolProofFault::Committed)?;
         }
-        self.commit_supervisor_proof_after_full_save(
-            &abs_dir,
-            session,
-            supervisor_proof_prepared,
-            guards,
-        )
-        .await?;
         if supervisor_proof_prepared {
+            self.commit_supervisor_proof_after_full_save(&abs_dir, session, guards)
+                .await?;
             self.maybe_fail_supervisor_proof(supervisor_proof::SupervisorProofFault::Committed)?;
         }
         if let Some((path, bytes)) = profile_observation {
@@ -10983,7 +10870,11 @@ impl Storage for SessionStoreV2 {
     }
 
     async fn validate_title_observations(&self, expected: &Session) -> io::Result<()> {
-        self.validate_unchanged_title(expected).await
+        self.validate_unchanged_presentation(expected, false).await
+    }
+
+    async fn confirm_unchanged_pin(&self, expected: &Session) -> io::Result<()> {
+        self.validate_unchanged_presentation(expected, true).await
     }
 
     fn supports_child_actor_runtime_write(&self) -> bool {
@@ -11411,6 +11302,17 @@ impl Storage for SessionStoreV2 {
         supervisor: &bamboo_domain::SupervisorReference,
     ) -> io::Result<bamboo_domain::SupervisorCurrentUserScope> {
         self.current_user_supervisor_scope(supervisor).await
+    }
+
+    async fn list_current_user_peers(
+        &self,
+        caller: &bamboo_domain::SessionCallerReference,
+        query: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> io::Result<bamboo_domain::SessionPeerPage> {
+        self.current_user_peer_page(caller, query, after, limit)
+            .await
     }
 
     async fn list_supervisor_current_user_targets(
@@ -12234,6 +12136,69 @@ mod tests {
     }
 
     #[test]
+    fn admitted_input_prefix_follows_the_first_shared_anchor_or_appends() {
+        let mut durable = Session::new("root-anchor", "model");
+        let outcomes =
+            bamboo_domain::SupervisedRootOutcomes::new(&durable.id, durable.created_at).unwrap();
+        let first = SessionMessageEnvelope::user_input(&durable.id, "first")
+            .to_provider_message()
+            .unwrap();
+        let second = SessionMessageEnvelope::user_input(&durable.id, "second")
+            .to_provider_message()
+            .unwrap();
+        let middle = Message::user("shared anchor");
+        let last = SessionMessageEnvelope::user_input(&durable.id, "last")
+            .to_provider_message()
+            .unwrap();
+        durable.messages = vec![
+            first.clone(),
+            second.clone(),
+            first.clone(),
+            middle.clone(),
+            last.clone(),
+        ];
+        let private = Message::user("local");
+        let mut incoming = durable.clone_without_transcript();
+        for (messages, expected) in [
+            (
+                vec![private.clone(), middle.clone()],
+                vec![&private, &first, &second, &middle, &last],
+            ),
+            (
+                vec![private.clone()],
+                vec![&private, &first, &second, &last],
+            ),
+            (vec![], vec![&first, &second, &last]),
+        ] {
+            incoming.messages = messages;
+            rebase_supervised_input_transcript(&mut incoming, &durable, &outcomes).unwrap();
+            assert_eq!(
+                incoming.messages.iter().map(|m| &m.id).collect::<Vec<_>>(),
+                expected.iter().map(|m| &m.id).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn reordered_anchors_fail_only_if_rebase_needs_an_insertion() {
+        let mut durable = Session::new("root-order", "model");
+        let outcomes =
+            bamboo_domain::SupervisedRootOutcomes::new(&durable.id, durable.created_at).unwrap();
+        let input = SessionMessageEnvelope::user_input(&durable.id, "input")
+            .to_provider_message()
+            .unwrap();
+        let (left, right) = (Message::user("left"), Message::user("right"));
+        durable.messages = vec![left.clone(), input.clone(), right.clone()];
+        let mut incoming = vec![right.clone(), left];
+        let result = supervised_input_insertions(&incoming, &durable, &outcomes);
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        incoming.push(input);
+        assert!(supervised_input_insertions(&incoming, &durable, &outcomes)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn supervised_input_rebase_preserves_admitted_order_and_rejects_wrong_root() {
         let mut durable = Session::new("root-rebase", "model");
         let before = Message::user("before input");
@@ -12323,7 +12288,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_second_store_cannot_erase_clarification_terminal() -> io::Result<()> {
-        use bamboo_domain::{FunctionCall, PendingQuestionSource, ToolCall};
+        use bamboo_domain::{PendingQuestionSource, ToolCall};
 
         let (first, home) = create_temp_storage().await?;
         let mut parent = Session::new("clarification-terminal-parent", "model");
@@ -12331,14 +12296,11 @@ mod tests {
             Session::new_child_of("clarification-terminal-child", &parent, "model", "Child");
         child.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "clarification-call".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "AskUserQuestion".into(),
-                    arguments: "{}".into(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "clarification-call",
+                "AskUserQuestion",
+                "{}",
+            )]),
         ));
         child.add_message(Message::tool_result_with_status(
             "clarification-call",
@@ -12392,18 +12354,16 @@ mod tests {
 
     pub(super) fn transaction_task_list(root_id: &str, title: &str) -> TaskList {
         let now = Utc::now();
-        TaskList {
-            session_id: root_id.to_string(),
-            title: title.to_string(),
-            items: vec![TaskItem {
-                id: "task-1".to_string(),
-                description: format!("{title} work"),
-                status: TaskItemStatus::InProgress,
-                ..TaskItem::default()
-            }],
-            created_at: now,
-            updated_at: now,
-        }
+        TaskList::at(
+            root_id.to_string(),
+            title.to_string(),
+            vec![TaskItem::new(
+                "task-1".to_string(),
+                format!("{title} work"),
+                TaskItemStatus::InProgress,
+            )],
+            now,
+        )
     }
 
     pub(super) async fn seed_runtime_task_transaction_pair(
@@ -15564,15 +15524,13 @@ mod tests {
         let other_host = SessionStoreV2::new(home.path().to_path_buf()).await?;
         let now = Utc::now();
         let activation = storage
-            .claim_activation(&ActorActivationClaim {
-                actor_id: root.id.clone(),
-                run_id: "live-run".into(),
-                lease_owner: "owner".into(),
-                lease_expires_at: now + chrono::Duration::minutes(5),
-                inbox_generation: 0,
-                placement_ref: None,
+            .claim_activation(&ActorActivationClaim::local_for(
+                root.id.clone(),
+                "live-run".into(),
+                "owner".into(),
                 now,
-            })
+                chrono::Duration::minutes(5),
+            ))
             .await
             .map_err(io::Error::other)?;
         storage
@@ -15866,14 +15824,7 @@ mod tests {
             total_tokens: 6,
             max_context_tokens: 1024,
             budget_limit: 900,
-            truncation_occurred: false,
-            segments_removed: 0,
-            context_pressure: None,
-            prompt_cached_tool_outputs: 0,
-            prompt_cached_tool_tokens_saved: 0,
-            thinking_tokens: 0,
-            cache_read_input_tokens: 0,
-            provider_prompt_usage: None,
+            ..Default::default()
         });
         source.agent_runtime_state = Some(bamboo_domain::AgentRuntimeState::new("run-1"));
         source

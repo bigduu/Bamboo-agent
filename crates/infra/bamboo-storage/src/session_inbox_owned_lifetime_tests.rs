@@ -30,13 +30,13 @@ impl Fixture {
         let temp = TempDir::new().unwrap();
         let runtime = Runtime::new().unwrap();
         let (store, other_store, dir) = runtime.block_on(async {
-            let store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+            let store = SessionStoreV2::shared_for_test(temp.path()).await;
             store
                 .save_session(&Session::new("target", "model"))
                 .await
                 .unwrap();
             // Constructors take lifecycle exclusive: both exist before parking any job.
-            let other = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+            let other = SessionStoreV2::shared_for_test(temp.path()).await;
             let inbox = FileSessionInbox::new(store.clone(), SessionInboxLimits::default());
             let dir = inbox.inbox_dir("target").await.unwrap();
             (store, other, dir)
@@ -78,7 +78,7 @@ impl Fixture {
     }
     pub(super) fn checkpoint(&self, claim: &SessionInboxOwnedClaim) {
         self.runtime.block_on(async {
-            let mut session = self.store.load_session("target").await.unwrap().unwrap();
+            let mut session = self.store.expect_session("target").await;
             session.add_message(claim.claim.envelope.to_provider_message().unwrap());
             session
                 .session_inbox_admission_mut()
@@ -413,11 +413,7 @@ fn ack_jobs_keep_locks_and_only_published_receipts_are_terminal_across_shutdown(
         assert!(next.is_empty(), "terminal receipt must forbid epoch2");
         fixture.runtime.block_on(async {
             let reopened = FileSessionInbox::new(
-                Arc::new(
-                    SessionStoreV2::new(fixture._temp.path().into())
-                        .await
-                        .unwrap(),
-                ),
+                SessionStoreV2::shared_for_test(fixture._temp.path()).await,
                 SessionInboxLimits::default(),
             );
             reopened
@@ -430,7 +426,7 @@ fn ack_jobs_keep_locks_and_only_published_receipts_are_terminal_across_shutdown(
                 .ack_owned("target", &forged, now + LeaseDuration::seconds(20))
                 .await
                 .is_err());
-            let durable = fixture.store.load_session("target").await.unwrap().unwrap();
+            let durable = fixture.store.expect_session("target").await;
             assert_eq!(
                 durable
                     .messages

@@ -260,11 +260,7 @@ async fn review_semantic_project_preflight_precedes_intent_and_membership_public
             .project_store
             .create("Semantic preflight", None)
             .unwrap();
-        let binding = WorkspaceBinding {
-            path: execution.repo.clone(),
-            label: None,
-            git_common_dir: None,
-        };
+        let binding = WorkspaceBinding::path_only(execution.repo.clone());
         let manifest = state
             .project_store
             .bind_workspace(&project.id, project.revision, binding.clone())
@@ -309,13 +305,7 @@ async fn review_semantic_project_preflight_precedes_intent_and_membership_public
                         ticket_id: "goal".into(),
                         project_id: project.id.clone(),
                     },
-                    Operation::Create {
-                        temp_id: "work".into(),
-                        kind: TicketKind::Work,
-                        parent: None,
-                        contract: contract.clone(),
-                        depends_on: BTreeSet::new(),
-                    },
+                    Operation::create_work("work".into(), contract.clone()),
                     Operation::AssociateProject {
                         ticket_id: "work".into(),
                         project_id: project.id.clone(),
@@ -1015,11 +1005,7 @@ async fn project_board_owner_route_uses_explicit_membership_and_rejects_unknown_
         .bind_workspace(
             &project.id,
             project.revision,
-            bamboo_domain::WorkspaceBinding {
-                path: workspace.path().to_string_lossy().into(),
-                label: None,
-                git_common_dir: None,
-            },
+            bamboo_domain::WorkspaceBinding::path_only(workspace.path().to_string_lossy()),
         )
         .unwrap();
     let snapshot = service.published().unwrap().1;
@@ -1110,16 +1096,7 @@ async fn pending_context_live_routes_preserve_adoption_and_revalidate_original_d
         .bind_workspace(
             &project.id,
             project.revision,
-            WorkspaceBinding {
-                path: workspace
-                    .path()
-                    .canonicalize()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into(),
-                label: None,
-                git_common_dir: None,
-            },
+            WorkspaceBinding::path_only(workspace.path().canonicalize().unwrap().to_string_lossy()),
         )
         .unwrap();
     let principal = Principal::User {
@@ -1148,13 +1125,7 @@ async fn pending_context_live_routes_preserve_adoption_and_revalidate_original_d
             &owner,
             "live-create",
             vec![
-                Operation::Create {
-                    temp_id: "w".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract.clone(),
-                    depends_on: BTreeSet::new(),
-                },
+                Operation::create_work("w".into(), contract.clone()),
                 Operation::AssociateProject {
                     ticket_id: "w".into(),
                     project_id: project.id.clone(),
@@ -1166,16 +1137,13 @@ async fn pending_context_live_routes_preserve_adoption_and_revalidate_original_d
                 Operation::Ready {
                     work_id: "w".into(),
                 },
-                Operation::Create {
-                    temp_id: "cancelled".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: Contract {
+                Operation::create_work(
+                    "cancelled".into(),
+                    Contract {
                         title: "Cancelled fixture".into(),
                         ..contract
                     },
-                    depends_on: BTreeSet::new(),
-                },
+                ),
                 Operation::AssociateProject {
                     ticket_id: "cancelled".into(),
                     project_id: project.id.clone(),
@@ -1230,16 +1198,7 @@ async fn pending_context_live_routes_preserve_adoption_and_revalidate_original_d
         .bind_workspace(
             &project.id,
             manifest.revision,
-            WorkspaceBinding {
-                path: other
-                    .path()
-                    .canonicalize()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into(),
-                label: None,
-                git_common_dir: None,
-            },
+            WorkspaceBinding::path_only(other.path().canonicalize().unwrap().to_string_lossy()),
         )
         .unwrap();
     // Adding another binding changes Project metadata, not the resource

@@ -187,13 +187,7 @@ fn members_before_input<'a>(
 // suggest a previously privileged worker after the parent switched modes.
 fn compatible_posture(parent: &Session, child: &Session) -> bool {
     use bamboo_domain::{PermissionAuditSnapshot, PermissionMode};
-    let mode = |session: &Session| {
-        session
-            .agent_runtime_state
-            .as_ref()
-            .map(|state| state.effective_permission_mode())
-            .unwrap_or_default()
-    };
+    let mode = |session: &Session| session.runtime_permission_mode();
     if mode(parent) != mode(child) {
         return false;
     }
@@ -387,16 +381,12 @@ fn unique_assignment(
 /// A mixed checkpoint may put one failed-call notice between the user
 /// request and this Assistant. Never scan past a turn or trust a user
 /// row on its own, even one carrying the runtime kind.
-fn before_checkpoint<'a>(
+pub(crate) fn before_checkpoint<'a>(
     prefix: &'a [Message],
     assistant: &Message,
-    tool_call_id: &str,
+    retained: impl Fn(&str) -> bool,
 ) -> Option<&'a [Message]> {
-    let Some(bound) = assistant
-        .metadata
-        .as_ref()
-        .and_then(|m| m.get("invalid_tool_notice_id"))
-    else {
+    let Some(bound) = assistant.metadata_value("invalid_tool_notice_id") else {
         return Some(prefix);
     };
     let (notice, earlier) = prefix.split_last()?;
@@ -416,7 +406,7 @@ fn before_checkpoint<'a>(
                     r["reason"] == "invalid_arguments"
                         // A rejected sibling with the same ID makes the
                         // remaining call ambiguous even after filtering.
-                        && r["id"].as_str().is_some_and(|id| id != tool_call_id)
+                        && r["id"].as_str().is_some_and(|id| !retained(id))
                         && r["name"].is_string()
                 })
         }))
@@ -445,7 +435,7 @@ pub(crate) async fn resolve_prior_chat(
         return None;
     }
     let calls = assistant.tool_calls.as_deref()?;
-    let prefix = before_checkpoint(prefix, assistant, tool_call_id)?;
+    let prefix = before_checkpoint(prefix, assistant, |id| id == tool_call_id)?;
     let mut selected = None;
     let mut matches = 0;
     visit_team(port, parent, prefix, |member, child| {
@@ -675,14 +665,11 @@ mod tests {
     }
 
     fn call(id: &str, target: &str) -> bamboo_domain::ToolCall {
-        bamboo_domain::ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: bamboo_domain::FunctionCall {
-                name: "SubAgent".into(),
-                arguments: json!({"intent":"chat", "message":"next","target":target}).to_string(),
-            },
-        }
+        bamboo_domain::ToolCall::function(
+            id,
+            "SubAgent",
+            json!({"intent":"chat", "message":"next","target":target}).to_string(),
+        )
     }
 
     fn plan(parent: &mut Session) {
@@ -696,18 +683,17 @@ mod tests {
         parent.add_message(Message::assistant("", Some(vec![task])));
         parent.add_message(Message::tool_result("plan", "plan recorded"));
         let now = chrono::Utc::now();
-        parent.set_task_list(bamboo_domain::TaskList {
-            session_id: parent.id.clone(),
-            title: "audit".into(),
-            items: ["a", "b"]
+        parent.set_task_list(bamboo_domain::TaskList::at(
+            parent.id.clone(),
+            "audit".into(),
+            ["a", "b"]
                 .map(|id| bamboo_domain::TaskItem {
                     id: id.into(),
                     ..Default::default()
                 })
                 .to_vec(),
-            created_at: now,
-            updated_at: now,
-        });
+            now,
+        ));
     }
 
     #[tokio::test]

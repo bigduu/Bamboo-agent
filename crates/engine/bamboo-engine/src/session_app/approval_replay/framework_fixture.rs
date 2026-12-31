@@ -82,7 +82,7 @@ pub(crate) struct Restriction {
 impl FrameworkSessionToolGuard for Restriction {
     async fn check(&self, _: Kind, _: &ToolCall, _: &Value, _: &ToolCtx) -> Result<(), ToolError> {
         if self.blocked.load(Ordering::SeqCst) {
-            Err(ToolError::Execution("fixture live disabled".into()))
+            Err(ToolError::execution("fixture live disabled"))
         } else {
             Ok(())
         }

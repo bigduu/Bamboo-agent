@@ -50,14 +50,11 @@ async fn invoke_in_mode(
         .await
         .unwrap()
         .unwrap();
-    let call = ToolCall {
-        id: "fixture-exact-cancel-call".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "session_control".into(),
-            arguments: arguments.to_string(),
-        },
-    };
+    let call = ToolCall::function(
+        "fixture-exact-cancel-call",
+        "session_control",
+        arguments.to_string(),
+    );
     let mut ctx = ToolExecutionContext::none(&call.id);
     ctx.plan_read_only = plan_read_only;
     ctx.session_id = Some(&supervisor.id);
@@ -642,10 +639,8 @@ async fn supervisor_exact_cancel_uses_the_same_boundary_in_standard_and_ultra() 
         let mut supervisor = fixture
             .state
             .storage
-            .load_session(&fixture.reference.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(&fixture.reference.session_id)
+            .await;
         supervisor.set_root_orchestration_only(ultra).unwrap();
         fixture
             .state
@@ -831,14 +826,11 @@ async fn default_supervisor_cancel_observes_root_but_requires_operation_approval
     );
     // The same first-run policy becomes an interactive request when the
     // actual executor has an event sink. It is still not a cancel receipt.
-    let call = ToolCall {
-        id: "unapproved-model-cancel".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "session_control".into(),
-            arguments: args("cancel", &target, Some(&run_id)).to_string(),
-        },
-    };
+    let call = ToolCall::function(
+        "unapproved-model-cancel",
+        "session_control",
+        args("cancel", &target, Some(&run_id)).to_string(),
+    );
     let (events, mut received) = tokio::sync::mpsc::channel(4);
     let mut context = ToolExecutionContext::none(&call.id);
     context.session_id = Some(&supervisor.id);
@@ -895,10 +887,8 @@ async fn installed_or_revoked_finite_host_scope_cannot_cancel_even_with_send_rig
     let supervisor = fixture
         .state
         .storage
-        .load_session(&fixture.reference.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+        .expect_session(&fixture.reference.session_id)
+        .await;
     let current = fixture.reload().await;
     let target = current_target(&fixture).await;
     let mut runner = crate::app_state::AgentRunner::new();
@@ -985,10 +975,8 @@ async fn native_supervisor_dispatch_reaches_exact_cancel_in_standard_and_ultra()
         let mut supervisor = fixture
             .state
             .storage
-            .load_session(&fixture.reference.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(&fixture.reference.session_id)
+            .await;
         supervisor.set_root_orchestration_only(ultra).unwrap();
         supervisor
             .agent_runtime_state
@@ -1065,14 +1053,11 @@ async fn native_supervisor_dispatch_reaches_exact_cancel_in_standard_and_ultra()
                 );
         }
         let call_id = format!("model-exact-cancel-{ultra}-{explicit_deny}");
-        *fixture.probe.next.lock().unwrap() = Some(ToolCall {
-            id: call_id.clone(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "session_control".into(),
-                arguments: args("cancel", &target, Some(&run_id)).to_string(),
-            },
-        });
+        *fixture.probe.next.lock().unwrap() = Some(ToolCall::function(
+            call_id.clone(),
+            "session_control",
+            args("cancel", &target, Some(&run_id)).to_string(),
+        ));
         let (tx, mut rx) = tokio::sync::mpsc::channel(100);
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
         tokio::time::timeout(
@@ -1105,10 +1090,8 @@ async fn native_supervisor_dispatch_reaches_exact_cancel_in_standard_and_ultra()
         let durable = fixture
             .state
             .storage
-            .load_session(&fixture.reference.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+            .expect_session(&fixture.reference.session_id)
+            .await;
         let result = durable
             .messages
             .iter()

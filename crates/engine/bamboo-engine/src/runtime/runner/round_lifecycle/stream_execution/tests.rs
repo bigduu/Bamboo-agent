@@ -14,7 +14,7 @@ use super::{
     LlmStreamFrame, INTERRUPTED_ASSISTANT_OUTPUT_KIND,
 };
 use bamboo_agent_core::agent::types::{ConversationSummary, TaskItem, TaskItemStatus, TaskList};
-use bamboo_agent_core::tools::{FunctionCall, FunctionSchema, ToolCall, ToolSchema};
+use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolSchema};
 use bamboo_agent_core::{
     AgentError, AgentEvent, Message, ProviderPromptUsage, Role, Session, TokenBudgetUsage,
 };
@@ -34,6 +34,7 @@ mod child_notice;
 mod handoff;
 mod input_ownership;
 mod lesson_exposure;
+mod peer_reply;
 mod selected_root_prefix;
 mod task_snapshot_position;
 mod team_timing;
@@ -300,14 +301,7 @@ fn provider_visible_schema(
     description: impl Into<String>,
     parameters: serde_json::Value,
 ) -> ToolSchema {
-    ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: name.to_string(),
-            description: description.into(),
-            parameters,
-        },
-    }
+    ToolSchema::function(name.to_string(), description, parameters)
 }
 
 fn test_config(system_prompt: &str) -> crate::runtime::config::AgentLoopConfig {
@@ -344,14 +338,11 @@ async fn autonomous_goal_directives_reach_provider_payload_in_ordinary_gold_and_
             ));
             session.add_message(Message::assistant(
                 "Inspect facts before choosing the next step",
-                Some(vec![ToolCall {
-                    id: "read-facts".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "Read".into(),
-                        arguments: r#"{"file_path":"src/main.rs"}"#.into(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(
+                    "read-facts",
+                    "Read",
+                    r#"{"file_path":"src/main.rs"}"#,
+                )]),
             ));
             session.add_message(Message::tool_result(
                 "read-facts",
@@ -382,15 +373,7 @@ async fn autonomous_goal_directives_reach_provider_payload_in_ordinary_gold_and_
                 !config.goal_loop_active(),
                 "this prompt fix does not enable auto-continuation"
             );
-            let prepared = PreparedContext {
-                messages: session.messages.clone(),
-                token_usage: usage(0, 100),
-                truncation_occurred: false,
-                segments_removed: 0,
-                compressed_message_ids: Vec::new(),
-                prompt_cached_tool_outputs: 0,
-                prompt_cached_tool_tokens_saved: 0,
-            };
+            let prepared = PreparedContext::unmodified(session.messages.clone(), usage(0, 100));
             let tools = [provider_visible_schema(
                 "Read",
                 "Read a source file",
@@ -409,17 +392,14 @@ async fn autonomous_goal_directives_reach_provider_payload_in_ordinary_gold_and_
                 &prepared,
                 &tools,
                 &LlmStreamFrame {
-                    event_tx: &event_tx,
-                    cancel_token: &CancellationToken::new(),
-                    session_id: "autonomous-goal-payload",
-                    model: "test-model",
                     provider_name: Some("openai"),
                     provider_type: Some("openai"),
-                    reasoning_effort: None,
-                    output_limit_recovery: None,
-                    budget: &TokenBudget::new(400_000, 128, Default::default()),
-                    observation_progress_hint: None,
-                    prompt_memory_exposure: None,
+                    ..LlmStreamFrame::test(
+                        &event_tx,
+                        &CancellationToken::new(),
+                        "autonomous-goal-payload",
+                        &TokenBudget::new(400_000, 128, Default::default()),
+                    )
                 },
             )
             .await
@@ -792,15 +772,8 @@ async fn execute_llm_stream_sets_session_usage_and_emits_budget_event() {
     let (event_tx, mut event_rx) = mpsc::channel::<AgentEvent>(16);
     let config = test_config("system");
 
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("system")],
-        token_usage: usage(0, 22),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context =
+        PreparedContext::unmodified(vec![Message::system("system")], usage(0, 22));
 
     let llm = mock_llm(vec![LLMChunk::Token("hi".to_string()), LLMChunk::Done]);
     let llm_dyn: Arc<dyn LLMProvider> = llm.clone();
@@ -811,19 +784,12 @@ async fn execute_llm_stream_sets_session_usage_and_emits_budget_event() {
         &llm_dyn,
         &prepared_context,
         &[],
-        &LlmStreamFrame {
-            event_tx: &event_tx,
-            cancel_token: &CancellationToken::new(),
-            session_id: "session-stream-1",
-            model: "test-model",
-            provider_name: None,
-            provider_type: None,
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &TokenBudget::new(400_000, 128, Default::default()),
-            observation_progress_hint: None,
-            prompt_memory_exposure: None,
-        },
+        &LlmStreamFrame::test(
+            &event_tx,
+            &CancellationToken::new(),
+            "session-stream-1",
+            &TokenBudget::new(400_000, 128, Default::default()),
+        ),
     )
     .await
     .expect("execute llm stream");
@@ -951,15 +917,8 @@ async fn prompt_exposure_starts_only_after_successful_provider_bootstrap() {
         let mut config = test_config("system");
         config.metrics_collector = Some(collector.clone());
         let provenance = crate::runtime::runner::prompt_context::PromptMemoryExposureProvenance::supported_empty_for_test(None);
-        let prepared_context = PreparedContext {
-            messages: vec![Message::system("system")],
-            token_usage: usage(0, 22),
-            truncation_occurred: false,
-            segments_removed: 0,
-            compressed_message_ids: Vec::new(),
-            prompt_cached_tool_outputs: 0,
-            prompt_cached_tool_tokens_saved: 0,
-        };
+        let prepared_context =
+            PreparedContext::unmodified(vec![Message::system("system")], usage(0, 22));
         let (event_tx, _event_rx) = mpsc::channel::<AgentEvent>(16);
         let cancel = CancellationToken::new();
         if case == BoundaryCase::PreCancelled {
@@ -977,20 +936,16 @@ async fn prompt_exposure_starts_only_after_successful_provider_bootstrap() {
                 &prepared_context,
                 &[],
                 &LlmStreamFrame {
-                    event_tx: &event_tx,
-                    cancel_token: &cancel,
-                    session_id: &session_id,
-                    model: "test-model",
-                    provider_name: None,
-                    provider_type: None,
-                    reasoning_effort: None,
-                    output_limit_recovery: None,
-                    budget: &TokenBudget::new(400_000, 128, Default::default()),
-                    observation_progress_hint: None,
                     prompt_memory_exposure: Some(PromptMemoryExposureFrame {
                         round_id: &round_id,
                         provenance: &provenance,
                     }),
+                    ..LlmStreamFrame::test(
+                        &event_tx,
+                        &cancel,
+                        &session_id,
+                        &TokenBudget::new(400_000, 128, Default::default()),
+                    )
                 },
             ))
             .await;
@@ -1083,15 +1038,10 @@ async fn ledger_checkpoint_failure_stops_before_provider_dispatch() {
     let (_metrics_dir, collector, storage) = prompt_exposure_metrics(session_id, round_id).await;
     config.metrics_collector = Some(collector.clone());
     let provenance = crate::runtime::runner::prompt_context::PromptMemoryExposureProvenance::supported_empty_for_test(None);
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("system"), Message::user("continue")],
-        token_usage: usage(0, 22),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context = PreparedContext::unmodified(
+        vec![Message::system("system"), Message::user("continue")],
+        usage(0, 22),
+    );
     let llm = mock_llm(vec![LLMChunk::Done]);
     let llm_dyn: Arc<dyn LLMProvider> = llm.clone();
 
@@ -1102,20 +1052,18 @@ async fn ledger_checkpoint_failure_stops_before_provider_dispatch() {
         &prepared_context,
         &[],
         &LlmStreamFrame {
-            event_tx: &event_tx,
-            cancel_token: &CancellationToken::new(),
-            session_id,
-            model: "test-model",
             provider_name: Some("openai"),
             provider_type: Some("openai"),
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &TokenBudget::new(400_000, 128, Default::default()),
-            observation_progress_hint: None,
             prompt_memory_exposure: Some(PromptMemoryExposureFrame {
                 round_id,
                 provenance: &provenance,
             }),
+            ..LlmStreamFrame::test(
+                &event_tx,
+                &CancellationToken::new(),
+                session_id,
+                &TokenBudget::new(400_000, 128, Default::default()),
+            )
         },
     )
     .await;
@@ -1155,20 +1103,18 @@ async fn ledger_checkpoint_failure_stops_before_provider_dispatch() {
         &prepared_context,
         &[],
         &LlmStreamFrame {
-            event_tx: &event_tx,
-            cancel_token: &CancellationToken::new(),
-            session_id,
-            model: "test-model",
             provider_name: Some("openai"),
             provider_type: Some("openai"),
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &TokenBudget::new(400_000, 128, Default::default()),
-            observation_progress_hint: None,
             prompt_memory_exposure: Some(PromptMemoryExposureFrame {
                 round_id,
                 provenance: &provenance,
             }),
+            ..LlmStreamFrame::test(
+                &event_tx,
+                &CancellationToken::new(),
+                session_id,
+                &TokenBudget::new(400_000, 128, Default::default()),
+            )
         },
     )
     .await
@@ -1225,15 +1171,8 @@ async fn observation_progress_checkpoint_reprepares_from_merged_durable_suffix()
     });
     let mut config = test_config("system");
     config.persistence = Some(persistence.clone());
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("system"), original],
-        token_usage: usage(0, 22),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context =
+        PreparedContext::unmodified(vec![Message::system("system"), original], usage(0, 22));
     let llm = mock_llm(vec![LLMChunk::Done]);
     let llm_dyn: Arc<dyn LLMProvider> = llm.clone();
     let (event_tx, _event_rx) = mpsc::channel::<AgentEvent>(16);
@@ -1245,17 +1184,13 @@ async fn observation_progress_checkpoint_reprepares_from_merged_durable_suffix()
         &prepared_context,
         &[],
         &LlmStreamFrame {
-            event_tx: &event_tx,
-            cancel_token: &CancellationToken::new(),
-            session_id,
-            model: "test-model",
-            provider_name: None,
-            provider_type: None,
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &TokenBudget::new(400_000, 128, Default::default()),
             observation_progress_hint: Some("request-only observation advice"),
-            prompt_memory_exposure: None,
+            ..LlmStreamFrame::test(
+                &event_tx,
+                &CancellationToken::new(),
+                session_id,
+                &TokenBudget::new(400_000, 128, Default::default()),
+            )
         },
     )
     .await
@@ -1293,15 +1228,10 @@ async fn observation_progress_over_budget_advice_is_dropped_before_dispatch() {
     session.add_message(Message::user("original request"));
     let original_messages = session.messages.clone();
     let config = test_config("system");
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("system"), session.messages[0].clone()],
-        token_usage: usage(0, 22),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context = PreparedContext::unmodified(
+        vec![Message::system("system"), session.messages[0].clone()],
+        usage(0, 22),
+    );
     let mut expected = session.clone();
     let baseline = super::build_request_envelope_reconciled(
         &mut expected,
@@ -1329,17 +1259,13 @@ async fn observation_progress_over_budget_advice_is_dropped_before_dispatch() {
         &prepared_context,
         &[],
         &LlmStreamFrame {
-            event_tx: &event_tx,
-            cancel_token: &CancellationToken::new(),
-            session_id: "observation-progress-budget",
-            model: "test-model",
-            provider_name: None,
-            provider_type: None,
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &TokenBudget::new(baseline_usage.input_tokens + 128, 128, Default::default()),
             observation_progress_hint: Some(&advice),
-            prompt_memory_exposure: None,
+            ..LlmStreamFrame::test(
+                &event_tx,
+                &CancellationToken::new(),
+                "observation-progress-budget",
+                &TokenBudget::new(baseline_usage.input_tokens + 128, 128, Default::default()),
+            )
         },
     )
     .await
@@ -1388,32 +1314,26 @@ async fn team_reassessment_is_optional_and_never_persisted() {
             ),
         ];
         let now = chrono::Utc::now();
-        session.set_task_list(bamboo_domain::TaskList {
-            session_id: session.id.clone(),
-            created_at: now,
-            updated_at: now,
-            title: "plan".into(),
-            items: ["a", "b"]
+        session.set_task_list(bamboo_domain::TaskList::at(
+            session.id.clone(),
+            "plan".into(),
+            ["a", "b"]
                 .map(|id| bamboo_domain::TaskItem {
                     id: id.into(),
                     ..Default::default()
                 })
                 .to_vec(),
-        });
+            now,
+        ));
         config.team_recheck = crate::runtime::runner::session_setup::capabilities::reconsider_team(
             &session,
             &mut Default::default(),
             &[],
         );
-        let prepared_context = PreparedContext {
-            messages: vec![Message::system("system"), session.messages[0].clone()],
-            token_usage: usage(0, 22),
-            truncation_occurred: false,
-            segments_removed: 0,
-            compressed_message_ids: Vec::new(),
-            prompt_cached_tool_outputs: 0,
-            prompt_cached_tool_tokens_saved: 0,
-        };
+        let prepared_context = PreparedContext::unmodified(
+            vec![Message::system("system"), session.messages[0].clone()],
+            usage(0, 22),
+        );
         let mut expected = session.clone();
         let baseline = super::build_request_envelope_reconciled(
             &mut expected,
@@ -1491,7 +1411,7 @@ async fn team_reassessment_is_optional_and_never_persisted() {
 
 #[tokio::test]
 async fn mock_responses_provider_captures_four_exact_prefix_final_bodies() {
-    use bamboo_agent_core::tools::{FunctionCall, FunctionSchema, ToolCall, ToolSchema};
+    use bamboo_agent_core::tools::{ToolCall, ToolSchema};
     use bamboo_config::keyword_masking::{KeywordEntry, MatchType};
     use bamboo_config::{
         BodyPatch, BodyPatchOp, KeywordMaskingConfig, PatchValue, RequestOverridesConfig,
@@ -1585,27 +1505,21 @@ async fn mock_responses_provider_captures_four_exact_prefix_final_bodies() {
     let mut session = Session::new("serialized-prefix-session", "test-model");
     session.add_message(Message::system("BASE_IDENTITY"));
     session.add_message(Message::user("wire-secret"));
-    session.task_list = Some(TaskList {
-        session_id: session.id.clone(),
-        title: "Prefix work".to_string(),
-        items: vec![TaskItem {
-            id: "task-1".to_string(),
-            description: "context-v1".to_string(),
-            status: TaskItemStatus::InProgress,
-            ..TaskItem::default()
-        }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    });
+    session.task_list = Some(TaskList::for_test(
+        session.id.clone(),
+        "Prefix work".to_string(),
+        vec![TaskItem::new(
+            "task-1".to_string(),
+            "context-v1".to_string(),
+            TaskItemStatus::InProgress,
+        )],
+    ));
     let config = test_config("BASE_IDENTITY");
-    let tools = vec![ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: "lookup".to_string(),
-            description: "look up a value".to_string(),
-            parameters: json!({"type": "object"}),
-        },
-    }];
+    let tools = vec![ToolSchema::function(
+        "lookup",
+        "look up a value",
+        json!({"type": "object"}),
+    )];
     let (event_tx, _event_rx) = mpsc::channel::<AgentEvent>(32);
 
     macro_rules! capture_round {
@@ -1647,14 +1561,11 @@ async fn mock_responses_provider_captures_four_exact_prefix_final_bodies() {
     capture_round!();
     session.add_message(Message::assistant(
         "checking",
-        Some(vec![ToolCall {
-            id: "call-prefix".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "lookup".to_string(),
-                arguments: r#"{"query":"wire-secret"}"#.to_string(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "call-prefix",
+            "lookup",
+            r#"{"query":"wire-secret"}"#,
+        )]),
     ));
     session.add_message(Message::tool_result("call-prefix", "tool output"));
     capture_round!();
@@ -1745,14 +1656,11 @@ async fn openai_responses_wire_caches_growing_engine_history_with_compatibility_
         let mut config = test_config("Stable system identity");
         config.provider_type = Some("openai".into());
         config.guidance_executor = Some(fixed_guidance("FIXED_GUIDE_CACHE_FIXTURE"));
-        let tools = [ToolSchema {
-            schema_type: "function".into(),
-            function: FunctionSchema {
-                name: "lookup".into(),
-                description: "Look up a fixture value".into(),
-                parameters: json!({"type": "object"}),
-            },
-        }];
+        let tools = [ToolSchema::function(
+            "lookup",
+            "Look up a fixture value",
+            json!({"type": "object"}),
+        )];
         let (event_tx, _event_rx) = mpsc::channel(64);
         let frame = LlmStreamFrame {
             event_tx: &event_tx,
@@ -1773,29 +1681,18 @@ async fn openai_responses_wire_caches_growing_engine_history_with_compatibility_
             if step == 1 {
                 session.add_message(Message::assistant(
                     "Looking up the requested value.",
-                    Some(vec![ToolCall {
-                        id: "call_history_fixture".into(),
-                        tool_type: "function".into(),
-                        function: FunctionCall {
-                            name: "lookup".into(),
-                            arguments: "{}".into(),
-                        },
-                    }]),
+                    Some(vec![ToolCall::function(
+                        "call_history_fixture",
+                        "lookup",
+                        "{}",
+                    )]),
                 ));
                 session.add_message(Message::tool_result(
                     "call_history_fixture",
                     "APPENDED_TOOL_RESULT",
                 ));
             }
-            let prepared = PreparedContext {
-                messages: session.messages.clone(),
-                token_usage: usage(0, 22),
-                truncation_occurred: false,
-                segments_removed: 0,
-                compressed_message_ids: Vec::new(),
-                prompt_cached_tool_outputs: 0,
-                prompt_cached_tool_tokens_saved: 0,
-            };
+            let prepared = PreparedContext::unmodified(session.messages.clone(), usage(0, 22));
             execute_llm_stream(&mut session, &config, &llm, &prepared, &tools, &frame)
                 .await
                 .expect("dispatch fixture through the OpenAI Responses route");
@@ -1890,14 +1787,11 @@ async fn anthropic_wire_reuses_history_across_tool_rounds_and_memory_updates() {
     let mut config = test_config("BASE_IDENTITY");
     config.provider_type = Some("anthropic".into());
     config.guidance_executor = Some(fixed_guidance("STABLE_GUIDE_MARKER"));
-    let tools = [ToolSchema {
-        schema_type: "function".into(),
-        function: FunctionSchema {
-            name: "lookup".into(),
-            description: "look up a value".into(),
-            parameters: serde_json::json!({"type": "object"}),
-        },
-    }];
+    let tools = [ToolSchema::function(
+        "lookup",
+        "look up a value",
+        serde_json::json!({"type": "object"}),
+    )];
     let memory_key = crate::runtime::runner::prompt_context::EXTERNAL_MEMORY_RENDERED_KEY;
     let initial_history = format!(
         "first history boundary\n{}",
@@ -1911,18 +1805,15 @@ async fn anthropic_wire_reuses_history_across_tool_rounds_and_memory_updates() {
     session.add_message(Message::user("original request"));
     session.add_message(Message::assistant("prior answer", None));
     session.add_message(Message::user(initial_history.clone()));
-    session.task_list = Some(TaskList {
-        session_id: session.id.clone(),
-        title: "Fixture task".into(),
-        items: vec![TaskItem {
-            id: "task-1".into(),
-            description: "task snapshot before tools".into(),
-            status: TaskItemStatus::InProgress,
-            ..TaskItem::default()
-        }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    });
+    session.task_list = Some(TaskList::for_test(
+        session.id.clone(),
+        "Fixture task".into(),
+        vec![TaskItem::new(
+            "task-1".into(),
+            "task snapshot before tools".into(),
+            TaskItemStatus::InProgress,
+        )],
+    ));
 
     for step in 0..8 {
         if step == 1 {
@@ -1937,14 +1828,7 @@ async fn anthropic_wire_reuses_history_across_tool_rounds_and_memory_updates() {
             }
             session.add_message(Message::assistant(
                 "",
-                Some(vec![ToolCall {
-                    id: "cached-call".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "lookup".into(),
-                        arguments: "{}".into(),
-                    },
-                }]),
+                Some(vec![ToolCall::function("cached-call", "lookup", "{}")]),
             ));
             session.add_message(Message::tool_result("cached-call", "retained tool output"));
         } else if step == 3 {
@@ -1974,15 +1858,7 @@ async fn anthropic_wire_reuses_history_across_tool_rounds_and_memory_updates() {
             session.task_list.as_mut().unwrap().items[0].description =
                 "task snapshot after tools".into();
         }
-        let prepared = PreparedContext {
-            messages: session.messages.clone(),
-            token_usage: usage(0, 22),
-            truncation_occurred: false,
-            segments_removed: 0,
-            compressed_message_ids: Vec::new(),
-            prompt_cached_tool_outputs: 0,
-            prompt_cached_tool_tokens_saved: 0,
-        };
+        let prepared = PreparedContext::unmodified(session.messages.clone(), usage(0, 22));
         execute_llm_stream(&mut session, &config, &llm, &prepared, &tools, &frame)
             .await
             .expect("dispatch fixture through Anthropic rendering");
@@ -2108,15 +1984,8 @@ async fn explicit_activation_pending_suppresses_answer_tokens() {
     );
     let (event_tx, mut event_rx) = mpsc::channel::<AgentEvent>(16);
     let config = test_config("system");
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("system")],
-        token_usage: usage(0, 22),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context =
+        PreparedContext::unmodified(vec![Message::system("system")], usage(0, 22));
     let llm = mock_llm(vec![
         LLMChunk::Token("answer must remain hidden".to_string()),
         LLMChunk::Done,
@@ -2124,13 +1993,12 @@ async fn explicit_activation_pending_suppresses_answer_tokens() {
     let llm_dyn: Arc<dyn LLMProvider> = llm.clone();
     let tool_schemas = ["load_skill", "Read"]
         .into_iter()
-        .map(|name| bamboo_agent_core::tools::ToolSchema {
-            schema_type: "function".to_string(),
-            function: bamboo_agent_core::tools::FunctionSchema {
-                name: name.to_string(),
-                description: String::new(),
-                parameters: serde_json::json!({"type": "object"}),
-            },
+        .map(|name| {
+            bamboo_agent_core::tools::ToolSchema::function(
+                name.to_string(),
+                String::new(),
+                serde_json::json!({"type": "object"}),
+            )
         })
         .collect::<Vec<_>>();
 
@@ -2140,19 +2008,12 @@ async fn explicit_activation_pending_suppresses_answer_tokens() {
         &llm_dyn,
         &prepared_context,
         &tool_schemas,
-        &LlmStreamFrame {
-            event_tx: &event_tx,
-            cancel_token: &CancellationToken::new(),
-            session_id: "session-explicit-guard",
-            model: "test-model",
-            provider_name: None,
-            provider_type: None,
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &TokenBudget::new(400_000, 128, Default::default()),
-            observation_progress_hint: None,
-            prompt_memory_exposure: None,
-        },
+        &LlmStreamFrame::test(
+            &event_tx,
+            &CancellationToken::new(),
+            "session-explicit-guard",
+            &TokenBudget::new(400_000, 128, Default::default()),
+        ),
     )
     .await
     .expect("execute guarded stream");
@@ -2195,24 +2056,18 @@ async fn projected_explicit_activation_uses_the_live_restricted_tool_schema_slic
         "[\"review\"]".to_string(),
     );
     let config = test_config("system");
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("system"), Message::user("load it")],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context = PreparedContext::unmodified(
+        vec![Message::system("system"), Message::user("load it")],
+        usage(0, 24),
+    );
     let tool_schemas = ["load_skill", "Read"]
         .into_iter()
-        .map(|name| bamboo_agent_core::tools::ToolSchema {
-            schema_type: "function".to_string(),
-            function: bamboo_agent_core::tools::FunctionSchema {
-                name: name.to_string(),
-                description: format!("{name} schema ").repeat(32),
-                parameters: serde_json::json!({"type": "object"}),
-            },
+        .map(|name| {
+            bamboo_agent_core::tools::ToolSchema::function(
+                name.to_string(),
+                format!("{name} schema ").repeat(32),
+                serde_json::json!({"type": "object"}),
+            )
         })
         .collect::<Vec<_>>();
 
@@ -2265,15 +2120,10 @@ async fn headless_state_first_budget_matches_the_selected_request_without_consum
     let session = Session::new("route-root", "test-model");
     let mut config = test_config("system");
     config.context_management.strategy = bamboo_config::ContextManagementStrategy::StateFirst;
-    let prepared = PreparedContext {
-        messages: vec![Message::system("system"), Message::user("continue")],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared = PreparedContext::unmodified(
+        vec![Message::system("system"), Message::user("continue")],
+        usage(0, 24),
+    );
     let llm: Arc<dyn LLMProvider> = mock_llm(Vec::new());
     let scope = Arc::new(ExecCommandScope::headless(&session.id));
     let executor = bamboo_tools::BuiltinToolExecutor::new();
@@ -2405,15 +2255,10 @@ async fn projected_usage_adds_the_provider_visible_schema_lane_once() {
     let _env_lock = isolate_prompt_safe_env_cache().await;
     let session = Session::new("session-provider-visible-budget", "test-model");
     let config = test_config("system");
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("system"), Message::user("continue")],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context = PreparedContext::unmodified(
+        vec![Message::system("system"), Message::user("continue")],
+        usage(0, 24),
+    );
     let llm: Arc<dyn LLMProvider> = mock_llm(Vec::new());
 
     let empty = super::project_request_usage(
@@ -2487,18 +2332,13 @@ fn request_usage_accounts_for_multipart_content_and_reasoning() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("session-multipart-projection", "test-model");
     let config = test_config("system");
-    let prepared = PreparedContext {
-        messages: vec![
+    let prepared = PreparedContext::unmodified(
+        vec![
             Message::user("inspect this"),
             Message::assistant("result", None),
         ],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+        usage(0, 24),
+    );
     let measure = |context: &PreparedContext| {
         let envelope = super::build_request_envelope(&session, context, &config, &[]);
         super::measure_request_usage(
@@ -2573,17 +2413,14 @@ fn trimmed_history_reference_is_budgeted_and_routes_only_to_callable_self_histor
         prompt_cached_tool_tokens_saved: 0,
     };
     let config = test_config("system");
-    let history = ToolSchema {
-        schema_type: "function".into(),
-        function: FunctionSchema {
-            name: "session_history_current".into(),
-            description: "Read this session".into(),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": {"action": {"enum": ["search_current", "read_slice"]}},
-            }),
-        },
-    };
+    let history = ToolSchema::function(
+        "session_history_current",
+        "Read this session",
+        serde_json::json!({
+            "type": "object",
+            "properties": {"action": {"enum": ["search_current", "read_slice"]}},
+        }),
+    );
     let tools = [history];
     let before = super::build_request_envelope(&session, &prepared, &config, &[]);
     assert!(before.ir.body_chat().iter().all(|message| {
@@ -2634,15 +2471,7 @@ fn openai_loaded_tool_items_increase_only_the_message_lane() {
     let mut config = test_config("system");
     config.provider_name = Some("openai-footprint".to_string());
     config.provider_type = Some("openai".to_string());
-    let prepared_context = PreparedContext {
-        messages: session.messages.clone(),
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context = PreparedContext::unmodified(session.messages.clone(), usage(0, 24));
     let footprint = ProviderVisibleToolFootprint {
         segments: vec![ProviderVisibleToolSegment {
             kind: ProviderVisibleToolSegmentKind::InitialFullDefinition,
@@ -2734,15 +2563,10 @@ fn late_bound_marker_is_explicit_but_not_claimed_as_known_input() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("session-late-bound-budget", "test-model");
     let config = test_config("system");
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("system"), Message::user("continue")],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context = PreparedContext::unmodified(
+        vec![Message::system("system"), Message::user("continue")],
+        usage(0, 24),
+    );
     let envelope = super::build_request_envelope(&session, &prepared_context, &config, &[]);
     let known = ProviderVisibleToolSegment {
         kind: ProviderVisibleToolSegmentKind::InitialFullDefinition,
@@ -2910,17 +2734,10 @@ async fn execute_llm_stream_emits_final_budget_event_with_provider_usage() {
     let mut session = Session::new("session-stream-final-budget", "test-model");
     session.token_usage = Some(TokenBudgetUsage {
         system_tokens: 10,
-        summary_tokens: 0,
         window_tokens: 90,
         total_tokens: 100,
         max_context_tokens: 400_000,
         budget_limit: 399_872,
-        truncation_occurred: false,
-        segments_removed: 0,
-        context_pressure: None,
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-        thinking_tokens: 0,
         cache_read_input_tokens: 80,
         provider_prompt_usage: Some(ProviderPromptUsage {
             input_tokens: 20,
@@ -2928,19 +2745,13 @@ async fn execute_llm_stream_emits_final_budget_event_with_provider_usage() {
             cache_read_input_tokens: 80,
             retained_from_previous_call: false,
         }),
+        ..Default::default()
     });
     let (event_tx, mut event_rx) = mpsc::channel::<AgentEvent>(16);
     let config = test_config("system");
 
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("system")],
-        token_usage: usage(0, 22),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context =
+        PreparedContext::unmodified(vec![Message::system("system")], usage(0, 22));
 
     let llm = mock_llm(vec![
         LLMChunk::ProviderUsage {
@@ -2973,19 +2784,12 @@ async fn execute_llm_stream_emits_final_budget_event_with_provider_usage() {
         &llm_dyn,
         &prepared_context,
         &[],
-        &LlmStreamFrame {
-            event_tx: &event_tx,
-            cancel_token: &CancellationToken::new(),
-            session_id: "session-stream-final-budget",
-            model: "test-model",
-            provider_name: None,
-            provider_type: None,
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &TokenBudget::new(400_000, 128, Default::default()),
-            observation_progress_hint: None,
-            prompt_memory_exposure: None,
-        },
+        &LlmStreamFrame::test(
+            &event_tx,
+            &CancellationToken::new(),
+            "session-stream-final-budget",
+            &TokenBudget::new(400_000, 128, Default::default()),
+        ),
     )
     .await
     .expect("execute llm stream");
@@ -3062,15 +2866,8 @@ async fn openai_prompt_budget_omits_unknown_cache_but_keeps_explicit_zero() {
     for cache_read in [None, Some(0)] {
         let mut session = Session::new("session-openai-cache-availability", "test-model");
         let (event_tx, mut event_rx) = mpsc::channel::<AgentEvent>(16);
-        let prepared_context = PreparedContext {
-            messages: vec![Message::system("system")],
-            token_usage: usage(0, 22),
-            truncation_occurred: false,
-            segments_removed: 0,
-            compressed_message_ids: Vec::new(),
-            prompt_cached_tool_outputs: 0,
-            prompt_cached_tool_tokens_saved: 0,
-        };
+        let prepared_context =
+            PreparedContext::unmodified(vec![Message::system("system")], usage(0, 22));
         let llm: Arc<dyn LLMProvider> = mock_llm(vec![
             LLMChunk::ProviderUsage {
                 input_tokens: Some(100),
@@ -3090,17 +2887,13 @@ async fn openai_prompt_budget_omits_unknown_cache_but_keeps_explicit_zero() {
             &prepared_context,
             &[],
             &LlmStreamFrame {
-                event_tx: &event_tx,
-                cancel_token: &CancellationToken::new(),
-                session_id: "session-openai-cache-availability",
-                model: "test-model",
-                provider_name: None,
                 provider_type: Some("openai"),
-                reasoning_effort: None,
-                output_limit_recovery: None,
-                budget: &TokenBudget::new(400_000, 128, Default::default()),
-                observation_progress_hint: None,
-                prompt_memory_exposure: None,
+                ..LlmStreamFrame::test(
+                    &event_tx,
+                    &CancellationToken::new(),
+                    "session-openai-cache-availability",
+                    &TokenBudget::new(400_000, 128, Default::default()),
+                )
             },
         )
         .await
@@ -3145,19 +2938,12 @@ async fn archived_constraints_and_task_sources_share_the_live_request_budget() {
     session.add_message(current);
     let recent = Message::user("CURRENT-REQUEST");
     session.add_message(recent.clone());
-    let prepared = PreparedContext {
-        messages: vec![Message::system("system"), recent],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: vec![],
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
-    session.set_task_list(TaskList {
-        session_id: session.id.clone(),
-        title: "Checks".into(),
-        items: vec![TaskItem {
+    let prepared =
+        PreparedContext::unmodified(vec![Message::system("system"), recent], usage(0, 24));
+    session.set_task_list(TaskList::for_test(
+        session.id.clone(),
+        "Checks".into(),
+        vec![TaskItem {
             id: "step-1".into(),
             description: "Run checks".into(),
             status: TaskItemStatus::Completed,
@@ -3169,9 +2955,7 @@ async fn archived_constraints_and_task_sources_share_the_live_request_budget() {
             }],
             ..TaskItem::default()
         }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    });
+    ));
     let llm: Arc<dyn LLMProvider> = mock_llm(vec![]);
     let mut config = test_config("system");
     for strategy in [Summary, MessageSummary, RetrievalWindow] {
@@ -3218,30 +3002,22 @@ async fn archived_constraints_and_task_sources_share_the_live_request_budget() {
 async fn execute_llm_stream_includes_task_block_in_full_request() {
     let _env_lock = isolate_prompt_safe_env_cache().await;
     let mut session = Session::new("session-stream-task", "test-model");
-    session.task_list = Some(TaskList {
-        session_id: session.id.clone(),
-        title: "Agent Tasks".to_string(),
-        items: vec![TaskItem {
-            id: "task-1".to_string(),
-            description: "Implement task block wiring".to_string(),
-            status: TaskItemStatus::InProgress,
-            ..TaskItem::default()
-        }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    });
+    session.task_list = Some(TaskList::for_test(
+        session.id.clone(),
+        "Agent Tasks".to_string(),
+        vec![TaskItem::new(
+            "task-1".to_string(),
+            "Implement task block wiring".to_string(),
+            TaskItemStatus::InProgress,
+        )],
+    ));
 
     let (event_tx, _event_rx) = mpsc::channel::<AgentEvent>(16);
     let config = test_config("system");
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("system"), Message::user("continue")],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context = PreparedContext::unmodified(
+        vec![Message::system("system"), Message::user("continue")],
+        usage(0, 24),
+    );
 
     let llm = mock_llm(vec![LLMChunk::Token("ok".to_string()), LLMChunk::Done]);
     let llm_dyn: Arc<dyn LLMProvider> = llm.clone();
@@ -3253,17 +3029,14 @@ async fn execute_llm_stream_includes_task_block_in_full_request() {
         &prepared_context,
         &[],
         &LlmStreamFrame {
-            event_tx: &event_tx,
-            cancel_token: &CancellationToken::new(),
-            session_id: "session-stream-task",
-            model: "test-model",
             provider_name: Some("openai"),
             provider_type: Some("openai"),
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &TokenBudget::new(400_000, 128, Default::default()),
-            observation_progress_hint: None,
-            prompt_memory_exposure: None,
+            ..LlmStreamFrame::test(
+                &event_tx,
+                &CancellationToken::new(),
+                "session-stream-task",
+                &TokenBudget::new(400_000, 128, Default::default()),
+            )
         },
     )
     .await
@@ -3307,31 +3080,23 @@ async fn final_ir_guard_rejects_unbudgeted_large_ledger_before_provider_dispatch
     let session_id = "session-ledger-final-budget";
     let round_id = "session-ledger-final-budget-run-test-round-1";
     let mut session = Session::new(session_id, "test-model");
-    session.task_list = Some(TaskList {
-        session_id: session.id.clone(),
-        title: "Agent Tasks".to_string(),
-        items: vec![TaskItem {
-            id: "task-1".to_string(),
-            description: "retain the ledger budget guard".to_string(),
-            status: TaskItemStatus::InProgress,
-            ..TaskItem::default()
-        }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    });
+    session.task_list = Some(TaskList::for_test(
+        session.id.clone(),
+        "Agent Tasks".to_string(),
+        vec![TaskItem::new(
+            "task-1".to_string(),
+            "retain the ledger budget guard".to_string(),
+            TaskItemStatus::InProgress,
+        )],
+    ));
     let mut config = test_config("system");
     let (_metrics_dir, collector, storage) = prompt_exposure_metrics(session_id, round_id).await;
     config.metrics_collector = Some(collector.clone());
     let provenance = crate::runtime::runner::prompt_context::PromptMemoryExposureProvenance::supported_empty_for_test(None);
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("system"), Message::user("continue")],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context = PreparedContext::unmodified(
+        vec![Message::system("system"), Message::user("continue")],
+        usage(0, 24),
+    );
 
     // Seed a valid ledger/cache scope first, then simulate a legacy persisted
     // epoch whose rendered bytes were not included in context preparation.
@@ -3360,20 +3125,18 @@ async fn final_ir_guard_rejects_unbudgeted_large_ledger_before_provider_dispatch
             &prepared_context,
             &[],
             &LlmStreamFrame {
-                event_tx: &event_tx,
-                cancel_token: &CancellationToken::new(),
-                session_id,
-                model: "test-model",
                 provider_name: Some("openai"),
                 provider_type: Some("openai"),
-                reasoning_effort: None,
-                output_limit_recovery: None,
-                budget: &TokenBudget::new(2_000, 200, Default::default()),
-                observation_progress_hint: None,
                 prompt_memory_exposure: Some(PromptMemoryExposureFrame {
                     round_id,
                     provenance: &provenance,
                 }),
+                ..LlmStreamFrame::test(
+                    &event_tx,
+                    &CancellationToken::new(),
+                    session_id,
+                    &TokenBudget::new(2_000, 200, Default::default()),
+                )
             },
         ))
         .await;
@@ -3408,15 +3171,10 @@ async fn final_guard_rejects_an_oversized_provider_visible_schema_before_dispatc
     let (_metrics_dir, collector, storage) = prompt_exposure_metrics(session_id, round_id).await;
     config.metrics_collector = Some(collector.clone());
     let provenance = crate::runtime::runner::prompt_context::PromptMemoryExposureProvenance::supported_empty_for_test(None);
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("system"), Message::user("continue")],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context = PreparedContext::unmodified(
+        vec![Message::system("system"), Message::user("continue")],
+        usage(0, 24),
+    );
     let secret_sentinel = "SCHEMA_SENTINEL_MUST_NOT_APPEAR_IN_DIAGNOSTICS";
     let tools = vec![provider_visible_schema(
         "oversized_lookup",
@@ -3442,20 +3200,18 @@ async fn final_guard_rejects_an_oversized_provider_visible_schema_before_dispatc
         &prepared_context,
         &tools,
         &LlmStreamFrame {
-            event_tx: &event_tx,
-            cancel_token: &CancellationToken::new(),
-            session_id,
-            model: "test-model",
             provider_name: Some("test"),
             provider_type: Some("test"),
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &TokenBudget::new(1_000, 200, Default::default()),
-            observation_progress_hint: None,
             prompt_memory_exposure: Some(PromptMemoryExposureFrame {
                 round_id,
                 provenance: &provenance,
             }),
+            ..LlmStreamFrame::test(
+                &event_tx,
+                &CancellationToken::new(),
+                session_id,
+                &TokenBudget::new(1_000, 200, Default::default()),
+            )
         },
     )
     .await;
@@ -3518,18 +3274,15 @@ async fn projected_epoch_reseed_refits_and_dispatches_an_idempotent_request() {
             None,
         ));
     }
-    session.task_list = Some(TaskList {
-        session_id: session.id.clone(),
-        title: "Active ledger context".to_string(),
-        items: vec![TaskItem {
-            id: "task-reseed".to_string(),
-            description: "current task state must survive the epoch reseed ".repeat(120),
-            status: TaskItemStatus::InProgress,
-            ..TaskItem::default()
-        }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    });
+    session.task_list = Some(TaskList::for_test(
+        session.id.clone(),
+        "Active ledger context".to_string(),
+        vec![TaskItem::new(
+            "task-reseed".to_string(),
+            "current task state must survive the epoch reseed ".repeat(120),
+            TaskItemStatus::InProgress,
+        )],
+    ));
     session.model_context_state = Some(bamboo_domain::ModelContextState {
         state_revision: 5,
         prefix_epoch: 3,
@@ -3731,30 +3484,20 @@ async fn projected_epoch_reseed_refits_and_dispatches_an_idempotent_request() {
 fn build_request_envelope_seeds_ledger_without_rewriting_old_breakpoints() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut session = Session::new("session-cache-plan", "test-model");
-    session.task_list = Some(TaskList {
-        session_id: session.id.clone(),
-        title: "Agent Tasks".to_string(),
-        items: vec![TaskItem {
-            id: "task-1".to_string(),
-            description: "Cacheable task".to_string(),
-            status: TaskItemStatus::InProgress,
-            ..TaskItem::default()
-        }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    });
+    session.task_list = Some(TaskList::for_test(
+        session.id.clone(),
+        "Agent Tasks".to_string(),
+        vec![TaskItem::new(
+            "task-1".to_string(),
+            "Cacheable task".to_string(),
+            TaskItemStatus::InProgress,
+        )],
+    ));
     let config = test_config("system");
     let last_user = Message::user("continue");
     let last_user_id = last_user.id.clone();
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("system"), last_user],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context =
+        PreparedContext::unmodified(vec![Message::system("system"), last_user], usage(0, 24));
 
     let envelope = super::build_request_envelope(&session, &prepared_context, &config, &[]);
 
@@ -3817,15 +3560,7 @@ fn request_envelope_replays_only_the_selected_provider_family() {
     session
         .append_provider_transcript_group(&anchor, None, vec![item])
         .unwrap();
-    let prepared = PreparedContext {
-        messages: session.messages.clone(),
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared = PreparedContext::unmodified(session.messages.clone(), usage(0, 24));
     let mut openai = test_config("system");
     openai.provider_type = Some("openai".to_string());
     let openai_envelope = super::build_request_envelope(&session, &prepared, &openai, &[]);
@@ -3880,15 +3615,7 @@ fn same_family_provider_instance_switch_invalidates_native_replay() {
     session
         .append_provider_transcript_group(&anchor, None, vec![item])
         .unwrap();
-    let prepared = PreparedContext {
-        messages: session.messages.clone(),
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared = PreparedContext::unmodified(session.messages.clone(), usage(0, 24));
     let mut config = test_config("system");
     config.provider_name = Some("openai-instance-a".to_string());
     config.provider_type = Some("openai".to_string());
@@ -3933,15 +3660,7 @@ fn prefix_sections(e: &super::PreparedRequestEnvelope) -> Vec<(&'static str, &st
 }
 
 fn prefix_context(messages: Vec<Message>) -> PreparedContext {
-    PreparedContext {
-        messages,
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    }
+    PreparedContext::unmodified(messages, usage(0, 24))
 }
 
 fn replay_envelope(
@@ -4103,15 +3822,10 @@ fn execution_model_change_starts_one_cache_scope_epoch() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut session = Session::new("session-model-scope", "recorded-model");
     let config = test_config("BASE_IDENTITY");
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("BASE_IDENTITY"), Message::user("go")],
-        token_usage: usage(0, 22),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context = PreparedContext::unmodified(
+        vec![Message::system("BASE_IDENTITY"), Message::user("go")],
+        usage(0, 22),
+    );
 
     let first = super::build_request_envelope_reconciled(
         &mut session,
@@ -4198,11 +3912,11 @@ async fn hidden_legacy_message_summary_retires_the_saved_prompt_prefix_once() {
     session.model_context_state = before.model_context_state;
     let home = tempfile::tempdir().unwrap();
     {
-        let store = SessionStoreV2::new(home.path().into()).await.unwrap();
+        let store = SessionStoreV2::for_test(home.path()).await;
         store.save_session(&session).await.unwrap();
     }
-    let store = SessionStoreV2::new(home.path().into()).await.unwrap();
-    let mut restored = store.load_session("legacy-prefix").await.unwrap().unwrap();
+    let store = SessionStoreV2::for_test(home.path()).await;
+    let mut restored = store.expect_session("legacy-prefix").await;
     assert!(restored
         .model_context_state
         .as_ref()
@@ -4238,15 +3952,10 @@ async fn execute_llm_stream_routes_normal_request_through_lanes_with_relocated_g
     let mut config = test_config("BASE_IDENTITY");
     config.guidance_executor = Some(fixed_guidance("NOVA_GUIDANCE_MARKER targeting workflow"));
 
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("BASE_IDENTITY"), Message::user("go")],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context = PreparedContext::unmodified(
+        vec![Message::system("BASE_IDENTITY"), Message::user("go")],
+        usage(0, 24),
+    );
 
     let llm = mock_llm(vec![LLMChunk::Token("ok".to_string()), LLMChunk::Done]);
     let llm_dyn: Arc<dyn LLMProvider> = llm.clone();
@@ -4256,19 +3965,12 @@ async fn execute_llm_stream_routes_normal_request_through_lanes_with_relocated_g
         &llm_dyn,
         &prepared_context,
         &[],
-        &LlmStreamFrame {
-            event_tx: &event_tx,
-            cancel_token: &CancellationToken::new(),
-            session_id: "session-stream-lanes",
-            model: "test-model",
-            provider_name: None,
-            provider_type: None,
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &TokenBudget::new(400_000, 128, Default::default()),
-            observation_progress_hint: None,
-            prompt_memory_exposure: None,
-        },
+        &LlmStreamFrame::test(
+            &event_tx,
+            &CancellationToken::new(),
+            "session-stream-lanes",
+            &TokenBudget::new(400_000, 128, Default::default()),
+        ),
     )
     .await
     .expect("execute llm stream");
@@ -4309,15 +4011,10 @@ fn build_request_envelope_relocates_tool_guide_into_stable_prefix_lane() {
     // A connected MCP server's `initialize` guidance (e.g. nova's targeting
     // workflow) flows into the tool guide; mark it so we can locate it.
     config.guidance_executor = Some(fixed_guidance("NOVA_GUIDANCE_MARKER targeting workflow"));
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("BASE_SYSTEM_IDENTITY"), Message::user("go")],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context = PreparedContext::unmodified(
+        vec![Message::system("BASE_SYSTEM_IDENTITY"), Message::user("go")],
+        usage(0, 24),
+    );
 
     let envelope = super::build_request_envelope(&session, &prepared_context, &config, &[]);
 
@@ -4387,15 +4084,11 @@ async fn assert_file_mutation_projection(legacy_span: bool) {
     for (name, call_id) in [("Write", "call_write"), ("Edit", "call_edit")] {
         session.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: call_id.to_string(),
-                tool_type: "function".to_string(),
-                function: FunctionCall {
-                    name: name.to_string(),
-                    arguments: serde_json::json!({"file_path": "/workspace/fixture.json"})
-                        .to_string(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                call_id.to_string(),
+                name.to_string(),
+                serde_json::json!({"file_path": "/workspace/fixture.json"}).to_string(),
+            )]),
         ));
         let mut receipt = bamboo_tools::tools::file_change::build_file_change_payload_value(
             name,
@@ -4460,19 +4153,12 @@ async fn assert_file_mutation_projection(legacy_span: bool) {
         &llm_dyn,
         &prepared,
         &[],
-        &LlmStreamFrame {
-            event_tx: &event_tx,
-            cancel_token: &CancellationToken::new(),
-            session_id: "file-change-wire",
-            model: "test-model",
-            provider_name: None,
-            provider_type: None,
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &budget,
-            observation_progress_hint: None,
-            prompt_memory_exposure: None,
-        },
+        &LlmStreamFrame::test(
+            &event_tx,
+            &CancellationToken::new(),
+            "file-change-wire",
+            &budget,
+        ),
     )
     .await
     .expect("file change provider request");
@@ -4520,13 +4206,9 @@ fn build_request_envelope_relocates_session_context_after_tool_guide() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut env_config = Config::default();
     env_config.env_vars = vec![bamboo_config::EnvVarEntry {
-        name: "ENV_AUTHORITY_MARKER".to_string(),
-        value: "dynamic environment".to_string(),
-        secret: false,
-        value_encrypted: None,
-        credential_ref: None,
         configured: true,
         description: Some("authority-owned environment context".to_string()),
+        ..bamboo_config::EnvVarEntry::inline("ENV_AUTHORITY_MARKER", "dynamic environment", false)
     }];
     env_config.publish_env_vars();
     let mut session = Session::new("session-sessionctx", "test-model");
@@ -4541,15 +4223,10 @@ fn build_request_envelope_relocates_session_context_after_tool_guide() {
         crate::runtime::context::ENV_CONTEXT_END_MARKER,
     ));
     config.guidance_executor = Some(fixed_guidance("NOVA_GUIDANCE_MARKER targeting workflow"));
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("BASE_SYSTEM_IDENTITY"), Message::user("go")],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context = PreparedContext::unmodified(
+        vec![Message::system("BASE_SYSTEM_IDENTITY"), Message::user("go")],
+        usage(0, 24),
+    );
 
     let envelope = super::build_request_envelope(&session, &prepared_context, &config, &[]);
 
@@ -4626,15 +4303,10 @@ fn workspace_session(id: &str, workspace: &std::path::Path) -> Session {
 }
 
 fn workspace_prepared_context() -> PreparedContext {
-    PreparedContext {
-        messages: vec![Message::system("BASE_IDENTITY"), Message::user("go")],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    }
+    PreparedContext::unmodified(
+        vec![Message::system("BASE_IDENTITY"), Message::user("go")],
+        usage(0, 24),
+    )
 }
 
 #[test]
@@ -5266,14 +4938,11 @@ fn lane_system_is_invariant_to_session_variable_context() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut config = test_config("BASE_SYSTEM_IDENTITY");
     config.guidance_executor = Some(fixed_guidance("NOVA_GUIDANCE_MARKER targeting workflow"));
-    let ctx = || PreparedContext {
-        messages: vec![Message::system("BASE_SYSTEM_IDENTITY"), Message::user("go")],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
+    let ctx = || {
+        PreparedContext::unmodified(
+            vec![Message::system("BASE_SYSTEM_IDENTITY"), Message::user("go")],
+            usage(0, 24),
+        )
     };
 
     let mut with_skill = Session::new("sess-a", "test-model");
@@ -5313,15 +4982,10 @@ fn system_field_is_assembled_as_discrete_base_core_env_blocks() {
     // A non-empty tool/server guide triggers the static-system relocation under
     // which the system field is emitted as discrete blocks.
     config.guidance_executor = Some(fixed_guidance("NOVA_GUIDANCE_MARKER targeting workflow"));
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("BASE_SYSTEM_IDENTITY"), Message::user("go")],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context = PreparedContext::unmodified(
+        vec![Message::system("BASE_SYSTEM_IDENTITY"), Message::user("go")],
+        usage(0, 24),
+    );
 
     let envelope = super::build_request_envelope(&session, &prepared_context, &config, &[]);
     let blocks = &envelope.ir.system_blocks;
@@ -5366,15 +5030,10 @@ fn system_blocks_join_is_byte_identical_to_lane_system_string() {
     let session = Session::new("session-sysblocks-join", "test-model");
     let mut config = test_config("BASE_SYSTEM_IDENTITY");
     config.guidance_executor = Some(fixed_guidance("NOVA_GUIDANCE_MARKER targeting workflow"));
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("BASE_SYSTEM_IDENTITY"), Message::user("go")],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context = PreparedContext::unmodified(
+        vec![Message::system("BASE_SYSTEM_IDENTITY"), Message::user("go")],
+        usage(0, 24),
+    );
 
     let envelope = super::build_request_envelope(&session, &prepared_context, &config, &[]);
     let joined = envelope
@@ -5407,15 +5066,7 @@ fn state_first_card_reaches_provider_transcript_with_current_provenance() {
         row.compressed = true;
         session.messages.push(row);
     }
-    let prepared = PreparedContext {
-        messages: vec![Message::user("Continue")],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: vec![],
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared = PreparedContext::unmodified(vec![Message::user("Continue")], usage(0, 24));
     let mut config = test_config("BASE");
     config.context_management.strategy = bamboo_config::ContextManagementStrategy::StateFirst;
     let envelope = super::build_request_envelope(&session, &prepared, &config, &[]);
@@ -5471,17 +5122,14 @@ fn state_first_card_reaches_provider_transcript_with_current_provenance() {
         .unwrap();
     assert_eq!(current_card.content, next_card.content);
 
-    let reader = ToolSchema {
-        schema_type: "function".into(),
-        function: FunctionSchema {
-            name: "session_history_current".into(),
-            description: "History".into(),
-            parameters: serde_json::json!({
-                "type":"object",
-                "properties":{"action":{"enum":["search_current","read_around"]}}
-            }),
-        },
-    };
+    let reader = ToolSchema::function(
+        "session_history_current",
+        "History",
+        serde_json::json!({
+            "type":"object",
+            "properties":{"action":{"enum":["search_current","read_around"]}}
+        }),
+    );
     let with_reader = super::build_request_envelope(&session, &prepared, &config, &[reader]);
     assert!(with_reader
         .ir
@@ -5512,15 +5160,10 @@ fn goal_rides_model_context_ledger_and_never_leaks_into_system_blocks() {
         ..Default::default()
     });
     assert_eq!(config.active_goal(), Some("SHIP_THE_RELEASE_GOAL"));
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("BASE_SYSTEM_IDENTITY"), Message::user("go")],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context = PreparedContext::unmodified(
+        vec![Message::system("BASE_SYSTEM_IDENTITY"), Message::user("go")],
+        usage(0, 24),
+    );
 
     let envelope = super::build_request_envelope(&session, &prepared_context, &config, &[]);
 
@@ -5550,15 +5193,10 @@ fn zero_tools_fallback_keeps_merged_system_string_and_no_blocks() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("session-zero-tools", "test-model");
     let config = test_config("BASE_SYSTEM_IDENTITY");
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("BASE_SYSTEM_IDENTITY"), Message::user("go")],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context = PreparedContext::unmodified(
+        vec![Message::system("BASE_SYSTEM_IDENTITY"), Message::user("go")],
+        usage(0, 24),
+    );
 
     let envelope = super::build_request_envelope(&session, &prepared_context, &config, &[]);
     assert!(
@@ -5608,15 +5246,10 @@ fn plan_llm_request_model_transcript_path_records_observability() {
     let session = Session::new("session-plan", "test-model");
     let mut config = test_config("BASE_IDENTITY");
     config.guidance_executor = Some(fixed_guidance("NOVA_GUIDANCE_MARKER guide"));
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("BASE_IDENTITY"), Message::user("go")],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context = PreparedContext::unmodified(
+        vec![Message::system("BASE_IDENTITY"), Message::user("go")],
+        usage(0, 24),
+    );
     let envelope = super::build_request_envelope(&session, &prepared_context, &config, &[]);
 
     let usage = super::ProjectedRequestUsage {
@@ -5672,20 +5305,15 @@ fn plan_llm_request_continuation_path_builds_delta() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("session-plan-cont", "test-model");
     let config = test_config("system");
-    let prepared_context = PreparedContext {
-        messages: vec![
+    let prepared_context = PreparedContext::unmodified(
+        vec![
             Message::system("system"),
             Message::user("run a tool"),
             Message::assistant("calling tool", None),
             Message::tool_result("call_1", "{\"ok\":true}"),
         ],
-        token_usage: usage(0, 22),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+        usage(0, 22),
+    );
     let envelope = with_ir_continuation(
         super::build_request_envelope(&session, &prepared_context, &config, &[]),
         "resp_prev",
@@ -5767,20 +5395,15 @@ fn envelope_ir_flatten_orders_stable_prefix_and_model_transcript() {
     });
     let mut config = test_config("BASE_IDENTITY");
     config.guidance_executor = Some(fixed_guidance("NOVA_GUIDANCE_MARKER guide"));
-    let prepared_context = PreparedContext {
-        messages: vec![
+    let prepared_context = PreparedContext::unmodified(
+        vec![
             Message::system("PERSISTED OPERATOR NOTE"),
             Message::user("u1"),
             Message::assistant("a1", None),
             Message::user("u2"),
         ],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+        usage(0, 24),
+    );
 
     let envelope = super::build_request_envelope(&session, &prepared_context, &config, &[]);
 
@@ -5828,33 +5451,25 @@ fn engine_model_transcript_continuation_delta_starts_after_assistant_boundary() 
     // DynamicContext run: a conversation summary (rides the front/dynamic context).
     session.conversation_summary = Some(ConversationSummary::new("DELTA_SUMMARY_MARKER", 2, 50));
     // VolatileTail run: a task list.
-    session.task_list = Some(TaskList {
-        session_id: session.id.clone(),
-        title: "Tasks".to_string(),
-        items: vec![TaskItem {
-            id: "t1".to_string(),
-            description: "DELTA_TASK_MARKER".to_string(),
-            status: TaskItemStatus::InProgress,
-            ..TaskItem::default()
-        }],
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    });
+    session.task_list = Some(TaskList::for_test(
+        session.id.clone(),
+        "Tasks".to_string(),
+        vec![TaskItem::new(
+            "t1".to_string(),
+            "DELTA_TASK_MARKER".to_string(),
+            TaskItemStatus::InProgress,
+        )],
+    ));
     let config = test_config("BASE_IDENTITY");
-    let prepared_context = PreparedContext {
-        messages: vec![
+    let prepared_context = PreparedContext::unmodified(
+        vec![
             Message::system("PERSISTED OPERATOR NOTE"),
             Message::user("run a tool"),
             Message::assistant("calling tool", None),
             Message::tool_result("call_1", "{\"ok\":true}"),
         ],
-        token_usage: usage(2, 40),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+        usage(2, 40),
+    );
 
     let envelope = with_ir_continuation(
         super::build_request_envelope(&session, &prepared_context, &config, &[]),
@@ -5885,20 +5500,15 @@ fn responses_continuation_uses_full_input_not_the_delta() {
     let mut session = Session::new("session-resp-cont", "test-model");
     session.add_message(Message::system("PERSISTED OPERATOR NOTE"));
     let config = test_config("BASE_IDENTITY");
-    let prepared_context = PreparedContext {
-        messages: vec![
+    let prepared_context = PreparedContext::unmodified(
+        vec![
             Message::system("PERSISTED OPERATOR NOTE"),
             Message::user("run a tool"),
             Message::assistant("calling tool", None),
             Message::tool_result("call_1", "{\"ok\":true}"),
         ],
-        token_usage: usage(0, 22),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+        usage(0, 22),
+    );
 
     let envelope = with_ir_continuation(
         super::build_request_envelope(&session, &prepared_context, &config, &[]),
@@ -5943,15 +5553,10 @@ fn ir_cache_matches_request_options_cache() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("session-cache-dup", "test-model");
     let config = test_config("BASE_IDENTITY");
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("BASE_IDENTITY"), Message::user("go")],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context = PreparedContext::unmodified(
+        vec![Message::system("BASE_IDENTITY"), Message::user("go")],
+        usage(0, 24),
+    );
 
     let envelope = super::build_request_envelope(&session, &prepared_context, &config, &[]);
     let planned = super::plan_llm_request(
@@ -5988,15 +5593,10 @@ fn cache_anchor_marks_only_the_last_system_block() {
     let session = Session::new("session-anchor", "test-model");
     let mut config = test_config("BASE_IDENTITY");
     config.guidance_executor = Some(fixed_guidance("NOVA_GUIDANCE_MARKER guide"));
-    let prepared_context = PreparedContext {
-        messages: vec![Message::system("BASE_IDENTITY"), Message::user("go")],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context = PreparedContext::unmodified(
+        vec![Message::system("BASE_IDENTITY"), Message::user("go")],
+        usage(0, 24),
+    );
 
     let envelope = super::build_request_envelope(&session, &prepared_context, &config, &[]);
     let blocks = &envelope.ir.system_blocks;
@@ -6033,20 +5633,15 @@ fn ir_responses_view_orders_guide_skill_conversation_and_lifts_system_to_instruc
     );
     let mut config = test_config("BASE_IDENTITY");
     config.guidance_executor = Some(fixed_guidance("NOVA_GUIDANCE_MARKER guide"));
-    let prepared_context = PreparedContext {
-        messages: vec![
+    let prepared_context = PreparedContext::unmodified(
+        vec![
             Message::system("PERSISTED OPERATOR NOTE"),
             Message::user("u1"),
             Message::assistant("a1", None),
             Message::user("u2"),
         ],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+        usage(0, 24),
+    );
 
     let envelope = super::build_request_envelope(&session, &prepared_context, &config, &[]);
     // responses_input() == body_chat() (system rides instructions, not the array).
@@ -6112,20 +5707,15 @@ async fn execute_llm_stream_ignores_previous_response_id_under_stateless_store_p
 
     let (event_tx, _event_rx) = mpsc::channel::<AgentEvent>(16);
     let config = test_config("system");
-    let prepared_context = PreparedContext {
-        messages: vec![
+    let prepared_context = PreparedContext::unmodified(
+        vec![
             Message::system("system"),
             Message::user("run a tool"),
             Message::assistant("calling tool", None),
             Message::tool_result("call_1", "{\"ok\":true}"),
         ],
-        token_usage: usage(0, 22),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+        usage(0, 22),
+    );
 
     let llm = mock_llm(vec![
         LLMChunk::ResponseId("resp_next".to_string()),
@@ -6141,17 +5731,14 @@ async fn execute_llm_stream_ignores_previous_response_id_under_stateless_store_p
         &prepared_context,
         &[],
         &LlmStreamFrame {
-            event_tx: &event_tx,
-            cancel_token: &CancellationToken::new(),
-            session_id: "session-stream-2",
-            model: "test-model",
             provider_name: Some("openai"),
             provider_type: Some("openai"),
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &TokenBudget::new(400_000, 128, Default::default()),
-            observation_progress_hint: None,
-            prompt_memory_exposure: None,
+            ..LlmStreamFrame::test(
+                &event_tx,
+                &CancellationToken::new(),
+                "session-stream-2",
+                &TokenBudget::new(400_000, 128, Default::default()),
+            )
         },
     )
     .await
@@ -6278,31 +5865,19 @@ async fn execute_llm_stream_preserves_tool_continuation_after_current_external_m
     let config = test_config("system");
     let mut resume = Message::user("Resume the current turn.");
     resume.metadata = Some(serde_json::json!({"runtime_kind":"retry_resume"}));
-    let prepared_context = PreparedContext {
-        messages: vec![
+    let prepared_context = PreparedContext::unmodified(
+        vec![
             Message::system("system"),
             Message::user("run a tool"),
             resume,
             Message::assistant(
                 "calling tool",
-                Some(vec![ToolCall {
-                    id: "call_1".to_string(),
-                    tool_type: "function".to_string(),
-                    function: FunctionCall {
-                        name: "test_tool".to_string(),
-                        arguments: "{}".to_string(),
-                    },
-                }]),
+                Some(vec![ToolCall::function("call_1", "test_tool", "{}")]),
             ),
             Message::tool_result("call_1", "{\"ok\":true}"),
         ],
-        token_usage: usage(0, 22),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+        usage(0, 22),
+    );
 
     let llm = mock_llm(vec![
         LLMChunk::ResponseId("resp_next".to_string()),
@@ -6318,17 +5893,14 @@ async fn execute_llm_stream_preserves_tool_continuation_after_current_external_m
         &prepared_context,
         &[],
         &LlmStreamFrame {
-            event_tx: &event_tx,
-            cancel_token: &CancellationToken::new(),
-            session_id: "session-stream-2a",
-            model: "test-model",
             provider_name: Some("openai"),
             provider_type: Some("openai"),
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &TokenBudget::new(400_000, 128, Default::default()),
-            observation_progress_hint: None,
-            prompt_memory_exposure: None,
+            ..LlmStreamFrame::test(
+                &event_tx,
+                &CancellationToken::new(),
+                "session-stream-2a",
+                &TokenBudget::new(400_000, 128, Default::default()),
+            )
         },
     )
     .await
@@ -6409,20 +5981,15 @@ async fn execute_llm_stream_includes_plan_mode_and_runtime_volatile_blocks() {
     let (event_tx, _event_rx) = mpsc::channel::<AgentEvent>(16);
     let system_prompt = "system";
     let config = test_config(system_prompt);
-    let prepared_context = PreparedContext {
-        messages: vec![
+    let prepared_context = PreparedContext::unmodified(
+        vec![
             Message::system(system_prompt),
             Message::user("run a tool"),
             Message::assistant("calling tool", None),
             Message::tool_result("call_1", "{\"ok\":true}"),
         ],
-        token_usage: usage(0, 22),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+        usage(0, 22),
+    );
 
     let llm = mock_llm(vec![
         LLMChunk::ResponseId("resp_next".to_string()),
@@ -6438,17 +6005,14 @@ async fn execute_llm_stream_includes_plan_mode_and_runtime_volatile_blocks() {
         &prepared_context,
         &[],
         &LlmStreamFrame {
-            event_tx: &event_tx,
-            cancel_token: &CancellationToken::new(),
-            session_id: "session-stream-2plan",
-            model: "test-model",
             provider_name: Some("openai"),
             provider_type: Some("openai"),
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &TokenBudget::new(400_000, 128, Default::default()),
-            observation_progress_hint: None,
-            prompt_memory_exposure: None,
+            ..LlmStreamFrame::test(
+                &event_tx,
+                &CancellationToken::new(),
+                "session-stream-2plan",
+                &TokenBudget::new(400_000, 128, Default::default()),
+            )
         },
     )
     .await
@@ -6527,17 +6091,14 @@ async fn execute_llm_stream_sends_full_request_with_summary_when_compression_is_
         &prepared_context,
         &[],
         &LlmStreamFrame {
-            event_tx: &event_tx,
-            cancel_token: &CancellationToken::new(),
-            session_id: "session-stream-2b",
-            model: "test-model",
             provider_name: Some("openai"),
             provider_type: Some("openai"),
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &TokenBudget::new(400_000, 128, Default::default()),
-            observation_progress_hint: None,
-            prompt_memory_exposure: None,
+            ..LlmStreamFrame::test(
+                &event_tx,
+                &CancellationToken::new(),
+                "session-stream-2b",
+                &TokenBudget::new(400_000, 128, Default::default()),
+            )
         },
     )
     .await
@@ -6601,20 +6162,15 @@ async fn execute_llm_stream_disables_previous_response_id_for_copilot() {
 
     let (event_tx, _event_rx) = mpsc::channel::<AgentEvent>(16);
     let config = test_config("system");
-    let prepared_context = PreparedContext {
-        messages: vec![
+    let prepared_context = PreparedContext::unmodified(
+        vec![
             Message::system("system"),
             Message::user("run a tool"),
             Message::assistant("calling tool", None),
             Message::tool_result("call_1", "{\"ok\":true}"),
         ],
-        token_usage: usage(0, 22),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+        usage(0, 22),
+    );
 
     let llm = mock_llm(vec![
         LLMChunk::ResponseId("resp_next".to_string()),
@@ -6630,17 +6186,14 @@ async fn execute_llm_stream_disables_previous_response_id_for_copilot() {
         &prepared_context,
         &[],
         &LlmStreamFrame {
-            event_tx: &event_tx,
-            cancel_token: &CancellationToken::new(),
-            session_id: "session-stream-3",
-            model: "test-model",
             provider_name: Some("copilot"),
             provider_type: Some("copilot"),
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &TokenBudget::new(400_000, 128, Default::default()),
-            observation_progress_hint: None,
-            prompt_memory_exposure: None,
+            ..LlmStreamFrame::test(
+                &event_tx,
+                &CancellationToken::new(),
+                "session-stream-3",
+                &TokenBudget::new(400_000, 128, Default::default()),
+            )
         },
     )
     .await
@@ -6711,20 +6264,15 @@ async fn execute_llm_stream_disables_previous_response_id_for_copilot_instance_p
 
     let (event_tx, _event_rx) = mpsc::channel::<AgentEvent>(16);
     let config = test_config("system");
-    let prepared_context = PreparedContext {
-        messages: vec![
+    let prepared_context = PreparedContext::unmodified(
+        vec![
             Message::system("system"),
             Message::user("run a tool"),
             Message::assistant("calling tool", None),
             Message::tool_result("call_1", "{\"ok\":true}"),
         ],
-        token_usage: usage(0, 22),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+        usage(0, 22),
+    );
 
     let llm = mock_llm(vec![
         LLMChunk::ResponseId("resp_next".to_string()),
@@ -6740,17 +6288,14 @@ async fn execute_llm_stream_disables_previous_response_id_for_copilot_instance_p
         &prepared_context,
         &[],
         &LlmStreamFrame {
-            event_tx: &event_tx,
-            cancel_token: &CancellationToken::new(),
-            session_id: "session-stream-4",
-            model: "test-model",
             provider_name: Some("copilot-instance"),
             provider_type: Some("copilot"),
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &TokenBudget::new(400_000, 128, Default::default()),
-            observation_progress_hint: None,
-            prompt_memory_exposure: None,
+            ..LlmStreamFrame::test(
+                &event_tx,
+                &CancellationToken::new(),
+                "session-stream-4",
+                &TokenBudget::new(400_000, 128, Default::default()),
+            )
         },
     )
     .await
@@ -6845,15 +6390,8 @@ fn activated_guidance_appends_to_transcript_without_rewriting_cached_head() {
                 &tools,
                 &mut session,
             );
-        let prepare = |session: &Session| PreparedContext {
-            messages: session.messages.clone(),
-            token_usage: usage(0, 22),
-            truncation_occurred: false,
-            segments_removed: 0,
-            compressed_message_ids: Vec::new(),
-            prompt_cached_tool_outputs: 0,
-            prompt_cached_tool_tokens_saved: 0,
-        };
+        let prepare =
+            |session: &Session| PreparedContext::unmodified(session.messages.clone(), usage(0, 22));
         let prepared = prepare(&session);
         let before = super::build_request_envelope_reconciled(
             &mut session,
@@ -6938,14 +6476,11 @@ fn browser_history_fixture() -> (Session, ToolSchema, String) {
     let mut session = Session::new("browser-history", "test-model");
     session.add_message(Message::system("system"));
     session.add_message(Message::user("Find the browser"));
-    let call = ToolCall {
-        id: "browser-discovery".to_string(),
-        tool_type: "function".to_string(),
-        function: FunctionCall {
-            name: bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME.to_string(),
-            arguments: r#"{"query":"browser"}"#.to_string(),
-        },
-    };
+    let call = ToolCall::function(
+        "browser-discovery",
+        bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME.to_string(),
+        r#"{"query":"browser"}"#,
+    );
     let mut assistant = Message::assistant("", Some(vec![call]));
     assistant.never_compress = true;
     assistant.metadata = Some(serde_json::json!({
@@ -6969,15 +6504,7 @@ fn browser_history_fixture() -> (Session, ToolSchema, String) {
 }
 
 fn browser_history_prepared(session: &Session) -> PreparedContext {
-    PreparedContext {
-        messages: session.messages.clone(),
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    }
+    PreparedContext::unmodified(session.messages.clone(), usage(0, 24))
 }
 
 #[test]
@@ -7232,16 +6759,15 @@ fn task_capabilities_only_move_for_a_current_root_plan_on_sticky_openai() {
     let placement =
         |mut session: Session, provider: &str, permission, mode, wire: &[ToolSchema]| {
             let now = chrono::Utc::now();
-            session.set_task_list(TaskList {
-                session_id: session.id.clone(),
-                created_at: now,
-                updated_at: now,
-                title: "Plan".into(),
-                items: vec![TaskItem {
+            session.set_task_list(TaskList::at(
+                session.id.clone(),
+                "Plan".into(),
+                vec![TaskItem {
                     id: "step".into(),
                     ..Default::default()
                 }],
-            });
+                now,
+            ));
             session.add_message(Message::user("visible request"));
             let prepared = prefix_context(session.messages.clone());
             let mut config = test_config("system");
@@ -7894,14 +7420,11 @@ fn discovery_history_projection_omits_removed_tool_definitions() {
     );
     session.add_message(Message::assistant(
         "",
-        Some(vec![ToolCall {
-            id: "other-discovery".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME.to_string(),
-                arguments: r#"{"query":"ReadArchive"}"#.to_string(),
-            },
-        }]),
+        Some(vec![ToolCall::function(
+            "other-discovery",
+            bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME.to_string(),
+            r#"{"query":"ReadArchive"}"#,
+        )]),
     ));
     let other_result = format!(
         "<loaded_tools>{}</loaded_tools>",
@@ -7998,19 +7521,12 @@ async fn legacy_browser_dispatch_sends_acknowledgement_and_retains_durable_defin
         &provider,
         &prepared,
         &[browser],
-        &LlmStreamFrame {
-            event_tx: &event_tx,
-            cancel_token: &CancellationToken::new(),
-            session_id: "browser-history",
-            model: "test-model",
-            provider_name: None,
-            provider_type: None,
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &TokenBudget::new(400_000, 128, Default::default()),
-            observation_progress_hint: None,
-            prompt_memory_exposure: None,
-        },
+        &LlmStreamFrame::test(
+            &event_tx,
+            &CancellationToken::new(),
+            "browser-history",
+            &TokenBudget::new(400_000, 128, Default::default()),
+        ),
     )
     .await
     .unwrap();
@@ -8138,18 +7654,13 @@ async fn body_error_with_overflow_words_must_not_be_recovered_as_model_overflow(
     });
     let mut session = Session::new("synthetic-body-overflow", "test-model");
     let config = test_config("synthetic system");
-    let prepared_context = PreparedContext {
-        messages: vec![
+    let prepared_context = PreparedContext::unmodified(
+        vec![
             Message::system("synthetic system"),
             Message::user("synthetic input"),
         ],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+        usage(0, 24),
+    );
     let (event_tx, _event_rx) = mpsc::channel::<AgentEvent>(16);
     let cancel_token = CancellationToken::new();
     let result = tokio::time::timeout(
@@ -8160,19 +7671,12 @@ async fn body_error_with_overflow_words_must_not_be_recovered_as_model_overflow(
             &llm,
             &prepared_context,
             &[],
-            &LlmStreamFrame {
-                event_tx: &event_tx,
-                cancel_token: &cancel_token,
-                session_id: "synthetic-body-overflow",
-                model: "test-model",
-                provider_name: None,
-                provider_type: None,
-                reasoning_effort: None,
-                output_limit_recovery: None,
-                budget: &TokenBudget::new(400_000, 128, Default::default()),
-                observation_progress_hint: None,
-                prompt_memory_exposure: None,
-            },
+            &LlmStreamFrame::test(
+                &event_tx,
+                &cancel_token,
+                "synthetic-body-overflow",
+                &TokenBudget::new(400_000, 128, Default::default()),
+            ),
         ),
     )
     .await
@@ -8219,18 +7723,13 @@ async fn synthetic_provider_api_overflow_stays_recoverable() {
     let llm: Arc<dyn LLMProvider> = Arc::new(SyntheticOverflowProvider(calls.clone()));
     let mut session = Session::new("synthetic-model-overflow", "test-model");
     let config = test_config("synthetic system");
-    let prepared_context = PreparedContext {
-        messages: vec![
+    let prepared_context = PreparedContext::unmodified(
+        vec![
             Message::system("synthetic system"),
             Message::user("synthetic input"),
         ],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+        usage(0, 24),
+    );
     let (event_tx, _event_rx) = mpsc::channel::<AgentEvent>(16);
     let cancel_token = CancellationToken::new();
     let result = execute_llm_stream(
@@ -8239,19 +7738,12 @@ async fn synthetic_provider_api_overflow_stays_recoverable() {
         &llm,
         &prepared_context,
         &[],
-        &LlmStreamFrame {
-            event_tx: &event_tx,
-            cancel_token: &cancel_token,
-            session_id: "synthetic-model-overflow",
-            model: "test-model",
-            provider_name: None,
-            provider_type: None,
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &TokenBudget::new(400_000, 128, Default::default()),
-            observation_progress_hint: None,
-            prompt_memory_exposure: None,
-        },
+        &LlmStreamFrame::test(
+            &event_tx,
+            &cancel_token,
+            "synthetic-model-overflow",
+            &TokenBudget::new(400_000, 128, Default::default()),
+        ),
     )
     .await;
     let error = match result {
@@ -8347,18 +7839,13 @@ async fn unmanaged_response_body_error_after_headers_is_terminal() {
     });
     let mut session = Session::new("synthetic-response-body", "test-model");
     let config = test_config("synthetic system");
-    let prepared_context = PreparedContext {
-        messages: vec![
+    let prepared_context = PreparedContext::unmodified(
+        vec![
             Message::system("synthetic system"),
             Message::user("synthetic input"),
         ],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+        usage(0, 24),
+    );
     let (event_tx, _event_rx) = mpsc::channel::<AgentEvent>(16);
     let cancel_token = CancellationToken::new();
     let result = tokio::time::timeout(
@@ -8369,19 +7856,12 @@ async fn unmanaged_response_body_error_after_headers_is_terminal() {
             &llm,
             &prepared_context,
             &[],
-            &LlmStreamFrame {
-                event_tx: &event_tx,
-                cancel_token: &cancel_token,
-                session_id: "synthetic-response-body",
-                model: "test-model",
-                provider_name: None,
-                provider_type: None,
-                reasoning_effort: None,
-                output_limit_recovery: None,
-                budget: &TokenBudget::new(400_000, 128, Default::default()),
-                observation_progress_hint: None,
-                prompt_memory_exposure: None,
-            },
+            &LlmStreamFrame::test(
+                &event_tx,
+                &cancel_token,
+                "synthetic-response-body",
+                &TokenBudget::new(400_000, 128, Default::default()),
+            ),
         ),
     )
     .await
@@ -8803,15 +8283,7 @@ async fn prepared_main_stream_over_budget_request_rejects_before_checkpoint_and_
     let config = vision_round_config(persistence.clone(), &llm_dyn);
 
     let (event_tx, _event_rx) = mpsc::channel::<AgentEvent>(64);
-    let prepared_context = PreparedContext {
-        messages: session.messages.clone(),
-        token_usage: usage(0, 22),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let prepared_context = PreparedContext::unmodified(session.messages.clone(), usage(0, 22));
     let error = execute_llm_stream(
         &mut session,
         &config,
@@ -8889,15 +8361,7 @@ async fn final_guard_counts_native_multipart_input_before_checkpoint_and_dispatc
         config.persistence = Some(persistence.clone());
         let llm = mock_llm(vec![LLMChunk::Token("ok".into()), LLMChunk::Done]);
         let llm_dyn: Arc<dyn LLMProvider> = llm.clone();
-        let mut prepared = PreparedContext {
-            messages: vec![plain.clone()],
-            token_usage: usage(0, 24),
-            truncation_occurred: false,
-            segments_removed: 0,
-            compressed_message_ids: Vec::new(),
-            prompt_cached_tool_outputs: 0,
-            prompt_cached_tool_tokens_saved: 0,
-        };
+        let mut prepared = PreparedContext::unmodified(vec![plain.clone()], usage(0, 24));
         let baseline =
             super::project_request_usage(&session, &prepared, &config, &[], model, &llm_dyn)
                 .await
@@ -8991,17 +8455,12 @@ async fn responses_input_contains_only_the_current_external_memory_projection() 
     session.set_project_id_meta("memory-wire-project-a");
     session.messages = transcript.clone();
     let config = test_config("system");
-    let prepared = PreparedContext {
-        messages: std::iter::once(Message::system("system"))
+    let prepared = PreparedContext::unmodified(
+        std::iter::once(Message::system("system"))
             .chain(transcript.iter().cloned())
             .collect(),
-        token_usage: usage(0, 22),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+        usage(0, 22),
+    );
 
     // Rebuild the old v2 cache identity and use the existing reconciliation
     // function to persist the same typed full snapshot old Hosts produced.
@@ -9164,15 +8623,10 @@ async fn retrieval_window_wire_admits_evidence_only_with_final_read_authority_an
                 serde_json::json!({"type":"object","properties":{}}),
             ),
         ];
-        let prepared = PreparedContext {
-            messages: vec![Message::system("system"), Message::user("current question")],
-            token_usage: usage(0, 22),
-            truncation_occurred: false,
-            segments_removed: 0,
-            compressed_message_ids: Vec::new(),
-            prompt_cached_tool_outputs: 0,
-            prompt_cached_tool_tokens_saved: 0,
-        };
+        let prepared = PreparedContext::unmodified(
+            vec![Message::system("system"), Message::user("current question")],
+            usage(0, 22),
+        );
         let mut context = prepared.clone();
         context
             .messages
@@ -9192,21 +8646,17 @@ async fn retrieval_window_wire_admits_evidence_only_with_final_read_authority_an
             }),
             &tools,
             &LlmStreamFrame {
-                event_tx: &event_tx,
-                cancel_token: &CancellationToken::new(),
-                session_id: "wire-evidence",
-                model: "test-model",
-                provider_name: None,
-                provider_type: None,
-                reasoning_effort: None,
                 output_limit_recovery: Some(RoundRecoveryPolicy {
                     standalone_discovery: discovery,
                     round_cap_summary: summary,
                     ..Default::default()
                 }),
-                budget: &TokenBudget::new(40_000, 128, Default::default()),
-                observation_progress_hint: None,
-                prompt_memory_exposure: None,
+                ..LlmStreamFrame::test(
+                    &event_tx,
+                    &CancellationToken::new(),
+                    "wire-evidence",
+                    &TokenBudget::new(40_000, 128, Default::default()),
+                )
             },
             &super::RoundPreparation::default(),
         )
@@ -9360,15 +8810,8 @@ fn prompt_frame_observes_selected_tools_system_order_and_policy_only() {
     let session = Session::new("private-session", "test-model");
     let mut config = test_config("private-base");
     config.guidance_executor = Some(fixed_guidance("private-guide"));
-    let mut context = PreparedContext {
-        messages: vec![Message::user("private-query")],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+    let mut context =
+        PreparedContext::unmodified(vec![Message::user("private-query")], usage(0, 24));
     let mut tools = [
         provider_visible_schema("private-first", "a", serde_json::json!({})),
         provider_visible_schema("private-other", "b", serde_json::json!({})),
@@ -9495,14 +8938,11 @@ fn project_frame_affinity_is_opt_in_and_isolates_route_host_project_and_live_too
 }
 
 fn skill_over_mcp_call(id: &str, cmd: &str) -> ToolCall {
-    ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "exec_command".into(),
-            arguments: serde_json::json!({"cmd":cmd}).to_string(),
-        },
-    }
+    ToolCall::function(
+        id,
+        "exec_command",
+        serde_json::json!({"cmd":cmd}).to_string(),
+    )
 }
 
 #[test]
@@ -9561,8 +9001,8 @@ fn mcp_answer_guidance_follows_the_result_without_changing_it() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("mcp-delivery", "test-model");
     let config = test_config("system");
-    let mut prepared = PreparedContext {
-        messages: vec![
+    let mut prepared = PreparedContext::unmodified(
+        vec![
             Message::user("Return the selected field only."),
             Message::assistant(
                 "",
@@ -9573,13 +9013,8 @@ fn mcp_answer_guidance_follows_the_result_without_changing_it() {
             ),
             Message::tool_result("a", r#"{"id":"A.1-X"}"#),
         ],
-        token_usage: usage(0, 24),
-        truncation_occurred: false,
-        segments_removed: 0,
-        compressed_message_ids: Vec::new(),
-        prompt_cached_tool_outputs: 0,
-        prompt_cached_tool_tokens_saved: 0,
-    };
+        usage(0, 24),
+    );
     let envelope = super::build_request_envelope(&session, &prepared, &config, &[]);
     let wire = envelope.ir.run(bamboo_llm::SegmentRole::ModelTranscript);
     assert_eq!(wire.last().unwrap().content, super::MCP_RESULT_GUIDANCE);
@@ -9628,14 +9063,7 @@ fn registered_mcp_fixture() -> ([ToolSchema; 1], ToolCall) {
         "lookup",
         serde_json::json!({}),
     )];
-    let direct = ToolCall {
-        id: "a".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: name.into(),
-            arguments: "{}".into(),
-        },
-    };
+    let direct = ToolCall::function("a", name, "{}");
     (catalog, direct)
 }
 
@@ -9854,19 +9282,12 @@ async fn dispatch_fit_rejects_oversized_latest_input_without_committing_the_draf
         prepared,
         None,
         &[],
-        &LlmStreamFrame {
-            event_tx: &tx,
-            cancel_token: &CancellationToken::new(),
-            session_id: id,
-            model: "test-model",
-            provider_name: None,
-            provider_type: None,
-            reasoning_effort: None,
-            output_limit_recovery: None,
-            budget: &TokenBudget::new(1024, 256, Default::default()),
-            observation_progress_hint: None,
-            prompt_memory_exposure: None,
-        },
+        &LlmStreamFrame::test(
+            &tx,
+            &CancellationToken::new(),
+            id,
+            &TokenBudget::new(1024, 256, Default::default()),
+        ),
         &super::RoundPreparation::for_request(true),
     )
     .await;

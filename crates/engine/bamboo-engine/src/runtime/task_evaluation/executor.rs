@@ -10,8 +10,8 @@ use bamboo_llm::{LLMProvider, LLMRequestOptions};
 use super::super::task_context::TaskLoopContext;
 use super::message_builder::build_task_evaluation_messages;
 use super::schema::get_task_evaluation_tools;
-use super::token_estimation::estimate_prompt_tokens;
 use super::TaskEvaluationResult;
+use crate::runtime::token_estimation::estimate_prompt_tokens;
 
 mod outcomes;
 
@@ -106,11 +106,8 @@ where
     let request_options = LLMRequestOptions {
         session_id: Some(session_id.to_string()),
         reasoning_effort,
-        parallel_tool_calls: None,
-        required_tool: None,
-        responses: None,
         request_purpose: Some("task_evaluation".to_string()),
-        cache: None,
+        ..Default::default()
     };
     let cancel_token = tokio_util::sync::CancellationToken::new();
     let _dispatch_guard = acquire_dispatch_guard.await;
@@ -134,12 +131,8 @@ where
         consume_llm_stream_silent_with_context(stream, &cancel_token, session_id, &timeout_context)
             .await?;
 
-    Ok(outcomes::build_success_result(
-        stream_output,
-        event_tx,
-        session_id,
-        prompt_tokens,
-        ctx.version,
+    Ok(
+        outcomes::build_success_result(stream_output, event_tx, session_id, prompt_tokens, ctx)
+            .await,
     )
-    .await)
 }

@@ -8,9 +8,7 @@ use bamboo_domain::{
     Session, SessionMessageEnvelope, PARENT_QUESTION_RESOLUTION_KEY,
 };
 
-use super::persistence::{
-    is_canonical_session_message, mutate_existing_session, publish_saved_session,
-};
+use super::persistence::{is_canonical_session_message, mutate_existing_session};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum State {
@@ -46,7 +44,7 @@ pub(super) async fn answer(
     question.validate_answer(text).map_err(|_| ())?;
     let (saved, wrote) = store
         .answer_parent_question_with_root_writer(question, text, root_owner, |saved| {
-            publish_saved_session(sessions, saved)
+            sessions.cache().publish(saved.clone())
         })
         .await
         .map_err(|_| ())?
@@ -187,11 +185,7 @@ pub(super) fn terminal_recorded(
             if terminal_found {
                 return Err(());
             }
-            let marker = message
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("session_message"))
-                .ok_or(())?;
+            let marker = message.metadata_value("session_message").ok_or(())?;
             let envelope: SessionMessageEnvelope =
                 serde_json::from_value(marker.clone()).map_err(|_| ())?;
             if !is_canonical_session_message(message, &envelope)
@@ -275,11 +269,7 @@ async fn finish(
                     .map(String::as_str)
                     == Some("true")
             } else {
-                child
-                    .metadata
-                    .get("runtime.suspend_reason")
-                    .map(String::as_str)
-                    == Some("blocked_needs_input")
+                child.suspend_reason() == Some("blocked_needs_input")
             };
             return expected.then_some(()).ok_or(());
         };

@@ -1,6 +1,6 @@
 use super::*;
 use crate::runtime::config::SkillExecutionHost;
-use bamboo_agent_core::tools::{FunctionCall, ToolExecutionContext, ToolOutcome};
+use bamboo_agent_core::tools::{ToolExecutionContext, ToolOutcome};
 use serde_json::json;
 use std::collections::BTreeSet;
 
@@ -51,12 +51,10 @@ impl ToolExecutor for ProofTools {
         assert_eq!(call.function.name, "Read");
         assert!(ctx.session_id.is_some() && ctx.tool_call_id == call.id);
         self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result: "ACTUAL_ALLOWED_LOCAL_TASK".into(),
-            display_preference: None,
-            images: vec![],
-        }))
+        Ok(ToolOutcome::Completed(ToolResult::text(
+            true,
+            "ACTUAL_ALLOWED_LOCAL_TASK",
+        )))
     }
     fn list_tools(&self) -> Vec<ToolSchema> {
         NAMES.iter().map(|name|serde_json::from_value(json!({"type":"function","function":{"name":name,"description":"local proof","parameters":{"type":"object"}}})).unwrap()).collect()
@@ -99,14 +97,7 @@ impl LLMProvider for SkillsProvider {
         assert!(rx.await.unwrap(), "test releases actual provider");
         let chunks = if index == 0 {
             vec![
-                LLMChunk::ToolCalls(vec![ToolCall {
-                    id: "strict-real-read".into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "Read".into(),
-                        arguments: "{}".into(),
-                    },
-                }]),
+                LLMChunk::ToolCalls(vec![ToolCall::function("strict-real-read", "Read", "{}")]),
                 LLMChunk::Done,
             ]
         } else {
@@ -227,7 +218,7 @@ async fn strict_local_skills_real_actor_current_input_nonew_and_normal_task() {
     let host = retain(&child.id);
     let (seen, batches, execution) = host.observations();
     assert!(seen >= 1 && batches >= 1 && execution.is_some());
-    let live = h.store.load_session(&child.id).await.unwrap().unwrap();
+    let live = h.store.expect_session(&child.id).await;
     assert_eq!(
         host.render_skill_prompt(&live, execution.as_deref().unwrap())
             .await
@@ -283,7 +274,7 @@ async fn strict_local_skills_cancelled_execution_cannot_reuse_retained_host() {
     assert_empty_skills(&call);
     let host = retain(&child.id);
     let execution = host.observations().2.unwrap();
-    let live = h.store.load_session(&child.id).await.unwrap().unwrap();
+    let live = h.store.expect_session(&child.id).await;
     assert!(host
         .render_skill_prompt(&live, "forged-execution")
         .await

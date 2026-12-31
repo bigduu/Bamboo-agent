@@ -226,7 +226,7 @@ mod tests {
         assert!(session.messages.is_empty());
 
         let mut preparation = state.begin_planned_update().await.unwrap();
-        let error = tokio::time::timeout(Duration::from_secs(10), async {
+        let error = bamboo_infrastructure::test_support::within_secs(10, async {
             loop {
                 match preparation.observe().await {
                     Err(error) => break error,
@@ -237,8 +237,7 @@ mod tests {
                 }
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
         assert!(error.to_string().contains("lifecycle hook"));
         drop(preparation);

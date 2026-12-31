@@ -117,12 +117,11 @@ impl AgentHook for DeliverExecAfterPolling {
                 subsystem: "background_exec".into(),
             },
             kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-                instruction: "background_exec_completed".into(),
-                content: Some(SessionMessageContent::text(result.output_tail)),
-                data: Some(data),
-                provider_message: None,
-            }),
+            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction::with_content(
+                "background_exec_completed".into(),
+                SessionMessageContent::text(result.output_tail),
+                Some(data),
+            )),
             correlation_id: Some(result.bash_id),
             created_at: Utc::now(),
             thread_id: None,
@@ -210,11 +209,7 @@ async fn background_exec_completion_at_the_quiet_boundary_reaches_the_model() {
     state.runtime_state.status = bamboo_domain::AgentStatusState::Running;
     state.runtime_state.suspension = None;
     {
-        let store = Arc::new(
-            bamboo_storage::SessionStoreV2::new(dir.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
+        let store = bamboo_storage::SessionStoreV2::shared_for_test(dir.path()).await;
         state_bridge::write_runtime_state(&mut session, &state.runtime_state);
         store.save_session(&session).await.unwrap();
         let persistence = Arc::new(bamboo_storage::LockedSessionStore::new(store.clone()));

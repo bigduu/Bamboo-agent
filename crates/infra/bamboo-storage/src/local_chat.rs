@@ -855,9 +855,7 @@ fn read_log(source: impl io::Read) -> io::Result<Transcript> {
     }
 }
 
-fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, error)
-}
+use crate::invalid_data as invalid;
 
 fn db_error(error: rusqlite::Error) -> io::Error {
     io::Error::other(error)
@@ -960,7 +958,7 @@ mod tests {
 
     #[test]
     fn search_uses_the_complete_visible_reply_after_delegation_commits() {
-        use bamboo_domain::session::{FunctionCall, ToolCall};
+        use bamboo_domain::session::ToolCall;
 
         let home = tempfile::tempdir().unwrap();
         let store = Store::new(home.path());
@@ -975,14 +973,11 @@ mod tests {
             .unwrap();
         let request = Message::assistant(
             "The silver ",
-            Some(vec![ToolCall {
-                id: "delegate-result".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "SubAgent".into(),
-                    arguments: "{}".into(),
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "delegate-result",
+                "SubAgent",
+                "{}",
+            )]),
         );
         writer
             .append(
@@ -1152,7 +1147,7 @@ mod tests {
 
     #[test]
     fn local_chat_requires_one_result_for_the_exact_delegated_task() {
-        use bamboo_domain::session::{FunctionCall, ToolCall};
+        use bamboo_domain::session::ToolCall;
 
         let id = session_id(Uuid::new_v4());
         let mut transcript = Transcript::default();
@@ -1161,14 +1156,7 @@ mod tests {
         let task_id = Uuid::new_v4();
         let request = Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "provider-call".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "SubAgent".into(),
-                    arguments: "{}".into(),
-                },
-            }]),
+            Some(vec![ToolCall::function("provider-call", "SubAgent", "{}")]),
         );
         let result = DelegationResult {
             status: DelegationStatus::Completed,

@@ -10,7 +10,7 @@ pub(super) fn user(
     authority.user()?;
     match authority.principal() {
         Principal::User { user_id } if user_id == &record.user_id => Ok(()),
-        _ => Err(Error::ScopeDenied("Human ingress subject differs".into())),
+        _ => Err(Error::denied("Human ingress subject differs")),
     }
 }
 
@@ -65,9 +65,7 @@ pub(super) fn validate_shape(proposal: &MessageProposal) -> Result<()> {
                 .as_ref()
                 .is_some_and(|s| s.is_empty() || s.len() > 2048)
         {
-            return Err(Error::InvalidTransition(
-                "invalid semantic group/item bounds".into(),
-            ));
+            return Err(Error::invalid("invalid semantic group/item bounds"));
         }
     }
     Ok(())
@@ -531,30 +529,28 @@ pub(super) fn validate_group(
                 ..
             } => {
                 if !contract.user_acceptance_required {
-                    return Err(Error::ScopeDenied(
-                        "model contracts must require explicit User acceptance".into(),
+                    return Err(Error::denied(
+                        "model contracts must require explicit User acceptance",
                     ));
                 }
                 if *kind == TicketKind::Step
                     || temp_id.is_empty()
                     || !temporary.insert(temp_id.clone())
                 {
-                    return Err(Error::InvalidTransition(
-                        "duplicate temporary ID or private Step creation".into(),
+                    return Err(Error::invalid(
+                        "duplicate temporary ID or private Step creation",
                     ));
                 }
             }
             SemanticOperation::Steer { contract, .. } if !contract.user_acceptance_required => {
-                return Err(Error::ScopeDenied(
-                    "model contracts must require explicit User acceptance".into(),
+                return Err(Error::denied(
+                    "model contracts must require explicit User acceptance",
                 ));
             }
             SemanticOperation::Answer { target, answer } => {
                 let q = request(snapshot, target)?;
                 if q.kind != RequestKind::Question {
-                    return Err(Error::ScopeDenied(
-                        "a question answer cannot approve an action".into(),
-                    ));
+                    return Err(Error::denied("a question answer cannot approve an action"));
                 }
                 answer_text(snapshot, record, clause, q, answer)?;
             }
@@ -587,9 +583,7 @@ pub(crate) fn validate_history(snapshot: &Snapshot) -> Result<()> {
     let mut ingress = BTreeSet::new();
     for (id, resolution) in &snapshot.resolutions {
         if id != &resolution.message_id || !ingress.insert(resolution.ingress_seq) {
-            return Err(Error::InvalidTransition(
-                "resolution identity/sequence mismatch".into(),
-            ));
+            return Err(Error::invalid("resolution identity/sequence mismatch"));
         }
         let Some(human) = &resolution.ingress else {
             continue;
@@ -603,54 +597,41 @@ pub(crate) fn validate_history(snapshot: &Snapshot) -> Result<()> {
                 .is_some_and(|b| b.commit.len() != 64)
             || resolution.updated_seq.is_none_or(|s| s > snapshot.seq)
         {
-            return Err(Error::InvalidTransition(
-                "Human resolution hash/basis mismatch".into(),
-            ));
+            return Err(Error::invalid("Human resolution hash/basis mismatch"));
         }
         if let Some(proposal) = &resolution.proposal {
             if resolution.basis.is_none() {
-                return Err(Error::InvalidTransition(
-                    "proposal lacks fixed basis".into(),
-                ));
+                return Err(Error::invalid("proposal lacks fixed basis"));
             }
             validate_shape(proposal)?;
             if resolution.proposal_hash.as_deref()
                 != Some(content_hash(&canonical_bytes(proposal)?).as_str())
                 || proposal.groups.len() != resolution.groups.len()
             {
-                return Err(Error::InvalidTransition(
-                    "saved proposal hash/group mismatch".into(),
-                ));
+                return Err(Error::invalid("saved proposal hash/group mismatch"));
             }
             for (proposed, group) in proposal.groups.iter().zip(&resolution.groups) {
                 if group.operation_id != group_operation_id(id, &proposed.group_id)
                     || group.item_ids != proposed.item_ids
                 {
-                    return Err(Error::InvalidTransition(
-                        "saved semantic group identity changed".into(),
-                    ));
+                    return Err(Error::invalid("saved semantic group identity changed"));
                 }
                 if group.status == ResolutionStatus::Committed {
-                    let receipt = group.receipt.as_ref().ok_or_else(|| {
-                        Error::InvalidTransition("committed group lacks receipt".into())
-                    })?;
+                    let receipt = group
+                        .receipt
+                        .as_ref()
+                        .ok_or_else(|| Error::invalid("committed group lacks receipt"))?;
                     if snapshot.receipts.get(&group.operation_id) != Some(receipt)
                         || receipt.principal != format!("user:{}", human.user_id)
                     {
-                        return Err(Error::InvalidTransition(
-                            "semantic receipt subject mismatch".into(),
-                        ));
+                        return Err(Error::invalid("semantic receipt subject mismatch"));
                     }
                 } else if group.receipt.is_some() {
-                    return Err(Error::InvalidTransition(
-                        "uncommitted group has success receipt".into(),
-                    ));
+                    return Err(Error::invalid("uncommitted group has success receipt"));
                 }
             }
         } else if resolution.proposal_hash.is_some() || !resolution.groups.is_empty() {
-            return Err(Error::InvalidTransition(
-                "unsaved proposal has group outcomes".into(),
-            ));
+            return Err(Error::invalid("unsaved proposal has group outcomes"));
         }
     }
     Ok(())

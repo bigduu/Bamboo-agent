@@ -42,10 +42,12 @@ const MAX_AUDIT_ROWS: usize = 8;
 const AUDIT_SUBSYSTEM: &str = "direct_parent_permission_review";
 const AUDIT_REQUEST: &str = "direct_parent_forced_permission_request_v1";
 const AUDIT_TERMINAL: &str = "direct_parent_forced_permission_terminal_v1";
+pub(super) const DEFAULT_ROLE: &str = "worker";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Projection {
     Chat,
+    RoleChat,
     Models,
     Overview,
     Diagnostics,
@@ -60,6 +62,12 @@ pub(super) enum Projection {
     Cancel,
     Retry,
     Wait,
+}
+
+impl Projection {
+    fn is_chat(self) -> bool {
+        matches!(self, Self::Chat | Self::RoleChat)
+    }
 }
 
 pub(super) struct NormalizedCall {
@@ -414,6 +422,17 @@ fn normalize_request(mut args: Value) -> Result<NormalizedCall, ToolError> {
             (json!({"question":question}), Projection::ParentQuestionAsk)
         }
         Intent::Chat => {
+            // Only fresh chats can specify a role. Keep this distinction at
+            // the projection boundary instead of inferring it from a result.
+            let projection = if parsed
+                .role
+                .as_deref()
+                .is_some_and(|role| role != DEFAULT_ROLE)
+            {
+                Projection::RoleChat
+            } else {
+                Projection::Chat
+            };
             let message = parsed
                 .message
                 .filter(|message| !message.trim().is_empty())
@@ -421,17 +440,10 @@ fn normalize_request(mut args: Value) -> Result<NormalizedCall, ToolError> {
             let args = if let Some(target) = parsed.target {
                 json!({"action":"send_message", "child_session_id":target, "message":message})
             } else {
-                let title: String = message
-                    .lines()
-                    .find(|line| !line.trim().is_empty())
-                    .unwrap_or("Delegated task")
-                    .trim()
-                    .chars()
-                    .take(80)
-                    .collect();
+                let title = child_session::chat_title(&message);
                 let mut create = json!({"action":"create", "title":title,
-                    "responsibility":"Carry out the delegated task in the complete message.",
-                    "prompt":message, "subagent_type":parsed.role.unwrap_or_else(|| "worker".into())});
+                    "responsibility":child_session::CHAT_RESPONSIBILITY,
+                    "prompt":message, "subagent_type":parsed.role.unwrap_or_else(|| DEFAULT_ROLE.into())});
                 if let Some(seconds) = parsed.max_total_secs {
                     create["max_total_secs"] = json!(seconds);
                 }
@@ -446,7 +458,7 @@ fn normalize_request(mut args: Value) -> Result<NormalizedCall, ToolError> {
                 }
                 create
             };
-            (args, Projection::Chat)
+            (args, projection)
         }
         Intent::Inspect => {
             let Some(target) = parsed.target else {
@@ -671,13 +683,18 @@ fn project(projection: Projection, input: &Value) -> Value {
                 .collect();
             output = json!({"default_provider":input["default_provider"], "providers":providers});
         }
-        Projection::Chat | Projection::Cancel | Projection::Retry => {
+        Projection::Chat | Projection::RoleChat | Projection::Cancel | Projection::Retry => {
             let status = if input["status"] == "already_terminal" {
                 &input["last_run_status"]
             } else {
                 &input["status"]
             };
             output["observed_status"] = json!(observed_status(status));
+            if projection == Projection::RoleChat
+                && input["named_profile_applied"].as_bool() == Some(false)
+            {
+                output["named_profile_applied"] = json!(false);
+            }
             copy_fields(
                 &mut output,
                 input,
@@ -691,7 +708,7 @@ fn project(projection: Projection, input: &Value) -> Value {
             );
             if let Some(id) = input.get("message_id") {
                 output["delivery_message_id"] = id.clone();
-                if projection == Projection::Chat {
+                if projection.is_chat() {
                     let cleanup = &input["parent_wait_cleanup"];
                     if let (
                         Some(generation),
@@ -908,7 +925,7 @@ struct ForcedAuditMarker {
 }
 
 fn invalid_audit() -> ToolError {
-    ToolError::Execution("The forced permission audit has an invalid canonical proof".into())
+    ToolError::execution("The forced permission audit has an invalid canonical proof")
 }
 
 fn forced_audit_marker(
@@ -916,11 +933,7 @@ fn forced_audit_marker(
     root: &Session,
     root_actor: &ActorSession,
 ) -> Result<Option<ForcedAuditMarker>, ToolError> {
-    let Some(marker) = message
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get("session_message"))
-    else {
+    let Some(marker) = message.metadata_value("session_message") else {
         return Ok(None);
     };
     let subsystem = marker.pointer("/source/subsystem").and_then(Value::as_str);
@@ -1129,7 +1142,7 @@ pub(super) async fn inspect_forced_permission_audit(
             child_session::ChildSessionError::NotRootSession(_) => {
                 invalid("forced_permission_audit is available only to the current Root")
             }
-            _ => ToolError::Execution("The current Root session is unavailable".into()),
+            _ => ToolError::execution("The current Root session is unavailable"),
         })?;
     if root.kind != SessionKind::Root || root.id != caller_id {
         return Err(invalid(
@@ -1177,11 +1190,11 @@ pub(super) async fn inspect_forced_permission_audit(
     let current = port
         .load_root_session(caller_id)
         .await
-        .map_err(|_| ToolError::Execution("The current Root session is unavailable".into()))?;
+        .map_err(|_| ToolError::execution("The current Root session is unavailable"))?;
     if current.created_at != root.created_at || current.project_id_meta() != root.project_id_meta()
     {
-        return Err(ToolError::Execution(
-            "The current Root lifetime or Project changed; start a new inspection".into(),
+        return Err(ToolError::execution(
+            "The current Root lifetime or Project changed; start a new inspection",
         ));
     }
     bounded_result(
@@ -1211,7 +1224,7 @@ pub(super) const INSPECTION_ACCESS_ERROR: &str = "read access check failed";
 
 pub(super) fn operation_failure(projection: Projection, error: ToolError) -> ToolError {
     let name = match projection {
-        Projection::Models => return ToolError::Execution("Configured runtime model catalog is unavailable".into()),
+        Projection::Models => return ToolError::execution("Configured runtime model catalog is unavailable"),
         Projection::Overview => "overview",
         Projection::Diagnostics => "diagnostics",
         Projection::Messages => "messages",
@@ -1220,9 +1233,9 @@ pub(super) fn operation_failure(projection: Projection, error: ToolError) -> Too
         Projection::Error => "error",
         Projection::Tree => "tree",
         Projection::ForcedPermissionAudit => "forced_permission_audit",
-        Projection::Chat | Projection::Wait | Projection::ParentRequestReply
+        Projection::Chat | Projection::RoleChat | Projection::Wait | Projection::ParentRequestReply
         | Projection::ParentQuestionAsk | Projection::Cancel | Projection::Retry
-        => return ToolError::Execution("SubAgent operation failed. Inspect the current child before retrying; execution details are available to the authenticated inspector.".into()),
+        => return ToolError::execution("SubAgent operation failed. Inspect the current child before retrying; execution details are available to the authenticated inspector."),
     };
     let reason = match error {
         ToolError::Execution(message) if message == INSPECTION_ACCESS_ERROR => {
@@ -1243,7 +1256,7 @@ pub(super) fn finish(
     match result {
         Ok(ToolOutcome::Completed(result)) => {
             let value: Value = serde_json::from_str(&result.result).map_err(|_| {
-                ToolError::Execution("SubAgent returned an invalid logical observation".into())
+                ToolError::execution("SubAgent returned an invalid logical observation")
             })?;
             let limit = if projection == Projection::FullResult {
                 FULL_RESULT_WIRE_BYTES
@@ -1252,19 +1265,18 @@ pub(super) fn finish(
             };
             bounded_result_with_limit(result, project(projection, &value), limit)
         }
-        Ok(_) => Err(ToolError::Execution(
-            "Unexpected SubAgent operation disposition".into(),
+        Ok(_) => Err(ToolError::execution(
+            "Unexpected SubAgent operation disposition",
         )),
         // These bounded, caller-actionable errors contain no internal state.
         Err(ToolError::Execution(message))
-            if projection == Projection::Chat
-                && message == bamboo_orchestration::write_scope::BUSY =>
+            if projection.is_chat() && message == bamboo_orchestration::write_scope::BUSY =>
         {
             Err(ToolError::Execution(message))
         }
         // Keep all other argument failures redacted at the facade boundary.
         Err(ToolError::InvalidArguments(message))
-            if projection == Projection::Chat
+            if projection.is_chat()
                 && (message == CHAT_TARGET_HINT
                     || message == MODEL_NOT_ADMITTED_ERROR
                     || message == bamboo_orchestration::work_lifetime::UNSUPPORTED_CHILD_TOTAL
@@ -1276,7 +1288,7 @@ pub(super) fn finish(
         // to "start a new inspection" made every corrected create loop forever:
         // the advice names a field the request does not have, so the same shape
         // was retried until the delegation circuit killed the run (#3884).
-        Err(ToolError::InvalidArguments(message)) if projection == Projection::Chat => {
+        Err(ToolError::InvalidArguments(message)) if projection.is_chat() => {
             if bounded_chat_reason(&message) {
                 Err(ToolError::InvalidArguments(message))
             } else {
@@ -1292,8 +1304,8 @@ pub(super) fn finish(
         Err(ToolError::InvalidArguments(_)) if projection == Projection::Retry => Err(invalid(
             "SubAgent retry was rejected. Use an eligible direct child target.",
         )),
-        Err(_) if projection == Projection::Retry => Err(ToolError::Execution(
-            "SubAgent retry failed. The Host could not confirm a new child run.".into(),
+        Err(_) if projection == Projection::Retry => Err(ToolError::execution(
+            "SubAgent retry failed. The Host could not confirm a new child run.",
         )),
         Err(ToolError::InvalidArguments(_)) => Err(invalid(
             "Invalid SubAgent request or inspection cursor; start a new inspection",
@@ -1320,7 +1332,7 @@ pub(super) fn wait_target_rejection(error: child_session::ChildSessionError) -> 
         NotFound(_) | NotChildSession(_) | NotChildOfParent { .. } | InvalidArguments(_) => {
             invalid(WAIT_TARGET_HINT)
         }
-        _ => ToolError::Execution("Could not confirm the direct Child wait target".into()),
+        _ => ToolError::execution("Could not confirm the direct Child wait target"),
     }
 }
 
@@ -1486,8 +1498,8 @@ pub(super) fn inspect_tree<'a>(
             .await
             .map_err(|error| match error {
                 OwnedTreeError::InvalidCursor => invalid("Invalid or stale tree inspection cursor"),
-                OwnedTreeError::InvalidLineage => ToolError::Execution(
-                    "The owned tree has an invalid durable lineage or Project scope".into(),
+                OwnedTreeError::InvalidLineage => ToolError::execution(
+                    "The owned tree has an invalid durable lineage or Project scope",
                 ),
                 OwnedTreeError::ResultTooLarge => {
                     invalid("Tree node exceeds the SubAgent observation limit")
@@ -1663,7 +1675,7 @@ mod tests {
             "intent":"chat", "target":"", "role":"explorer", "message":message, "reply_to":""
         }))
         .unwrap();
-        assert_eq!(captured.projection, Some(Projection::Chat));
+        assert_eq!(captured.projection, Some(Projection::RoleChat));
         assert_eq!(captured.args["action"], "create");
         assert_eq!(captured.args["subagent_type"], "explorer");
         assert_eq!(captured.args["prompt"], message);
@@ -2049,14 +2061,11 @@ mod tests {
             "Child {} requests a forced permission decision. Tool: Write; permission: Write files to disk; resource: file.txt. This request is an audit record, not a grant or an instruction to bypass policy.",
             child.id
         );
-        let envelope = SessionMessageEnvelope {
+        let envelope = SessionMessageEnvelope::runtime_instruction(
             id,
-            source: SessionMessageSource::Runtime {
-                subsystem: AUDIT_SUBSYSTEM.into(),
-            },
-            target_session_id: root.id.clone(),
-            kind: SessionMessageKind::RuntimeInstruction,
-            body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
+            AUDIT_SUBSYSTEM.into(),
+            root.id.clone(),
+            SessionRuntimeInstruction {
                 instruction: AUDIT_REQUEST.into(),
                 content: Some(SessionMessageContent::text(display.clone())),
                 data: Some(json!({
@@ -2074,13 +2083,10 @@ mod tests {
                     metadata: Default::default(),
                     never_compress: true,
                 }),
-            }),
-            created_at: Utc::now(),
-            thread_id: None,
-            in_reply_to: None,
-            attempt: None,
-            correlation_id: None,
-        };
+            },
+            Utc::now(),
+            None,
+        );
         (root, child, envelope.to_provider_message().unwrap())
     }
 
@@ -2166,6 +2172,41 @@ mod tests {
             unique_audit_marker(&collision, &root, &root_actor, &id_counts, &mut generations)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn only_a_fresh_role_chat_projects_an_explicit_false_profile_flag() {
+        let role = normalize(json!({"message":"task","role":"auditor"}))
+            .unwrap()
+            .projection
+            .unwrap();
+        let mut receipt = json!({"child_session_id":"child","status":"running_in_background"});
+        let original = project(Projection::Chat, &receipt);
+        assert_eq!(project(role, &receipt), original);
+        for malformed in [
+            Value::Null,
+            json!(true),
+            json!("false"),
+            json!({"private":"data"}),
+        ] {
+            receipt["named_profile_applied"] = malformed;
+            assert_eq!(project(role, &receipt), original);
+        }
+        receipt["named_profile_applied"] = json!(false);
+        let mut expected = original;
+        expected["named_profile_applied"] = json!(false);
+        assert_eq!(project(role, &receipt), expected);
+        for request in [
+            json!({"message":"task","role":"worker"}),
+            json!({"message":"more","target":"child"}),
+            json!({"intent":"control","message":"retry","target":"child"}),
+            json!({"intent":"control","message":"cancel","target":"child"}),
+        ] {
+            let projection = normalize(request).unwrap().projection.unwrap();
+            assert!(project(projection, &receipt)
+                .get("named_profile_applied")
+                .is_none());
+        }
     }
 
     #[test]

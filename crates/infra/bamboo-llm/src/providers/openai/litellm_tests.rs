@@ -1,6 +1,4 @@
-use bamboo_domain::{
-    FunctionCall, FunctionSchema, Message, ReasoningEffort, ToolCall, ToolResultImage, ToolSchema,
-};
+use bamboo_domain::{Message, ReasoningEffort, ToolCall, ToolResultImage, ToolSchema};
 use futures::TryStreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -60,14 +58,11 @@ async fn responses_wire_types_preserve_calls_reasoning_cache_and_unknown_events(
         ..Default::default()
     };
     let messages = [Message::user("Check both cities.")];
-    let tools = [ToolSchema {
-        schema_type: "function".into(),
-        function: FunctionSchema {
-            name: "lookup".into(),
-            description: "Look up a city.".into(),
-            parameters: json!({"type":"object","properties":{"city":{"type":"string"}}}),
-        },
-    }];
+    let tools = [ToolSchema::function(
+        "lookup",
+        "Look up a city.",
+        json!({"type":"object","properties":{"city":{"type":"string"}}}),
+    )];
     let mut streams = Vec::new();
     for provider in [provider(), provider().with_litellm_responses_events()] {
         let chunks: Vec<_> = provider
@@ -140,14 +135,7 @@ const CHAT_TOOL_STREAM: &str = concat!(
 );
 
 fn lookup_call(id: &str, arguments: &str) -> ToolCall {
-    ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "lookup".into(),
-            arguments: arguments.into(),
-        },
-    }
+    ToolCall::function(id, "lookup", arguments)
 }
 
 fn assert_chat_tool_stream(chunks: Vec<LLMChunk>, direct: bool) {
@@ -248,14 +236,11 @@ async fn chat_messages_match_default_for_tool_calls_and_all_reasoning_efforts() 
         Message::tool_result_with_images("call_second", "Sunny", true, vec![image("BBBB")]),
         Message::user("Refresh Shanghai."),
     ];
-    let tools = [ToolSchema {
-        schema_type: "function".into(),
-        function: FunctionSchema {
-            name: "lookup".into(),
-            description: "Get the forecast.".into(),
-            parameters: json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}),
-        },
-    }];
+    let tools = [ToolSchema::function(
+        "lookup",
+        "Get the forecast.",
+        json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}),
+    )];
 
     for effort in efforts {
         let options = LLMRequestOptions {

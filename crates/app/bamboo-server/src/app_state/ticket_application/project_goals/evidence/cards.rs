@@ -67,6 +67,12 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+// Use exactly the same membership at proposal and approval. Settled
+// cancellations and non-Work records do not occupy the active Work board.
+pub(in super::super) fn empty_project(board: &Snapshot, project: &ProjectId) -> Result<bool> {
+    Ok(selected(board, project, &[])?.is_empty())
+}
+
 fn selected<'a>(board: &'a Snapshot, project: &ProjectId, ids: &[String]) -> Result<Selected<'a>> {
     if ids.len() > MAX_TICKETS {
         return Err(unavailable());

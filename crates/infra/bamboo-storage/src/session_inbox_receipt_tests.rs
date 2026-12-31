@@ -9,7 +9,7 @@ use tempfile::TempDir;
 
 async fn fixture() -> (TempDir, Arc<SessionStoreV2>, FileSessionInbox) {
     let temp = TempDir::new().unwrap();
-    let store = Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap());
+    let store = SessionStoreV2::shared_for_test(temp.path()).await;
     store
         .save_session(&Session::new("target", "model"))
         .await
@@ -20,7 +20,7 @@ async fn fixture() -> (TempDir, Arc<SessionStoreV2>, FileSessionInbox) {
 
 async fn reopen(temp: &TempDir) -> FileSessionInbox {
     FileSessionInbox::new(
-        Arc::new(SessionStoreV2::new(temp.path().into()).await.unwrap()),
+        SessionStoreV2::shared_for_test(temp.path()).await,
         SessionInboxLimits::default(),
     )
 }
@@ -257,7 +257,7 @@ async fn receipt_claim_checkpoint_ack_remains_terminal_across_retry_and_restart(
         .await
         .unwrap()
         .unwrap();
-    let mut session = store.load_session("target").await.unwrap().unwrap();
+    let mut session = store.expect_session("target").await;
     session.add_message(claim.claim.envelope.to_provider_message().unwrap());
     session
         .session_inbox_admission_mut()
@@ -288,7 +288,7 @@ async fn receipt_claim_checkpoint_ack_remains_terminal_across_retry_and_restart(
             .id,
         sibling.id
     );
-    let durable = store.load_session("target").await.unwrap().unwrap();
+    let durable = store.expect_session("target").await;
     assert_eq!(
         durable
             .messages

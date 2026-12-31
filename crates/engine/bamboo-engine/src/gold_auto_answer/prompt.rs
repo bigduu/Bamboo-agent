@@ -1,7 +1,7 @@
 use crate::config::GoldConfig;
 use crate::runtime::gold_evaluation::GoldEvaluationResult;
 use crate::TaskLoopContext;
-use bamboo_agent_core::{FunctionSchema, Message, PendingQuestion, Role, Session, ToolSchema};
+use bamboo_agent_core::{Message, PendingQuestion, Session, ToolSchema};
 use serde_json::json;
 
 use super::decision::normalized_pending_tool_name;
@@ -22,8 +22,7 @@ pub(crate) fn build_gold_auto_answer_messages(
     if let Some(extra) = gold_config
         .evaluation_prompt
         .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .and_then(bamboo_domain::trim_nonempty)
     {
         system_prompt.push_str("\n\nAdditional instructions:\n");
         system_prompt.push_str(extra);
@@ -68,17 +67,12 @@ pub(crate) fn build_gold_auto_answer_messages(
     messages
 }
 
-fn format_recent_messages(session: &Session, limit: usize) -> String {
+pub(crate) fn format_recent_messages(session: &Session, limit: usize) -> String {
     let start = session.messages.len().saturating_sub(limit);
     let mut lines = Vec::new();
 
     for message in session.messages.iter().skip(start) {
-        let role = match message.role {
-            Role::System => "system",
-            Role::User => "user",
-            Role::Assistant => "assistant",
-            Role::Tool => "tool",
-        };
+        let role = message.role.as_str();
 
         let mut content = message.content.trim().replace('\n', " ");
         if content.chars().count() > 240 {
@@ -99,34 +93,30 @@ fn format_recent_messages(session: &Session, limit: usize) -> String {
 }
 
 pub(crate) fn get_gold_auto_answer_tools() -> Vec<ToolSchema> {
-    vec![ToolSchema {
-        schema_type: "function".to_string(),
-        function: FunctionSchema {
-            name: GOLD_AUTO_ANSWER_TOOL_NAME.to_string(),
-            description: "Report whether Gold should auto-answer the pending clarification"
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "apply": {
-                        "type": "boolean"
-                    },
-                    "answer": {
-                        "type": "string",
-                        "description": "The exact answer text to submit when apply=true. Use an empty string when apply=false."
-                    },
-                    "confidence": {
-                        "type": "string",
-                        "enum": ["low", "medium", "high"]
-                    },
-                    "reasoning": {
-                        "type": "string",
-                        "description": "Short concrete reasoning for the decision"
-                    }
+    vec![ToolSchema::function(
+        GOLD_AUTO_ANSWER_TOOL_NAME.to_string(),
+        "Report whether Gold should auto-answer the pending clarification",
+        json!({
+            "type": "object",
+            "properties": {
+                "apply": {
+                    "type": "boolean"
                 },
-                "required": ["apply", "answer", "confidence", "reasoning"],
-                "additionalProperties": false
-            }),
-        },
-    }]
+                "answer": {
+                    "type": "string",
+                    "description": "The exact answer text to submit when apply=true. Use an empty string when apply=false."
+                },
+                "confidence": {
+                    "type": "string",
+                    "enum": ["low", "medium", "high"]
+                },
+                "reasoning": {
+                    "type": "string",
+                    "description": "Short concrete reasoning for the decision"
+                }
+            },
+            "required": ["apply", "answer", "confidence", "reasoning"],
+            "additionalProperties": false
+        }),
+    )]
 }

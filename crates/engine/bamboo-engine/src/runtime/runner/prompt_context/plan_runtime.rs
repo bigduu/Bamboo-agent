@@ -1,11 +1,11 @@
 use bamboo_agent_core::Session;
-use bamboo_domain::{PlanModeStatus, TaskItem, TaskItemStatus};
+use bamboo_domain::{task_status_label, PlanModeStatus, TaskItem, TaskItemStatus};
 use bamboo_memory::plan_store::{
     PlanCursorArtifact, PlanSection, PlanSectionArtifact, PlanStateArtifact, PlanStore,
 };
 use std::path::Path;
 
-use super::system_sections::strip_existing_prompt_block;
+use crate::runtime::context::strip_wrapped_sections;
 
 const PLAN_RUNTIME_CONTEXT_START_MARKER: &str = "<!-- BAMBOO_PLAN_RUNTIME_CONTEXT_START -->";
 const PLAN_RUNTIME_CONTEXT_END_MARKER: &str = "<!-- BAMBOO_PLAN_RUNTIME_CONTEXT_END -->";
@@ -45,15 +45,6 @@ struct PlanInjection {
     anchor_terms: Vec<String>,
     matched_anchor_terms: Vec<String>,
     matched_section_ids: Vec<String>,
-}
-
-fn task_status_label(status: &TaskItemStatus) -> &'static str {
-    match status {
-        TaskItemStatus::Pending => "pending",
-        TaskItemStatus::InProgress => "in_progress",
-        TaskItemStatus::Completed => "completed",
-        TaskItemStatus::Blocked => "blocked",
-    }
 }
 
 fn plan_status_label(status: PlanModeStatus) -> &'static str {
@@ -202,7 +193,7 @@ fn format_cursor_summary(cursor: &PlanCursorArtifact) -> String {
 }
 
 fn push_unique_term(target: &mut Vec<String>, value: Option<&str>) {
-    let Some(trimmed) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+    let Some(trimmed) = value.and_then(bamboo_domain::trim_nonempty) else {
         return;
     };
 
@@ -584,7 +575,7 @@ fn select_plan_content_for_prompt(
     }
 }
 
-pub(super) fn build_plan_runtime_context(
+pub(crate) fn build_plan_runtime_context(
     session: &Session,
     app_data_dir: Option<&Path>,
 ) -> Option<String> {
@@ -654,8 +645,7 @@ Current execution anchor from task list:\n{}\n",
 
     if let Some(plan) = plan_content
         .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
+        .and_then(bamboo_domain::trim_nonempty)
     {
         let selection = select_plan_content_for_prompt(
             plan,
@@ -720,8 +710,8 @@ Current execution anchor from task list:\n{}\n",
     Some(context)
 }
 
-pub(super) fn strip_existing_plan_runtime_context(prompt: &str) -> String {
-    strip_existing_prompt_block(
+pub(in crate::runtime::runner) fn strip_existing_plan_runtime_context(prompt: &str) -> String {
+    strip_wrapped_sections(
         prompt,
         PLAN_RUNTIME_CONTEXT_START_MARKER,
         PLAN_RUNTIME_CONTEXT_END_MARKER,
@@ -738,18 +728,15 @@ mod tests {
 
     fn session_with_active_task(session_id: &str, task_id: &str) -> Session {
         let mut session = Session::new(session_id, "model");
-        session.task_list = Some(TaskList {
-            session_id: session_id.to_string(),
-            title: "Plan Tasks".to_string(),
-            items: vec![TaskItem {
-                id: task_id.to_string(),
-                description: format!("Execute {task_id}"),
-                status: TaskItemStatus::InProgress,
-                ..TaskItem::default()
-            }],
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        });
+        session.task_list = Some(TaskList::for_test(
+            session_id.to_string(),
+            "Plan Tasks".to_string(),
+            vec![TaskItem::new(
+                task_id.to_string(),
+                format!("Execute {task_id}"),
+                TaskItemStatus::InProgress,
+            )],
+        ));
         session
     }
 
@@ -907,18 +894,15 @@ mod tests {
             plan_file_path: Some(store.plan_file_path(session_id).display().to_string()),
             status: PlanModeStatus::Designing,
         });
-        session.task_list = Some(TaskList {
-            session_id: session_id.to_string(),
-            title: "Plan Tasks".to_string(),
-            items: vec![TaskItem {
-                id: "t1".to_string(),
-                description: "Implement durable plan mode".to_string(),
-                status: TaskItemStatus::InProgress,
-                ..TaskItem::default()
-            }],
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        });
+        session.task_list = Some(TaskList::for_test(
+            session_id.to_string(),
+            "Plan Tasks".to_string(),
+            vec![TaskItem::new(
+                "t1".to_string(),
+                "Implement durable plan mode".to_string(),
+                TaskItemStatus::InProgress,
+            )],
+        ));
 
         let context = build_plan_runtime_context(&session, Some(temp_dir.path()))
             .expect("active plan mode yields runtime context");

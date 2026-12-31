@@ -8,7 +8,7 @@ mod merge_state;
 pub(crate) use dispatch::{
     check_dispatch_root, dispatch_root, dispatch_worktrees, prepared_checkout,
 };
-pub(crate) use git::{committed_file_presence, Worktree};
+pub(crate) use git::{committed_file_presence, root as checked_root, Worktree};
 
 use crate::app_state::{AppState, ConfigUpdateEffects};
 use crate::error::AppError;
@@ -53,7 +53,7 @@ pub async fn validate_root(request: web::Json<ValidateRootRequest>) -> Response 
     let canonical = blocking(move || git::root(Path::new(&root))).await?;
     let path = canonical
         .to_str()
-        .ok_or_else(|| AppError::BadRequest("Worktree root must be UTF-8".into()))?;
+        .ok_or_else(|| AppError::bad_request("Worktree root must be UTF-8"))?;
     Ok(HttpResponse::Ok().json(json!({ "path": path })))
 }
 
@@ -385,6 +385,32 @@ pub struct CreateRequest {
     pub branch: String,
 }
 
+pub(crate) fn create_project_checkout(
+    project: &ProjectManifest,
+    repo: &Path,
+    root: &Path,
+    name: &str,
+    branch: &str,
+) -> Result<PathBuf, String> {
+    let canonical = repo
+        .canonicalize()
+        .map_err(|e| format!("Repository is unavailable: {e}"))?;
+    // Re-run the same bounded discovery used by inventory. A path merely
+    // being below a root, or sharing a common .git directory, is insufficient:
+    // ignored trees, symlink escapes and stale inventory must not be admitted.
+    if !project.workspace_roots().any(|source| {
+        git::discover_repositories(Path::new(source))
+            .repositories
+            .contains(&canonical)
+    }) {
+        return Err(
+            "Repository is not a discovered source of this Project; refresh the worktree list"
+                .into(),
+        );
+    }
+    git::create(&canonical, root, name, branch)
+}
+
 pub async fn create(
     state: web::Data<AppState>,
     id: web::Path<String>,
@@ -392,8 +418,8 @@ pub async fn create(
 ) -> Response {
     let project = project(&state, &id)?;
     if project.status != ProjectStatus::Active {
-        return Err(AppError::BadRequest(
-            "Archived Projects cannot create worktrees".into(),
+        return Err(AppError::bad_request(
+            "Archived Projects cannot create worktrees",
         ));
     }
     let request = request.into_inner();
@@ -402,26 +428,15 @@ pub async fn create(
         .root
         .or_else(|| preferences.project_roots.get(id.as_str()).cloned())
         .or(preferences.default_root)
-        .ok_or_else(|| AppError::BadRequest("Select a worktree root directory first".into()))?;
+        .ok_or_else(|| AppError::bad_request("Select a worktree root directory first"))?;
     let (path, project_owned_at_revision) = blocking(move || {
-        let repo = PathBuf::from(&request.repository);
-        let canonical = repo
-            .canonicalize()
-            .map_err(|e| format!("Repository is unavailable: {e}"))?;
-        // Re-run the same bounded discovery used by inventory. A path merely
-        // being below a root, or sharing a common .git directory, is insufficient:
-        // ignored trees, symlink escapes and stale inventory must not be admitted.
-        if !project.workspace_roots().any(|source| {
-            git::discover_repositories(Path::new(source))
-                .repositories
-                .contains(&canonical)
-        }) {
-            return Err(
-                "Repository is not a discovered source of this Project; refresh the worktree list"
-                    .into(),
-            );
-        }
-        let path = git::create(&canonical, Path::new(&root), &request.name, &request.branch)?;
+        let path = create_project_checkout(
+            &project,
+            Path::new(&request.repository),
+            Path::new(&root),
+            &request.name,
+            &request.branch,
+        )?;
         let project_owned_at_revision = project
             .workspace_roots()
             .any(|root| path.starts_with(Path::new(root)))

@@ -72,25 +72,21 @@ impl Authority {
                 Ok(())
             }
             Principal::User { .. } => Ok(()),
-            _ => Err(Error::ScopeDenied(
-                "Supervisor/User authority required".into(),
-            )),
+            _ => Err(Error::denied("Supervisor/User authority required")),
         }
     }
     fn runtime(&self) -> Result<()> {
         if matches!(self.principal, Principal::Runtime) {
             Ok(())
         } else {
-            Err(Error::ScopeDenied(
-                "trusted Runtime authority required".into(),
-            ))
+            Err(Error::denied("trusted Runtime authority required"))
         }
     }
     pub(crate) fn user(&self) -> Result<()> {
         if matches!(self.principal, Principal::User { .. }) {
             Ok(())
         } else {
-            Err(Error::ScopeDenied("explicit User decision required".into()))
+            Err(Error::denied("explicit User decision required"))
         }
     }
     pub(crate) fn worker(&self, assignment: &Assignment) -> Result<()> {
@@ -110,9 +106,7 @@ impl Authority {
             {
                 Ok(())
             }
-            _ => Err(Error::ScopeDenied(
-                "worker execution identity mismatch".into(),
-            )),
+            _ => Err(Error::denied("worker execution identity mismatch")),
         }
     }
 }
@@ -170,7 +164,7 @@ impl TicketService {
             snapshot.authority_epoch = snapshot
                 .authority_epoch
                 .checked_add(1)
-                .ok_or_else(|| Error::AuthorityUnavailable("epoch overflow".into()))?;
+                .ok_or_else(|| Error::unavailable("epoch overflow"))?;
             snapshot.seq += 1;
             // Old running permissions never survive a writer restart. Admission
             // reconciliation must revalidate them; unknown effects stay isolated.
@@ -257,7 +251,7 @@ impl TicketService {
             .expect("store mutex")
             .published
             .clone()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified published snapshot".into()))
+            .ok_or_else(|| Error::unavailable("no verified published snapshot"))
     }
 
     /// Verify the Host scope without cloning every Ticket and its history.
@@ -268,7 +262,7 @@ impl TicketService {
             .published
             .as_ref()
             .map(|(_, snapshot)| snapshot.binding.clone())
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified published snapshot".into()))
+            .ok_or_else(|| Error::unavailable("no verified published snapshot"))
     }
 
     pub fn fixed_snapshot(&self, commit: &str) -> Result<Snapshot> {
@@ -289,11 +283,7 @@ impl TicketService {
     /// a Worker's declared URI/hash. Publication occurs with the Submission.
     pub fn store_artifact(&self, authority: &Authority, bytes: &[u8]) -> Result<Artifact> {
         let store = self.inner.lock().expect("store mutex");
-        let snapshot = &store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?
-            .1;
+        let snapshot = &store.require_published("no verified snapshot")?.1;
         validate_authority(authority, snapshot)?;
         authority.runtime()?;
         store.store_artifact(bytes)
@@ -308,11 +298,7 @@ impl TicketService {
         budget: usize,
     ) -> Result<Vec<u8>> {
         let store = self.inner.lock().expect("store mutex");
-        let snapshot = &store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?
-            .1;
+        let snapshot = &store.require_published("no verified snapshot")?.1;
         validate_authority(authority, snapshot)?;
         let permitted = (!matches!(authority.principal, Principal::Worker { .. })
             && (snapshot
@@ -355,9 +341,7 @@ impl TicketService {
                     }
             });
         if !permitted {
-            return Err(Error::ScopeDenied(
-                "Artifact is not a readable scope reference".into(),
-            ));
+            return Err(Error::denied("Artifact is not a readable scope reference"));
         }
         store.read_artifact(artifact, budget)
     }
@@ -389,7 +373,7 @@ impl TicketService {
         command: &Command,
     ) -> Result<OwnerControlReceipt> {
         if !matches!(authority.principal, Principal::User { .. }) {
-            return Err(Error::ScopeDenied("User authority required".into()));
+            return Err(Error::denied("User authority required"));
         }
         if !matches!(
             command.operations.as_slice(),
@@ -400,20 +384,17 @@ impl TicketService {
                 | Operation::Accept { .. }
                 | Operation::Reject { .. }]
         ) {
-            return Err(invalid("expected one owner Work control"));
+            return Err(Error::invalid("expected one owner Work control"));
         }
         let store = self.inner.lock().expect("store mutex");
         // After an uncertain HEAD publication the last in-memory snapshot
         // cannot establish absence. Wait for store recovery before answering.
         if store.health != Health::Writable {
-            return Err(Error::AuthorityUnavailable(
-                "control receipt requires a healthy store".into(),
+            return Err(Error::unavailable(
+                "control receipt requires a healthy store",
             ));
         }
-        let (_, snapshot) = store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?;
+        let (_, snapshot) = store.require_published("no verified snapshot")?;
         let (_, receipt) = command_receipt(snapshot, authority, command)?;
         if command.expected_epoch != snapshot.authority_epoch || command.expected_seq > snapshot.seq
         {
@@ -438,26 +419,15 @@ impl TicketService {
         managed_start: Option<ManagedStart<'_>>,
     ) -> Result<OperationReceipt> {
         let mut store = self.inner.lock().expect("store mutex");
-        let snapshot = &store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?
-            .1;
+        let snapshot = &store.require_published("no verified snapshot")?.1;
         let (hash, receipt) = command_receipt(snapshot, authority, command)?;
         if let Some(receipt) = receipt {
             return Ok(receipt.clone());
         }
-        if store.health != Health::Writable {
-            return Err(Error::AuthorityUnavailable(format!("{:?}", store.health)));
-        }
-        if command.expected_seq != snapshot.seq
-            || command.expected_epoch != snapshot.authority_epoch
-        {
-            return Err(Error::RevisionConflict);
-        }
+        store.check_write_revision(snapshot, command.expected_seq, command.expected_epoch)?;
         if command.operations.is_empty() || command.operations.len() > 64 {
-            return Err(Error::InvalidTransition(
-                "operation batch must contain 1..=64 operations".into(),
+            return Err(Error::invalid(
+                "operation batch must contain 1..=64 operations",
             ));
         }
         let (mut next, ids) =
@@ -490,28 +460,19 @@ impl TicketService {
         managed: Option<(&ManagedRootSelection<'_>, &ManagedInputValidation<'_>)>,
     ) -> Result<()> {
         let [Operation::Start { workspace, .. }] = command.operations.as_slice() else {
-            return Err(invalid("preview requires one Start"));
+            return Err(Error::invalid("preview requires one Start"));
         };
         if workspace.is_some() != managed.is_some() {
-            return Err(invalid("preview needs the matching Supervisor route"));
+            return Err(Error::invalid(
+                "preview needs the matching Supervisor route",
+            ));
         }
         let store = self.inner.lock().expect("store mutex");
-        let snapshot = &store
-            .published
-            .as_ref()
-            .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?
-            .1;
+        let snapshot = &store.require_published("no verified snapshot")?.1;
         if command_receipt(snapshot, authority, command)?.1.is_some() {
             return Err(Error::IdempotencyConflict);
         }
-        if store.health != Health::Writable {
-            return Err(Error::AuthorityUnavailable(format!("{:?}", store.health)));
-        }
-        if command.expected_seq != snapshot.seq
-            || command.expected_epoch != snapshot.authority_epoch
-        {
-            return Err(Error::RevisionConflict);
-        }
+        store.check_write_revision(snapshot, command.expected_seq, command.expected_epoch)?;
         let managed = managed.map(|(select_root, validate_input)| ManagedStart {
             select_root,
             validate_input,
@@ -584,11 +545,11 @@ impl TicketService {
         validate_authority(authority, &snapshot)?;
         if let Some(receipt) = snapshot.receipts.get(operation_id) {
             if receipt.principal != authority.identity() {
-                return Err(Error::ScopeDenied("receipt subject".into()));
+                return Err(Error::denied("receipt subject"));
             }
             if receipt.canonical_request.is_empty() {
-                return Err(Error::AuthorityUnavailable(
-                    "legacy receipt lacks canonical request; retry needs original command".into(),
+                return Err(Error::unavailable(
+                    "legacy receipt lacks canonical request; retry needs original command",
                 ));
             }
             let original: Command = serde_json::from_str(&receipt.canonical_request)
@@ -627,12 +588,12 @@ impl TicketService {
             return Ok(None);
         };
         if receipt.principal != authority.identity() {
-            return Err(Error::ScopeDenied("receipt subject".into()));
+            return Err(Error::denied("receipt subject"));
         }
         validate_command_source(authority, source)?;
         if receipt.canonical_request.is_empty() {
-            return Err(Error::AuthorityUnavailable(
-                "legacy receipt lacks canonical request; retry needs original command".into(),
+            return Err(Error::unavailable(
+                "legacy receipt lacks canonical request; retry needs original command",
             ));
         }
         let original: Command = serde_json::from_str(&receipt.canonical_request)
@@ -648,15 +609,13 @@ impl TicketService {
         let (_, snapshot) = self.published()?;
         validate_authority(authority, &snapshot)?;
         let Principal::Worker { assignment_id, .. } = &authority.principal else {
-            return Err(Error::ScopeDenied("Worker permit required".into()));
+            return Err(Error::denied("Worker permit required"));
         };
         let assignment = assignment(&snapshot, assignment_id)?;
         authority.worker(assignment)?;
         active_permit(&snapshot, assignment)?;
         if !assignment.allowed_tools.contains(tool) {
-            return Err(Error::ScopeDenied(
-                "tool is outside contract capability".into(),
-            ));
+            return Err(Error::denied("tool is outside contract capability"));
         }
         Ok(())
     }
@@ -670,10 +629,10 @@ fn command_receipt<'a>(
 ) -> Result<(String, Option<&'a OperationReceipt>)> {
     validate_authority(authority, snapshot)?;
     if command.binding != snapshot.binding {
-        return Err(Error::ScopeDenied("command scope".into()));
+        return Err(Error::denied("command scope"));
     }
     if command.operation_id.is_empty() || command.operation_id.len() > 256 {
-        return Err(Error::InvalidTransition("invalid operation id".into()));
+        return Err(Error::invalid("invalid operation id"));
     }
     if let Some(source) = &command.source {
         validate_command_source(authority, source)?;
@@ -689,7 +648,7 @@ fn command_receipt<'a>(
     let existing = snapshot.receipts.get(&command.operation_id);
     if let Some(receipt) = existing {
         if receipt.principal != authority.identity() {
-            return Err(Error::ScopeDenied("receipt subject".into()));
+            return Err(Error::denied("receipt subject"));
         }
         if receipt.request_hash != hash {
             return Err(Error::IdempotencyConflict);
@@ -700,24 +659,24 @@ fn command_receipt<'a>(
 
 fn validate_command_source(authority: &Authority, source: &CommandSource) -> Result<()> {
     if !matches!(authority.principal, Principal::Worker { .. }) {
-        return Err(Error::ScopeDenied(
-            "Worker adapter input requires Worker identity".into(),
+        return Err(Error::denied(
+            "Worker adapter input requires Worker identity",
         ));
     }
     match source {
         CommandSource::WorkerTask { arguments } if arguments.is_object() => {}
-        _ => return Err(invalid("adapter arguments must be an object")),
+        _ => return Err(Error::invalid("adapter arguments must be an object")),
     }
     if canonical_bytes(source)?.len() > 65536 {
-        return Err(invalid("adapter input exceeds 64 KiB"));
+        return Err(Error::invalid("adapter input exceeds 64 KiB"));
     }
     Ok(())
 }
 
 fn source_matches(command: &Command, source: &CommandSource) -> Result<bool> {
     let stored = command.source.as_ref().ok_or_else(|| {
-        Error::AuthorityUnavailable(
-            "legacy adapter receipt lacks original input; retry needs original command".into(),
+        Error::unavailable(
+            "legacy adapter receipt lacks original input; retry needs original command",
         )
     })?;
     Ok(canonical_bytes(stored)? == canonical_bytes(source)?)
@@ -725,17 +684,15 @@ fn source_matches(command: &Command, source: &CommandSource) -> Result<bool> {
 
 pub(crate) fn validate_authority(authority: &Authority, snapshot: &Snapshot) -> Result<()> {
     if authority.binding != snapshot.binding {
-        return Err(Error::ScopeDenied("scope binding changed".into()));
+        return Err(Error::denied("scope binding changed"));
     }
     match &authority.principal {
         Principal::Supervisor { session_id }
             if session_id != &snapshot.binding.supervisor_session_id =>
         {
-            Err(Error::ScopeDenied("Supervisor identity".into()))
+            Err(Error::denied("Supervisor identity"))
         }
-        Principal::User { user_id } if user_id.is_empty() => {
-            Err(Error::ScopeDenied("User identity".into()))
-        }
+        Principal::User { user_id } if user_id.is_empty() => Err(Error::denied("User identity")),
         Principal::Worker { assignment_id, .. } => {
             authority.worker(assignment(snapshot, assignment_id)?)
         }
@@ -743,27 +700,24 @@ pub(crate) fn validate_authority(authority: &Authority, snapshot: &Snapshot) -> 
     }
 }
 
-fn invalid(reason: &str) -> Error {
-    Error::InvalidTransition(reason.into())
-}
 fn ticket<'a>(snapshot: &'a Snapshot, id: &str) -> Result<&'a Ticket> {
     snapshot
         .tickets
         .get(id)
-        .ok_or_else(|| invalid("ticket not found"))
+        .ok_or_else(|| Error::invalid("ticket not found"))
 }
 fn assignment<'a>(snapshot: &'a Snapshot, id: &str) -> Result<&'a Assignment> {
     snapshot
         .assignments
         .get(id)
-        .ok_or_else(|| invalid("assignment not found"))
+        .ok_or_else(|| Error::invalid("assignment not found"))
 }
 fn resolve(id: &str, ids: &BTreeMap<String, String>) -> String {
     ids.get(id).cloned().unwrap_or_else(|| id.into())
 }
 fn allocate(temp_id: &str, ids: &mut BTreeMap<String, String>) -> Result<String> {
     if temp_id.is_empty() || ids.contains_key(temp_id) {
-        return Err(invalid("duplicate/empty temporary id"));
+        return Err(Error::invalid("duplicate/empty temporary id"));
     }
     let id = uuid::Uuid::new_v4().to_string();
     ids.insert(temp_id.into(), id.clone());
@@ -776,7 +730,7 @@ pub(crate) fn touch(ticket: &mut Ticket, seq: u64) {
 pub(crate) fn active_permit(snapshot: &Snapshot, assignment: &Assignment) -> Result<()> {
     current_attempt(snapshot, assignment)?;
     if assignment.process_stopped {
-        return Err(Error::ScopeDenied("Worker process has stopped".into()));
+        return Err(Error::denied("Worker process has stopped"));
     }
     Ok(())
 }
@@ -793,11 +747,22 @@ fn current_attempt(snapshot: &Snapshot, assignment: &Assignment) -> Result<()> {
             AssignmentState::Admitted | AssignmentState::Running
         )
     {
-        return Err(Error::ScopeDenied(
-            "run permission is stale or inactive".into(),
-        ));
+        return Err(Error::denied("run permission is stale or inactive"));
     }
     Ok(())
+}
+
+fn has_open_request(snapshot: &Snapshot, work_id: &str) -> bool {
+    snapshot
+        .requests
+        .values()
+        .any(|r| r.work_id == work_id && r.status == RequestStatus::Open)
+}
+
+fn invalidate_work(snapshot: &mut Snapshot, work_id: &str) {
+    invalidate_requests(snapshot, work_id);
+    invalidate_dependents(snapshot, work_id);
+    invalidate_parent_goals(snapshot, work_id);
 }
 
 fn invalidate_requests(snapshot: &mut Snapshot, work_id: &str) {
@@ -870,11 +835,7 @@ fn invalidate_dependents(snapshot: &mut Snapshot, work_id: &str) {
                     .get_mut(assignment_id)
                     .expect("active assignment");
                 if !assignment.process_stopped {
-                    if assignment.state != AssignmentState::OutcomeUnknown {
-                        assignment.state = AssignmentState::Cancelling;
-                    }
-                    assignment.record_revision += 1;
-                    assignment.updated_seq = snapshot.seq;
+                    assignment.request_cancellation(snapshot.seq);
                 }
             }
         }
@@ -966,1341 +927,186 @@ fn dependencies(snapshot: &Snapshot, work: &Ticket) -> Result<Vec<DependencyInpu
         .collect()
 }
 
-fn apply(
-    snapshot: &mut Snapshot,
-    authority: &Authority,
-    operation: &Operation,
-    ids: &mut BTreeMap<String, String>,
-    select_root: Option<&ManagedRootSelection<'_>>,
-    work_start_check: Option<&WorkStartCheck>,
-) -> Result<()> {
-    use Operation::*;
-    let seq = snapshot.seq;
-    match operation {
-        AssociateProject {
-            ticket_id,
-            project_id,
-        } => {
-            authority.supervisor()?;
-            crate::project::associate(snapshot, &resolve(ticket_id, ids), project_id)?;
-        }
-        SetProjectContext { work_id, context } => {
-            authority.supervisor()?;
-            crate::project::set_context(snapshot, &resolve(work_id, ids), context)?;
-        }
-        ResolveDraftQuestions {
-            work_id,
-            expected_record_revision,
-            resolution,
-        } => {
-            authority.user()?;
-            let id = resolve(work_id, ids);
-            let work = snapshot
-                .tickets
-                .get_mut(&id)
-                .ok_or_else(|| invalid("Work not found"))?;
-            if work.record_revision != *expected_record_revision {
-                return Err(Error::RevisionConflict);
-            }
-            if work.kind != TicketKind::Work
-                || !matches!(work.state, WorkState::Draft | WorkState::Ready)
-                || work.archived
-                || work.paused
-                || work.blocked.is_some()
-                || work.generation != 0
-                || work.active_assignment.is_some()
-                || work.current_submission.is_some()
-            {
-                return Err(invalid(
-                    "Clarification needs an idle, unstarted Draft or Ready Ticket",
-                ));
-            }
-            let brief = work
-                .draft_brief
-                .as_mut()
-                .filter(|b| !b.open_questions.is_empty())
-                .ok_or_else(|| invalid("No pending draft questions"))?;
-            if resolution.trim().is_empty() || resolution.len() > 2048 {
-                return Err(invalid("Enter a resolution of 1 to 2048 bytes"));
-            }
-            // Preserve the cleared questions with the owner's answer in the
-            // same bounded brief passed to the Worker. No execution grant.
-            let questions = std::mem::take(&mut brief.open_questions);
-            brief.decisions.push(format!(
-                "Owner clarified {}\n{}",
-                questions.join("\n"),
-                resolution.trim()
-            ));
-            if canonical_bytes(brief)?.len() > 8192 {
-                return Err(invalid("Resolved brief exceeds the 8192 byte limit"));
-            }
-            touch(work, seq);
-        }
-        SetArtifactVerification {
-            work_id,
-            expected_sha256,
-            required_new_files,
-        } => crate::submission_verification::configure(
-            snapshot,
-            authority,
-            &resolve(work_id, ids),
-            expected_sha256.as_deref(),
-            required_new_files,
-        )?,
-        SetDraftBrief { work_id, brief } => {
-            authority.supervisor()?;
-            let id = resolve(work_id, ids);
-            if !snapshot.project.links.contains_key(&id) {
-                return Err(invalid("Draft brief requires a Project"));
-            }
-            let work = snapshot
-                .tickets
-                .get_mut(&id)
-                .ok_or_else(|| invalid("Work not found"))?;
-            if work.kind != TicketKind::Work
-                || work.state != WorkState::Draft
-                || work.generation != 0
-                || work.draft_brief.is_some()
-            {
-                return Err(invalid("Draft brief must be adopted once on a new Draft"));
-            }
-            if brief.source_session_id.is_empty()
-                || brief.sources.is_empty()
-                || brief.sources.len() > 16
-                || canonical_bytes(brief)?.len() > 8192
-                || brief.sources.iter().any(|source| {
-                    source.message_id.is_empty()
-                        || source.content_sha256.len() != 64
-                        || !source
-                            .content_sha256
-                            .bytes()
-                            .all(|byte| byte.is_ascii_hexdigit())
-                })
-            {
-                return Err(invalid("Draft brief needs bounded source references"));
-            }
-            if brief.required_files.len() > 8
-                || brief
-                    .required_files
-                    .iter()
-                    .any(|path| !crate::workspace_files::valid_relative_input(path))
-                || (!brief.required_files.is_empty()
-                    && !work.contract.allowed_tools.contains("Read"))
-            {
-                return Err(invalid(
-                    "Required files need Read and at most eight worktree-relative paths",
-                ));
-            }
-            work.draft_brief = Some(brief.clone());
-            work.record_revision += 1;
-            work.updated_seq = seq;
-        }
-        Create {
-            temp_id,
-            kind,
-            parent,
-            contract,
-            depends_on,
-        } => {
-            authority.supervisor()?;
-            if *kind == TicketKind::Step {
-                return Err(invalid("Steps belong to Worker LocalPlan"));
-            }
-            validate_contract(contract)?;
-            let id = allocate(temp_id, ids)?;
-            snapshot.tickets.insert(
-                id.clone(),
-                Ticket {
-                    id,
-                    scope_id: snapshot.binding.scope_id.clone(),
-                    kind: *kind,
-                    parent: parent.as_ref().map(|p| resolve(p, ids)),
-                    depends_on: depends_on.iter().map(|d| resolve(d, ids)).collect(),
-                    record_revision: 1,
-                    contract_revision: 1,
-                    generation: 0,
-                    contract: contract.clone(),
-                    draft_brief: None,
-                    expected_artifact_sha256: None,
-                    required_new_files: Default::default(),
-                    priority: Default::default(),
-                    expected_completion_at: None,
-                    state: WorkState::Draft,
-                    blocked: None,
-                    paused: false,
-                    archived: false,
-                    active_assignment: None,
-                    current_submission: None,
-                    accepted_submission: None,
-                    updated_seq: seq,
-                    import_source: None,
-                },
-            );
-            let created = ids[temp_id].clone();
-            invalidate_parent_goals(snapshot, &created);
-            if let Some(project_id) = snapshot.tickets[&created]
-                .parent
-                .as_ref()
-                .and_then(|parent| snapshot.project.links.get(parent))
-                .cloned()
-            {
-                snapshot.project.links.insert(created, project_id);
-            }
-            snapshot.graph_revision += 1;
-        }
-        SetPlanningMetadata {
-            ticket_id,
-            expected_record_revision,
-            priority,
-            expected_completion_at,
-        } => crate::planning::set(
-            snapshot,
-            authority,
-            &resolve(ticket_id, ids),
-            *expected_record_revision,
-            priority,
-            expected_completion_at.as_deref(),
-        )?,
-        Ready { work_id } => {
-            authority.supervisor()?;
-            let id = resolve(work_id, ids);
-            let work = snapshot
-                .tickets
-                .get_mut(&id)
-                .ok_or_else(|| invalid("ticket not found"))?;
-            if work.state != WorkState::Draft && !(work.paused && work.active_assignment.is_none())
-            {
-                return Err(invalid("ready requires draft or a stopped explicit pause"));
-            }
-            work.state = WorkState::Ready;
-            work.paused = false;
-            work.blocked = None;
-            touch(work, seq);
-        }
-        UpdateContract { work_id, contract } => {
-            authority.supervisor()?;
-            validate_contract(contract)?;
-            let work_id = resolve(work_id, ids);
-            let old = ticket(snapshot, &work_id)?.clone();
-            if old.contract == *contract {
-                return Ok(());
-            }
-            if old.kind != TicketKind::Work && old.kind != TicketKind::Goal {
-                return Err(invalid("cannot edit Step contract"));
-            }
-            if let Some(id) = &old.active_assignment {
-                let a = snapshot
-                    .assignments
-                    .get_mut(id)
-                    .ok_or_else(|| invalid("assignment missing"))?;
-                if a.state != AssignmentState::OutcomeUnknown {
-                    a.state = AssignmentState::Cancelling;
-                }
-                a.record_revision += 1;
-                a.updated_seq = seq;
-            }
-            let work = snapshot.tickets.get_mut(&work_id).expect("work");
-            work.contract = contract.clone();
-            work.contract_revision += 1;
-            work.accepted_submission = None;
-            work.current_submission = None;
-            if old.active_assignment.is_some() || old.paused {
-                work.state = WorkState::Blocked;
-                work.blocked = Some(BlockReason {
-                    reason: if old.paused {
-                        "explicitly paused; contract changed"
-                    } else {
-                        "contract changed; waiting for old run to stop"
-                    }
-                    .into(),
-                    resume_state: WorkState::Ready,
-                });
-            } else {
-                work.state = WorkState::Ready;
-                work.blocked = None;
-            }
-            touch(work, seq);
-            invalidate_requests(snapshot, &work_id);
-            invalidate_dependents(snapshot, &work_id);
-            invalidate_parent_goals(snapshot, &work_id);
-        }
-        SetDependencies {
-            work_id,
-            depends_on,
-        } => {
-            authority.supervisor()?;
-            let id = resolve(work_id, ids);
-            let work = snapshot
-                .tickets
-                .get_mut(&id)
-                .ok_or_else(|| invalid("work not found"))?;
-            if work.active_assignment.is_some()
-                || !matches!(work.state, WorkState::Draft | WorkState::Ready)
-            {
-                return Err(invalid("dependencies frozen during execution/review"));
-            }
-            work.depends_on = depends_on.iter().map(|id| resolve(id, ids)).collect();
-            work.contract_revision += 1;
-            touch(work, seq);
-            snapshot.graph_revision += 1;
-            invalidate_requests(snapshot, &id);
-        }
-        Start {
-            work_id,
-            temp_id,
-            workspace,
-        } => {
-            authority.supervisor()?;
-            let work_id = resolve(work_id, ids);
-            let work = ticket(snapshot, &work_id)?.clone();
-            if work.kind != TicketKind::Work
-                || work.state != WorkState::Ready
-                || work.active_assignment.is_some()
-            {
-                return Err(invalid(
-                    "start requires ready Work without an active Assignment",
-                ));
-            }
-            if !snapshot.objective_open(&work) {
-                return Err(Error::ResourceBlocked(
-                    "Work or its enclosing Goal is inactive".into(),
-                ));
-            }
-            if let Some(check) = work_start_check {
-                check(snapshot)?;
-            }
-            validate_contract(&work.contract)?;
-            if work
-                .contract
-                .allowed_tools
-                .iter()
-                .any(|tool| matches!(tool.as_str(), "Read" | "Write"))
-                && workspace.as_ref().is_none_or(|w| w.write_roots.is_empty())
-            {
-                return Err(invalid(
-                    "file tools require nonempty canonical workspace write roots",
-                ));
-            }
-            if let Some(workspace) = workspace {
-                validate_workspace(workspace)?;
-                let canonical = Path::new(&workspace.worktree)
-                    .canonicalize()?
-                    .to_string_lossy()
-                    .into_owned();
-                if !workspace.claims.contains(&format!("worktree:{canonical}")) {
-                    return Err(invalid(
-                        "code Assignment requires canonical worktree resource claim",
-                    ));
-                }
-            }
-            if let Some(candidate) = workspace {
-                if snapshot
-                    .assignments
-                    .values()
-                    .filter(|a| holds_resources(a))
-                    .filter_map(|a| a.workspace.as_ref())
-                    .any(|other| candidate.overlaps(other))
-                {
-                    return Err(Error::ResourceBlocked(
-                        "workspace has an unconfirmed or active owner".into(),
-                    ));
-                }
-            }
-            let context_ref =
-                crate::project::context_for_start(snapshot, &work, workspace.as_ref())?;
-            let inputs = dependencies(snapshot, &work)?;
-            let id = allocate(temp_id, ids)?;
-            let generation = work.generation + 1;
-            let dispatch_key = format!("{}/{}/{generation}", snapshot.binding.scope_id, id);
-            let mut spec = DispatchSpec {
-                project_context_hash: context_ref.clone(),
-                managed_root: None,
-                binding: snapshot.binding.clone(),
-                work_id: work_id.clone(),
-                assignment_id: id.clone(),
-                generation,
-                contract_revision: work.contract_revision,
-                authority_epoch: snapshot.authority_epoch,
-                contract: work.contract.clone(),
-                dependency_inputs: inputs.clone(),
-                workspace: workspace.clone(),
-            };
-            if let Some(select_root) = select_root {
-                if work.contract.allowed_tools.contains("Write")
-                    && work.required_new_files.is_empty()
-                {
-                    return Err(Error::ScopeDenied(
-                        "Managed Write requires explicit required_new_files on this Ticket".into(),
-                    ));
-                }
-                let target = select_root(&spec)?;
-                let source = target
-                    .supervisor()
-                    .ok_or_else(|| invalid("managed Root source"))?;
-                if !matches!(authority.principal(), Principal::Supervisor { session_id }
-                    if *session_id == source.session_id
-                        && snapshot.binding.scope_id == format!("supervisor/{}", source.incarnation_id))
-                    || target.session_id().is_err()
-                {
-                    return Err(Error::ScopeDenied(
-                        "managed Root source differs from Work scope".into(),
-                    ));
-                }
-                if snapshot
-                    .project
-                    .links
-                    .get(&work_id)
-                    .is_some_and(|project_id| project_id != &target.project_id)
-                {
-                    return Err(Error::ScopeDenied(
-                        "managed Root Project differs from the Work Project".into(),
-                    ));
-                }
-                spec.managed_root = Some(target);
-            }
-            let spec_hash = content_hash(&canonical_bytes(&spec)?);
-            snapshot.assignments.insert(
-                id.clone(),
-                Assignment {
-                    id: id.clone(),
-                    work_id: work_id.clone(),
-                    generation,
-                    contract_revision: work.contract_revision,
-                    authority_epoch: snapshot.authority_epoch,
-                    record_revision: 1,
-                    state: AssignmentState::DispatchPending,
-                    dispatch_key: dispatch_key.clone(),
-                    runtime: None,
-                    process_stopped: false,
-                    awaiting_request: None,
-                    dependency_inputs: inputs,
-                    plan: LocalPlan {
-                        plan_revision: 0,
-                        steps: Vec::new(),
-                    },
-                    workspace: workspace.clone(),
-                    allowed_tools: work.contract.allowed_tools.clone(),
-                    effects: BTreeMap::new(),
-                    updated_seq: seq,
-                },
-            );
-            if let Some(context_ref) = context_ref {
-                snapshot
-                    .project
-                    .assignment_contexts
-                    .insert(id.clone(), context_ref);
-            }
-            snapshot.intents.insert(
-                dispatch_key.clone(),
-                DispatchIntent {
-                    assignment_id: id.clone(),
-                    dispatch_key,
-                    immutable_spec: spec,
-                    spec_hash,
-                    receipt: None,
-                    managed_admission: None,
-                },
-            );
-            let work = snapshot.tickets.get_mut(&work_id).expect("work");
-            work.generation = generation;
-            work.active_assignment = Some(id);
-            work.state = WorkState::Active;
-            work.current_submission = None;
-            touch(work, seq);
-        }
-        Admitted {
-            assignment_id,
-            receipt,
-        }
-        | ManagedAdmitted {
-            assignment_id,
-            receipt,
-            ..
-        } => {
-            authority.runtime()?;
-            let a = assignment(snapshot, assignment_id)?.clone();
-            let intent = snapshot
-                .intents
-                .get(&a.dispatch_key)
-                .ok_or_else(|| invalid("missing intent"))?;
-            if receipt.dispatch_key != a.dispatch_key
-                || receipt.spec_hash != intent.spec_hash
-                || receipt.run_id.is_empty()
-                || receipt.session_id.is_empty()
-            {
-                return Err(invalid("Runtime receipt does not match immutable dispatch"));
-            }
-            let managed = match operation {
-                ManagedAdmitted { admission, .. } => Some(admission),
-                _ => None,
-            };
-            match (&intent.immutable_spec.managed_root, managed) {
-                (None, None) => {}
-                (Some(target), Some(admission)) if target.matches_admission(receipt, admission) => {
-                }
-                _ => {
-                    return Err(invalid(
-                        "Runtime receipt lacks its exact managed Root input",
-                    ))
-                }
-            }
-            if let Some(previous) = &a.runtime {
-                if previous != receipt || intent.managed_admission.as_ref() != managed {
-                    return Err(Error::IdempotencyConflict);
-                }
-                return Ok(());
-            }
-            if a.state != AssignmentState::DispatchPending
-                || ticket(snapshot, &a.work_id)?.state == WorkState::Cancelled
-            {
-                return Err(invalid("assignment is not dispatchable"));
-            }
-            for other in snapshot
-                .assignments
-                .values()
-                .filter(|other| other.id != a.id && holds_resources(other))
-            {
-                if a.workspace
-                    .as_ref()
-                    .zip(other.workspace.as_ref())
-                    .is_some_and(|(a, b)| !a.claims.is_disjoint(&b.claims))
-                {
-                    return Err(Error::ResourceBlocked(
-                        "workspace claim already owned".into(),
-                    ));
-                }
-                if other
-                    .runtime
-                    .as_ref()
-                    .is_some_and(|r| r.session_id == receipt.session_id)
-                {
-                    return Err(Error::ResourceBlocked(
-                        "Session already has a writable Assignment".into(),
-                    ));
-                }
-            }
-            let a = snapshot
-                .assignments
-                .get_mut(assignment_id)
-                .expect("assignment");
-            a.runtime = Some(receipt.clone());
-            a.state = AssignmentState::Admitted;
-            a.record_revision += 1;
-            a.updated_seq = seq;
-            let intent = snapshot.intents.get_mut(&a.dispatch_key).expect("intent");
-            intent.receipt = Some(receipt.clone());
-            intent.managed_admission = managed.cloned();
-        }
-        Running { assignment_id } => {
-            authority.runtime()?;
-            let a = assignment(snapshot, assignment_id)?;
-            if a.state != AssignmentState::Admitted {
-                return Err(invalid("running requires admitted"));
-            }
-            active_permit(snapshot, a)?;
-            let a = snapshot
-                .assignments
-                .get_mut(assignment_id)
-                .expect("assignment");
-            a.state = AssignmentState::Running;
-            a.record_revision += 1;
-            a.updated_seq = seq;
-        }
-        ReplacePlan {
-            assignment_id,
-            expected_plan_revision,
-            steps,
-        } => {
-            let a = assignment(snapshot, assignment_id)?;
-            authority.worker(a)?;
-            active_permit(snapshot, a)?;
-            if *expected_plan_revision != a.plan.plan_revision {
-                return Err(Error::RevisionConflict);
-            }
-            validate_plan(steps)?;
-            let a = snapshot
-                .assignments
-                .get_mut(assignment_id)
-                .expect("assignment");
-            a.plan.steps = steps.clone();
-            a.plan.plan_revision += 1;
-            a.record_revision += 1;
-            a.updated_seq = seq;
-        }
-        Ask {
-            work_id,
-            temp_id,
-            prompt,
-            action,
-        } => {
-            let work_id = resolve(work_id, ids);
-            let work = ticket(snapshot, &work_id)?.clone();
-            if work.state == WorkState::Cancelled {
-                return Err(invalid("cancelled Work cannot ask"));
-            }
-            let assignment_id = if matches!(authority.principal, Principal::Worker { .. }) {
-                let id = work
-                    .active_assignment
-                    .clone()
-                    .ok_or_else(|| invalid("no active assignment"))?;
-                let a = assignment(snapshot, &id)?;
-                authority.worker(a)?;
-                active_permit(snapshot, a)?;
-                Some(id)
-            } else {
-                authority.supervisor()?;
-                work.active_assignment.clone()
-            };
-            if prompt.trim().is_empty() {
-                return Err(invalid("empty request prompt"));
-            }
-            let kind = match action {
-                Some(action) => RequestKind::Approval {
-                    action: action.clone(),
-                    fingerprint: content_hash(&canonical_bytes(action)?),
-                },
-                None => RequestKind::Question,
-            };
-            let id = allocate(temp_id, ids)?;
-            snapshot.requests.insert(
-                id.clone(),
-                PendingRequest {
-                    id,
-                    work_id,
-                    assignment_id,
-                    generation: work.generation,
-                    contract_revision: work.contract_revision,
-                    prompt_revision: 1,
-                    kind,
-                    prompt: prompt.clone(),
-                    status: RequestStatus::Open,
-                    answer: None,
-                    consumed_attempt: None,
-                    worker_packet_hash: None,
-                    updated_seq: seq,
-                },
-            );
-        }
-        Answer {
-            request_id,
-            prompt_revision,
-            answer,
-        } => {
-            authority.user()?;
-            validate_request(snapshot, request_id, *prompt_revision)?;
-            let request = snapshot.requests.get_mut(request_id).expect("request");
-            if request.kind != RequestKind::Question {
-                return Err(invalid("question answer cannot approve an action"));
-            }
-            if answer.trim().is_empty() {
-                return Err(invalid("empty answer"));
-            }
-            request.answer = Some(answer.clone());
-            request.status = RequestStatus::Answered;
-            request.updated_seq = seq;
-            let work_id = request.work_id.clone();
-            let waiting = snapshot.assignments.values().any(|a| {
-                a.work_id == work_id
-                    && a.awaiting_request.is_some()
-                    && a.process_stopped
-                    && a.generation == snapshot.tickets[&work_id].generation
-                    && a.contract_revision == snapshot.tickets[&work_id].contract_revision
-            });
-            let unanswered = snapshot
-                .requests
-                .values()
-                .any(|r| r.work_id == work_id && r.status == RequestStatus::Open);
-            let work = snapshot.tickets.get_mut(&work_id).expect("work");
-            if waiting
-                && !unanswered
-                && work.state == WorkState::Blocked
-                && !work.paused
-                && work.active_assignment.is_none()
-            {
-                work.state = WorkState::Ready;
-                work.blocked = None;
-                touch(work, seq);
-            }
-        }
-        YieldForInput {
-            assignment_id,
-            request_id,
-            packet_hash,
-        } => {
-            let a = assignment(snapshot, assignment_id)?.clone();
-            authority.worker(&a)?;
-            active_permit(snapshot, &a)?;
-            let request_id = resolve(request_id, ids);
-            validate_request(snapshot, &request_id, 1)?;
-            let r = &snapshot.requests[&request_id];
-            if r.kind != RequestKind::Question
-                || r.assignment_id.as_deref() != Some(assignment_id)
-                || r.work_id != a.work_id
-                || packet_hash.len() != 64
-                || !packet_hash.bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                return Err(invalid("question yield binding mismatch"));
-            }
-            snapshot
-                .requests
-                .get_mut(&request_id)
-                .expect("request")
-                .worker_packet_hash = Some(packet_hash.clone());
-            let a = snapshot
-                .assignments
-                .get_mut(assignment_id)
-                .expect("assignment");
-            a.awaiting_request = Some(request_id);
-            a.state = AssignmentState::Blocked;
-            a.record_revision += 1;
-            a.updated_seq = seq;
-            let work = snapshot.tickets.get_mut(&a.work_id).expect("work");
-            work.state = WorkState::Blocked;
-            work.blocked = Some(BlockReason {
-                reason: "awaiting a precise User answer and owned process stop".into(),
-                resume_state: WorkState::Ready,
-            });
-            touch(work, seq);
-        }
-        DecideApproval {
-            request_id,
-            prompt_revision,
-            fingerprint,
-            approve,
-        } => {
-            authority.user()?;
-            validate_request(snapshot, request_id, *prompt_revision)?;
-            let request = snapshot.requests.get_mut(request_id).expect("request");
-            if !matches!(&request.kind, RequestKind::Approval { fingerprint: actual, .. } if actual == fingerprint)
-            {
-                return Err(invalid("action fingerprint mismatch"));
-            }
-            request.status = if *approve {
-                RequestStatus::Approved
-            } else {
-                RequestStatus::Denied
-            };
-            request.updated_seq = seq;
-        }
-        ConsumeApproval {
-            request_id,
-            fingerprint,
-            attempt_id,
-        } => {
-            let request = snapshot
-                .requests
-                .get(request_id)
-                .ok_or_else(|| invalid("request missing"))?
-                .clone();
-            let a = assignment(
-                snapshot,
-                request
-                    .assignment_id
-                    .as_deref()
-                    .ok_or_else(|| invalid("approval has no execution binding"))?,
-            )?
-            .clone();
-            authority.worker(&a)?;
-            active_permit(snapshot, &a)?;
-            if attempt_id.is_empty()
-                || attempt_id.starts_with("worker-file/")
-                || !matches!(&request.kind, RequestKind::Approval { fingerprint: actual, .. } if actual == fingerprint)
-                || request.generation != a.generation
-                || request.contract_revision != a.contract_revision
-            {
-                return Err(invalid("approval binding mismatch"));
-            }
-            if request.status == RequestStatus::Consumed
-                && request.consumed_attempt.as_deref() == Some(attempt_id)
-            {
-                return Ok(());
-            }
-            if request.status != RequestStatus::Approved {
-                return Err(invalid("action is not approved or already consumed"));
-            }
-            if a.effects.contains_key(attempt_id) {
-                return Err(invalid(
-                    "action attempt already belongs to another approval",
-                ));
-            }
-            let request = snapshot.requests.get_mut(request_id).expect("request");
-            request.status = RequestStatus::Consumed;
-            request.consumed_attempt = Some(attempt_id.clone());
-            request.updated_seq = seq;
-            snapshot
-                .assignments
-                .get_mut(&a.id.clone())
-                .expect("assignment")
-                .effects
-                .insert(
-                    attempt_id.clone(),
-                    Effect {
-                        action_fingerprint: fingerprint.clone(),
-                        state: EffectState::Planned,
-                        provider_receipt: None,
-                        artifact: None,
-                        file_intent: None,
-                    },
-                );
-        }
-        RecordEffect {
-            assignment_id,
-            attempt_id,
-            effect,
-        } => {
-            let a = assignment(snapshot, assignment_id)?;
-            authority.worker(a)?;
-            active_permit(snapshot, a)?;
-            let old = a
-                .effects
-                .get(attempt_id)
-                .ok_or_else(|| invalid("action attempt was not atomically authorized"))?;
-            if attempt_id.starts_with("worker-file/")
-                || old.artifact != effect.artifact
-                || old.file_intent != effect.file_intent
-            {
-                return Err(Error::ScopeDenied(
-                    "Host file receipts cannot be supplied by Worker".into(),
-                ));
-            }
-            if old.action_fingerprint != effect.action_fingerprint
-                || !valid_effect_transition(old.state, effect.state)
-                || (old.state == effect.state && old != effect)
-            {
-                return Err(invalid("invalid effect transition"));
-            }
-            if effect.state == EffectState::Succeeded
-                && effect.provider_receipt.as_deref().is_none_or(str::is_empty)
-            {
-                return Err(invalid("successful effect requires provider receipt"));
-            }
-            let a = snapshot
-                .assignments
-                .get_mut(assignment_id)
-                .expect("assignment");
-            a.effects.insert(attempt_id.clone(), effect.clone());
-            a.record_revision += 1;
-            a.updated_seq = seq;
-        }
-        Submit {
-            assignment_id,
-            temp_id,
-            artifacts,
-            evidence,
-        } => {
-            let a = assignment(snapshot, assignment_id)?.clone();
-            authority.worker(&a)?;
-            if evidence.is_empty() || artifacts.is_empty() {
-                return Err(invalid("submission requires artifacts and evidence"));
-            }
-            for artifact in artifacts {
-                validate_artifact(artifact)?;
-            }
-            let work = ticket(snapshot, &a.work_id)?;
-            let stale = current_attempt(snapshot, &a).is_err()
-                || work.state == WorkState::Blocked
-                || dependencies(snapshot, work).ok().as_ref() != Some(&a.dependency_inputs);
-            let artifact_verification = (!stale)
-                .then(|| crate::submission_verification::pending(work))
-                .flatten();
-            let id = allocate(temp_id, ids)?;
-            snapshot.submissions.insert(
-                id.clone(),
-                Submission {
-                    id: id.clone(),
-                    work_id: a.work_id.clone(),
-                    assignment_id: a.id.clone(),
-                    generation: a.generation,
-                    contract_revision: a.contract_revision,
-                    runtime: a.runtime.clone().expect("verified Runtime"),
-                    dependency_inputs: a.dependency_inputs.clone(),
-                    artifacts: artifacts.clone(),
-                    artifact_verification,
-                    evidence: evidence.clone(),
-                    effects: a.effects.clone(),
-                    stale,
-                    updated_seq: seq,
-                },
-            );
-            if !stale {
-                let work = snapshot.tickets.get_mut(&a.work_id).expect("work");
-                work.state = WorkState::Submitted;
-                work.current_submission = Some(id);
-                work.active_assignment = None;
-                touch(work, seq);
-                let assignment = snapshot
-                    .assignments
-                    .get_mut(assignment_id)
-                    .expect("assignment");
-                assignment.state = AssignmentState::Submitted;
-                assignment.record_revision += 1;
-                assignment.updated_seq = seq;
-                invalidate_requests(snapshot, &a.work_id);
-            }
-        }
-        Accept {
-            work_id,
-            submission_id,
-            evidence,
-        } => {
-            authority.supervisor()?;
-            let work = ticket(snapshot, work_id)?.clone();
-            if work.contract.user_acceptance_required {
-                authority.user()?;
-            }
-            let submission = snapshot
-                .submissions
-                .get(submission_id)
-                .ok_or_else(|| invalid("submission missing"))?;
-            if work.state != WorkState::Submitted
-                || work.current_submission.as_deref() != Some(submission_id)
-                || submission.work_id != *work_id
-                || submission.stale
-                || submission.generation != work.generation
-                || submission.contract_revision != work.contract_revision
-                || evidence.is_empty()
-                || dependencies(snapshot, &work)? != submission.dependency_inputs
-                || submission
-                    .effects
-                    .values()
-                    .any(|e| matches!(e.state, EffectState::Started | EffectState::OutcomeUnknown))
-            {
-                return Err(invalid(
-                    "acceptance requires current exact submission and evidence",
-                ));
-            }
-            let source_assignment =
-                crate::controls::matching_submission_assignment(snapshot, &work, submission)
-                    .ok_or_else(|| {
-                        Error::ScopeDenied(
-                            "acceptance Assignment differs from the exact Submission".into(),
-                        )
-                    })?;
-            if !source_assignment.process_stopped {
-                return Err(Error::ResourceBlocked(
-                    "acceptance awaits host-confirmed process stop for the exact Assignment".into(),
-                ));
-            }
-            crate::submission_verification::check_acceptance(&work, submission)?;
-            let work = snapshot.tickets.get_mut(work_id).expect("work");
-            work.state = WorkState::Accepted;
-            work.accepted_submission = Some(submission_id.clone());
-            touch(work, seq);
-        }
-        AcceptGoal { goal_id, evidence } => {
-            authority.supervisor()?;
-            let goal = ticket(snapshot, goal_id)?;
-            if goal.contract.user_acceptance_required {
-                authority.user()?;
-            }
-            let completed = snapshot.completed_objectives();
-            if goal.kind != TicketKind::Goal
-                || evidence.is_empty()
-                || goal.state == WorkState::Cancelled
-                || snapshot
-                    .tickets
-                    .values()
-                    .any(|t| t.parent.as_deref() == Some(goal_id) && !completed.contains(&t.id))
-            {
-                return Err(invalid(
-                    "Goal requires its own evidence and accepted children",
-                ));
-            }
-            let goal = snapshot.tickets.get_mut(goal_id).expect("goal");
-            goal.state = WorkState::Accepted;
-            goal.blocked = None;
-            touch(goal, seq);
-        }
-        Reject {
-            work_id,
-            submission_id,
-            reason,
-        } => {
-            authority.supervisor()?;
-            let work = snapshot
-                .tickets
-                .get_mut(work_id)
-                .ok_or_else(|| invalid("work missing"))?;
-            if work.state != WorkState::Submitted
-                || work.current_submission.as_deref() != Some(submission_id)
-                || reason.is_empty()
-            {
-                return Err(invalid("reject requires exact current submission"));
-            }
-            work.state = WorkState::Ready;
-            work.current_submission = None;
-            touch(work, seq);
-        }
-        Cancel { work_id } => {
-            authority.supervisor()?;
-            let work = snapshot
-                .tickets
-                .get_mut(work_id)
-                .ok_or_else(|| invalid("work missing"))?;
-            work.state = WorkState::Cancelled;
-            work.paused = false;
-            work.blocked = None;
-            work.accepted_submission = None;
-            touch(work, seq);
-            if let Some(id) = &work.active_assignment {
-                let a = snapshot.assignments.get_mut(id).expect("assignment");
-                if a.state != AssignmentState::OutcomeUnknown {
-                    a.state = AssignmentState::Cancelling;
-                }
-                a.record_revision += 1;
-                a.updated_seq = seq;
-            }
-            invalidate_requests(snapshot, work_id);
-            invalidate_dependents(snapshot, work_id);
-            invalidate_parent_goals(snapshot, work_id);
-        }
-        Pause { work_id, reason } => {
-            authority.supervisor()?;
-            let old = ticket(snapshot, work_id)?.clone();
-            if old.kind != TicketKind::Work
-                || reason.trim().is_empty()
-                || !matches!(
-                    old.state,
-                    WorkState::Draft | WorkState::Ready | WorkState::Active | WorkState::Blocked
-                )
-            {
-                return Err(invalid("pause requires unfinished Work and a reason"));
-            }
-            if let Some(id) = &old.active_assignment {
-                let a = snapshot.assignments.get_mut(id).expect("assignment");
-                if !a.process_stopped {
-                    if a.state != AssignmentState::OutcomeUnknown {
-                        a.state = AssignmentState::Cancelling;
-                    }
-                    a.record_revision += 1;
-                    a.updated_seq = seq;
-                }
-            }
-            let work = snapshot.tickets.get_mut(work_id).expect("work");
-            work.paused = true;
-            work.state = WorkState::Blocked;
-            work.blocked = Some(BlockReason {
-                reason: reason.clone(),
-                resume_state: WorkState::Ready,
-            });
-            touch(work, seq);
-            invalidate_requests(snapshot, work_id);
-        }
-        ConfirmStopped {
-            assignment_id,
-            effects_reconciled,
-        } => {
-            authority.runtime()?;
-            let a = assignment(snapshot, assignment_id)?.clone();
-            if !*effects_reconciled
-                || a.effects
-                    .values()
-                    .any(|e| matches!(e.state, EffectState::Started | EffectState::OutcomeUnknown))
-            {
-                return Err(Error::ResourceBlocked("effects not reconciled".into()));
-            }
-            if !matches!(
-                a.state,
-                AssignmentState::Cancelling
-                    | AssignmentState::OutcomeUnknown
-                    | AssignmentState::Failed
-                    | AssignmentState::Submitted
-            ) {
-                return Err(invalid(
-                    "stop confirmation requires terminal/cancelling/unknown attempt",
-                ));
-            }
-            let a = snapshot
-                .assignments
-                .get_mut(assignment_id)
-                .expect("assignment");
-            a.process_stopped = true;
-            if a.state != AssignmentState::Submitted {
-                a.state = AssignmentState::Cancelled;
-            }
-            a.record_revision += 1;
-            a.updated_seq = seq;
-            let work = snapshot.tickets.get_mut(&a.work_id).expect("work");
-            if work.active_assignment.as_deref() == Some(assignment_id) {
-                work.active_assignment = None;
-                if work.state == WorkState::Blocked
-                    && !work.paused
-                    && work
-                        .blocked
-                        .as_ref()
-                        .is_some_and(|b| b.resume_state == WorkState::Ready)
-                {
-                    work.state = WorkState::Ready;
-                    work.blocked = None;
-                }
-                touch(work, seq);
-            }
-        }
-        RuntimeStopped {
-            assignment_id,
-            receipt,
-            completed,
-        } => {
-            authority.runtime()?;
-            let a = assignment(snapshot, assignment_id)?.clone();
-            if a.runtime.as_ref() != Some(receipt) {
-                return Err(Error::ScopeDenied(
-                    "stop proof differs from Runtime receipt".into(),
-                ));
-            }
-            let effects_unknown = a.effects.values().any(|effect| {
-                matches!(
-                    effect.state,
-                    EffectState::Started | EffectState::OutcomeUnknown
-                )
-            });
-            let cancelled = ticket(snapshot, &a.work_id)?.state == WorkState::Cancelled;
-            let waiting = a.awaiting_request.is_some();
-            let unanswered = snapshot
-                .requests
-                .values()
-                .any(|r| r.work_id == a.work_id && r.status == RequestStatus::Open);
-            let updated = snapshot
-                .assignments
-                .get_mut(assignment_id)
-                .expect("assignment");
-            updated.process_stopped = true;
-            updated.record_revision += 1;
-            updated.updated_seq = seq;
-            if effects_unknown {
-                updated.state = AssignmentState::OutcomeUnknown;
-            } else if cancelled {
-                updated.state = AssignmentState::Cancelled;
-            } else if waiting {
-                updated.state = AssignmentState::Blocked;
-            } else if !completed && updated.state != AssignmentState::Submitted {
-                updated.state = AssignmentState::Failed;
-            }
-            let work = snapshot.tickets.get_mut(&a.work_id).expect("work");
-            // A late stopped run affects its own attempt only.
-            if work.active_assignment.as_deref() == Some(assignment_id) {
-                if waiting
-                    && !effects_unknown
-                    && !cancelled
-                    && a.generation == work.generation
-                    && a.contract_revision == work.contract_revision
-                {
-                    work.active_assignment = None;
-                    if !unanswered && !work.paused {
-                        work.state = WorkState::Ready;
-                        work.blocked = None;
-                    }
-                    touch(work, seq);
-                } else if (cancelled || work.paused) && !effects_unknown {
-                    work.active_assignment = None;
-                    touch(work, seq);
-                } else if effects_unknown || !completed {
-                    work.blocked = Some(BlockReason {
-                        reason: if effects_unknown {
-                            "stopped process has unreconciled external effects"
-                        } else {
-                            "Runtime stopped without a completed result"
-                        }
-                        .into(),
-                        resume_state: WorkState::Ready,
-                    });
-                    if !cancelled {
-                        work.state = WorkState::Blocked;
-                    }
-                    touch(work, seq);
-                }
-            }
-        }
-        ReconcileCompleted {
-            assignment_id,
-            receipt,
-        } => {
-            authority.runtime()?;
-            let a = assignment(snapshot, assignment_id)?.clone();
-            let work = ticket(snapshot, &a.work_id)?;
-            if !a.process_stopped
-                || a.runtime.as_ref() != Some(receipt)
-                || a.effects.values().any(|effect| {
-                    matches!(
-                        effect.state,
-                        EffectState::Started | EffectState::OutcomeUnknown
-                    )
-                })
-                || work.generation != a.generation
-                || work.contract_revision != a.contract_revision
-                || work.active_assignment.as_deref() != Some(assignment_id)
-                || work.state == WorkState::Cancelled
-                || dependencies(snapshot, work)? != a.dependency_inputs
-                || !matches!(
-                    a.state,
-                    AssignmentState::OutcomeUnknown | AssignmentState::Running
-                )
-            {
-                return Err(invalid("canonical completed attempt cannot be reconciled"));
-            }
-            let a = snapshot
-                .assignments
-                .get_mut(assignment_id)
-                .expect("assignment");
-            a.authority_epoch = snapshot.authority_epoch;
-            a.state = AssignmentState::Running;
-            a.record_revision += 1;
-            a.updated_seq = seq;
-            let work = snapshot.tickets.get_mut(&a.work_id).expect("work");
-            work.state = WorkState::Active;
-            work.blocked = None;
-            touch(work, seq);
-        }
-        OutcomeUnknown {
-            assignment_id,
-            reason,
-        } => {
-            authority.runtime()?;
-            let a = snapshot
-                .assignments
-                .get_mut(assignment_id)
-                .ok_or_else(|| invalid("assignment missing"))?;
-            a.state = AssignmentState::OutcomeUnknown;
-            a.record_revision += 1;
-            a.updated_seq = seq;
-            let work = snapshot.tickets.get_mut(&a.work_id).expect("work");
-            if work.state != WorkState::Cancelled {
-                work.blocked = Some(BlockReason {
-                    reason: reason.clone(),
-                    resume_state: work.state,
-                });
-                work.state = WorkState::Blocked;
-                touch(work, seq);
-            }
-        }
-        Reopen { work_id } => {
-            authority.supervisor()?;
-            let old = ticket(snapshot, work_id)?.clone();
-            if let Some(id) = &old.active_assignment {
-                let a = assignment(snapshot, id)?;
-                if !a.process_stopped || holds_resources(a) {
-                    return Err(Error::ResourceBlocked(
-                        "old execution or unreconciled effects still own resources".into(),
-                    ));
-                }
-            }
-            let work = snapshot
-                .tickets
-                .get_mut(work_id)
-                .ok_or_else(|| invalid("work missing"))?;
-            work.active_assignment = None;
-            work.paused = false;
-            work.state = WorkState::Ready;
-            work.blocked = None;
-            work.accepted_submission = None;
-            work.current_submission = None;
-            touch(work, seq);
-            invalidate_requests(snapshot, work_id);
-            invalidate_dependents(snapshot, work_id);
-            invalidate_parent_goals(snapshot, work_id);
-        }
-        Archive {
-            ticket_id,
-            archived,
-        } => {
-            authority.supervisor()?;
-            let work = snapshot
-                .tickets
-                .get_mut(ticket_id)
-                .ok_or_else(|| invalid("ticket missing"))?;
-            work.archived = *archived;
-            touch(work, seq);
-        }
-        ResolveMessage { resolution } => {
-            authority.supervisor()?;
-            if resolution.ingress.is_some()
-                || resolution.basis.is_some()
-                || resolution.proposal.is_some()
-                || resolution.proposal_hash.is_some()
-            {
-                return Err(Error::ScopeDenied(
-                    "canonical Human ingress needs its Host port".into(),
-                ));
-            }
-            if let Some(previous) = snapshot.resolutions.get(&resolution.message_id) {
-                if canonical_bytes(previous)? != canonical_bytes(resolution)? {
-                    return Err(Error::IdempotencyConflict);
-                }
-            } else {
-                if snapshot
-                    .resolutions
-                    .values()
-                    .map(|r| r.ingress_seq)
-                    .max()
-                    .unwrap_or(0)
-                    + 1
-                    != resolution.ingress_seq
-                {
-                    return Err(invalid("ingress resolution out of sequence"));
-                }
-                snapshot
-                    .resolutions
-                    .insert(resolution.message_id.clone(), resolution.clone());
-            }
-        }
-        AttachLegacy { source } => {
-            authority.user()?;
-            if source.session_id != snapshot.binding.supervisor_session_id
-                || source.task_id != "_scope_attach"
-                || source.artifact.is_none()
-            {
-                return Err(invalid(
-                    "attach requires a verified complete Supervisor snapshot",
-                ));
-            }
-            if let Some(prior) = &snapshot.legacy_attachment {
-                if canonical_bytes(prior)? != canonical_bytes(source)? {
-                    return Err(Error::IdempotencyConflict);
-                }
-            } else {
-                snapshot.legacy_attachment = Some(source.clone());
-                snapshot.schema = snapshot.schema.max(2);
-            }
-        }
-        Import {
-            temp_id,
-            contract,
-            source,
-        } => {
-            authority.supervisor()?;
-            validate_contract(contract)?;
-            if source.artifact.is_some() {
-                snapshot.schema = snapshot.schema.max(2);
-            }
-            if source.session_id.is_empty()
-                || source.task_id.is_empty()
-                || source.snapshot_hash.len() != 64
-            {
-                return Err(invalid("import source identity incomplete"));
-            }
-            if let Some(work) = snapshot.tickets.values().find(|w| {
-                w.import_source.as_ref().is_some_and(|s| {
-                    s.session_id == source.session_id
-                        && s.task_id == source.task_id
-                        && s.snapshot_hash == source.snapshot_hash
-                })
-            }) {
-                ids.insert(temp_id.clone(), work.id.clone());
-                return Ok(());
-            }
-            let id = allocate(temp_id, ids)?;
-            snapshot.tickets.insert(id.clone(), Ticket { id, scope_id: snapshot.binding.scope_id.clone(), kind: TicketKind::Work,
-                parent: None, depends_on: BTreeSet::new(), record_revision: 1, contract_revision: 1, generation: 0, contract: contract.clone(), draft_brief: None, expected_artifact_sha256: None, required_new_files: Default::default(), priority: Default::default(), expected_completion_at: None,
-                state: WorkState::Blocked, blocked: Some(BlockReason { reason: "imported legacy task requires explicit review; no runtime ownership transferred".into(), resume_state: WorkState::Submitted }),
-                paused: false, archived: false, active_assignment: None, current_submission: None, accepted_submission: None, updated_seq: seq, import_source: Some(source.clone()) });
-            snapshot.graph_revision += 1;
-        }
-    }
-    Ok(())
+mod dispatch;
+mod draft;
+mod lifecycle;
+mod requests;
+mod review;
+
+/// All operations in a commit share the staged snapshot and local identifiers.
+/// Only operations which explicitly accept temporary references resolve them.
+struct Batch<'a> {
+    snapshot: &'a mut Snapshot,
+    authority: &'a Authority,
+    ids: BTreeMap<String, String>,
+    select_root: Option<&'a ManagedRootSelection<'a>>,
+    work_start_check: Option<&'a WorkStartCheck>,
 }
 
-fn has_unresolved_effects(assignment: &Assignment) -> bool {
-    assignment.effects.values().any(|effect| {
+impl Batch<'_> {
+    fn apply(&mut self, operation: &Operation) -> Result<()> {
+        use Operation::*;
+        match operation {
+            AssociateProject {
+                ticket_id,
+                project_id,
+            } => {
+                self.authority.supervisor()?;
+                crate::project::associate(self.snapshot, &resolve(ticket_id, &self.ids), project_id)
+            }
+            SetProjectContext { work_id, context } => {
+                self.authority.supervisor()?;
+                crate::project::set_context(self.snapshot, &resolve(work_id, &self.ids), context)
+            }
+            SetDraftBrief { work_id, brief } => self.set_draft_brief(work_id, brief),
+            ResolveDraftQuestions {
+                work_id,
+                expected_record_revision,
+                resolution,
+            } => self.resolve_draft_questions(work_id, *expected_record_revision, resolution),
+            SetArtifactVerification {
+                work_id,
+                expected_sha256,
+                required_new_files,
+            } => crate::submission_verification::configure(
+                self.snapshot,
+                self.authority,
+                &resolve(work_id, &self.ids),
+                expected_sha256.as_deref(),
+                required_new_files,
+            ),
+            Create {
+                temp_id,
+                kind,
+                parent,
+                contract,
+                depends_on,
+            } => self.create(temp_id, *kind, parent.as_deref(), contract, depends_on),
+            SetPlanningMetadata {
+                ticket_id,
+                expected_record_revision,
+                priority,
+                expected_completion_at,
+            } => crate::planning::set(
+                self.snapshot,
+                self.authority,
+                &resolve(ticket_id, &self.ids),
+                *expected_record_revision,
+                priority,
+                expected_completion_at.as_deref(),
+            ),
+            Ready { work_id } => self.mark_ready(work_id),
+            UpdateContract { work_id, contract } => self.update_contract(work_id, contract),
+            SetDependencies {
+                work_id,
+                depends_on,
+            } => self.set_dependencies(work_id, depends_on),
+            Start {
+                work_id,
+                temp_id,
+                workspace,
+            } => self.start(work_id, temp_id, workspace.as_ref()),
+            Admitted {
+                assignment_id,
+                receipt,
+            } => self.admit(assignment_id, receipt, None),
+            ManagedAdmitted {
+                assignment_id,
+                receipt,
+                admission,
+            } => self.admit(assignment_id, receipt, Some(admission)),
+            Running { assignment_id } => self.mark_running(assignment_id),
+            ReplacePlan {
+                assignment_id,
+                expected_plan_revision,
+                steps,
+            } => self.replace_plan(assignment_id, *expected_plan_revision, steps),
+            Ask {
+                work_id,
+                temp_id,
+                prompt,
+                action,
+            } => self.ask(work_id, temp_id, prompt, action.as_ref()),
+            YieldForInput {
+                assignment_id,
+                request_id,
+                packet_hash,
+            } => self.yield_for_input(assignment_id, request_id, packet_hash),
+            Answer {
+                request_id,
+                prompt_revision,
+                answer,
+            } => self.answer(request_id, *prompt_revision, answer),
+            DecideApproval {
+                request_id,
+                prompt_revision,
+                fingerprint,
+                approve,
+            } => self.decide_approval(request_id, *prompt_revision, fingerprint, *approve),
+            ConsumeApproval {
+                request_id,
+                fingerprint,
+                attempt_id,
+            } => self.consume_approval(request_id, fingerprint, attempt_id),
+            RecordEffect {
+                assignment_id,
+                attempt_id,
+                effect,
+            } => self.record_effect(assignment_id, attempt_id, effect),
+            Submit {
+                assignment_id,
+                temp_id,
+                artifacts,
+                evidence,
+            } => self.submit(assignment_id, temp_id, artifacts, evidence),
+            Accept {
+                work_id,
+                submission_id,
+                evidence,
+            } => self.accept(work_id, submission_id, evidence),
+            AcceptGoal { goal_id, evidence } => self.accept_goal(goal_id, evidence),
+            Reject {
+                work_id,
+                submission_id,
+                reason,
+            } => self.reject(work_id, submission_id, reason),
+            Cancel { work_id } => self.cancel(work_id),
+            Pause { work_id, reason } => self.pause(work_id, reason),
+            ConfirmStopped {
+                assignment_id,
+                effects_reconciled,
+            } => self.confirm_stopped(assignment_id, *effects_reconciled),
+            RuntimeStopped {
+                assignment_id,
+                receipt,
+                completed,
+            } => self.runtime_stopped(assignment_id, receipt, *completed),
+            ReconcileCompleted {
+                assignment_id,
+                receipt,
+            } => self.reconcile_completed(assignment_id, receipt),
+            OutcomeUnknown {
+                assignment_id,
+                reason,
+            } => self.outcome_unknown(assignment_id, reason),
+            Reopen { work_id } => self.reopen(work_id),
+            Archive {
+                ticket_id,
+                archived,
+            } => self.archive(ticket_id, *archived),
+            ResolveMessage { resolution } => self.resolve_message(resolution),
+            Import {
+                temp_id,
+                contract,
+                source,
+            } => self.import(temp_id, contract, source),
+            AttachLegacy { source } => self.attach_legacy(source),
+        }
+    }
+}
+
+fn has_unresolved_effects(effects: &BTreeMap<String, Effect>) -> bool {
+    effects.values().any(|effect| {
         matches!(
             effect.state,
             EffectState::Started | EffectState::OutcomeUnknown
@@ -2322,8 +1128,21 @@ impl ExecutionWorkspace {
 }
 
 impl Assignment {
+    fn touch(&mut self, seq: u64) {
+        self.record_revision += 1;
+        self.updated_seq = seq;
+    }
+
+    fn request_cancellation(&mut self, seq: u64) {
+        // Cancellation must not erase an unresolved outcome.
+        if self.state != AssignmentState::OutcomeUnknown {
+            self.state = AssignmentState::Cancelling;
+        }
+        self.touch(seq);
+    }
+
     pub fn resources_settled(&self) -> bool {
-        self.process_stopped && !has_unresolved_effects(self)
+        self.process_stopped && !has_unresolved_effects(&self.effects)
     }
 }
 
@@ -2349,12 +1168,8 @@ impl Snapshot {
         prior_attempt: Option<&Assignment>,
         canonical_checkout: &Path,
     ) -> Result<()> {
-        if prior_attempt
-            .is_some_and(|attempt| !attempt.process_stopped || has_unresolved_effects(attempt))
-        {
-            return Err(Error::ResourceBlocked(
-                "Pause the Work and wait for Bamboo to confirm the attempt has stopped and its effects have settled".into(),
-            ));
+        if prior_attempt.is_some_and(|attempt| !attempt.resources_settled()) {
+            return Err(Error::blocked("Pause the Work and wait for Bamboo to confirm the attempt has stopped and its effects have settled"));
         }
         let checkout_claim = format!("worktree:{}", canonical_checkout.display());
         let overlaps_checkout = |root: &str| {
@@ -2375,8 +1190,8 @@ impl Snapshot {
                         .any(|root| overlaps_checkout(root))
             })
         {
-            return Err(Error::ResourceBlocked(
-                "Work checkout has an active or unconfirmed owner".into(),
+            return Err(Error::blocked(
+                "Work checkout has an active or unconfirmed owner",
             ));
         }
         Ok(())
@@ -2412,7 +1227,7 @@ pub(crate) fn validate_new_assignment_contexts(
             .is_some()
         {
             let validate = validate_managed_input
-                .ok_or_else(|| invalid("managed Work input validation missing"))?;
+                .ok_or_else(|| Error::invalid("managed Work input validation missing"))?;
             validate(&packet)?;
         }
     }
@@ -2522,7 +1337,7 @@ fn validate_contract(contract: &Contract) -> Result<()> {
             .iter()
             .any(|item| item.trim().is_empty())
     {
-        return Err(invalid(
+        return Err(Error::invalid(
             "contract must include title, objective and acceptance",
         ));
     }
@@ -2538,16 +1353,12 @@ pub fn validate_native_tool_ceiling<'a>(tools: impl Iterator<Item = &'a str>) ->
     let mut task = false;
     for tool in tools {
         if !matches!(tool, "Task" | "Read" | "Write") {
-            return Err(Error::ScopeDenied(
-                "unsupported Ticket native ceiling".into(),
-            ));
+            return Err(Error::denied("unsupported Ticket native ceiling"));
         }
         task |= tool == "Task";
     }
     if !task {
-        return Err(Error::ScopeDenied(
-            "unsupported Ticket native ceiling".into(),
-        ));
+        return Err(Error::denied("unsupported Ticket native ceiling"));
     }
     Ok(())
 }
@@ -2556,7 +1367,7 @@ fn validate_request(snapshot: &Snapshot, id: &str, prompt_revision: u64) -> Resu
     let request = snapshot
         .requests
         .get(id)
-        .ok_or_else(|| invalid("request missing"))?;
+        .ok_or_else(|| Error::invalid("request missing"))?;
     let work = ticket(snapshot, &request.work_id)?;
     if request.status != RequestStatus::Open
         || request.prompt_revision != prompt_revision
@@ -2564,25 +1375,25 @@ fn validate_request(snapshot: &Snapshot, id: &str, prompt_revision: u64) -> Resu
         || request.contract_revision != work.contract_revision
         || work.state == WorkState::Cancelled
     {
-        return Err(invalid("request is superseded, answered or expired"));
+        return Err(Error::invalid("request is superseded, answered or expired"));
     }
     Ok(())
 }
 
 fn validate_plan(steps: &[LocalStep]) -> Result<()> {
     if steps.len() > 256 {
-        return Err(invalid("LocalPlan exceeds 256 Steps"));
+        return Err(Error::invalid("LocalPlan exceeds 256 Steps"));
     }
     let ids: BTreeSet<_> = steps.iter().map(|s| s.id.as_str()).collect();
     if ids.len() != steps.len() || ids.contains("") {
-        return Err(invalid("duplicate/empty Step id"));
+        return Err(Error::invalid("duplicate/empty Step id"));
     }
     for step in steps {
         if step
             .status
             .is_some_and(|status| (status == StepStatus::Completed) != step.completed)
         {
-            return Err(invalid("Step status/completed mismatch"));
+            return Err(Error::invalid("Step status/completed mismatch"));
         }
         let mut seen = BTreeSet::new();
         let mut next = Some(step.id.as_str());
@@ -2593,7 +1404,7 @@ fn validate_plan(steps: &[LocalStep]) -> Result<()> {
             let step = steps
                 .iter()
                 .find(|s| s.id == id)
-                .ok_or_else(|| invalid("Step parent outside LocalPlan"))?;
+                .ok_or_else(|| Error::invalid("Step parent outside LocalPlan"))?;
             next = step.parent.as_deref();
         }
     }
@@ -2606,7 +1417,7 @@ fn validate_workspace(workspace: &ExecutionWorkspace) -> Result<()> {
         || workspace.branch.is_empty()
         || workspace.claims.is_empty()
     {
-        return Err(invalid(
+        return Err(Error::invalid(
             "code Assignment needs explicit repo/base/branch/resource claims",
         ));
     }
@@ -2615,7 +1426,9 @@ fn validate_workspace(workspace: &ExecutionWorkspace) -> Result<()> {
         || Path::new(&workspace.worktree) != root
         || !root.is_dir()
     {
-        return Err(invalid("worktree must be a canonical absolute directory"));
+        return Err(Error::invalid(
+            "worktree must be a canonical absolute directory",
+        ));
     }
     for path in &workspace.write_roots {
         let path = Path::new(path);
@@ -2627,7 +1440,7 @@ fn validate_workspace(workspace: &ExecutionWorkspace) -> Result<()> {
             || path.canonicalize()? != path
             || !path.starts_with(&root)
         {
-            return Err(Error::ScopeDenied("write root escapes worktree".into()));
+            return Err(Error::denied("write root escapes worktree"));
         }
     }
     Ok(())
@@ -2642,7 +1455,7 @@ fn validate_artifact(artifact: &Artifact) -> Result<()> {
         || artifact.uri.contains('%')
         || artifact.uri.contains('\\')
     {
-        return Err(invalid("artifact URI/hash invalid"));
+        return Err(Error::invalid("artifact URI/hash invalid"));
     }
     Ok(())
 }
@@ -2672,13 +1485,15 @@ pub(crate) fn validate_snapshot(snapshot: &Snapshot) -> Result<()> {
     crate::submission_verification::validate(snapshot)?;
     for (id, work) in &snapshot.tickets {
         if id != &work.id {
-            return Err(invalid("Ticket manifest identity mismatch"));
+            return Err(Error::invalid("Ticket manifest identity mismatch"));
         }
         if work.scope_id != snapshot.binding.scope_id {
-            return Err(Error::ScopeDenied("cross-scope Ticket".into()));
+            return Err(Error::denied("cross-scope Ticket"));
         }
         if work.paused && (work.state != WorkState::Blocked || work.blocked.is_none()) {
-            return Err(invalid("paused Work requires an explicit blocked reason"));
+            return Err(Error::invalid(
+                "paused Work requires an explicit blocked reason",
+            ));
         }
         if let Some(parent) = &work.parent {
             let parent = ticket(snapshot, parent)?;
@@ -2688,7 +1503,7 @@ pub(crate) fn validate_snapshot(snapshot: &Snapshot) -> Result<()> {
                     | (TicketKind::Work, TicketKind::Step)
                     | (TicketKind::Step, TicketKind::Step)
             ) {
-                return Err(invalid("invalid containment kinds"));
+                return Err(Error::invalid("invalid containment kinds"));
             }
         }
         let mut seen = BTreeSet::new();
@@ -2700,7 +1515,7 @@ pub(crate) fn validate_snapshot(snapshot: &Snapshot) -> Result<()> {
             next = ticket(snapshot, id)?.parent.as_deref();
         }
         if !work.depends_on.is_empty() && work.kind != TicketKind::Work {
-            return Err(invalid("only Work can have execution dependencies"));
+            return Err(Error::invalid("only Work can have execution dependencies"));
         }
         let mut frontier: Vec<_> = work.depends_on.iter().map(String::as_str).collect();
         let mut visited = BTreeSet::new();
@@ -2711,14 +1526,14 @@ pub(crate) fn validate_snapshot(snapshot: &Snapshot) -> Result<()> {
             if visited.insert(id) {
                 let prerequisite = ticket(snapshot, id)?;
                 if prerequisite.kind != TicketKind::Work {
-                    return Err(invalid("dependency prerequisite must be Work"));
+                    return Err(Error::invalid("dependency prerequisite must be Work"));
                 }
                 frontier.extend(prerequisite.depends_on.iter().map(String::as_str));
             }
         }
         if let Some(id) = &work.active_assignment {
             if assignment(snapshot, id)?.work_id != work.id {
-                return Err(invalid("active assignment mismatch"));
+                return Err(Error::invalid("active assignment mismatch"));
             }
         }
     }
@@ -2728,7 +1543,7 @@ pub(crate) fn validate_snapshot(snapshot: &Snapshot) -> Result<()> {
             let r = snapshot
                 .requests
                 .get(id)
-                .ok_or_else(|| invalid("Assignment question reference missing"))?;
+                .ok_or_else(|| Error::invalid("Assignment question reference missing"))?;
             if r.kind != RequestKind::Question
                 || r.assignment_id.as_deref() != Some(a.id.as_str())
                 || r.work_id != a.work_id
@@ -2736,17 +1551,17 @@ pub(crate) fn validate_snapshot(snapshot: &Snapshot) -> Result<()> {
                 || r.contract_revision != a.contract_revision
                 || r.worker_packet_hash.as_ref().is_none_or(|h| h.len() != 64)
             {
-                return Err(invalid("Assignment question binding invalid"));
+                return Err(Error::invalid("Assignment question binding invalid"));
             }
         }
         let intent = snapshot
             .intents
             .get(&a.dispatch_key)
-            .ok_or_else(|| invalid("Assignment missing atomic DispatchIntent"))?;
+            .ok_or_else(|| Error::invalid("Assignment missing atomic DispatchIntent"))?;
         if intent.assignment_id != a.id
             || intent.spec_hash != content_hash(&canonical_bytes(&intent.immutable_spec)?)
         {
-            return Err(invalid("DispatchIntent mismatch"));
+            return Err(Error::invalid("DispatchIntent mismatch"));
         }
         match (
             &intent.immutable_spec.managed_root,
@@ -2759,7 +1574,7 @@ pub(crate) fn validate_snapshot(snapshot: &Snapshot) -> Result<()> {
                     && a.runtime
                         .as_ref()
                         .is_some_and(|r| target.matches_admission(r, admission)) => {}
-            _ => return Err(invalid("managed DispatchIntent admission mismatch")),
+            _ => return Err(Error::invalid("managed DispatchIntent admission mismatch")),
         }
     }
     Ok(())
@@ -2773,7 +1588,13 @@ pub(crate) fn apply_operations(
     select_root: Option<&ManagedRootSelection<'_>>,
     work_start_check: Option<&WorkStartCheck>,
 ) -> Result<BTreeMap<String, String>> {
-    let mut ids = BTreeMap::new();
+    let mut batch = Batch {
+        snapshot,
+        authority,
+        ids: BTreeMap::new(),
+        select_root,
+        work_start_check,
+    };
     for operation in operations {
         if let Operation::Start {
             workspace: Some(workspace),
@@ -2783,21 +1604,14 @@ pub(crate) fn apply_operations(
             for write_root in &workspace.write_roots {
                 let path = Path::new(write_root).canonicalize()?;
                 if root.starts_with(&path) || path.starts_with(root) {
-                    return Err(Error::ScopeDenied(
-                        "Ticket authority cannot be in a Worker write root".into(),
+                    return Err(Error::denied(
+                        "Ticket authority cannot be in a Worker write root",
                     ));
                 }
             }
         }
-        apply(
-            snapshot,
-            authority,
-            operation,
-            &mut ids,
-            select_root,
-            work_start_check,
-        )?;
-        crate::submission_verification::after_operation(snapshot, operation);
+        batch.apply(operation)?;
+        crate::submission_verification::after_operation(batch.snapshot, operation);
     }
-    Ok(ids)
+    Ok(batch.ids)
 }

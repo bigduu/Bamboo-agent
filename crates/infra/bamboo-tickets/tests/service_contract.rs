@@ -7,21 +7,9 @@ use std::{
     },
 };
 
-fn binding() -> ScopeBinding {
-    ScopeBinding {
-        scope_id: "scope-a".into(),
-        supervisor_session_id: "supervisor".into(),
-        binding_revision: 7,
-    }
-}
-fn authority(principal: Principal) -> Authority {
-    Authority::from_verified_host(binding(), principal)
-}
-fn supervisor() -> Authority {
-    authority(Principal::Supervisor {
-        session_id: "supervisor".into(),
-    })
-}
+#[path = "support/work.rs"]
+mod work;
+use work::{authority, binding, command, contract, create, execute, supervisor};
 fn user() -> Authority {
     authority(Principal::User {
         user_id: "human".into(),
@@ -29,58 +17,6 @@ fn user() -> Authority {
 }
 fn runtime() -> Authority {
     authority(Principal::Runtime)
-}
-fn contract(title: &str) -> Contract {
-    Contract {
-        title: title.into(),
-        objective: format!("Deliver {title}"),
-        constraints: vec!["Keep the scope".into()],
-        acceptance: vec!["Explicit evidence".into()],
-        user_acceptance_required: true,
-        allowed_tools: BTreeSet::from(["Task".into()]),
-    }
-}
-fn command(service: &TicketService, id: &str, operations: Vec<Operation>) -> Command {
-    let snapshot = service.published().unwrap().1;
-    Command {
-        operation_id: id.into(),
-        binding: binding(),
-        expected_seq: snapshot.seq,
-        expected_epoch: snapshot.authority_epoch,
-        source: None,
-        operations,
-    }
-}
-fn execute(
-    service: &TicketService,
-    authority: &Authority,
-    id: &str,
-    operations: Vec<Operation>,
-) -> OperationReceipt {
-    service
-        .execute(authority, &command(service, id, operations))
-        .unwrap()
-}
-fn create(service: &TicketService, title: &str, dependencies: BTreeSet<String>) -> String {
-    execute(
-        service,
-        &supervisor(),
-        &format!("create-{title}"),
-        vec![
-            Operation::Create {
-                temp_id: "work".into(),
-                kind: TicketKind::Work,
-                parent: None,
-                contract: contract(title),
-                depends_on: dependencies,
-            },
-            Operation::Ready {
-                work_id: "work".into(),
-            },
-        ],
-    )
-    .ids["work"]
-        .clone()
 }
 
 #[test]
@@ -198,13 +134,10 @@ fn empty_update_and_dispatch_do_not_publish_or_invalidate_a_valid_command() {
         let valid = command(
             &service,
             "valid-after-empty",
-            vec![Operation::Create {
-                temp_id: "work".into(),
-                kind: TicketKind::Work,
-                parent: None,
-                contract: contract("unchanged CAS"),
-                depends_on: BTreeSet::new(),
-            }],
+            vec![Operation::create_work(
+                "work".into(),
+                contract("unchanged CAS"),
+            )],
         );
         let empty = command(&service, "empty", vec![]);
         let result = if dispatch {
@@ -1406,13 +1339,7 @@ fn cas_receipt_replay_precedes_cas_and_checks_subject_and_payload() {
     let request = command(
         &service,
         "op",
-        vec![Operation::Create {
-            temp_id: "A".into(),
-            kind: TicketKind::Work,
-            parent: None,
-            contract: contract("A"),
-            depends_on: BTreeSet::new(),
-        }],
+        vec![Operation::create_work("A".into(), contract("A"))],
     );
     let receipt = service.execute(&supervisor(), &request).unwrap();
     assert_eq!(service.execute(&supervisor(), &request).unwrap(), receipt);
@@ -1964,13 +1891,7 @@ fn after_head_rename_failure_is_readonly_until_restart_and_receipt_survives() {
     let request = command(
         &service,
         "published",
-        vec![Operation::Create {
-            temp_id: "A".into(),
-            kind: TicketKind::Work,
-            parent: None,
-            contract: contract("A"),
-            depends_on: BTreeSet::new(),
-        }],
+        vec![Operation::create_work("A".into(), contract("A"))],
     );
     let old = service.published().unwrap().0;
     service.set_publication_fault(Some(Arc::new(|point| {
@@ -2012,13 +1933,10 @@ fn injected_enospc_and_eacces_preserve_receipts_and_fence_uncertain_publication(
             let request = command(
                 &service,
                 "create-errno",
-                vec![Operation::Create {
-                    temp_id: "work".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract("Errno recovery"),
-                    depends_on: BTreeSet::new(),
-                }],
+                vec![Operation::create_work(
+                    "work".into(),
+                    contract("Errno recovery"),
+                )],
             );
             let old = service.published().unwrap().0;
             let renamed = Arc::new(AtomicBool::new(false));
@@ -2089,13 +2007,7 @@ fn every_publication_failure_boundary_recovers_a_complete_old_or_new_snapshot() 
             &service,
             "create-A",
             vec![
-                Operation::Create {
-                    temp_id: "work".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: contract("A"),
-                    depends_on: BTreeSet::new(),
-                },
+                Operation::create_work("work".into(), contract("A")),
                 Operation::Ready {
                     work_id: "work".into(),
                 },
@@ -3062,3 +2974,6 @@ fn invalid_parent_during_scope_expansion_cannot_hang_the_writer() {
     }
     assert!(service.published().unwrap().1.tickets.is_empty());
 }
+
+#[path = "service_contract/operation_boundaries.rs"]
+mod operation_boundaries;

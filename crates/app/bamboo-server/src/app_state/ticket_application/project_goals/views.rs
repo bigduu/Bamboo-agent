@@ -6,6 +6,7 @@ pub(super) struct ProjectView {
     pub project_id: ProjectId,
     pub revision: String,
     pub activity: ProjectActivity,
+    pub monitoring: monitoring::View,
     pub dispatch_enabled: bool,
     pub goal: Option<Goal>,
     pub reports: Vec<Report>,
@@ -45,6 +46,7 @@ impl TicketApplication {
             }
         }
         let activity = book.activity(project, base, now);
+        let monitoring = monitoring::View::new(book.entry(project), now);
         let dispatch_enabled = self.require_managed_work_enabled().await.is_ok();
         let key = scope(project);
         let reports: Vec<_> = book
@@ -57,8 +59,9 @@ impl TicketApplication {
             self.project_goals.instance,
             key,
             project.revision,
-            book.entry(project).map(|e| e.revision),
+            book.entry(project).map(|e| (e.revision, e.policy_revision)),
             activity,
+            &monitoring,
             dispatch_enabled,
             &goal,
             &reports,
@@ -67,6 +70,7 @@ impl TicketApplication {
             project_id: project.id.clone(),
             revision,
             activity,
+            monitoring,
             dispatch_enabled,
             goal,
             reports,

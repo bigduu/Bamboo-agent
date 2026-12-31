@@ -5,6 +5,7 @@ use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use bamboo_agent_core::tools::result_handler::format_log_preview;
 use bamboo_agent_core::{AgentError, AgentEvent, StreamTimeoutPhase};
 use bamboo_domain::bounded_dedup::{BoundedFingerprintSet, DEFAULT_BOUNDED_FINGERPRINT_CAPACITY};
 use bamboo_llm::{LLMChunk, LLMStream};
@@ -77,18 +78,7 @@ fn preview_for_log(tool_name: &str, value: &str, max_chars: usize) -> String {
         // Malformed browser and peer calls can contain private input or messages.
         return "[redacted]".to_string();
     }
-    let mut iter = value.chars();
-    let mut preview = String::new();
-    for _ in 0..max_chars {
-        match iter.next() {
-            Some(ch) => preview.push(ch),
-            None => break,
-        }
-    }
-    if iter.next().is_some() {
-        preview.push_str("...");
-    }
-    preview.replace('\n', "\\n").replace('\r', "\\r")
+    format_log_preview(value, max_chars)
 }
 
 pub(super) async fn consume_llm_stream_internal(
@@ -111,7 +101,7 @@ pub(super) async fn consume_llm_stream_internal(
     .map_err(|failure| failure.error)
 }
 
-pub(super) async fn consume_llm_stream_internal_with_partial(
+pub(crate) async fn consume_llm_stream_internal_with_partial(
     mut stream: LLMStream,
     event_tx: Option<&mpsc::Sender<AgentEvent>>,
     cancel_token: &CancellationToken,

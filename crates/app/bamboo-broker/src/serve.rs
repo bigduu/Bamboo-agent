@@ -17,7 +17,6 @@ use bamboo_subagent::{
     ActorEventBatch, ActorEventQos, AdmittedSet, AgentRef, InboxKind, InboxMessage, MsgId,
     ReplyBody,
 };
-use chrono::Utc;
 use tokio_util::sync::CancellationToken;
 
 use crate::client::BrokerClient;
@@ -157,6 +156,7 @@ where
         idle_timeout,
         CancellationToken::new(),
         false,
+        None,
     )
     .await
 }
@@ -172,6 +172,7 @@ async fn serve_mailbox_full_with_lifecycle_and_owner_loss<H, Fut>(
     idle_timeout: Option<Duration>,
     owner_loss: CancellationToken,
     environment_lease_v1: bool,
+    subscribed: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> BrokerResult<ServeExitReason>
 where
     H: Fn(InboxMessage, CancellationToken) -> Fut + Send + Sync + 'static,
@@ -184,6 +185,26 @@ where
         client.subscribe_environment_lease_v1().await?;
     } else {
         client.subscribe().await?;
+    }
+    if let Some(signal) = subscribed {
+        let role = me
+            .role
+            .as_deref()
+            .ok_or_else(|| crate::BrokerError::Protocol("missing paired role".into()))?;
+        let present = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.observe_host(&me.session_id, role),
+        )
+        .await
+        .map_err(|_| crate::BrokerError::Protocol("paired subscription timeout".into()))??;
+        if !present.is_some_and(|p| {
+            p.mailbox == me.session_id && p.role == me.role && p.environment_lease_v1
+        }) {
+            return Err(crate::BrokerError::Protocol(
+                "paired subscription unavailable".into(),
+            ));
+        }
+        let _ = signal.send(());
     }
     serve_loop_with_timeouts_and_owner_loss(
         &mut client,
@@ -443,14 +464,8 @@ impl ActorBrokerUplink {
             Ok(body) => body,
             Err(_) => return false,
         };
-        let message = InboxMessage {
-            id: MsgId::new(),
-            from: self.source.clone(),
-            kind: InboxKind::Event,
-            body,
-            created_at: Utc::now(),
-            correlation_id: Some(correlation_id.clone()),
-        };
+        let message = InboxMessage::new(MsgId::new(), self.source.clone(), InboxKind::Event, body)
+            .with_correlation_id(correlation_id.clone());
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         if self
             .events
@@ -717,15 +732,8 @@ where
                     async {
                         match handled {
                         Handled::Reply(answer) => {
-                            let reply = InboxMessage {
-                                id: MsgId::new(),
-                                from: me.clone(),
-                                kind: InboxKind::Reply,
-                                body: serde_json::to_value(ReplyBody { answer })
-                                    .unwrap_or_else(|_| serde_json::json!({})),
-                                created_at: Utc::now(),
-                                correlation_id: Some(id.clone()),
-                            };
+                            let reply = InboxMessage::new(MsgId::new(),me.clone(),InboxKind::Reply,serde_json::to_value(ReplyBody { answer })
+                                    .unwrap_or_else(|_| serde_json::json!({}))).with_correlation_id(id.clone());
                             client.deliver(&reply_to, reply).await?;
                             for _ in 0..delivery_count {
                                 client.ack(id.clone()).await?;
@@ -1128,6 +1136,42 @@ pub async fn serve_executor_full_with_lifecycle<E>(
 where
     E: bamboo_subagent::ChildExecutor + ?Sized,
 {
+    serve_with_admission(
+        endpoint,
+        me,
+        token,
+        executor,
+        shutdown,
+        tls_config,
+        idle_timeout,
+        None,
+    )
+    .await
+}
+
+/// A paired worker only accepts fenced, non-project work matching the
+/// permission explicitly selected on this machine. This boundary is local,
+/// even if a different broker implementation sends a broader Run.
+pub struct PairedAdmission {
+    pub mode: bamboo_domain::PermissionMode,
+    pub subscribed: tokio::sync::oneshot::Sender<()>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_admission<E>(
+    endpoint: &str,
+    me: AgentRef,
+    token: &str,
+    executor: Arc<E>,
+    shutdown: CancellationToken,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
+    idle_timeout: Option<Duration>,
+    admission: Option<PairedAdmission>,
+) -> BrokerResult<ServeExitReason>
+where
+    E: bamboo_subagent::ChildExecutor + ?Sized,
+{
+    let paired_mode = admission.as_ref().map(|a| a.mode);
     let (uplink, _uplink_owners) =
         ActorBrokerUplink::connect(endpoint, &me, token, &tls_config).await?;
     let context: Arc<tokio::sync::Mutex<Vec<serde_json::Value>>> =
@@ -1169,6 +1213,14 @@ where
             let fatal_uplink = fatal_uplink.clone();
             let owner_loss = handler_owner_loss.clone();
             async move {
+                if paired_mode.is_some()
+                    && !matches!(
+                        msg.kind,
+                        InboxKind::FencedRun | InboxKind::Steer | InboxKind::ApprovalReply
+                    )
+                {
+                    return Handled::LeaveAndDisconnect;
+                }
                 let _execution_slot = if matches!(
                     msg.kind,
                     InboxKind::Run
@@ -1207,6 +1259,7 @@ where
                             fatal_uplink,
                             owner_loss,
                             environment_lease_v1,
+                            paired_mode,
                         )
                         .await
                     }
@@ -1294,6 +1347,7 @@ where
         idle_timeout,
         owner_loss,
         environment_lease_v1,
+        admission.map(|a| a.subscribed),
     )
     .await
 }
@@ -1458,6 +1512,7 @@ async fn handle_run<E>(
     fatal_uplink: CancellationToken,
     owner_loss: CancellationToken,
     environment_lease_v1: bool,
+    paired_mode: Option<bamboo_domain::PermissionMode>,
 ) -> Handled
 where
     E: bamboo_subagent::ChildExecutor + ?Sized,
@@ -1509,6 +1564,11 @@ where
             }
         }
     };
+    if let Some(mode) = paired_mode {
+        if msg.kind != InboxKind::FencedRun || !paired_run_allowed(&spec, mode) {
+            return reject_leased_run(me, &msg, uplink, "paired_permission_mismatch").await;
+        }
+    }
     if msg.kind == InboxKind::Run
         && spec
             .permission_policy
@@ -1580,13 +1640,9 @@ where
             forward_cancel.cancel();
             false
         };
-        let emit = |kind, body| InboxMessage {
-            id: MsgId::new(),
-            from: me_fwd.clone(),
-            kind,
-            body,
-            created_at: Utc::now(),
-            correlation_id: Some(run_id_fwd.clone()),
+        let emit = |kind, body| {
+            InboxMessage::new(MsgId::new(), me_fwd.clone(), kind, body)
+                .with_correlation_id(run_id_fwd.clone())
         };
         let mut flush = tokio::time::interval(Duration::from_millis(20));
         flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1803,14 +1859,8 @@ where
                     waiters: tree_waiters_drain.clone(),
                     id: request_id_str.clone(),
                 };
-                let message = InboxMessage {
-                    id: MsgId::new(),
-                    from: me.clone(),
-                    kind,
-                    body,
-                    created_at: Utc::now(),
-                    correlation_id: Some(run_id_appr.clone()),
-                };
+                let message = InboxMessage::new(MsgId::new(), me.clone(), kind, body)
+                    .with_correlation_id(run_id_appr.clone());
                 let delivered = tokio::select! {
                     _ = approval_cancel.cancelled() => false,
                     result = tokio::time::timeout(timeout,
@@ -1845,14 +1895,13 @@ where
             // operation. If this whole approval task is aborted while delivery
             // is waiting for its broker receipt, Drop still removes the sender.
             let _registration = ApprovalWaiterRegistration::new(&waiters_drain, &approval_id_str);
-            let m = InboxMessage {
-                id: MsgId::new(),
-                from: me.clone(),
-                kind: InboxKind::ApprovalRequest,
-                body: serde_json::json!({ "id": approval_id_str, "request": req.body }),
-                created_at: Utc::now(),
-                correlation_id: Some(run_id_appr.clone()),
-            };
+            let m = InboxMessage::new(
+                MsgId::new(),
+                me.clone(),
+                InboxKind::ApprovalRequest,
+                serde_json::json!({ "id": approval_id_str, "request": req.body }),
+            )
+            .with_correlation_id(run_id_appr.clone());
             let delivered = deliver_approval_request(
                 uplink_appr.deliver_control(&parent, m),
                 &waiters_drain,
@@ -1910,6 +1959,21 @@ where
     } else {
         Handled::LeaveAndDisconnect
     }
+}
+
+fn paired_run_allowed(
+    spec: &bamboo_subagent::RunSpec,
+    mode: bamboo_domain::PermissionMode,
+) -> bool {
+    spec.project_id.is_none()
+        && spec.permission_policy.as_ref().is_some_and(|p| {
+            !p.inherit_session_grants
+                && p.workspace_path.is_none()
+                && p.environment_lease.is_some()
+                && !p.effective_mode.is_empty()
+                && p.resolved_modes()
+                    .is_ok_and(|(_, effective)| effective == mode)
+        })
 }
 
 async fn reject_leased_run(
@@ -2109,6 +2173,7 @@ mod tests {
     use crate::proto::{BrokerFrame, ClientFrame};
     use crate::server::BrokerServer;
     use bamboo_subagent::{AskBody, AskMode};
+    use chrono::Utc;
     use futures_util::{SinkExt, StreamExt};
     use std::time::Duration;
     use tokio::net::TcpListener;
@@ -2155,10 +2220,7 @@ mod tests {
         core.deliver("panic-worker", &ask("parent", "panic"))
             .await
             .unwrap();
-        let me = AgentRef {
-            session_id: "panic-worker".into(),
-            role: None,
-        };
+        let me = AgentRef::session("panic-worker");
         let mut client = BrokerClient::connect(&endpoint, me.clone(), TOKEN)
             .await
             .unwrap();
@@ -2205,10 +2267,7 @@ mod tests {
         core.deliver("aborted-worker", &ask("parent", "hang"))
             .await
             .unwrap();
-        let me = AgentRef {
-            session_id: "aborted-worker".into(),
-            role: None,
-        };
+        let me = AgentRef::session("aborted-worker");
         let mut client = BrokerClient::connect(&endpoint, me.clone(), TOKEN)
             .await
             .unwrap();
@@ -2379,21 +2438,16 @@ mod tests {
     }
 
     fn ask(from: &str, q: &str) -> InboxMessage {
-        InboxMessage {
-            id: MsgId::new(),
-            from: AgentRef {
-                session_id: from.into(),
-                role: None,
-            },
-            kind: InboxKind::Ask,
-            body: serde_json::to_value(AskBody {
+        InboxMessage::new(
+            MsgId::new(),
+            AgentRef::session(from),
+            InboxKind::Ask,
+            serde_json::to_value(AskBody {
                 question: q.into(),
                 mode: AskMode::Query,
             })
             .unwrap(),
-            created_at: Utc::now(),
-            correlation_id: None,
-        }
+        )
     }
 
     fn duplicate_ask_pair(from: &str, question: &str) -> (InboxMessage, InboxMessage) {
@@ -2584,7 +2638,6 @@ mod tests {
     #[tokio::test]
     async fn queued_fenced_run_fails_worker_admission_after_slot_wait_and_replacement() {
         use crate::core::AuthenticatedHost;
-        use chrono::Utc;
 
         let dir = tempfile::tempdir().unwrap();
         let core = Arc::new(BrokerCore::new(dir.path()));
@@ -2655,17 +2708,15 @@ mod tests {
             }
         }
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let message = InboxMessage {
-            id: MsgId::new(),
-            from: AgentRef {
+        let message = InboxMessage::new(
+            MsgId::new(),
+            AgentRef {
                 session_id: "parent".into(),
                 role: Some("host".into()),
             },
-            kind: InboxKind::FencedRun,
-            body: serde_json::to_value(envelope).unwrap(),
-            created_at: Utc::now(),
-            correlation_id: None,
-        };
+            InboxKind::FencedRun,
+            serde_json::to_value(envelope).unwrap(),
+        );
         let handled = handle_run(
             &Probe(Arc::clone(&calls)),
             &me,
@@ -2680,10 +2731,41 @@ mod tests {
             CancellationToken::new(),
             CancellationToken::new(),
             true,
+            None,
         )
         .await;
         assert!(matches!(handled, Handled::LeaveAndDisconnect));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn paired_worker_requires_a_typed_matching_mode_and_lease() {
+        use bamboo_domain::PermissionMode;
+        let mut run:bamboo_subagent::RunSpec=serde_json::from_value(serde_json::json!({
+            "assignment":"paired job",
+            "permission_policy":{
+                "revision":1,"bypass_permissions":false,"session_id":"child","policy":{},
+                "requested_mode":"default","effective_mode":"plan",
+                "environment_lease":{
+                    "version":1,"actor_id":"child","activation_run_id":"a","execution_epoch":1,
+                    "admit_before":Utc::now()+chrono::Duration::minutes(2),
+                    "git_commit":"a".repeat(40),"content_sha256":"b".repeat(64),"workspace_relpath":"."
+                }
+            }
+        })).unwrap();
+        assert!(paired_run_allowed(&run, PermissionMode::Plan));
+        assert!(!paired_run_allowed(&run, PermissionMode::BypassPermissions));
+        run.permission_policy
+            .as_mut()
+            .unwrap()
+            .inherit_session_grants = true;
+        assert!(!paired_run_allowed(&run, PermissionMode::Plan));
+        run.permission_policy
+            .as_mut()
+            .unwrap()
+            .inherit_session_grants = false;
+        run.permission_policy.as_mut().unwrap().environment_lease = None;
+        assert!(!paired_run_allowed(&run, PermissionMode::Plan));
     }
 
     async fn serve_retry_run<E>(
@@ -2734,6 +2816,7 @@ mod tests {
                         fatal,
                         owner_loss,
                         false,
+                        None,
                     )
                     .await
                 }
@@ -2764,38 +2847,19 @@ mod tests {
             let server_task = tokio::spawn(async move {
                 let _ = server.serve(listener).await;
             });
-            let worker = AgentRef {
-                session_id: "retry-worker".into(),
-                role: None,
-            };
+            let worker = AgentRef::session("retry-worker");
             let run_id = MsgId::new();
-            let run = InboxMessage {
-                id: run_id.clone(),
-                from: AgentRef {
-                    session_id: "retry-parent".into(),
-                    role: None,
-                },
-                kind: InboxKind::Run,
-                body: serde_json::to_value(bamboo_subagent::RunSpec {
-                    assignment: "same-generation".into(),
-                    logical_session: None,
-                    project_id: None,
-                    reasoning_effort: None,
-                    permission_policy: None,
-                    messages: vec![],
+            let run = InboxMessage::new(
+                run_id.clone(),
+                AgentRef::session("retry-parent"),
+                InboxKind::Run,
+                serde_json::to_value(bamboo_subagent::RunSpec {
                     activation_run_id: Some("same-activation".into()),
                     execution_epoch: 1,
-                    forwarded_idle_drafts: false,
-                    forwarded_parent_work: false,
-                    session_peer_discovery: false,
-                    session_peer_send: false,
-                    initial_session_messages: Vec::new(),
-                    secrets: Default::default(),
+                    ..bamboo_subagent::RunSpec::new("same-generation")
                 })
                 .unwrap(),
-                created_at: Utc::now(),
-                correlation_id: None,
-            };
+            );
             core.deliver(&worker.session_id, &run).await.unwrap();
             let outcomes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let executor = Arc::new(RetryRunExecutor {
@@ -2843,37 +2907,18 @@ mod tests {
     #[tokio::test]
     async fn inbound_connection_loss_does_not_publish_cancelled_outcome_for_unacked_run() {
         let (endpoint, dir, core, connection) = start_single_connection().await;
-        let worker = AgentRef {
-            session_id: "inbound-loss-worker".into(),
-            role: None,
-        };
-        let run = InboxMessage {
-            id: MsgId::new(),
-            from: AgentRef {
-                session_id: "inbound-loss-parent".into(),
-                role: None,
-            },
-            kind: InboxKind::Run,
-            body: serde_json::to_value(bamboo_subagent::RunSpec {
-                assignment: "inbound-loss".into(),
-                logical_session: None,
-                project_id: None,
-                reasoning_effort: None,
-                permission_policy: None,
-                messages: vec![],
+        let worker = AgentRef::session("inbound-loss-worker");
+        let run = InboxMessage::new(
+            MsgId::new(),
+            AgentRef::session("inbound-loss-parent"),
+            InboxKind::Run,
+            serde_json::to_value(bamboo_subagent::RunSpec {
                 activation_run_id: Some("inbound-loss-activation".into()),
                 execution_epoch: 1,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
-                initial_session_messages: Vec::new(),
-                secrets: Default::default(),
+                ..bamboo_subagent::RunSpec::new("inbound-loss")
             })
             .unwrap(),
-            created_at: Utc::now(),
-            correlation_id: None,
-        };
+        );
         core.deliver(&worker.session_id, &run).await.unwrap();
         let outcomes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let uplink = test_run_uplink(&worker, &core, None, &outcomes);
@@ -2909,37 +2954,18 @@ mod tests {
         let server_task = tokio::spawn(async move {
             let _ = server.serve(listener).await;
         });
-        let worker = AgentRef {
-            session_id: "cancel-worker".into(),
-            role: None,
-        };
-        let run = InboxMessage {
-            id: MsgId::new(),
-            from: AgentRef {
-                session_id: "cancel-parent".into(),
-                role: None,
-            },
-            kind: InboxKind::Run,
-            body: serde_json::to_value(bamboo_subagent::RunSpec {
-                assignment: "explicit-parent-cancel".into(),
-                logical_session: None,
-                project_id: None,
-                reasoning_effort: None,
-                permission_policy: None,
-                messages: vec![],
+        let worker = AgentRef::session("cancel-worker");
+        let run = InboxMessage::new(
+            MsgId::new(),
+            AgentRef::session("cancel-parent"),
+            InboxKind::Run,
+            serde_json::to_value(bamboo_subagent::RunSpec {
                 activation_run_id: Some("cancel-activation".into()),
                 execution_epoch: 1,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
-                initial_session_messages: Vec::new(),
-                secrets: Default::default(),
+                ..bamboo_subagent::RunSpec::new("explicit-parent-cancel")
             })
             .unwrap(),
-            created_at: Utc::now(),
-            correlation_id: None,
-        };
+        );
         core.deliver(&worker.session_id, &run).await.unwrap();
         let outcomes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let started = Arc::new(tokio::sync::Notify::new());
@@ -3055,16 +3081,9 @@ mod tests {
         });
 
         // Orchestrator asks the worker and awaits the correlated reply.
-        let mut orch = BrokerClient::connect(
-            &endpoint,
-            AgentRef {
-                session_id: "orch".into(),
-                role: None,
-            },
-            TOKEN,
-        )
-        .await
-        .unwrap();
+        let mut orch = BrokerClient::connect(&endpoint, AgentRef::session("orch"), TOKEN)
+            .await
+            .unwrap();
         orch.subscribe().await.unwrap();
 
         let q = ask("orch", "are you up?");
@@ -3098,21 +3117,16 @@ mod tests {
     }
 
     async fn ask_mode(orch: &mut BrokerClient, to: &str, q: &str, mode: AskMode) -> String {
-        let msg = InboxMessage {
-            id: MsgId::new(),
-            from: AgentRef {
-                session_id: "orch2".into(),
-                role: None,
-            },
-            kind: InboxKind::Ask,
-            body: serde_json::to_value(AskBody {
+        let msg = InboxMessage::new(
+            MsgId::new(),
+            AgentRef::session("orch2"),
+            InboxKind::Ask,
+            serde_json::to_value(AskBody {
                 question: q.into(),
                 mode,
             })
             .unwrap(),
-            created_at: Utc::now(),
-            correlation_id: None,
-        };
+        );
         let qid = msg.id.clone();
         orch.deliver(to, msg).await.unwrap();
         loop {
@@ -3135,26 +3149,16 @@ mod tests {
         tokio::spawn(async move {
             let _ = serve_executor(
                 &worker_ep,
-                AgentRef {
-                    session_id: "agent".into(),
-                    role: None,
-                },
+                AgentRef::session("agent"),
                 TOKEN,
                 Arc::new(ContextReporter),
             )
             .await;
         });
 
-        let mut orch = BrokerClient::connect(
-            &endpoint,
-            AgentRef {
-                session_id: "orch2".into(),
-                role: None,
-            },
-            TOKEN,
-        )
-        .await
-        .unwrap();
+        let mut orch = BrokerClient::connect(&endpoint, AgentRef::session("orch2"), TOKEN)
+            .await
+            .unwrap();
         orch.subscribe().await.unwrap();
 
         // query never persists: context stays empty across queries.
@@ -3216,26 +3220,16 @@ mod tests {
         tokio::spawn(async move {
             let _ = serve_executor(
                 &worker_ep,
-                AgentRef {
-                    session_id: "worker".into(),
-                    role: None,
-                },
+                AgentRef::session("worker"),
                 TOKEN,
                 Arc::new(ParkOrEcho),
             )
             .await;
         });
 
-        let mut orch = BrokerClient::connect(
-            &endpoint,
-            AgentRef {
-                session_id: "orch".into(),
-                role: None,
-            },
-            TOKEN,
-        )
-        .await
-        .unwrap();
+        let mut orch = BrokerClient::connect(&endpoint, AgentRef::session("orch"), TOKEN)
+            .await
+            .unwrap();
         orch.subscribe().await.unwrap();
 
         // Probe round-trip first: confirms the worker is subscribed (an out-of-band
@@ -3346,26 +3340,16 @@ mod tests {
         tokio::spawn(async move {
             let _ = serve_executor(
                 &worker_ep,
-                AgentRef {
-                    session_id: "worker".into(),
-                    role: None,
-                },
+                AgentRef::session("worker"),
                 TOKEN,
                 slow_echo_for_worker,
             )
             .await;
         });
 
-        let mut orch = BrokerClient::connect(
-            &endpoint,
-            AgentRef {
-                session_id: "orch".into(),
-                role: None,
-            },
-            TOKEN,
-        )
-        .await
-        .unwrap();
+        let mut orch = BrokerClient::connect(&endpoint, AgentRef::session("orch"), TOKEN)
+            .await
+            .unwrap();
         orch.subscribe().await.unwrap();
 
         // Probe round-trip first so the worker is provably subscribed before we
@@ -3449,10 +3433,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = serve_executor(
                 &worker_ep,
-                AgentRef {
-                    session_id: "w".into(),
-                    role: None,
-                },
+                AgentRef::session("w"),
                 TOKEN,
                 Arc::new(ParkOrReportCtx),
             )
@@ -3460,16 +3441,9 @@ mod tests {
         });
 
         // `ask_mode` hardcodes `from = "orch2"`, so connect as that to receive replies.
-        let mut orch = BrokerClient::connect(
-            &endpoint,
-            AgentRef {
-                session_id: "orch2".into(),
-                role: None,
-            },
-            TOKEN,
-        )
-        .await
-        .unwrap();
+        let mut orch = BrokerClient::connect(&endpoint, AgentRef::session("orch2"), TOKEN)
+            .await
+            .unwrap();
         orch.subscribe().await.unwrap();
 
         // Probe (query): context starts empty + confirms subscription.
@@ -3480,21 +3454,16 @@ mod tests {
 
         // A STEER (which DOES persist) that gets cancelled — built manually to
         // capture its id for the cancel.
-        let steer = InboxMessage {
-            id: MsgId::new(),
-            from: AgentRef {
-                session_id: "orch2".into(),
-                role: None,
-            },
-            kind: InboxKind::Ask,
-            body: serde_json::to_value(AskBody {
+        let steer = InboxMessage::new(
+            MsgId::new(),
+            AgentRef::session("orch2"),
+            InboxKind::Ask,
+            serde_json::to_value(AskBody {
                 question: "park this steer".into(),
                 mode: AskMode::Steer,
             })
             .unwrap(),
-            created_at: Utc::now(),
-            correlation_id: None,
-        };
+        );
         let sid = steer.id.clone();
         orch.deliver("w", steer).await.unwrap();
         orch.cancel("w", &sid).await.unwrap();
@@ -3531,10 +3500,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = serve_executor(
                 &worker_ep,
-                AgentRef {
-                    session_id: "w".into(),
-                    role: None,
-                },
+                AgentRef::session("w"),
                 TOKEN,
                 Arc::new(EchoExecutor),
             )
@@ -3542,45 +3508,18 @@ mod tests {
         });
 
         // Parent subscribes, then delivers a Run to the worker.
-        let mut parent = BrokerClient::connect(
-            &endpoint,
-            AgentRef {
-                session_id: "orch".into(),
-                role: None,
-            },
-            TOKEN,
-        )
-        .await
-        .unwrap();
+        let mut parent = BrokerClient::connect(&endpoint, AgentRef::session("orch"), TOKEN)
+            .await
+            .unwrap();
         parent.subscribe().await.unwrap();
 
-        let spec = RunSpec {
-            assignment: "ping pong".into(),
-            logical_session: None,
-            project_id: None,
-            reasoning_effort: None,
-            permission_policy: None,
-            messages: vec![],
-            activation_run_id: None,
-            execution_epoch: 0,
-            forwarded_idle_drafts: false,
-            forwarded_parent_work: false,
-            session_peer_discovery: false,
-            session_peer_send: false,
-            initial_session_messages: Vec::new(),
-            secrets: Default::default(),
-        };
-        let run = InboxMessage {
-            id: MsgId::new(),
-            from: AgentRef {
-                session_id: "orch".into(),
-                role: None,
-            },
-            kind: InboxKind::Run,
-            body: serde_json::to_value(&spec).unwrap(),
-            created_at: Utc::now(),
-            correlation_id: None,
-        };
+        let spec = RunSpec::new("ping pong");
+        let run = InboxMessage::new(
+            MsgId::new(),
+            AgentRef::session("orch"),
+            InboxKind::Run,
+            serde_json::to_value(&spec).unwrap(),
+        );
         let run_id = run.id.clone();
         parent.deliver("w", run).await.unwrap();
 
@@ -3644,53 +3583,28 @@ mod tests {
         tokio::spawn(async move {
             let _ = serve_executor(
                 &worker_endpoint,
-                AgentRef {
-                    session_id: "nested-worker".into(),
-                    role: None,
-                },
+                AgentRef::session("nested-worker"),
                 TOKEN,
                 Arc::new(NestedCall),
             )
             .await;
         });
-        let mut parent = BrokerClient::connect(
-            &endpoint,
-            AgentRef {
-                session_id: "nested-parent".into(),
-                role: None,
-            },
-            TOKEN,
-        )
-        .await
-        .unwrap();
+        let mut parent =
+            BrokerClient::connect(&endpoint, AgentRef::session("nested-parent"), TOKEN)
+                .await
+                .unwrap();
         parent.subscribe().await.unwrap();
-        let run = InboxMessage {
-            id: MsgId::new(),
-            from: AgentRef {
-                session_id: "nested-parent".into(),
-                role: None,
-            },
-            kind: InboxKind::Run,
-            body: serde_json::to_value(bamboo_subagent::RunSpec {
-                assignment: "inspect owned child".into(),
-                logical_session: None,
-                project_id: None,
-                reasoning_effort: None,
-                permission_policy: None,
-                messages: vec![],
+        let run = InboxMessage::new(
+            MsgId::new(),
+            AgentRef::session("nested-parent"),
+            InboxKind::Run,
+            serde_json::to_value(bamboo_subagent::RunSpec {
                 activation_run_id: Some("nested-activation".into()),
                 execution_epoch: 1,
-                forwarded_idle_drafts: false,
-                forwarded_parent_work: false,
-                session_peer_discovery: false,
-                session_peer_send: false,
-                initial_session_messages: Vec::new(),
-                secrets: Default::default(),
+                ..bamboo_subagent::RunSpec::new("inspect owned child")
             })
             .unwrap(),
-            created_at: Utc::now(),
-            correlation_id: None,
-        };
+        );
         let run_id = run.id.clone();
         parent.deliver("nested-worker", run).await.unwrap();
         let request = tokio::time::timeout(Duration::from_secs(5), async {
@@ -3711,16 +3625,14 @@ mod tests {
         let result = serde_json::json!({"result":{
             "success":true,"result":"canonical-result","display_preference":null
         }});
-        let reply = |correlation_id| InboxMessage {
-            id: MsgId::new(),
-            from: AgentRef {
-                session_id: "nested-parent".into(),
-                role: None,
-            },
-            kind: InboxKind::SubAgentReply,
-            body: serde_json::json!({"id":id,"result":result.clone()}),
-            created_at: Utc::now(),
-            correlation_id: Some(correlation_id),
+        let reply = |correlation_id| {
+            InboxMessage::new(
+                MsgId::new(),
+                AgentRef::session("nested-parent"),
+                InboxKind::SubAgentReply,
+                serde_json::json!({"id":id,"result":result.clone()}),
+            )
+            .with_correlation_id(correlation_id)
         };
         parent
             .deliver("nested-worker", reply(MsgId::new()))
@@ -3759,10 +3671,7 @@ mod tests {
             Duration::from_secs(2),
             serve_executor_with_lifecycle(
                 &endpoint,
-                AgentRef {
-                    session_id: "idle-timeout-worker".into(),
-                    role: None,
-                },
+                AgentRef::session("idle-timeout-worker"),
                 TOKEN,
                 Arc::new(bamboo_subagent::EchoExecutor),
                 CancellationToken::new(),
@@ -3802,16 +3711,9 @@ mod tests {
         let (endpoint, _dir) = start().await;
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let mut parent = BrokerClient::connect(
-            &endpoint,
-            AgentRef {
-                session_id: "busy-parent".into(),
-                role: None,
-            },
-            TOKEN,
-        )
-        .await
-        .unwrap();
+        let mut parent = BrokerClient::connect(&endpoint, AgentRef::session("busy-parent"), TOKEN)
+            .await
+            .unwrap();
         parent.subscribe().await.unwrap();
         let request = ask("busy-parent", "held open");
         let request_id = request.id.clone();
@@ -3830,10 +3732,7 @@ mod tests {
             async move {
                 serve_executor_with_lifecycle(
                     &worker_endpoint,
-                    AgentRef {
-                        session_id: "busy-worker".into(),
-                        role: None,
-                    },
+                    AgentRef::session("busy-worker"),
                     TOKEN,
                     Arc::new(BlockingEcho { started, release }),
                     CancellationToken::new(),
@@ -4054,10 +3953,7 @@ mod tests {
         let request_id = request.id.clone();
         core.deliver("sync-block-worker", &request).await.unwrap();
 
-        let me = AgentRef {
-            session_id: "sync-block-worker".into(),
-            role: None,
-        };
+        let me = AgentRef::session("sync-block-worker");
         let mut client = BrokerClient::connect(&endpoint, me.clone(), TOKEN)
             .await
             .unwrap();
@@ -4142,10 +4038,7 @@ mod tests {
         core.deliver("dedupe-worker", &first).await.unwrap();
         core.deliver("dedupe-worker", &second).await.unwrap();
 
-        let me = AgentRef {
-            session_id: "dedupe-worker".into(),
-            role: None,
-        };
+        let me = AgentRef::session("dedupe-worker");
         let mut client = BrokerClient::connect(&endpoint, me.clone(), TOKEN)
             .await
             .unwrap();
@@ -4226,10 +4119,7 @@ mod tests {
             .await
             .unwrap();
 
-        let me = AgentRef {
-            session_id: "duplicate-disconnect-worker".into(),
-            role: None,
-        };
+        let me = AgentRef::session("duplicate-disconnect-worker");
         let mut client = BrokerClient::connect(&endpoint, me.clone(), TOKEN)
             .await
             .unwrap();
@@ -4310,10 +4200,7 @@ mod tests {
             .await
             .unwrap();
 
-        let me = AgentRef {
-            session_id: "duplicate-ack-failure-worker".into(),
-            role: None,
-        };
+        let me = AgentRef::session("duplicate-ack-failure-worker");
         let mut client = BrokerClient::connect(&endpoint, me.clone(), TOKEN)
             .await
             .unwrap();
@@ -4409,10 +4296,7 @@ mod tests {
         let (first, second) = duplicate_ask_pair("leave-parent", "leave twice");
         core.deliver("leave-worker", &first).await.unwrap();
 
-        let me = AgentRef {
-            session_id: "leave-worker".into(),
-            role: None,
-        };
+        let me = AgentRef::session("leave-worker");
         let mut client = BrokerClient::connect(&endpoint, me.clone(), TOKEN)
             .await
             .unwrap();
@@ -4517,10 +4401,7 @@ mod tests {
             }
         });
 
-        let me = AgentRef {
-            session_id: "wire-failure-worker".into(),
-            role: None,
-        };
+        let me = AgentRef::session("wire-failure-worker");
         let mut client = BrokerClient::connect(&endpoint, me.clone(), TOKEN)
             .await
             .unwrap();
@@ -4691,24 +4572,19 @@ mod tests {
             let _ = server.serve(listener).await;
         });
 
-        let me = AgentRef {
-            session_id: "approval-worker".into(),
-            role: None,
-        };
+        let me = AgentRef::session("approval-worker");
         let mut deliver = BrokerClient::connect(&endpoint, me.clone(), TOKEN)
             .await
             .unwrap();
         let waiters: ApprovalWaiters = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let (waiter_tx, waiter_rx) = tokio::sync::oneshot::channel();
         approval_waiters_lock(&waiters).insert("rejected".to_string(), waiter_tx);
-        let message = InboxMessage {
-            id: MsgId::new(),
-            from: me,
-            kind: InboxKind::ApprovalRequest,
-            body: serde_json::json!({ "id": "rejected", "request": {} }),
-            created_at: Utc::now(),
-            correlation_id: None,
-        };
+        let message = InboxMessage::new(
+            MsgId::new(),
+            me,
+            InboxKind::ApprovalRequest,
+            serde_json::json!({ "id": "rejected", "request": {} }),
+        );
         assert!(deliver_approval_request(
             deliver.deliver("full-parent", message),
             &waiters,
@@ -4756,10 +4632,7 @@ mod tests {
             std::future::pending::<()>().await;
         });
 
-        let me = AgentRef {
-            session_id: "approval-abort-worker".into(),
-            role: None,
-        };
+        let me = AgentRef::session("approval-abort-worker");
         let deliver = BrokerClient::connect(&endpoint, me.clone(), TOKEN)
             .await
             .unwrap();
@@ -4771,14 +4644,12 @@ mod tests {
             async move {
                 let mut deliver = deliver;
                 let _registration = ApprovalWaiterRegistration::new(&waiters, "delivery-wait");
-                let message = InboxMessage {
-                    id: MsgId::new(),
-                    from: me,
-                    kind: InboxKind::ApprovalRequest,
-                    body: serde_json::json!({ "id": "delivery-wait", "request": {} }),
-                    created_at: Utc::now(),
-                    correlation_id: None,
-                };
+                let message = InboxMessage::new(
+                    MsgId::new(),
+                    me,
+                    InboxKind::ApprovalRequest,
+                    serde_json::json!({ "id": "delivery-wait", "request": {} }),
+                );
                 deliver_approval_request(
                     deliver.deliver("silent-parent", message),
                     &waiters,
@@ -4864,10 +4735,7 @@ mod tests {
         let worker = tokio::spawn(async move {
             serve_executor_with_shutdown(
                 &worker_ep,
-                AgentRef {
-                    session_id: "worker".into(),
-                    role: None,
-                },
+                AgentRef::session("worker"),
                 TOKEN,
                 Arc::new(SlowEcho),
                 worker_shutdown,
@@ -4875,16 +4743,9 @@ mod tests {
             .await
         });
 
-        let mut orch = BrokerClient::connect(
-            &endpoint,
-            AgentRef {
-                session_id: "orch".into(),
-                role: None,
-            },
-            TOKEN,
-        )
-        .await
-        .unwrap();
+        let mut orch = BrokerClient::connect(&endpoint, AgentRef::session("orch"), TOKEN)
+            .await
+            .unwrap();
         orch.subscribe().await.unwrap();
 
         // Probe round-trip so the worker is provably subscribed before the
@@ -4935,10 +4796,7 @@ mod tests {
         let worker = tokio::spawn(async move {
             serve_executor_with_shutdown(
                 &worker_ep,
-                AgentRef {
-                    session_id: "idle".into(),
-                    role: None,
-                },
+                AgentRef::session("idle"),
                 TOKEN,
                 Arc::new(bamboo_subagent::EchoExecutor),
                 worker_shutdown,
@@ -4947,16 +4805,9 @@ mod tests {
         });
 
         // Prove it's up (subscribed) with a probe round-trip.
-        let mut orch = BrokerClient::connect(
-            &endpoint,
-            AgentRef {
-                session_id: "orch".into(),
-                role: None,
-            },
-            TOKEN,
-        )
-        .await
-        .unwrap();
+        let mut orch = BrokerClient::connect(&endpoint, AgentRef::session("orch"), TOKEN)
+            .await
+            .unwrap();
         orch.subscribe().await.unwrap();
         let probe = ask("orch", "ping");
         orch.deliver("idle", probe).await.unwrap();
@@ -4998,16 +4849,9 @@ mod tests {
         let _w2 = join(&endpoint, "w2", "gpu-pool").await;
         let _w3 = join(&endpoint, "w3", "cpu-pool").await;
 
-        let mut q = BrokerClient::connect(
-            &endpoint,
-            AgentRef {
-                session_id: "orch".into(),
-                role: None,
-            },
-            TOKEN,
-        )
-        .await
-        .unwrap();
+        let mut q = BrokerClient::connect(&endpoint, AgentRef::session("orch"), TOKEN)
+            .await
+            .unwrap();
 
         let mut gpu = q.list_connected("gpu-pool").await.unwrap();
         gpu.sort();

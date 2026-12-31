@@ -1,5 +1,7 @@
 //! Supported complete-send routes over temporary canonical Inbox data only.
 
+#[path = "scoped_session_messaging/current_user.rs"]
+mod current_user;
 #[path = "scoped_session_messaging/host_scope.rs"]
 mod host_scope;
 
@@ -13,7 +15,7 @@ use bamboo_agent_core::tools::{
     ExecutingSupervisorObservation, Tool, ToolClass, ToolCtx, ToolExecutionContext, ToolExecutor,
     ToolOutcome,
 };
-use bamboo_agent_core::{FunctionCall, Session, Storage, ToolCall};
+use bamboo_agent_core::{Session, Storage, ToolCall};
 use bamboo_domain::{
     SessionActivationDisposition, SessionActivationError, SessionActivationPort,
     SessionCallerReference, SessionInboxLimits, SessionInboxPort, SessionMessageDeliveryIntent,
@@ -70,7 +72,7 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+        let store = SessionStoreV2::shared_for_test(home.path()).await;
         let mut root = Session::new("same-tree-root", "model");
         root.set_project_id_meta("project-a");
         let mut sender = Session::new_child_of("same-tree-sender", &root, "model", "sender");
@@ -168,11 +170,7 @@ impl Fixture {
                 .await
                 .unwrap();
         }
-        self.store
-            .load_session(&receipt.session_id)
-            .await
-            .unwrap()
-            .unwrap()
+        self.store.expect_session(&receipt.session_id).await
     }
 }
 
@@ -608,14 +606,7 @@ async fn scoped_send_remains_mutating_permission_gated_and_plan_refused() {
         )),
         tool.clone(),
     );
-    let call = ToolCall {
-        id: "denied-send".into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "session_message".into(),
-            arguments: args.to_string(),
-        },
-    };
+    let call = ToolCall::function("denied-send", "session_message", args.to_string());
     let mut ctx = ToolExecutionContext::none(&call.id);
     ctx.session_id = Some(&fixture.sender.id);
     assert!(overlay.execute_with_context(&call, ctx).await.is_err());
@@ -686,14 +677,7 @@ async fn unknown_outcome_and_invalid_request_do_not_mint_admission_or_a_new_oper
 }
 
 fn send_call(id: &str, args: &Value) -> ToolCall {
-    ToolCall {
-        id: id.into(),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "session_message".into(),
-            arguments: args.to_string(),
-        },
-    }
+    ToolCall::function(id, "session_message", args.to_string())
 }
 
 #[tokio::test]
@@ -909,6 +893,22 @@ async fn scoped_sender_configless_and_opaque_permission_bases_fail_without_deliv
         Arc::new(OpaqueAllow),
     ];
     for base in bases {
+        let peer_tools = OverlayToolExecutor::new(base.clone(), Arc::new(fixture.tool()));
+        let reply = send_call(
+            "configless-reply",
+            &json!({
+                "action":"reply", "scope":"current_user", "target_session_id":fixture.recipient.id,
+                "reply_to":"peer-message", "operation_id":"peer-answer", "message":"reviewed",
+                "delivery_intent":"queue_only"
+            }),
+        );
+        let mut ctx = ToolExecutionContext::none(&reply.id);
+        ctx.session_id = Some(&fixture.sender.id);
+        let error = peer_tools
+            .execute_with_context(&reply, ctx)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("permission_config_unsupported"));
         let tools = OverlayToolExecutor::new(
             base,
             Arc::new(

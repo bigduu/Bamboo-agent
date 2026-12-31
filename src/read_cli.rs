@@ -35,11 +35,7 @@ pub async fn skills_list(data_dir: Option<PathBuf>) -> anyhow::Result<()> {
 
     // Same construction the server uses (app_state/init.rs), minus project-local
     // and mode-specific discovery — this is the global surface.
-    let store = SkillStore::new(SkillStoreConfig {
-        skills_dir: skills_dir.clone(),
-        project_dir: None,
-        active_mode: None,
-    });
+    let store = SkillStore::new(SkillStoreConfig::for_directory(skills_dir.clone()));
     let skills = store.list_skills(None, true).await;
 
     if skills.is_empty() {

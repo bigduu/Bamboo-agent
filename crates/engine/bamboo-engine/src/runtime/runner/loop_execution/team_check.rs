@@ -421,6 +421,7 @@ pub(super) async fn host_tool(
             ..Default::default()
         },
         tool_dispatch: round::RoundToolDispatch {
+            peer_reply: None,
             host_tool_origin: Some(origin),
             desktop_error: None,
             reads: Vec::new(),
@@ -522,17 +523,13 @@ async fn reissue(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_agent_core::tools::FunctionSchema;
 
     fn schema(name: &str) -> ToolSchema {
-        ToolSchema {
-            schema_type: "function".into(),
-            function: FunctionSchema {
-                name: name.into(),
-                description: "custom, preserved".into(),
-                parameters: json!({"type":"object","required":["file_path"]}),
-            },
-        }
+        ToolSchema::function(
+            name,
+            "custom, preserved",
+            json!({"type":"object","required":["file_path"]}),
+        )
     }
 
     #[test]
@@ -598,18 +595,17 @@ mod tests {
 
     #[tokio::test]
     async fn failed_read_keeps_the_catalog_scoped_but_never_supplies_a_report() {
-        use bamboo_domain::{FunctionCall, Message, ToolCall};
+        use bamboo_domain::{Message, ToolCall};
         let mut child = Session::new_child("member", "parent", "model", "Member");
         child.set_host_run_id("run");
         let work = if cfg!(windows) { "C:/work" } else { "/work" };
         child.set_workspace_path_meta(work);
-        let call = |path: &str| ToolCall {
-            id: "read".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "Read".into(),
-                arguments: json!({"file_path":format!("{work}/{path}")}).to_string(),
-            },
+        let call = |path: &str| {
+            ToolCall::function(
+                "read",
+                "Read",
+                json!({"file_path":format!("{work}/{path}")}).to_string(),
+            )
         };
         child.add_message(Message::user("Only read a.log"));
         child.add_message(Message::assistant("", Some(vec![call("typo/a.log")])));
@@ -688,18 +684,11 @@ mod tests {
 
     #[test]
     fn report_replacement_needs_the_first_complete_read_of_a_live_direct_member() {
-        use bamboo_domain::{FunctionCall, Message, ToolCall};
+        use bamboo_domain::{Message, ToolCall};
         let call = |id: &str, name: &str, args: Value| {
             Message::assistant(
                 "",
-                Some(vec![ToolCall {
-                    id: id.into(),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: name.into(),
-                        arguments: args.to_string(),
-                    },
-                }]),
+                Some(vec![ToolCall::function(id, name, args.to_string())]),
             )
         };
         let mut parent = Session::new("parent", "model");

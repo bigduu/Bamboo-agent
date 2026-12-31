@@ -18,8 +18,8 @@ fn validate_env_input(entry: &EnvVarInput) -> Result<(), AppError> {
     if let Some(value) = entry.value.as_deref() {
         validate_env_var_value(value)?;
         if bamboo_config::patch::is_masked_api_key(value) {
-            return Err(AppError::BadRequest(
-                "environment variable value must not be a mask".to_string(),
+            return Err(AppError::bad_request(
+                "environment variable value must not be a mask",
             ));
         }
     }
@@ -29,17 +29,14 @@ fn validate_env_input(entry: &EnvVarInput) -> Result<(), AppError> {
 fn resolve_env_secret_change(entry: &EnvVarInput) -> Result<Option<CredentialAction>, AppError> {
     if !entry.secret {
         if entry.credential_change.is_some() {
-            return Err(AppError::BadRequest(
-                "credential_change is valid only for secret environment variables".to_string(),
+            return Err(AppError::bad_request(
+                "credential_change is valid only for secret environment variables",
             ));
         }
         return Ok(None);
     }
     if entry.credential_change.is_some() && entry.value.is_some() {
-        return Err(AppError::BadRequest(
-            "secret environment variables must use either credential_change or the legacy value field, not both"
-                .to_string(),
-        ));
+        return Err(AppError::bad_request("secret environment variables must use either credential_change or the legacy value field, not both"));
     }
     let change = match entry.credential_change.as_ref() {
         Some(action) => {
@@ -97,9 +94,7 @@ fn env_mutation_response(
     section: Option<bamboo_config::SectionEnvelope<serde_json::Value>>,
 ) -> Result<HttpResponse, AppError> {
     let section = section.ok_or_else(|| {
-        AppError::InternalError(anyhow::anyhow!(
-            "env mutation completed without a typed section envelope"
-        ))
+        anyhow::anyhow!("env mutation completed without a typed section envelope")
     })?;
     Ok(HttpResponse::Ok().json(env_response(
         updated,
@@ -148,10 +143,7 @@ pub async fn upsert_env_var(
                     match secret_change {
                         Some(CredentialAction::Keep) => {
                             if !existing.secret {
-                                return Err(AppError::BadRequest(
-                                    "converting a plain environment variable to secret requires replace"
-                                        .to_string(),
-                                ));
+                                return Err(AppError::bad_request("converting a plain environment variable to secret requires replace"));
                             }
                             existing.value.clear();
                         }
@@ -168,10 +160,7 @@ pub async fn upsert_env_var(
                                 existing.configured = !value.is_empty();
                                 existing.value = value;
                             } else if existing.secret {
-                                return Err(AppError::BadRequest(
-                                    "converting a secret environment variable to plain requires an explicit value"
-                                        .to_string(),
-                                ));
+                                return Err(AppError::bad_request("converting a secret environment variable to plain requires an explicit value"));
                             }
                         }
                     }
@@ -182,9 +171,7 @@ pub async fn upsert_env_var(
                     let value = match secret_change {
                         Some(CredentialAction::Replace { value }) => value,
                         Some(CredentialAction::Keep | CredentialAction::Clear) => {
-                            return Err(AppError::BadRequest(
-                                "a new secret environment variable requires replace".to_string(),
-                            ));
+                            return Err(AppError::bad_request("a new secret environment variable requires replace"));
                         }
                         None => req.value.unwrap_or_default(),
                     };
@@ -244,28 +231,20 @@ pub async fn replace_env_vars(
                 let (value, configured) = match secret_change {
                     Some(CredentialAction::Keep) => {
                         let Some(current) = existing.filter(|current| current.secret) else {
-                            return Err(AppError::BadRequest(
-                                "a new or newly-secret environment variable requires replace"
-                                    .to_string(),
-                            ));
+                            return Err(AppError::bad_request("a new or newly-secret environment variable requires replace"));
                         };
                         (String::new(), current.configured)
                     }
                     Some(CredentialAction::Replace { value }) => (value, true),
                     Some(CredentialAction::Clear) => {
                         if existing.is_none() {
-                            return Err(AppError::BadRequest(
-                                "a new secret environment variable requires replace".to_string(),
-                            ));
+                            return Err(AppError::bad_request("a new secret environment variable requires replace"));
                         }
                         (String::new(), false)
                     }
                     None => {
                         if existing.is_some_and(|current| current.secret) && entry.value.is_none() {
-                            return Err(AppError::BadRequest(
-                                "converting a secret environment variable to plain requires an explicit value"
-                                    .to_string(),
-                            ));
+                            return Err(AppError::bad_request("converting a secret environment variable to plain requires an explicit value"));
                         }
                         let value = entry.value
                             .or_else(|| existing.map(|current| current.value.clone()))
@@ -327,7 +306,9 @@ pub async fn delete_env_var(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_http::TestApp as _;
     use actix_web::{http::StatusCode, test, App};
+    use bamboo_infrastructure::test_support::within_secs;
 
     fn encryption_test_lock() -> &'static tokio::sync::Mutex<()> {
         static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
@@ -338,7 +319,7 @@ mod tests {
     async fn bulk_checks_duplicates_then_all_values_before_secret_actions() {
         let _serial = encryption_test_lock().lock().await;
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let invalid = serde_json::json!({
             "name": "TOKEN", "secret": true,
             "credential_change": {"action": "replace", "value": " "}
@@ -374,7 +355,7 @@ mod tests {
     async fn bulk_rejects_whitespace_without_consuming_the_revision_and_clears_on_empty() {
         let _serial = encryption_test_lock().lock().await;
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let app = test::init_service(
             App::new()
                 .app_data(state)
@@ -383,13 +364,13 @@ mod tests {
         )
         .await;
         let replace = |revision: u64, value: &str| {
-            test::TestRequest::put()
-                .uri("/env-vars")
-                .set_json(serde_json::json!({
+            crate::test_http::put_json(
+                "/env-vars",
+                serde_json::json!({
                     "expected_revision": revision,
                     "entries": [{"name": "TOKEN", "secret": true, "value": value}]
-                }))
-                .to_request()
+                }),
+            )
         };
 
         let created = test::call_service(&app, replace(0, "sample-value")).await;
@@ -434,7 +415,7 @@ mod tests {
     async fn api_redacts_secret_rejects_masks_and_returns_stale_cas_as_conflict() {
         let _serial = encryption_test_lock().lock().await;
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let app = test::init_service(
             App::new()
                 .app_data(state.clone())
@@ -444,11 +425,10 @@ mod tests {
         )
         .await;
 
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/env-vars")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/env-vars",
+                serde_json::json!({
                     "expected_revision": 0,
                     "name": "TOKEN",
                     "credential_change": {
@@ -456,10 +436,9 @@ mod tests {
                         "value": "super-secret-value"
                     },
                     "secret": true
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::OK);
         let body: serde_json::Value = test::read_body_json(response).await;
         assert_eq!(body["revision"], 1);
@@ -475,24 +454,22 @@ mod tests {
         assert!(!rendered.contains("****"));
 
         let mut metadata_feed = state.account_sink.subscribe();
-        let metadata = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/env-vars")
-                .set_json(serde_json::json!({
+        let metadata = app
+            .post_json(
+                "/env-vars",
+                serde_json::json!({
                     "expected_revision": 1,
                     "name": "TOKEN",
                     "secret": true,
                     "description": "metadata only"
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(metadata.status(), StatusCode::OK);
         let metadata: serde_json::Value = test::read_body_json(metadata).await;
         assert_eq!(metadata["revision"], 2);
         assert_eq!(metadata["entries"][0]["configured"], true);
-        let metadata_event = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let metadata_event = within_secs(2, async {
             loop {
                 let event = metadata_feed.recv().await.unwrap();
                 if matches!(
@@ -504,8 +481,7 @@ mod tests {
                 }
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert!(matches!(
             metadata_event.event,
             bamboo_agent_core::AgentEvent::ConfigChanged { ref section, revision: 2 }
@@ -513,19 +489,17 @@ mod tests {
         ));
 
         let mut no_op_feed = state.account_sink.subscribe();
-        let no_op = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/env-vars")
-                .set_json(serde_json::json!({
+        let no_op = app
+            .post_json(
+                "/env-vars",
+                serde_json::json!({
                     "expected_revision": 2,
                     "name": "TOKEN",
                     "secret": true,
                     "description": "metadata only"
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(no_op.status(), StatusCode::OK);
         let no_op: serde_json::Value = test::read_body_json(no_op).await;
         assert_eq!(no_op["revision"], 2);
@@ -550,134 +524,118 @@ mod tests {
         );
 
         for value in [None, Some("plain loser")] {
-            let stale = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri("/env-vars")
-                    .set_json(serde_json::json!({
+            let stale = app
+                .post_json(
+                    "/env-vars",
+                    serde_json::json!({
                         "expected_revision": 1,
                         "name": "TOKEN",
                         "value": value,
                         "secret": value.is_none(),
                         "description": "stale metadata"
-                    }))
-                    .to_request(),
-            )
-            .await;
+                    }),
+                )
+                .await;
             assert_eq!(stale.status(), StatusCode::CONFLICT);
         }
 
-        let bulk = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/env-vars/replace")
-                .set_json(serde_json::json!({
+        let bulk = app
+            .post_json(
+                "/env-vars/replace",
+                serde_json::json!({
                     "expected_revision": 2,
                     "entries": [{
                         "name": "TOKEN", "secret": true,
                         "description": "bulk metadata"
                     }]
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(bulk.status(), StatusCode::OK);
         let bulk: serde_json::Value = test::read_body_json(bulk).await;
         assert_eq!(bulk["revision"], 3);
         assert_eq!(bulk["entries"][0]["configured"], true);
 
-        let stale = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/env-vars")
-                .set_json(serde_json::json!({
+        let stale = app
+            .post_json(
+                "/env-vars",
+                serde_json::json!({
                     "expected_revision": 1,
                     "name": "TOKEN",
                     "value": "loser",
                     "secret": true
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(stale.status(), StatusCode::CONFLICT);
 
-        let missing_new = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/env-vars")
-                .set_json(serde_json::json!({
+        let missing_new = app
+            .post_json(
+                "/env-vars",
+                serde_json::json!({
                     "expected_revision": 3,
                     "name": "NEW_TOKEN",
                     "secret": true
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(missing_new.status(), StatusCode::BAD_REQUEST);
 
         for field in ["credential_ref", "configured", "value_encrypted"] {
-            let spoof = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri("/env-vars")
-                    .set_json(serde_json::json!({
+            let spoof = app
+                .post_json(
+                    "/env-vars",
+                    serde_json::json!({
                         "expected_revision": 3,
                         "name": "TOKEN",
                         "secret": true,
                         (field): "spoof"
-                    }))
-                    .to_request(),
-            )
-            .await;
+                    }),
+                )
+                .await;
             assert_eq!(spoof.status(), StatusCode::BAD_REQUEST, "{field}");
         }
 
-        let masked = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/env-vars")
-                .set_json(serde_json::json!({
+        let masked = app
+            .post_json(
+                "/env-vars",
+                serde_json::json!({
                     "expected_revision": 3,
                     "name": "TOKEN",
                     "value": "****...****",
                     "secret": true
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(masked.status(), StatusCode::BAD_REQUEST);
 
-        let clear = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/env-vars")
-                .set_json(serde_json::json!({
+        let clear = app
+            .post_json(
+                "/env-vars",
+                serde_json::json!({
                     "expected_revision": 3,
                     "name": "TOKEN",
                     "credential_change": {"action": "clear"},
                     "secret": true
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(clear.status(), StatusCode::OK);
         let clear: serde_json::Value = test::read_body_json(clear).await;
         assert_eq!(clear["revision"], 4);
         assert_eq!(clear["entries"][0]["configured"], false);
 
-        let non_secret_create = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/env-vars")
-                .set_json(serde_json::json!({
+        let non_secret_create = app
+            .post_json(
+                "/env-vars",
+                serde_json::json!({
                     "expected_revision": 4,
                     "name": "PUBLIC_VALUE",
                     "value": "one",
                     "secret": false
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         let non_secret_status = non_secret_create.status();
         let non_secret_create: serde_json::Value = test::read_body_json(non_secret_create).await;
         assert_eq!(
@@ -687,46 +645,41 @@ mod tests {
         );
         assert_eq!(non_secret_create["revision"], 5);
 
-        let non_secret_update = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/env-vars")
-                .set_json(serde_json::json!({
+        let non_secret_update = app
+            .post_json(
+                "/env-vars",
+                serde_json::json!({
                     "expected_revision": 5,
                     "name": "PUBLIC_VALUE",
                     "value": "two",
                     "secret": false
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(non_secret_update.status(), StatusCode::OK);
         let non_secret_update: serde_json::Value = test::read_body_json(non_secret_update).await;
         assert_eq!(non_secret_update["revision"], 6);
 
-        let invalid_plain_to_secret_keep = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/env-vars")
-                .set_json(serde_json::json!({
+        let invalid_plain_to_secret_keep = app
+            .post_json(
+                "/env-vars",
+                serde_json::json!({
                     "expected_revision": 6,
                     "name": "PUBLIC_VALUE",
                     "secret": true,
                     "credential_change": {"action": "keep"}
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(
             invalid_plain_to_secret_keep.status(),
             StatusCode::BAD_REQUEST
         );
 
-        let convert_to_secret = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/env-vars")
-                .set_json(serde_json::json!({
+        let convert_to_secret = app
+            .post_json(
+                "/env-vars",
+                serde_json::json!({
                     "expected_revision": 6,
                     "name": "PUBLIC_VALUE",
                     "secret": true,
@@ -734,43 +687,38 @@ mod tests {
                         "action": "replace",
                         "value": "converted-secret"
                     }
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(convert_to_secret.status(), StatusCode::OK);
         let convert_to_secret: serde_json::Value = test::read_body_json(convert_to_secret).await;
         assert_eq!(convert_to_secret["revision"], 7);
         assert!(convert_to_secret["entries"][1].get("value").is_none());
         assert!(!convert_to_secret.to_string().contains("converted-secret"));
 
-        let unsafe_secret_to_plain = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/env-vars")
-                .set_json(serde_json::json!({
+        let unsafe_secret_to_plain = app
+            .post_json(
+                "/env-vars",
+                serde_json::json!({
                     "expected_revision": 7,
                     "name": "PUBLIC_VALUE",
                     "secret": false
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(unsafe_secret_to_plain.status(), StatusCode::BAD_REQUEST);
 
-        let convert_to_plain = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/env-vars")
-                .set_json(serde_json::json!({
+        let convert_to_plain = app
+            .post_json(
+                "/env-vars",
+                serde_json::json!({
                     "expected_revision": 7,
                     "name": "PUBLIC_VALUE",
                     "secret": false,
                     "value": "public-after-secret"
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(convert_to_plain.status(), StatusCode::OK);
         let convert_to_plain: serde_json::Value = test::read_body_json(convert_to_plain).await;
         assert_eq!(convert_to_plain["revision"], 8);
@@ -790,9 +738,9 @@ mod tests {
     async fn stale_full_replace_clears_omitted_durable_secret_and_credential_record() {
         let _serial = encryption_test_lock().lock().await;
         let dir = tempfile::tempdir().unwrap();
-        let mut stale = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut stale = AppState::for_test(dir.path()).await;
         stale.stop_config_watcher_for_test();
-        let writer = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let writer = AppState::for_test(dir.path()).await;
         writer
             .update_env_var_credentials(
                 0,
@@ -800,13 +748,8 @@ mod tests {
                 false,
                 |config| {
                     config.env_vars.push(EnvVarEntry {
-                        name: "EXTERNAL_SECRET".to_string(),
-                        value: "external-secret-value".to_string(),
-                        secret: true,
-                        value_encrypted: None,
-                        credential_ref: None,
                         configured: true,
-                        description: None,
+                        ..EnvVarEntry::inline("EXTERNAL_SECRET", "external-secret-value", true)
                     });
                     Ok(())
                 },
@@ -822,21 +765,19 @@ mod tests {
                 .route("/env-vars/replace", web::post().to(replace_env_vars)),
         )
         .await;
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/env-vars/replace")
-                .set_json(serde_json::json!({
+        let response = app
+            .post_json(
+                "/env-vars/replace",
+                serde_json::json!({
                     "expected_revision": 1,
                     "entries": [{
                         "name": "PUBLIC_VALUE",
                         "value": "public",
                         "secret": false
                     }]
-                }))
-                .to_request(),
-        )
-        .await;
+                }),
+            )
+            .await;
         assert_eq!(response.status(), StatusCode::OK);
         let body: serde_json::Value = test::read_body_json(response).await;
         assert_eq!(body["revision"], 2);
@@ -861,7 +802,7 @@ mod tests {
     async fn stale_process_get_pairs_latest_env_section_with_same_credential_generation() {
         let _serial = encryption_test_lock().lock().await;
         let dir = tempfile::tempdir().unwrap();
-        let writer = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let writer = AppState::for_test(dir.path()).await;
         writer
             .update_env_var_credentials(
                 0,
@@ -869,20 +810,15 @@ mod tests {
                 false,
                 |config| {
                     config.env_vars.push(EnvVarEntry {
-                        name: "TOKEN".to_string(),
-                        value: "first-generation-secret".to_string(),
-                        secret: true,
-                        value_encrypted: None,
-                        credential_ref: None,
                         configured: true,
-                        description: None,
+                        ..EnvVarEntry::inline("TOKEN", "first-generation-secret", true)
                     });
                     Ok(())
                 },
             )
             .await
             .unwrap();
-        let mut stale = AppState::new(dir.path().to_path_buf()).await.unwrap();
+        let mut stale = AppState::for_test(dir.path()).await;
         stale.stop_config_watcher_for_test();
         assert_eq!(stale.config.read().await.env_vars.len(), 1);
 
@@ -906,11 +842,7 @@ mod tests {
                 .route("/env-vars", web::get().to(list_env_vars)),
         )
         .await;
-        let body: serde_json::Value = test::call_and_read_body_json(
-            &app,
-            test::TestRequest::get().uri("/env-vars").to_request(),
-        )
-        .await;
+        let body: serde_json::Value = app.get_json("/env-vars").await;
         assert_eq!(body["revision"], 2);
         assert_eq!(body["section"]["revision"], 2);
         assert_eq!(body["credential_health"]["revision"], 2);
@@ -922,7 +854,7 @@ mod tests {
     async fn cancelled_caller_finishes_once_and_old_revision_retry_cannot_replay() {
         let _serial = encryption_test_lock().lock().await;
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let mut feed = state.account_sink.subscribe();
         let worker_state = state.clone();
         let caller = tokio::spawn(async move {
@@ -933,13 +865,8 @@ mod tests {
                     false,
                     |config| {
                         config.env_vars.push(EnvVarEntry {
-                            name: "TOKEN".to_string(),
-                            value: "cancel-safe".to_string(),
-                            secret: true,
-                            value_encrypted: None,
-                            credential_ref: None,
                             configured: true,
-                            description: None,
+                            ..EnvVarEntry::inline("TOKEN", "cancel-safe", true)
                         });
                         Ok(())
                     },
@@ -956,7 +883,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(state.credential_store.revision().unwrap(), 1);
-        let event = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let event = within_secs(2, async {
             loop {
                 let event = feed.recv().await.unwrap();
                 if matches!(
@@ -968,8 +895,7 @@ mod tests {
                 }
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert!(matches!(
             event.event,
             bamboo_agent_core::AgentEvent::ConfigChanged { ref section, revision: 1 }
@@ -1009,7 +935,7 @@ mod tests {
     async fn committed_env_write_preserves_external_root_bytes_without_cross_section_adoption() {
         let _serial = encryption_test_lock().lock().await;
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let baseline_seq = state.account_sink.latest_seq();
         bamboo_config::set_env_transaction_test_hook(|data_dir| {
             let path = data_dir.join("config.json");
@@ -1030,13 +956,8 @@ mod tests {
                 false,
                 |config| {
                     config.env_vars.push(EnvVarEntry {
-                        name: "TOKEN".to_string(),
-                        value: "secret".to_string(),
-                        secret: true,
-                        value_encrypted: None,
-                        credential_ref: None,
                         configured: true,
-                        description: None,
+                        ..EnvVarEntry::inline("TOKEN", "secret", true)
                     });
                     Ok(())
                 },
@@ -1080,7 +1001,7 @@ mod tests {
     async fn post_manifest_section_rebase_returns_and_publishes_actual_revision() {
         let _serial = encryption_test_lock().lock().await;
         let dir = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let state = AppState::test_data(dir.path()).await;
         let baseline_seq = state.account_sink.latest_seq();
         bamboo_config::set_env_transaction_test_hook(|data_dir| {
             let path = data_dir.join("env.json");
@@ -1104,13 +1025,9 @@ mod tests {
                 false,
                 |config| {
                     config.env_vars.push(EnvVarEntry {
-                        name: "TOKEN".to_string(),
-                        value: "transaction-secret".to_string(),
-                        secret: true,
-                        value_encrypted: None,
-                        credential_ref: None,
                         configured: true,
                         description: Some("transaction generation".to_string()),
+                        ..EnvVarEntry::inline("TOKEN", "transaction-secret", true)
                     });
                     Ok(())
                 },

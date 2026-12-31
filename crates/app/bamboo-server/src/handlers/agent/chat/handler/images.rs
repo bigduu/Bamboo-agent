@@ -1,5 +1,5 @@
-use crate::error::ResponseResult;
-use actix_web::{web, HttpResponse};
+use crate::error::{json_error, ResponseResult};
+use actix_web::{http::StatusCode, web};
 
 use crate::app_state::AppState;
 use bamboo_agent_core::Session;
@@ -48,13 +48,11 @@ pub(super) async fn construct_user_message(
             {
                 Ok(result) => result,
                 Err(error) => {
-                    return Err(HttpResponse::BadRequest()
-                        .json(serde_json::json!({
-                            "error": crate::error::error_value(format!(
-                                "Failed to store image attachment: {error}"
-                            ))
-                        }))
-                        .into());
+                    return Err(json_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("Failed to store image attachment: {error}"),
+                    )
+                    .into());
                 }
             };
             parts.push(ContentPart::ImageUrl {
@@ -82,12 +80,8 @@ pub(super) async fn construct_native_envelope(
     let user = construct_user_message(state, session, message, request.images.as_deref()).await?;
     let mut envelope =
         bamboo_domain::SessionMessageEnvelope::user_input(&session.id, &user.content);
-    envelope.id = bamboo_domain::SessionMessageId::parse(user.id).map_err(|e| {
-        crate::error::json_error(
-            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-            e.to_string(),
-        )
-    })?;
+    envelope.id = bamboo_domain::SessionMessageId::parse(user.id)
+        .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     envelope.created_at = user.created_at;
     envelope.body =
         bamboo_domain::SessionMessageBody::Content(bamboo_domain::SessionMessageContent {
@@ -96,9 +90,9 @@ pub(super) async fn construct_native_envelope(
             skill_request: data,
             root_orchestration_prompt: None,
         });
-    envelope.validate().map_err(|e| {
-        crate::error::json_error(actix_web::http::StatusCode::BAD_REQUEST, e.to_string())
-    })?;
+    envelope
+        .validate()
+        .map_err(|e| json_error(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(envelope)
 }
 
@@ -109,7 +103,7 @@ mod tests {
     #[actix_web::test]
     async fn native_envelope_keeps_seventeen_nondeduplicated_images_and_original_handoff() {
         let home = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+        let state = AppState::test_data(home.path()).await;
         let mut session = Session::new("native-seventeen", "test-model");
         session.set_last_run_status("error");
         session.set_last_run_error("old owned error");
@@ -180,10 +174,8 @@ mod tests {
         let input = receipt["message_id"].as_str().unwrap();
         assert!(!state
             .storage
-            .load_session(&session.id)
+            .expect_session(&session.id)
             .await
-            .unwrap()
-            .unwrap()
             .messages
             .iter()
             .any(|m| m.id == input));
@@ -206,12 +198,7 @@ mod tests {
         );
         let consumed = state.admit_chat_for_execute(&session.id).await.unwrap();
         assert_eq!(consumed.inputs.unwrap().observations()[0].input_id(), input);
-        let cold = state
-            .storage
-            .load_session(&session.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let cold = state.storage.expect_session(&session.id).await;
         assert_eq!(cold.messages.iter().filter(|m| m.id == input).count(), 1);
         let canonical = cold.messages.iter().find(|m| m.id == input).unwrap();
         assert!(bamboo_domain::is_matching_session_message(
@@ -238,11 +225,7 @@ mod tests {
     #[actix_web::test]
     async fn new_user_turn_replaces_stale_terminal_metadata_with_pending() {
         let dir = tempfile::tempdir().expect("temporary app data");
-        let state = web::Data::new(
-            AppState::new(dir.path().to_path_buf())
-                .await
-                .expect("app state"),
-        );
+        let state = AppState::test_data(dir.path()).await;
         let mut session = Session::new("new-turn", "test-model");
         session.set_last_run_status("error");
         session.set_last_run_error("old failure");
@@ -257,7 +240,7 @@ mod tests {
     #[actix_web::test]
     async fn constructor_parity_native_preserves_user_parts_and_pending_boundary() {
         let root = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(root.path().into()).await.unwrap());
+        let state = AppState::test_data(root.path()).await;
         let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jF0cAAAAASUVORK5CYII=";
         for count in [None, Some(0), Some(2), Some(17)] {
             let mut session = Session::new(format!("constructor-native-{count:?}"), "test-model");
@@ -321,7 +304,7 @@ mod tests {
     #[actix_web::test]
     async fn constructor_parity_native_storage_error_keeps_original_session() {
         let root = tempfile::tempdir().unwrap();
-        let state = web::Data::new(AppState::new(root.path().into()).await.unwrap());
+        let state = AppState::test_data(root.path()).await;
         let mut session = Session::new("constructor-native-rejected", "test-model");
         session.add_message(bamboo_agent_core::Message::user("existing User"));
         session.set_last_run_status("error");
@@ -345,7 +328,7 @@ mod tests {
         let limit = bamboo_domain::SessionInboxLimits::default().max_payload_bytes;
         for delta in [-1_i64, 0, 1] {
             let home = tempfile::tempdir().unwrap();
-            let state = web::Data::new(AppState::new(home.path().into()).await.unwrap());
+            let state = AppState::test_data(home.path()).await;
             let id = format!("native-byte-boundary-{delta}");
             let mut session = Session::new(&id, "test-model");
             session.set_last_run_status("error");
@@ -399,14 +382,7 @@ mod tests {
                     result.unwrap_err().status(),
                     actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
                 );
-                assert!(state
-                    .storage
-                    .load_session(&id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .messages
-                    .is_empty());
+                assert!(state.storage.expect_session(&id).await.messages.is_empty());
                 assert_eq!(state.session_inbox.inspect(&id).await.unwrap().pending, 0);
                 assert!(!state.session_inbox.was_admitted(&id, &input).await.unwrap());
                 continue;
@@ -431,7 +407,7 @@ mod tests {
                 "actual New User is required for this effect"
             );
             drop(checked.inputs); // Optional bounded Q mirror is not the canonical admission proof.
-            let cold = state.storage.load_session(&id).await.unwrap().unwrap();
+            let cold = state.storage.expect_session(&id).await;
             assert_eq!(cold.messages.len(), 1);
             assert_eq!(cold.messages[0].content, request.message);
             assert!(bamboo_domain::is_matching_session_message(

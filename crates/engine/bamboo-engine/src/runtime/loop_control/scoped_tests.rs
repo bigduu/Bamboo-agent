@@ -12,7 +12,7 @@ use crate::session_activation::{
 use crate::session_app::supervisor::SupervisorSessionService;
 use crate::{SessionMessenger, SessionMessengerError, SessionRepository};
 use async_trait::async_trait;
-use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+use bamboo_agent_core::tools::ToolCall;
 use bamboo_domain::{
     scoped_loop_consumptions, AgentRuntimeState, AgentStatusState, LoopControlAction, Role,
     ScopedLoopControlBinding, ScopedLoopControlConsumption, ScopedLoopControlInput,
@@ -127,11 +127,7 @@ impl Fixture {
 
     async fn new_with_limits(granted: bool, limits: SessionInboxLimits) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let concrete = Arc::new(
-            SessionStoreV2::new(dir.path().join("sessions"))
-                .await
-                .unwrap(),
-        );
+        let concrete = SessionStoreV2::shared_for_test(dir.path().join("sessions")).await;
         let storage: Arc<dyn Storage> = concrete.clone();
         let supervisor_service = SupervisorSessionService::new(storage.clone());
         let supervisor: SupervisorReference = (&supervisor_service
@@ -166,11 +162,7 @@ impl Fixture {
             .await
             .unwrap();
         let link_revision = attached.link_revision.unwrap();
-        let executing_supervisor = storage
-            .load_session(&supervisor.session_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let executing_supervisor = storage.expect_session(&supervisor.session_id).await;
 
         let inbox = Arc::new(FileSessionInbox::new(concrete, limits));
         let router = SessionActivationRouter::new();
@@ -224,13 +216,7 @@ impl Fixture {
             session_inbox: Some(inbox.clone()),
             guidance_active_run_id: Some(OWNER.into()),
             permission_mode: Some(bamboo_config::PermissionMode::Default),
-            prompt_memory_flags: PromptMemoryFlags {
-                project_prompt_injection: false,
-                relevant_recall: false,
-                relevant_recall_rerank: false,
-                project_first_dream: false,
-                ledger_agenda: false,
-            },
+            prompt_memory_flags: PromptMemoryFlags::default(),
             ..Default::default()
         };
         config.run_budget.max_rounds = Some(30);
@@ -308,7 +294,7 @@ impl Fixture {
     }
 
     async fn durable(&self) -> Session {
-        self.storage.load_session(TARGET).await.unwrap().unwrap()
+        self.storage.expect_session(TARGET).await
     }
 
     fn assert_no_activation(&self) {
@@ -365,14 +351,11 @@ impl Fixture {
         let command = bamboo_domain::parse_loop_control_request(&arguments).unwrap();
         self.session.add_message(Message::assistant(
             "",
-            Some(vec![ToolCall {
-                id: "local-host-authorized-start".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "loop_control".into(),
-                    arguments,
-                },
-            }]),
+            Some(vec![ToolCall::function(
+                "local-host-authorized-start",
+                "loop_control",
+                arguments,
+            )]),
         ));
         let result = apply_current(
             &mut self.session,

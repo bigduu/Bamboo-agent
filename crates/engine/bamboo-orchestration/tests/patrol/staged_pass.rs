@@ -474,11 +474,7 @@ mod calls {
                     fail_settle: false,
                     reply: Some(ProviderReply {
                         diagnosis: Some(serde_json::to_string(&diagnosis).unwrap()),
-                        exact_usage: Some(TokenUsage {
-                            prompt_tokens: 40,
-                            completion_tokens: 4,
-                            total_tokens: 44,
-                        }),
+                        exact_usage: Some(TokenUsage::from_counts(40, 4)),
                         observed_input_tokens: Some(40),
                         observed_output_tokens: Some(4),
                         observed_total_tokens: None,

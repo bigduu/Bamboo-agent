@@ -55,20 +55,21 @@ pub(super) fn chat(
             let Some(delta) = frame.pointer("/choices/0/delta") else {
                 return;
             };
-            let Some(reasoning) = delta
-                .get("reasoning_content")
-                .and_then(Value::as_str)
-                .or_else(|| delta.get("reasoning").and_then(Value::as_str))
+            let primary = delta.get("reasoning_content").and_then(Value::as_str);
+            let fallback = delta.get("reasoning").and_then(Value::as_str);
+            observed_reasoning_signal |= primary.is_some() || fallback.is_some();
+            let Some(reasoning) = [primary, fallback]
+                .into_iter()
+                .flatten()
+                .find(|text| !text.is_empty())
             else {
                 return;
             };
-            observed_reasoning_signal = true;
             reasoning_chars = reasoning_chars.saturating_add(reasoning.len());
-            if !reasoning.is_empty()
-                && delta
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .is_none_or(str::is_empty)
+            if delta
+                .get("content")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
             {
                 reasoning_chunk_to_emit = Some(reasoning.to_owned());
             }

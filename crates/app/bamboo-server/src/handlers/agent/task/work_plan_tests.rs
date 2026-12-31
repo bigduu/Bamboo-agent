@@ -1,4 +1,5 @@
-use actix_web::{http::StatusCode, test as http_test, web, App};
+use crate::test_http::TestApp as _;
+use actix_web::{http::StatusCode, test as http_test};
 use bamboo_domain::{Session, TaskItem, TaskItemStatus, TaskList};
 use bamboo_engine::{
     ticket_runtime::TICKET_DISPATCH_KEY, ticket_worker_plan::TICKET_LOCAL_PLAN_KEY,
@@ -6,24 +7,21 @@ use bamboo_engine::{
 use serde_json::Value;
 
 fn plan(session_id: &str, item_id: &str) -> TaskList {
-    TaskList {
-        session_id: session_id.into(),
-        title: format!("Plan for {session_id}"),
-        items: vec![TaskItem {
-            id: item_id.into(),
-            description: format!("Purpose for {item_id}"),
-            status: TaskItemStatus::InProgress,
-            ..Default::default()
-        }],
-        created_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
-    }
+    TaskList::for_test(
+        session_id.into(),
+        format!("Plan for {session_id}"),
+        vec![TaskItem::new(
+            item_id.into(),
+            format!("Purpose for {item_id}"),
+            TaskItemStatus::InProgress,
+        )],
+    )
 }
 
 async fn check_child_task_queries(local_work_plan: bool, has_child_plan: bool) {
     let home = tempfile::tempdir().unwrap();
     bamboo_config::paths::init_bamboo_dir(home.path().to_path_buf());
-    let state = web::Data::new(crate::AppState::new(home.path().into()).await.unwrap());
+    let state = crate::AppState::test_data(home.path()).await;
     let mut root = Session::new("task-query-root", "fixture-model");
     root.task_list = Some(plan(&root.id, "supervisor-only"));
     root.set_task_list_version_meta("91");
@@ -54,20 +52,13 @@ async fn check_child_task_queries(local_work_plan: bool, has_child_plan: bool) {
         !state.sessions.contains_key(&child.id),
         "exercise the persisted read path"
     );
-    let app = http_test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
 
     for path in [
         format!("/api/v1/task/{}", child.id),
         format!("/api/v1/sessions/{}/task", child.id),
     ] {
-        let response =
-            http_test::call_service(&app, http_test::TestRequest::get().uri(&path).to_request())
-                .await;
+        let response = app.get(&path).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value = http_test::read_body_json(response).await;
         assert_eq!(body["session_id"], child.id, "{path}: {body}");
@@ -89,11 +80,7 @@ async fn check_child_task_queries(local_work_plan: bool, has_child_plan: bool) {
         }
 
         let exists_path = format!("{path}/exists");
-        let response = http_test::call_service(
-            &app,
-            http_test::TestRequest::get().uri(&exists_path).to_request(),
-        )
-        .await;
+        let response = app.get(&exists_path).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value = http_test::read_body_json(response).await;
         assert_eq!(body["session_id"], child.id);

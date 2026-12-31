@@ -84,14 +84,14 @@ fn current_wait(session: &Session) -> Option<&WaitingForChildrenState> {
         .and_then(|s| s.waiting_for_children.as_ref())
 }
 async fn clear(store: &SessionStoreV2, id: &str) {
-    let mut durable = store.load_session(id).await.unwrap().unwrap();
+    let mut durable = store.expect_session(id).await;
     let runtime = durable.agent_runtime_state.as_mut().unwrap();
     runtime.waiting_for_children = None;
     runtime.status = AgentStatusState::Idle;
     runtime.suspension = None;
     durable.metadata.remove("runtime.suspend_reason");
     store.save_runtime_state(&durable).await.unwrap();
-    assert!(current_wait(&store.load_session(id).await.unwrap().unwrap()).is_none());
+    assert!(current_wait(&store.expect_session(id).await).is_none());
 }
 
 /// A sequential transaction barrier: the merge has completed its latest read
@@ -183,7 +183,7 @@ async fn prove_clear_survives(write: Write, between_read_and_write: bool) {
     }
 
     let cached = write.save(&store, &mut incoming).await;
-    let durable = storage.load_session(&original.id).await.unwrap().unwrap();
+    let durable = storage.expect_session(&original.id).await;
     for snapshot in [&incoming, &cached, &durable] {
         let state = snapshot.agent_runtime_state.as_ref().unwrap();
         assert_eq!(state.run_id, "reply-run");
@@ -205,7 +205,7 @@ async fn prove_clear_survives(write: Write, between_read_and_write: bool) {
         })
         .await
         .unwrap();
-    let final_durable = storage.load_session(&original.id).await.unwrap().unwrap();
+    let final_durable = storage.expect_session(&original.id).await;
     let after = [
         current_wait(&incoming).is_some(),
         current_wait(&final_durable).is_some(),
@@ -277,7 +277,7 @@ async fn first_arm_and_distinct_current_run_untagged_wait_remain_caller_owned() 
             for saved in [
                 &incoming,
                 &cache,
-                &storage.load_session(&original.id).await.unwrap().unwrap(),
+                &storage.expect_session(&original.id).await,
             ] {
                 assert_eq!(current_wait(saved), Some(&new_wait));
             }
@@ -307,7 +307,7 @@ async fn existing_tagged_wait_clear_survives_intermediate_save() {
         clear(&storage, &original.id).await;
         let store = LockedSessionStore::new(storage.clone());
         let cached = write.save(&store, &mut incoming).await;
-        let durable = storage.load_session(&original.id).await.unwrap().unwrap();
+        let durable = storage.expect_session(&original.id).await;
         for saved in [&incoming, &cached, &durable] {
             assert!(current_wait(saved).is_none());
             assert_eq!(
@@ -336,7 +336,7 @@ async fn prove_replacement_survives(write: Write) {
     let store = LockedSessionStore::new(storage.clone())
         .bind_inherited_child_wait(bamboo_domain::InheritedChildWait::capture(&original).unwrap());
     let cached = write.save(&store, &mut incoming).await;
-    let durable = storage.load_session(&original.id).await.unwrap().unwrap();
+    let durable = storage.expect_session(&original.id).await;
     let intermediate = [
         current_wait(&incoming),
         current_wait(&cached),
@@ -350,7 +350,7 @@ async fn prove_replacement_survives(write: Write) {
         })
         .await
         .unwrap();
-    let final_durable = storage.load_session(&original.id).await.unwrap().unwrap();
+    let final_durable = storage.expect_session(&original.id).await;
     let final_replacement = current_wait(&final_durable) == Some(&replacement);
     eprintln!("{write:?}: durable replacement retained in checkpoint caller/cache/durable={intermediate:?}; inherited-final durable_replacement={final_replacement}");
     assert_eq!(
@@ -406,7 +406,7 @@ async fn inherited_clear_preserves_initializing_running_and_unrelated_suspension
             );
             clear(&storage, &original.id).await;
             let cached = write.save(&store, &mut incoming).await;
-            let durable = storage.load_session(&original.id).await.unwrap().unwrap();
+            let durable = storage.expect_session(&original.id).await;
             for saved in [&incoming, &cached, &durable] {
                 let runtime = saved.agent_runtime_state.as_ref().unwrap();
                 assert!(runtime.waiting_for_children.is_none());
@@ -443,7 +443,7 @@ async fn inherited_binding_rejects_mutated_birth_and_aba_without_publication() {
                     .await
                     .unwrap();
             }
-            let before = storage.load_session(&original.id).await.unwrap().unwrap();
+            let before = storage.expect_session(&original.id).await;
             let published = Arc::new(AtomicBool::new(false));
             let probe = published.clone();
             let publish = move |_: &Session, _: bool| {
@@ -471,7 +471,7 @@ async fn inherited_binding_rejects_mutated_birth_and_aba_without_publication() {
                 .get_ref()
                 .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>()));
             assert!(!published.load(Ordering::SeqCst));
-            let after = storage.load_session(&original.id).await.unwrap().unwrap();
+            let after = storage.expect_session(&original.id).await;
             assert_eq!(
                 serde_json::to_value(before).unwrap(),
                 serde_json::to_value(after).unwrap()

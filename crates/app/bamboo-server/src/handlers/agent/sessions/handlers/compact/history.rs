@@ -490,9 +490,7 @@ pub async fn get_compaction_history(
     }
     if let Some(event) = &query.event {
         if !session.compression_events.iter().any(|e| &e.id == event) {
-            return Err(
-                crate::error::AppError::BadRequest("Unknown compression event".into()).into(),
-            );
+            return Err(crate::error::AppError::bad_request("Unknown compression event").into());
         }
     }
     let ready = verified(&session);

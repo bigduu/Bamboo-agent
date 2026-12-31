@@ -86,12 +86,7 @@ async fn host_execute_explicit_gold_rechecks_managed_session_target() {
         .provider_registry
         .get("chat-a")
         .expect("managed instance initialized");
-    let app = test::init_service(
-        actix_web::App::new()
-            .app_data(state.clone())
-            .configure(crate::routes::configure_routes),
-    )
-    .await;
+    let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
     let mut offset = 0usize;
     for revoked in [false, true] {
         if revoked {
@@ -145,13 +140,7 @@ async fn host_execute_explicit_gold_rechecks_managed_session_target() {
         let sender = state.get_session_event_sender(id).await;
         let mut events = sender.subscribe();
         let before = foreground.load(AtomicOrdering::SeqCst);
-        let response = test::call_service(
-            &app,
-            test::TestRequest::post()
-                .uri("/api/v1/chat")
-                .set_json(serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
-                .to_request(),
-        )
+        let response = app.post_json("/api/v1/chat", serde_json::json!({"action":"resume","session_id":id,"execution":{"model":"test-model"}}))
         .await;
         let status = response.status();
         let body: serde_json::Value = test::read_body_json(response).await;
@@ -206,7 +195,7 @@ impl LLMProvider for GoalClarificationProvider {
         _: Option<u32>,
         _: &str,
     ) -> Result<LLMStream, LLMError> {
-        use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+        use bamboo_agent_core::tools::ToolCall;
         use serde_json::json;
 
         let mut foreground = self.foreground.lock().unwrap();
@@ -223,14 +212,11 @@ impl LLMProvider for GoalClarificationProvider {
                 json!({"decision":"need_input", "confidence":"low", "reasoning":"the user did not choose a test runner",
                     "next_action":"Ask the user to choose a runner"})
             };
-            LLMChunk::ToolCalls(vec![ToolCall {
-                id: "goal-clarification-verdict".into(),
-                tool_type: "function".into(),
-                function: FunctionCall {
-                    name: "report_gold_evaluation".into(),
-                    arguments: verdict.to_string(),
-                },
-            }])
+            LLMChunk::ToolCalls(vec![ToolCall::function(
+                "goal-clarification-verdict",
+                "report_gold_evaluation",
+                verdict.to_string(),
+            )])
         } else {
             foreground.push(messages.to_vec());
             LLMChunk::Token(
@@ -271,23 +257,22 @@ async fn host_goal_continues_past_optional_clarification_and_waits_for_required_
             .save_session(&owned_http_session(&state, id))
             .await
             .unwrap();
-        let app = test::init_service(
-            actix_web::App::new()
-                .app_data(state.clone())
-                .configure(crate::routes::configure_routes),
-        )
-        .await;
+        let app = crate::test_http::app(state.clone(), crate::routes::configure_routes).await;
 
         let mut events = state.get_session_event_sender(id).await.subscribe();
-        let response = test::call_service(&app, test::TestRequest::post().uri("/api/v1/chat")
-            .set_json(json!({"session_id":id,"model":"test-model","message":"/goal Verify the fixture"})).to_request()).await;
+        let response = app
+            .post_json(
+                "/api/v1/chat",
+                json!({"session_id":id,"model":"test-model","message":"/goal Verify the fixture"}),
+            )
+            .await;
         let status = response.status();
         let execute: serde_json::Value = test::read_body_json(response).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{execute}");
         assert_eq!(execute["goal_command"]["should_execute"], false);
         wait_for_owned_terminal(&state, id, execute["run_id"].as_str().unwrap(), &mut events).await;
 
-        let reloaded = state.storage.load_session(id).await.unwrap().unwrap();
+        let reloaded = state.storage.expect_session(id).await;
         let goal: serde_json::Value =
             serde_json::from_str(&reloaded.metadata["goal.state"]).unwrap();
         let foreground = provider.foreground.lock().unwrap();
@@ -326,7 +311,7 @@ async fn host_goal_continues_through_repeated_blocked_verdicts_with_a_next_actio
 }
 
 async fn assert_host_goal_collects_all_evidence(intermediate_decision: &'static str) {
-    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use bamboo_agent_core::tools::ToolCall;
     use bamboo_engine::model_config_helper::GOLD_CONFIG_METADATA_KEY;
     use bamboo_engine::runtime::goal_state::{read_goal_state, GoalRuntimeStatus};
     use serde_json::json;
@@ -369,32 +354,26 @@ async fn assert_host_goal_collects_all_evidence(intermediate_decision: &'static 
                         "next_action": "Read the next part of the evidence file",
                     })
                 };
-                LLMChunk::ToolCalls(vec![ToolCall {
-                    id: format!("part-verdict-{observed}"),
-                    tool_type: "function".into(),
-                    function: FunctionCall {
-                        name: "report_gold_evaluation".into(),
-                        arguments: verdict.to_string(),
-                    },
-                }])
+                LLMChunk::ToolCalls(vec![ToolCall::function(
+                    format!("part-verdict-{observed}"),
+                    "report_gold_evaluation",
+                    verdict.to_string(),
+                )])
             } else {
                 let round = self.foreground_rounds.fetch_add(1, Ordering::SeqCst);
                 assert!(round < PARTS * 2, "unexpected round after the last part");
                 if round.is_multiple_of(2) {
                     assert!(tools.iter().any(|schema| schema.function.name == "Read"));
-                    LLMChunk::ToolCalls(vec![ToolCall {
-                        id: format!("read-part-{}", round / 2),
-                        tool_type: "function".into(),
-                        function: FunctionCall {
-                            name: "Read".into(),
-                            arguments: json!({
-                                "file_path": self.file,
-                                "offset": round / 2,
-                                "limit": 1,
-                            })
-                            .to_string(),
-                        },
-                    }])
+                    LLMChunk::ToolCalls(vec![ToolCall::function(
+                        format!("read-part-{}", round / 2),
+                        "Read",
+                        json!({
+                            "file_path": self.file,
+                            "offset": round / 2,
+                            "limit": 1,
+                        })
+                        .to_string(),
+                    )])
                 } else {
                     LLMChunk::Token(format!("Verified part {}.", round / 2 + 1))
                 }

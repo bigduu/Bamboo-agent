@@ -31,12 +31,7 @@ impl bamboo_agent_core::AgentHook for NewlyStartedPolicyHook {
         let state = read_loop_state(session)
             .unwrap()
             .expect("Start was applied");
-        let durable = self
-            .storage
-            .load_session(SESSION_ID)
-            .await
-            .unwrap()
-            .unwrap();
+        let durable = self.storage.expect_session(SESSION_ID).await;
         assert_eq!(read_loop_state(&durable).unwrap(), Some(state.clone()));
         assert_eq!(
             (state.iterations_started, state.iterations_completed),

@@ -49,9 +49,9 @@ pub struct ModelUsageSummary {
 }
 
 fn add(target: &mut u64, value: u64) -> io::Result<()> {
-    *target = target.checked_add(value).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "model usage counter overflow")
-    })?;
+    *target = target
+        .checked_add(value)
+        .ok_or_else(|| crate::invalid_data("model usage counter overflow"))?;
     Ok(())
 }
 

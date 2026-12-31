@@ -15,11 +15,12 @@ pub fn parameters() -> Value {
             "role": {
                 "type": "string",
                 "description": concat!(
-                    "New untargeted chat only. Omit for worker (no builtin role is implicitly selected). ",
-                    "Exact name in Project, Global, builtin order. Invalid or duplicate names fail closed. ",
-                    "Named local roles are leaves. explorer reads only, implementer edits, reviewer reviews independently. ",
+                    "New chat. Omit for worker (no builtin role is implicitly selected). ",
+                    "Exact Project/Global/builtin name. Invalid or duplicate profiles fail closed. ",
+                    "Unmatched labels lack profile limits. Profiles set model, prompt and tools. ",
+                    "Named local roles are leaves. explorer reads only, implementer edits. Use reviewer for independent review. ",
                     "Roles can use shell tools when permitted by the runtime. ",
-                    "Profiles fix model, prompt and tool/read-only limits. Respect what the runtime exposes to the child.",
+                    "Use what the runtime exposes to the child.",
                 )
             },
             "model": {"type":"string", "maxLength":256, "description":"New built-in Worker only. Omit target, role, reply_to. Copy provider:model from inspect message=models. Unavailable or profile-managed routes fail before launch. Keep choice on rejection."},
@@ -73,7 +74,7 @@ pub(crate) fn compact_read(schema: &mut ToolSchema) -> bool {
     for (key, text) in [
         ("intent", "Default chat. For wait send only intent and optional target."),
         ("target", "Child ActorId. Omit to start a new child. Never use Host or mailbox IDs."),
-        ("role", "Omit by default. Only on a new chat if an exact named profile was requested. Never invent roles."),
+        ("role", "Omit for worker. Use reviewer for independent review. Unmatched names have no profile limits."),
         ("model", "New worker only. Copy provider:model from inspect models, omit target, role and reply_to."),
         ("message", "Chat assignment or correction, inspect view, or control cancel/retry."),
         ("reply_to", "Exact pending ParentRequest ID. Omit role and target. Host checks authority."),
@@ -251,17 +252,9 @@ pub(crate) fn omits_suggestions(session: &bamboo_domain::Session, wire: &[ToolSc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_agent_core::tools::FunctionSchema;
 
     fn original() -> ToolSchema {
-        ToolSchema {
-            schema_type: "function".into(),
-            function: FunctionSchema {
-                name: "SubAgent".into(),
-                description: description().into(),
-                parameters: parameters(),
-            },
-        }
+        ToolSchema::function("SubAgent", description(), parameters())
     }
 
     fn rules(mut params: Value) -> Value {
@@ -269,6 +262,24 @@ mod tests {
             field.as_object_mut().unwrap().remove("description");
         }
         params
+    }
+
+    #[test]
+    fn role_guidance_distinguishes_profiles_from_labels_within_budget() {
+        let mut agent = original();
+        for (compact, budget) in [(false, 429), (true, 96)] {
+            if compact {
+                assert!(compact_read(&mut agent));
+            }
+            let role = agent.function.parameters["properties"]["role"]["description"]
+                .as_str()
+                .unwrap();
+            assert!(role.len() <= budget);
+            assert!(role.contains("Omit for worker"));
+            assert!(role.contains("Use reviewer for independent review"));
+            assert!(role.contains("Unmatched") && role.contains("profile limits"));
+            assert!(!role.contains("independent-reviewer"));
+        }
     }
 
     #[test]
@@ -350,13 +361,12 @@ mod tests {
         session.add_message(bamboo_domain::Message::user("用 SubAgent 并行派出两名独立成员，先派完再等待结果。每人只用 Read 查自己负责的工作区文件。你自己不要读文件。禁止联网、执行命令或修改文件。一人只读 items.csv 提取 id 和价格，另一人只读 sales.csv 求销量之和。只回复一行 DATA=文件名:结果，整数。"));
         let mut wire = [original()];
         assert!(project_dispatch(&session, &mut wire[0]));
-        let call = |id: &str, message: &str| bamboo_domain::ToolCall {
-            id: id.into(),
-            tool_type: "function".into(),
-            function: bamboo_domain::FunctionCall {
-                name: "SubAgent".into(),
-                arguments: json!({"message":message}).to_string(),
-            },
+        let call = |id: &str, message: &str| {
+            bamboo_domain::ToolCall::function(
+                id,
+                "SubAgent",
+                json!({"message":message}).to_string(),
+            )
         };
         let a = "items.csv 提取 id 和价格";
         let b = "sales.csv 求销量之和";

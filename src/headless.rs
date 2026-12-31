@@ -106,7 +106,7 @@ fn resolve_headless_permission(
             message: format!(
                 "cannot auto-resolve this permission gate in headless mode \
                  (no deny option among {:?} and custom answers are disabled): \"{}\". \
-                 Pass --permission-mode bypass|accept-edits|dont-ask to run non-interactively.",
+                 See bamboo --help for --permission-mode options.",
                 pending.options,
                 pending.question.trim()
             ),
@@ -116,7 +116,7 @@ fn resolve_headless_permission(
         response: deny,
         message: format!(
             "no interactive approver (stdin is not a TTY): auto-denying \"{}\". \
-             Pass --permission-mode bypass|accept-edits|dont-ask to run non-interactively.",
+             See bamboo --help for --permission-mode options.",
             pending.question.trim()
         ),
     }
@@ -204,10 +204,8 @@ pub struct HeadlessArgs {
     /// Existing sessions retain their persisted membership.
     pub project_id: Option<String>,
     pub data_dir: PathBuf,
-    /// Override the permission mode for this headless run (no interactive
-    /// approver exists). One of: `default`, `plan`, `accept-edits`, `dont-ask`,
-    /// `bypass`. `None` keeps the configured/default posture (ask-on-high-risk),
-    /// which strands tool-gated runs at the first gated tool.
+    /// Override the tool policy for this run. `None` keeps the configured policy.
+    /// See `bamboo --help` for modes and how each output format handles approvals.
     pub permission_mode: Option<String>,
     /// NDJSON streaming: one JSON object per line on stdout —
     /// `session_started`, every AgentEvent verbatim, then a final `result`
@@ -273,6 +271,8 @@ struct StreamResult {
     recovery: Option<std::sync::Arc<bamboo_tools::tools::exec_command::OutputRecovery>>,
     session_id: Option<String>,
     reply: Option<String>,
+    last_response: Option<(&'static str, usize)>,
+    tools: Option<PromptTools>,
     usage: Option<TokenUsage>,
     artifacts: Option<RunArtifacts>,
     artifact_session: Option<Session>,
@@ -285,6 +285,8 @@ impl Default for StreamResult {
         Self {
             session_id: None,
             reply: None,
+            last_response: None,
+            tools: None,
             usage: Some(TokenUsage::default()),
             artifacts: None,
             artifact_session: None,
@@ -295,6 +297,41 @@ impl Default for StreamResult {
     }
 }
 
+#[derive(Default, Debug, PartialEq, Eq)]
+struct PromptTools {
+    calls: usize,
+    pending: usize,
+}
+
+/// Match calls to results after the exact prompt, even if the session was
+/// resumed. Prose about a future action is not evidence of a tool call.
+fn prompt_tools(session: &Session, prompt_id: &str) -> Option<PromptTools> {
+    let mut messages = session.messages.iter();
+    messages.find(|m| m.role == Role::User && m.id == prompt_id)?;
+    let mut calls = 0;
+    let mut pending = std::collections::HashSet::new();
+    for message in messages {
+        match message.role {
+            Role::Assistant => {
+                for call in message.tool_calls.iter().flatten() {
+                    calls += 1;
+                    pending.insert(call.id.as_str());
+                }
+            }
+            Role::Tool => {
+                if let Some(id) = message.tool_call_id.as_deref() {
+                    pending.remove(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(PromptTools {
+        calls,
+        pending: pending.len(),
+    })
+}
+
 impl StreamResult {
     fn enter(&mut self, stage: RunStage) {
         if let Some(artifacts) = self.artifacts.as_mut() {
@@ -303,6 +340,10 @@ impl StreamResult {
     }
 
     fn print(self, error: Option<&str>) {
+        let reason = self
+            .last_response
+            .map(|(reason, _)| reason)
+            .filter(|reason| *reason != "unavailable");
         let usage = self.usage.map(|usage| {
             serde_json::json!({
                 "input_tokens": usage.prompt_tokens,
@@ -317,6 +358,11 @@ impl StreamResult {
                 "session_id": self.session_id,
                 "status": if error.is_some() { "error" } else { "finished" },
                 "result": self.reply,
+                "finish_reason": reason,
+                "truncated": reason.map(bamboo_llm::provider::is_output_token_limit),
+                "final_round_tool_call_count": self.last_response.map(|(_, count)| count),
+                "tool_call_count": self.tools.as_ref().map(|tools| tools.calls),
+                "pending_tool_calls": self.tools.as_ref().map(|tools| tools.pending),
                 "error": error,
                 "usage": usage,
             })
@@ -551,11 +597,7 @@ async fn run_session(
         }
     }
 
-    // Headless has no interactive approver, so the default ask-on-high-risk
-    // posture strands a tool-using run at the first gated tool. An explicit
-    // `--permission-mode` lets `bamboo -p` proceed (e.g. `bypass`). The mode rides
-    // on the shared PermissionConfig and is read per check, so it applies to the
-    // whole run (and any child actors built from the same checker).
+    // Validate the override before creating or modifying a session.
     let requested_permission_mode = args
         .permission_mode
         .as_deref()
@@ -668,6 +710,21 @@ async fn run_session(
                 workspace_display.as_deref(),
             )
             .map_err(|error| format!("validate headless workspace: {error}"))?;
+            // A fresh CLI root without a target relies on the execute handler's
+            // default route. Check availability without pinning a model or
+            // exposing registry details. A resumed root can have its own route.
+            if output != OutputMode::Protocol
+                && session_model_ref.is_none()
+                && bamboo_engine::model_config_helper::resolve_provider_routing_key(
+                    &config_snapshot,
+                    config_snapshot.effective_default_provider(),
+                    &state.provider_registry,
+                )
+                .is_err()
+            {
+                terminal.enter(RunStage::ModelResolution);
+                return Err("No default provider is available. Run `bamboo init` to configure one or select a configured provider with --provider.".into());
+            }
             let mut title: String = args.prompt.chars().take(48).collect();
             if title.len() < args.prompt.len() {
                 title.push('…');
@@ -796,6 +853,7 @@ async fn run_session(
     // message before handle_execute returns. Keep the scratch guard through
     // the entire invocation, including resumed interactions.
     let originals;
+    let prompt_id;
 
     // Append the prompt as the driving user message (execute runs the session's
     // last user turn — same contract as the HTTP API).
@@ -893,6 +951,7 @@ async fn run_session(
             Message::user(args.prompt.clone())
         };
         let message_id = prompt.id.clone();
+        prompt_id = message_id.clone();
         session.add_message(prompt);
         if !via_inbox {
             save_prompt_session(&state, &session).await?;
@@ -1007,10 +1066,8 @@ async fn run_session(
             skill_mode: args.skill_mode.clone(),
             reasoning_effort,
             client_sync: None,
-            // #74: a headless `-p` run has no interactive approver. The handler
-            // re-derives + persists this onto the root session each execute, so
-            // its sub-agents (which inherit it) route gated actions to the
-            // off-loop model-reviewer instead of escalating to an absent human.
+            // #74: route sub-agent escalations to the off-loop reviewer.
+            // Root approvals can still reach the CLI's text prompt.
             no_human_approver: true,
             // No `--budget-*` CLI flags yet (issue #221 follow-up); a headless
             // run gets the config-level `run_budget` default like every other
@@ -1075,6 +1132,7 @@ async fn run_session(
     let mut exit: Result<(), String> = Ok(());
     let mut streamed_tokens = false;
     let mut reasoning_progress = ReasoningProgress::default();
+    let mut tool_approvals = ToolApprovals::default();
 
     let mut checked_stranded_review = false;
     'run: loop {
@@ -1119,7 +1177,7 @@ async fn run_session(
                             if let Ok(value) = serde_json::to_value(&event) {
                                 match output {
                                     OutputMode::StreamJson => println!("{value}"),
-                                    OutputMode::Text => print_server_event(&value, &mut streamed_tokens, &mut reasoning_progress),
+                                    OutputMode::Text => print_server_event(&event, &mut streamed_tokens, &mut reasoning_progress, &mut tool_approvals),
                                     OutputMode::Json | OutputMode::Protocol => {}
                                 }
                                 match value["type"].as_str().unwrap_or("") {
@@ -1281,6 +1339,14 @@ async fn run_session(
         invocation.cancel();
     }
     let final_session = data.storage.load_session(&session_id).await.ok().flatten();
+    if output.is_machine() {
+        terminal.last_response = invocation.last_model_response();
+    }
+    if matches!(output, OutputMode::Json | OutputMode::StreamJson) {
+        terminal.tools = final_session
+            .as_ref()
+            .and_then(|s| prompt_tools(s, &prompt_id));
+    }
     let saved = final_session.as_ref().and_then(saved_interruption);
     cancelled |= matches!(saved, Some(RunStatus::Cancelled));
     let paused = !cancelled && exit.is_ok() && matches!(saved, Some(RunStatus::Paused));
@@ -1558,7 +1624,7 @@ fn resolve_model_selection(
     provider: &Option<String>,
     default_provider: &str,
 ) -> Result<ModelSelection, String> {
-    let cli_provider = provider.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    let cli_provider = provider.as_deref().and_then(bamboo_domain::trim_nonempty);
 
     // Split an explicit `provider:model` spec, if any — shared grammar (#246).
     let (spec_provider, bare_model) = match model.as_deref() {
@@ -1638,53 +1704,91 @@ impl ReasoningProgress {
     }
 }
 
-/// Pretty-print one server event (typed `AgentEvent`, serialized form).
-/// Child (sub-agent) streams are shown indented under a `│` gutter.
+/// Permission questions use a successful ToolComplete envelope before execution.
+/// Trust the executor notification and result metadata, never tool output text.
+#[derive(Default)]
+struct ToolApprovals(std::collections::HashSet<String>);
+
+impl ToolApprovals {
+    fn observe(&mut self, event: &AgentEvent) -> bool {
+        match event {
+            AgentEvent::ToolApprovalRequested { tool_call_id, .. } => {
+                // Display redaction may strip the result's display preference.
+                self.0.insert(tool_call_id.clone());
+            }
+            AgentEvent::ToolStart { tool_call_id, .. }
+            | AgentEvent::ToolError { tool_call_id, .. } => {
+                self.0.remove(tool_call_id);
+            }
+            AgentEvent::ToolComplete {
+                tool_call_id,
+                result,
+            } => {
+                let requested = self.0.remove(tool_call_id);
+                return result.success
+                    && (requested
+                        || result.display_preference.as_deref() == Some("request_permissions"));
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
+/// Pretty-print one server event. Child streams use a separate gutter.
 fn print_server_event(
-    value: &serde_json::Value,
+    event: &AgentEvent,
     streamed_tokens: &mut bool,
     reasoning_progress: &mut ReasoningProgress,
+    tools: &mut ToolApprovals,
 ) {
     use std::io::Write;
-    match value["type"].as_str().unwrap_or("") {
-        "token" => {
+
+    let completion = |success: bool, pending: bool| match (success, pending) {
+        (false, _) => "✘ tool error",
+        (true, true) => "⏸ waiting for approval",
+        (true, false) => "✔ tool done",
+    };
+    let pending = tools.observe(event);
+    match event {
+        AgentEvent::Token { content } => {
             *streamed_tokens = true;
-            print!("{}", value["content"].as_str().unwrap_or(""));
+            print!("{content}");
             let _ = std::io::stdout().flush();
         }
-        "reasoning_token" => reasoning_progress.observe(value["content"].as_str().unwrap_or("")),
-        "tool_start" => eprintln!("\n⚙ {}", value["tool_name"].as_str().unwrap_or("tool")),
-        "tool_complete" => eprintln!("✔ tool done"),
-        "tool_error" => eprintln!("✘ tool error: {}", value["error"].as_str().unwrap_or("")),
-        "sub_agent_started" => {
-            eprintln!(
-                "\n┌ actor {} started",
-                value["child_session_id"].as_str().unwrap_or("?")
-            );
+        AgentEvent::ReasoningToken { content } => reasoning_progress.observe(content),
+        AgentEvent::ToolStart { tool_name, .. } => eprintln!("\n⚙ {tool_name}"),
+        AgentEvent::ToolComplete { result, .. } => {
+            eprintln!("{}", completion(result.success, pending))
         }
-        "sub_agent_completed" => {
-            eprintln!(
-                "└ actor {} {}",
-                value["child_session_id"].as_str().unwrap_or("?"),
-                value["status"].as_str().unwrap_or("done")
-            );
-        }
-        "sub_agent_event" => {
-            // Nested child event: surface its tokens/tools with a gutter.
-            let inner = &value["event"];
-            match inner["type"].as_str().unwrap_or("") {
-                "token" => {
-                    print!("{}", inner["content"].as_str().unwrap_or(""));
+        AgentEvent::ToolError { error, .. } => eprintln!("✘ tool error: {error}"),
+        AgentEvent::SubAgentStarted {
+            child_session_id, ..
+        } => eprintln!("\n┌ actor {child_session_id} started"),
+        AgentEvent::SubAgentCompleted {
+            child_session_id,
+            status,
+            ..
+        } => eprintln!("└ actor {child_session_id} {status}"),
+        AgentEvent::SubAgentEvent { event, .. } => {
+            // Legacy child events do not share the root call-ID namespace.
+            match event.as_ref() {
+                AgentEvent::Token { content } => {
+                    print!("{content}");
                     let _ = std::io::stdout().flush();
                 }
-                "tool_start" => {
-                    eprintln!("\n│ ⚙ {}", inner["tool_name"].as_str().unwrap_or("tool"))
-                }
-                "tool_complete" => eprintln!("│ ✔ tool done"),
+                AgentEvent::ToolStart { tool_name, .. } => eprintln!("\n│ ⚙ {tool_name}"),
+                AgentEvent::ToolComplete { result, .. } => eprintln!(
+                    "│ {}",
+                    completion(
+                        result.success,
+                        result.display_preference.as_deref() == Some("request_permissions")
+                    )
+                ),
                 _ => {}
             }
         }
-        "error" => eprintln!("\n✘ {}", value["message"].as_str().unwrap_or("")),
+        AgentEvent::Error { message, .. } => eprintln!("\n✘ {message}"),
         _ => {}
     }
 }
@@ -1695,8 +1799,74 @@ mod tests {
     use bamboo_agent_core::PendingQuestion;
 
     #[test]
-    fn auto_permission_mode_is_accepted_explicitly() {
-        assert_eq!(parse_permission_mode("auto"), Ok(PermissionMode::Auto));
+    fn prompt_tools_matches_results_only_to_this_prompts_calls() {
+        use bamboo_agent_core::tools::ToolCall;
+
+        let call = |id: &str| ToolCall::function(id, "Read", "{}");
+        let mut session = Session::new("fixture", "model");
+        session.add_message(Message::assistant("", Some(vec![call("old")])));
+        let prompt = Message::user("read the files");
+        let id = prompt.id.clone();
+        session.add_message(prompt);
+        session.add_message(Message::assistant("", Some(vec![call("a"), call("b")])));
+        session.add_message(Message::tool_result("old", "unrelated"));
+        session.add_message(Message::tool_result_with_status("b", "failed", false));
+        session.add_message(Message::assistant("I will read it now", None));
+        assert_eq!(
+            prompt_tools(&session, &id),
+            Some(PromptTools {
+                calls: 2,
+                pending: 1
+            })
+        );
+        session.add_message(Message::tool_result("a", "done"));
+        assert_eq!(
+            prompt_tools(&session, &id),
+            Some(PromptTools {
+                calls: 2,
+                pending: 0
+            })
+        );
+        assert_eq!(prompt_tools(&session, "missing"), None);
+    }
+
+    #[test]
+    fn canonical_permission_modes_are_accepted() {
+        for (name, mode) in [
+            ("default", PermissionMode::Default),
+            ("plan", PermissionMode::Plan),
+            ("accept-edits", PermissionMode::AcceptEdits),
+            ("dont-ask", PermissionMode::DontAsk),
+            ("bypass", PermissionMode::BypassPermissions),
+            ("auto", PermissionMode::Auto),
+        ] {
+            assert_eq!(parse_permission_mode(name), Ok(mode));
+        }
+    }
+
+    #[test]
+    fn approval_progress_is_scoped_to_one_call_and_survives_display_redaction() {
+        let mut tools = ToolApprovals::default();
+        let finish = |id: &str, result| AgentEvent::ToolComplete {
+            tool_call_id: id.into(),
+            result,
+        };
+        let hidden = || bamboo_domain::ToolResult::text(true, "Tool result hidden");
+        tools.observe(&AgentEvent::ToolApprovalRequested {
+            tool_call_id: "gate".into(),
+            tool_name: "Write".into(),
+            parameters: serde_json::json!({}),
+        });
+        assert!(!tools.observe(&finish("other", hidden())));
+        assert!(tools.observe(&finish("gate", hidden())));
+        assert!(!tools.observe(&finish("gate", hidden())));
+        // A missing notification can still be identified by executor metadata.
+        let tagged = |success| {
+            bamboo_domain::ToolResult::text(success, "fixture")
+                .with_display_preference("request_permissions")
+        };
+        assert!(tools.observe(&finish("gate", tagged(true))));
+        assert!(!tools.observe(&finish("gate", tagged(false))));
     }
 
     fn permission_gate() -> PendingQuestion {

@@ -231,7 +231,7 @@ async fn signed_jiandu_package_connects_and_rechecks_trust_before_reusing_pipe()
 
     assert!(std::env::var_os("BAMBOO_TEST_JIANDU_PLUGIN").is_none());
     let root = tempfile::tempdir().unwrap();
-    let mut state = AppState::new(root.path().join("home")).await.unwrap();
+    let mut state = AppState::for_test(root.path().join("home")).await;
     state.wait_for_boot_reconcile_services().await;
     state.stop_config_watcher_for_test();
     let state = actix_web::web::Data::new(state);
@@ -340,7 +340,7 @@ async fn live_legacy_url_to_discovered_npm_upgrade() {
     let fixtures =
         std::path::PathBuf::from(std::env::var_os("BAMBOO_LEGACY_PLUGIN_FIXTURES").unwrap());
     let root = tempfile::tempdir().unwrap();
-    let mut state = AppState::new(root.path().join("home")).await.unwrap();
+    let mut state = AppState::for_test(root.path().join("home")).await;
     state.wait_for_boot_reconcile_services().await;
     state.stop_config_watcher_for_test();
     let state = actix_web::web::Data::new(state);

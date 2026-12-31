@@ -303,6 +303,12 @@ fn git_text(bytes: &[u8]) -> Result<&str, &'static str> {
         .map_err(|_| "remote_environment_git_inspection_failed")
 }
 
+/// Check local eligibility at enrollment. Every run still validates the
+/// actual Host environment lease against the then-current checkout.
+pub async fn validate_checkout(workspace: &str) -> Result<(), &'static str> {
+    inspect(workspace).await.map(|_| ())
+}
+
 async fn inspect(workspace: &str) -> Result<Snapshot, &'static str> {
     if !Path::new(workspace).is_absolute() {
         return Err("remote_environment_workspace_unavailable");
@@ -487,25 +493,15 @@ mod tests {
 
     fn run() -> RunSpec {
         RunSpec {
-            assignment: "bounded task".into(),
             logical_session: Some(LogicalSessionIdentity {
                 session_id: "child".into(),
                 parent_session_id: Some("root".into()),
                 root_session_id: "root".into(),
                 creation: None,
             }),
-            project_id: None,
-            reasoning_effort: None,
-            permission_policy: None,
-            messages: vec![],
             activation_run_id: Some("activation".into()),
             execution_epoch: 7,
-            forwarded_idle_drafts: false,
-            forwarded_parent_work: false,
-            session_peer_discovery: false,
-            session_peer_send: false,
-            initial_session_messages: vec![],
-            secrets: Default::default(),
+            ..RunSpec::new("bounded task")
         }
     }
 

@@ -121,7 +121,7 @@ fn render_markdown_preview(
                     }
                     Err(reason) => lines.push(Line::styled(
                         clip_cells(reason.status(), width),
-                        Style::default().fg(colors::subtle()),
+                        colors::subtle(),
                     )),
                 }
             }
@@ -149,10 +149,7 @@ fn render_markdown_preview(
             container = block_container;
             let possible_setext = follows_prose && markers.contiguous_dashes;
             if markers.forms_break() && !possible_setext {
-                lines.push(Line::styled(
-                    "─".repeat(width),
-                    Style::default().fg(colors::inactive()),
-                ));
+                lines.push(Line::styled("─".repeat(width), colors::inactive()));
             } else {
                 lines.push(Line::raw(raw_line.to_owned()));
                 after_prose = !possible_setext;
@@ -227,7 +224,7 @@ fn render_markdown_preview(
             };
             let mut spans = vec![Span::styled(
                 format!("{indent}{markers}"),
-                Style::default().fg(colors::thinking()),
+                colors::thinking(),
             )];
             spans.extend(parse_inline(content));
             lines.push(Line::from(spans));
@@ -277,7 +274,7 @@ fn render_markdown_preview(
     if source.len() < text.len() {
         lines.push(Line::styled(
             clip_cells("… Markdown preview clipped", width),
-            Style::default().fg(colors::subtle()),
+            colors::subtle(),
         ));
     }
 
@@ -700,7 +697,7 @@ fn render_list_item(anchor: &ListAnchor<'_>, indent: &str) -> Option<Line<'stati
         ("-" | "*", None) => (format!("{indent}  • "), anchor.rest.strip_prefix(' ')?),
         _ => return None,
     };
-    let mut spans = vec![Span::styled(prefix, Style::default().fg(colors::subtle()))];
+    let mut spans = vec![Span::styled(prefix, colors::subtle())];
     spans.extend(parse_inline(content));
     Some(Line::from(spans))
 }
@@ -807,10 +804,7 @@ fn parse_inline(text: &str) -> Vec<Span<'static>> {
                             .add_modifier(Modifier::UNDERLINED),
                     ));
                     if !url.is_empty() {
-                        spans.push(Span::styled(
-                            format!(" ({url})"),
-                            Style::default().fg(colors::subtle()),
-                        ));
+                        spans.push(Span::styled(format!(" ({url})"), colors::subtle()));
                     }
                 }
                 Some(InlineLink::Unfinished(literal)) => current.push_str(&literal),

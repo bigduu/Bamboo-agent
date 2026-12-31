@@ -37,7 +37,7 @@ async fn root_run_usage_preserves_observations_after_terminal_reopen() -> io::Re
         ActorActivationFinish::Cancelled,
     ] {
         let data = tempfile::tempdir()?;
-        let store = SessionStoreV2::new(data.path().to_owned()).await.unwrap();
+        let store = SessionStoreV2::for_test(data.path()).await;
         let root = Session::new("root-usage", "model");
         store.save_session(&root).await.unwrap();
         let run = "one-run";
@@ -75,7 +75,7 @@ async fn root_run_usage_preserves_observations_after_terminal_reopen() -> io::Re
             .unwrap();
         drop(store);
 
-        let cold = SessionStoreV2::new(data.path().to_owned()).await.unwrap();
+        let cold = SessionStoreV2::for_test(data.path()).await;
         let usage = cold
             .load_root_run_model_usage(&root.id, root.created_at, run)
             .await?;
@@ -111,7 +111,7 @@ async fn root_run_usage_preserves_observations_after_terminal_reopen() -> io::Re
 #[tokio::test]
 async fn root_run_usage_bounds_groups_and_reconciles_the_remainder() -> io::Result<()> {
     let data = tempfile::tempdir()?;
-    let store = SessionStoreV2::new(data.path().to_owned()).await.unwrap();
+    let store = SessionStoreV2::for_test(data.path()).await;
     let root = Session::new("root-groups", "model");
     store.save_session(&root).await.unwrap();
     let dir = store.sessions_dir.join(&root.id);
@@ -151,7 +151,7 @@ async fn root_run_usage_bounds_groups_and_reconciles_the_remainder() -> io::Resu
 #[tokio::test]
 async fn root_run_usage_rejects_malformed_duplicates_and_overflow() -> io::Result<()> {
     let data = tempfile::tempdir()?;
-    let store = SessionStoreV2::new(data.path().to_owned()).await.unwrap();
+    let store = SessionStoreV2::for_test(data.path()).await;
     let root = Session::new("root-errors", "model");
     store.save_session(&root).await.unwrap();
     let run = "run";
@@ -180,7 +180,7 @@ async fn root_run_usage_rejects_malformed_duplicates_and_overflow() -> io::Resul
 async fn child_run_usage_separates_siblings_and_births_even_with_the_same_run_id() -> io::Result<()>
 {
     let data = tempfile::tempdir()?;
-    let store = SessionStoreV2::new(data.path().to_owned()).await.unwrap();
+    let store = SessionStoreV2::for_test(data.path()).await;
     let root = Session::new("root-family", "model");
     store.save_session(&root).await.unwrap();
     let run = "shared-run-name";

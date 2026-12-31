@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use actix_web::{web, HttpResponse, Responder};
+use actix_web::{http::StatusCode, web, HttpResponse, Responder};
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Weekday};
 
 use super::super::{
-    internal_error, MemoryMetricsQuery, MemoryMetricsSummary, MemoryTimelinePoint,
-    PromptMemoryMetricsSummary,
+    MemoryMetricsQuery, MemoryMetricsSummary, MemoryTimelinePoint, PromptMemoryMetricsSummary,
 };
+use super::metrics_response;
 use crate::app_state::AppState;
 use crate::handlers::agent::metrics::core_handlers::filters::{
     normalize_days, resolve_timeline_granularity, TimelineGranularity,
@@ -204,9 +204,7 @@ pub(crate) async fn build_memory_summary(
     let normalized_project_key = query
         .project_key
         .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned);
+        .and_then(bamboo_domain::trim_nonempty_owned);
 
     match query.scope {
         Some(scope @ (MemoryScope::Session | MemoryScope::Section)) => Err(io::Error::new(
@@ -311,9 +309,7 @@ async fn collect_memory_documents(
     let normalized_project_key = query
         .project_key
         .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned);
+        .and_then(bamboo_domain::trim_nonempty_owned);
     match query.scope {
         Some(scope @ (MemoryScope::Session | MemoryScope::Section)) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -470,6 +466,19 @@ pub(crate) async fn build_memory_timeline(
     Ok(timeline)
 }
 
+fn unsupported_scope(query: &MemoryMetricsQuery, view: &str) -> Option<HttpResponse> {
+    let scope @ (MemoryScope::Session | MemoryScope::Section) = query.scope? else {
+        return None;
+    };
+    Some(crate::error::json_error(
+        StatusCode::BAD_REQUEST,
+        format!(
+            "{} scope is not supported for memory metrics {view}",
+            scope.as_str()
+        ),
+    ))
+}
+
 /// Gets an aggregated durable memory summary for metrics dashboards.
 ///
 /// # HTTP Route
@@ -478,26 +487,20 @@ pub async fn memory_summary(
     state: web::Data<AppState>,
     query: web::Query<MemoryMetricsQuery>,
 ) -> impl Responder {
-    if let Some(scope @ (MemoryScope::Session | MemoryScope::Section)) = query.scope {
-        return HttpResponse::BadRequest().json(serde_json::json!({
-            "error": crate::error::error_value(
-                format!("{} scope is not supported for memory metrics summary", scope.as_str())
-            ),
-        }));
+    if let Some(response) = unsupported_scope(&query, "summary") {
+        return response;
     }
 
-    match build_memory_summary(
-        &state.memory_store,
-        state.project_store.as_ref(),
-        &state.session_store,
-        state.storage.as_ref(),
-        &query.into_inner(),
+    metrics_response(
+        build_memory_summary(
+            &state.memory_store,
+            state.project_store.as_ref(),
+            &state.session_store,
+            state.storage.as_ref(),
+            &query.into_inner(),
+        )
+        .await,
     )
-    .await
-    {
-        Ok(summary) => HttpResponse::Ok().json(summary),
-        Err(error) => internal_error(error),
-    }
 }
 
 /// Gets a durable memory activity and inventory timeline for charting.
@@ -508,24 +511,18 @@ pub async fn memory_timeline(
     state: web::Data<AppState>,
     query: web::Query<MemoryMetricsQuery>,
 ) -> impl Responder {
-    if let Some(scope @ (MemoryScope::Session | MemoryScope::Section)) = query.scope {
-        return HttpResponse::BadRequest().json(serde_json::json!({
-            "error": crate::error::error_value(
-                format!("{} scope is not supported for memory metrics timeline", scope.as_str())
-            ),
-        }));
+    if let Some(response) = unsupported_scope(&query, "timeline") {
+        return response;
     }
 
-    match build_memory_timeline(
-        &state.memory_store,
-        state.project_store.as_ref(),
-        &query.into_inner(),
+    metrics_response(
+        build_memory_timeline(
+            &state.memory_store,
+            state.project_store.as_ref(),
+            &query.into_inner(),
+        )
+        .await,
     )
-    .await
-    {
-        Ok(timeline) => HttpResponse::Ok().json(timeline),
-        Err(error) => internal_error(error),
-    }
 }
 
 #[cfg(test)]
@@ -559,11 +556,7 @@ mod tests {
     async fn create_session_storage(
         dir: &std::path::Path,
     ) -> (Arc<SessionStoreV2>, Arc<dyn Storage>) {
-        let session_store = Arc::new(
-            SessionStoreV2::new(dir.to_path_buf())
-                .await
-                .expect("session store"),
-        );
+        let session_store = SessionStoreV2::shared_for_test(dir.to_path_buf()).await;
         let storage: Arc<dyn Storage> = session_store.clone();
         (session_store, storage)
     }
@@ -774,15 +767,13 @@ mod tests {
                 global_dream_fallback_status: "skipped_project_memory_or_dream_present".to_string(),
                 dream_source: "project".to_string(),
                 session_topic_count: 1,
-                truncated_session_topic_count: 0,
                 relevant_memory_count: 2,
                 session_note_section_chars: 120,
                 project_memory_index_section_chars: 300,
                 relevant_memory_section_chars: 180,
                 project_dream_section_chars: 240,
-                global_dream_fallback_section_chars: 0,
-                context_pressure_warning_chars: 0,
                 external_memory_section_chars: 900,
+                ..Default::default()
             })
             .expect("serialize observability"),
         );
@@ -800,23 +791,18 @@ mod tests {
                 relevant_recall_rerank_enabled: true,
                 project_first_dream_enabled: true,
                 latest_user_query_present: true,
-                resolved_project_key: None,
                 session_notes_status: "empty".to_string(),
                 project_memory_index_status: "no_project_key".to_string(),
                 relevant_memory_status: "rerank_fallback".to_string(),
                 project_dream_status: "no_project_key".to_string(),
                 global_dream_fallback_status: "fallback_loaded".to_string(),
                 dream_source: "global_fallback".to_string(),
-                session_topic_count: 0,
-                truncated_session_topic_count: 0,
                 relevant_memory_count: 1,
-                session_note_section_chars: 0,
-                project_memory_index_section_chars: 0,
                 relevant_memory_section_chars: 120,
-                project_dream_section_chars: 0,
                 global_dream_fallback_section_chars: 220,
                 context_pressure_warning_chars: 64,
                 external_memory_section_chars: 700,
+                ..Default::default()
             })
             .expect("serialize observability"),
         );

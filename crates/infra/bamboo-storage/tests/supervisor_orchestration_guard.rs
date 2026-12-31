@@ -16,11 +16,7 @@ async fn transient_supervisor_publication_requires_current_mode_revision_and_inc
         .await
         .unwrap();
     let reference: SupervisorReference = (&receipt).into();
-    let mut supervisor = store
-        .load_session(&receipt.session_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut supervisor = store.expect_session(&receipt.session_id).await;
     let effects = Arc::new(AtomicUsize::new(0));
     for (ultra, stale_revision, wrong_incarnation) in [
         (false, false, false),
@@ -76,11 +72,7 @@ async fn cancelled_initializer_retains_physical_authority_until_its_job_finishes
         .await
         .unwrap();
     let reference: SupervisorReference = (&receipt).into();
-    let mut supervisor = store
-        .load_session(DEFAULT_SUPERVISOR_SESSION_ID)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut supervisor = store.expect_session(DEFAULT_SUPERVISOR_SESSION_ID).await;
     supervisor.set_root_orchestration_only(true).unwrap();
     store.save_session(&supervisor).await.unwrap();
     let revision = supervisor.root_tool_authority_revision;
@@ -127,9 +119,7 @@ async fn cancelled_initializer_retains_physical_authority_until_its_job_finishes
         .unwrap()
         .unwrap();
     assert!(!store
-        .load_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
+        .expect_root_authority(DEFAULT_SUPERVISOR_SESSION_ID)
         .await
-        .unwrap()
-        .unwrap()
         .root_orchestration_only_enabled());
 }

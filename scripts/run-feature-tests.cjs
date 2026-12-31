@@ -699,7 +699,21 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // and the 22 additive cases retain their existing owners.
 // #5275 covers scheduled parent cluster constraints and durable member
 // removal under default config tests. Four contexts and 22 additive cases remain.
-const FEATURE_SOURCE_SHA256 = "f5d56ad06bd64e493c2feb49c716a0555ad17b5d862928c64e3d83a7c7d6f999";
+// #5338 shares credential recovery across normal and fault-injection builds.
+// The four feature contexts and their 22 additive tests keep their owners.
+// #5402 keeps peer messaging in default Storage and Permission (packages-0),
+// Domain and Tools (packages-2), Engine and Orchestration (packages-3),
+// and Server Tools (packages-4). The shared provider distinguishes local
+// discovery from the legacy bridge in ticket_runtime (agent-tests-3)
+// and ticket_runtime_files and publication (agent-tests-0). Managed Root
+// catalogs stay in server-tests-1. Existing test-utils gates, four feature
+// contexts and 22 additive cases retain their owners.
+// #5370 adds an unconditional TicketApplication guard. Project plan tests
+// stay in server-app-state and server-tests-1. Additive cases are unchanged.
+// #5426 exercises outcome scheduling and restart in the default Storage
+// (packages-0) and Engine (packages-3) suites. Domain (packages-2) adds a
+// defaulted port. No changes to test-utils or the 22 additive cases.
+const FEATURE_SOURCE_SHA256 = "2ec8cd0a4e38c8f1a61f749c54308cb00824c7d5dead27c04dc5cb3bd29d9656";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

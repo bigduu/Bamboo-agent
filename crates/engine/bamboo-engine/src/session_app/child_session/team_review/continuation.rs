@@ -5,7 +5,7 @@
 use super::{assignments, intent, review_receipt, Review, ReviewReceipt};
 use crate::session_app::child_session::delivery::{self, Delivery};
 use bamboo_agent_core::tools::ToolSchema;
-use bamboo_domain::{FunctionCall, Role, Session, ToolCall};
+use bamboo_domain::{Role, Session, ToolCall};
 use regex::Regex;
 use serde_json::json;
 use std::sync::LazyLock;
@@ -138,12 +138,9 @@ pub(crate) fn host_update(session: &Session, schema: &ToolSchema) -> Option<Tool
     // Re-run the transport verifier. The two outcome markers alone do not
     // prove intact frames or unique challenges.
     Delivery::current(session)?;
-    Some(ToolCall {
-        id: format!("call_{}", uuid::Uuid::new_v4().simple()),
-        tool_type: "function".into(),
-        function: FunctionCall {
-            name: "SubAgent".into(),
-            arguments: json!({"target":actor, "message":message}).to_string(),
-        },
-    })
+    Some(ToolCall::function(
+        format!("call_{}", uuid::Uuid::new_v4().simple()),
+        "SubAgent",
+        json!({"target":actor, "message":message}).to_string(),
+    ))
 }

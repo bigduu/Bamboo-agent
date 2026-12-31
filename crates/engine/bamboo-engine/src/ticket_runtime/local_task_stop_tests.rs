@@ -192,7 +192,7 @@ async fn actual_local_task_stop_is_uuid_bound_and_result_replays_after_restart()
         .checkpoint_runtime_session(&mut f.child)
         .await
         .unwrap();
-    let canonical = f.storage.load_session(&f.child.id).await.unwrap().unwrap();
+    let canonical = f.storage.expect_session(&f.child.id).await;
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&canonical.metadata[TICKET_OWNED_STOP_KEY])
             .unwrap(),

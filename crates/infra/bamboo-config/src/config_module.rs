@@ -4,6 +4,7 @@
 //! deliberately object-safe so new configuration domains can be registered
 //! without adding another field to the root [`crate::Config`] DTO.
 
+use crate::config_store::invalid_config;
 use std::{any::Any, collections::HashMap, path::Path};
 
 use anyhow::{anyhow, Result};
@@ -23,6 +24,74 @@ pub trait ConfigModule: Send + Sync {
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
+
+// Keep the public newtypes and their downcast identities. The optional sidecar
+// arm is only for direct JSON storage. Providers supply their own migration,
+// credential hydration and guarded persistence instead.
+macro_rules! impl_config_module {
+    ($module:ident($value:ty), $name:literal $(, sidecar = $file:expr)?) => {
+        impl std::ops::Deref for $module {
+            type Target = $value;
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+
+        impl std::ops::DerefMut for $module {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.0
+            }
+        }
+
+        $(
+            impl $module {
+                pub(crate) fn load_sync(&mut self, dir: &std::path::Path) -> anyhow::Result<bool> {
+                    let Some(value) = $crate::config_module::load_sidecar(&dir.join($file))? else {
+                        return Ok(false);
+                    };
+                    self.0 = value;
+                    Ok(true)
+                }
+
+                pub(crate) fn save_sync(&self, dir: &std::path::Path) -> anyhow::Result<()> {
+                    $crate::config_module::with_legacy_module_write(dir, || self.save_sync_locked(dir))
+                }
+
+                pub(crate) fn save_sync_locked(&self, dir: &std::path::Path) -> anyhow::Result<()> {
+                    $crate::config_module::save_sidecar_locked(&dir.join($file), &self.0)
+                }
+            }
+        )?
+
+        #[async_trait::async_trait]
+        impl $crate::ConfigModule for $module {
+            fn name(&self) -> &'static str {
+                $name
+            }
+
+            async fn load(&mut self, dir: &std::path::Path) -> anyhow::Result<()> {
+                self.load_sync(dir).map(|_| ())
+            }
+
+            async fn save(&self, dir: &std::path::Path) -> anyhow::Result<()> {
+                self.save_sync(dir)
+            }
+
+            fn validate(&self) -> anyhow::Result<()> {
+                serde_json::to_value(&self.0).map(|_| ()).map_err(Into::into)
+            }
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+        }
+    };
+}
+pub(crate) use impl_config_module;
 
 /// Registrar for configuration domains. Each module can be loaded or saved
 /// without serializing unrelated configuration.
@@ -129,9 +198,7 @@ pub(crate) fn ensure_legacy_module_layout(data_dir: &Path) -> crate::ConfigStore
     // yet. The existing transaction guard also fences that pending interval.
     crate::ensure_provider_mcp_migration_ready(data_dir)?;
     if crate::modular_authority_boundary_present(data_dir)? {
-        return Err(crate::ConfigStoreError::Validation(
-            "legacy module writes are unavailable after modular configuration activation; use the revisioned section API".to_string(),
-        ));
+        return Err(invalid_config("legacy module writes are unavailable after modular configuration activation; use the revisioned section API"));
     }
     Ok(())
 }
@@ -186,6 +253,39 @@ mod tests {
     }
 
     use std::path::Path;
+
+    #[test]
+    fn registry_keeps_module_identity_and_distinguishes_absent_from_explicit_null() {
+        let dir = TempDir::new().unwrap();
+        let mut registry = ConfigRegistry::new();
+        registry.register(MemoryConfigModule(Some(MemoryConfig::default())));
+        registry.register(SubagentsConfigModule::default());
+        registry
+            .module_mut::<SubagentsConfigModule>("subagents")
+            .unwrap()
+            .max_spawn_depth = Some(7);
+        assert!(registry.module::<MemoryConfigModule>("subagents").is_none());
+
+        futures::executor::block_on(registry.reload_module("memory", dir.path())).unwrap();
+        assert!(registry
+            .module::<MemoryConfigModule>("memory")
+            .unwrap()
+            .is_some());
+
+        write_json(&dir.path().join("memory.json"), serde_json::Value::Null);
+        futures::executor::block_on(registry.reload_module("memory", dir.path())).unwrap();
+        assert!(registry
+            .module::<MemoryConfigModule>("memory")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            registry
+                .module::<SubagentsConfigModule>("subagents")
+                .unwrap()
+                .max_spawn_depth,
+            Some(7)
+        );
+    }
 
     #[test]
     fn modular_layout_rejects_legacy_module_writes_without_touching_sections() {

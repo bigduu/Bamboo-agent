@@ -162,6 +162,15 @@ pub enum WorkContextWorkspace {
 }
 
 impl WorkspaceBinding {
+    /// A workspace identified solely by its path, without extra Git metadata.
+    pub fn path_only(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            label: None,
+            git_common_dir: None,
+        }
+    }
+
     /// Match the declared Project scope of an adopted Work workspace. A
     /// descendant has no registry metadata of its own. The Host must verify
     /// its canonical ownership and checkout identity before dispatch.

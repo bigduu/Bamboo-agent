@@ -1,7 +1,7 @@
 use super::*;
 use crate::session_app::child_session::*;
 use bamboo_domain::AgentRuntimeState;
-use bamboo_tickets::{Contract, RuntimeReceipt, ScopeBinding, TicketKind};
+use bamboo_tickets::{Contract, RuntimeReceipt, ScopeBinding};
 use serde_json::json;
 use std::collections::BTreeSet;
 
@@ -157,13 +157,7 @@ impl Fixture {
             user_acceptance_required: true,
             allowed_tools: BTreeSet::from(["Task".into()]),
         };
-        let mut operations = vec![Operation::Create {
-            temp_id: "work".into(),
-            kind: TicketKind::Work,
-            parent: None,
-            contract: contract.clone(),
-            depends_on: BTreeSet::new(),
-        }];
+        let mut operations = vec![Operation::create_work("work".into(), contract.clone())];
         if with_project {
             let project_id: bamboo_domain::ProjectId =
                 "00000000-0000-4000-8000-000000000548".parse().unwrap();
@@ -334,13 +328,10 @@ impl Fixture {
             .prepare_command(
                 &self.supervisor,
                 "unrelated-draft",
-                vec![Operation::Create {
-                    temp_id: "unrelated".into(),
-                    kind: TicketKind::Work,
-                    parent: None,
-                    contract: before.tickets[&self.work].contract.clone(),
-                    depends_on: BTreeSet::new(),
-                }],
+                vec![Operation::create_work(
+                    "unrelated".into(),
+                    before.tickets[&self.work].contract.clone(),
+                )],
             )
             .unwrap();
         let receipt = self.service.execute(&self.supervisor, &draft).unwrap();
@@ -527,11 +518,7 @@ async fn ticket_child_creation_requires_host_packet_and_starts_with_no_parent_pl
     ordinary.task_list = port.parent.task_list.clone();
     ordinary.set_task_list_version_meta("17");
     let storage = tempfile::tempdir().unwrap();
-    let store = Arc::new(
-        bamboo_storage::SessionStoreV2::new(storage.path().into())
-            .await
-            .unwrap(),
-    );
+    let store = bamboo_storage::SessionStoreV2::shared_for_test(storage.path()).await;
     store.save_session(&port.parent).await.unwrap();
     store.save_session(&ordinary).await.unwrap();
     let request = json!({"updates":[{"id":"task_1","status":"in_progress"}]});
@@ -551,12 +538,12 @@ async fn ticket_child_creation_requires_host_packet_and_starts_with_no_parent_pl
             .unwrap(),
         Some(18)
     );
-    let saved = store.load_session(&ordinary.id).await.unwrap().unwrap();
+    let saved = store.expect_session(&ordinary.id).await;
     assert_eq!(saved.task_list_version_meta().as_deref(), Some("18"));
     let child_plan = saved.task_list.unwrap();
     assert_eq!(child_plan.session_id, ordinary.id);
     assert_eq!(child_plan.items[0].status, TaskItemStatus::InProgress);
-    let parent = store.load_session(&port.parent.id).await.unwrap().unwrap();
+    let parent = store.expect_session(&port.parent.id).await;
     assert_eq!(parent.task_list_version_meta().as_deref(), Some("17"));
     assert_eq!(
         parent.task_list.unwrap().items[0].status,

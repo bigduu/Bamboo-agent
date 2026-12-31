@@ -1,6 +1,7 @@
 //! Immutable, bounded materialized context files. These are disposable read
 //! projections, never session state or a second command queue.
 
+use bamboo_domain::is_lowercase_hex_64;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -25,9 +26,7 @@ pub struct PublishedContextSnapshot {
     pub reused: bool,
 }
 
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
+use crate::invalid_data as invalid;
 
 fn require_directory(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
@@ -56,13 +55,6 @@ fn require_regular_file(path: &Path, size_limit: usize) -> io::Result<()> {
         ));
     }
     Ok(())
-}
-
-fn is_revision(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn lock_root(directory: &Path) -> io::Result<File> {
@@ -120,7 +112,7 @@ fn publish(
     revision: &str,
     files: &ContextSnapshotFiles,
 ) -> io::Result<PublishedContextSnapshot> {
-    if !is_revision(revision)
+    if !is_lowercase_hex_64(revision)
         || files.status.len() > MAX_CONTEXT_STATUS_BYTES
         || files.brief.len() > MAX_CONTEXT_BRIEF_BYTES
         || files.manifest.len() > MAX_CONTEXT_MANIFEST_BYTES
@@ -159,7 +151,7 @@ fn publish(
             continue;
         }
         let name = entry.file_name();
-        if !name.to_str().is_some_and(is_revision) || !entry.file_type()?.is_dir() {
+        if !name.to_str().is_some_and(is_lowercase_hex_64) || !entry.file_type()?.is_dir() {
             return Err(invalid(
                 "context_snapshot_corrupt: unexpected output component or abandoned publication",
             ));
@@ -234,7 +226,7 @@ pub(crate) async fn read_session_context_snapshot_retaining<T: Send + Sync + 'st
     revision: &str,
     authority: std::sync::Arc<T>,
 ) -> io::Result<ContextSnapshotFiles> {
-    if !is_revision(revision) {
+    if !is_lowercase_hex_64(revision) {
         return Err(invalid("context_snapshot_invalid: invalid revision"));
     }
     let home = home.to_path_buf();
@@ -377,7 +369,7 @@ pub(crate) fn publish_observer_change_snapshot(
         }
         Ok(())
     }
-    if !is_revision(revision)
+    if !is_lowercase_hex_64(revision)
         || manifest.len() > 8 * 1024
         || shards.len() > 4
         || shards.iter().any(|shard| shard.len() > 4 * 1024)

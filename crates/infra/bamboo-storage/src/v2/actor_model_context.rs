@@ -1,6 +1,7 @@
 //! Opt-in existing-ledger representation commit, not provider context authority.
-use super::actor_transcript::{object, splice, Source};
+use super::actor_transcript::{object, publish_checkpoint, splice, CheckpointRead, Source};
 use super::*;
+use bamboo_domain::is_lowercase_hex_64;
 use bamboo_domain::session::provider_transcript::{
     ProviderFamily, ProviderProtocol, ProviderTranscriptAuthor, ProviderTranscriptItem,
     ProviderTranscriptOrigin, ProviderTranscriptState,
@@ -61,11 +62,7 @@ impl From<ActorTranscriptAppendError> for ActorModelContextError {
 fn unsupported<T>() -> Result<T> {
     Err(Error::Unsupported)
 }
-fn hex64(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
+
 fn strict_fields(
     raw: &str,
     allowed: &[&str],
@@ -195,14 +192,20 @@ fn anchor(index: usize, hash: &str) -> Result<String> {
 fn validate_state(id: &str, state: &ModelContextState) -> Result<()> {
     if state.schema_version != 1
         || state.state_revision == 0
-        || !state.cache_scope_sha256.as_deref().is_some_and(hex64)
+        || !state
+            .cache_scope_sha256
+            .as_deref()
+            .is_some_and(is_lowercase_hex_64)
         || state.events.len() > MAX_MODEL_CONTEXT_EVENTS
         || state.next_sequence
             != u64::try_from(state.events.len()).map_err(|_| Error::Unsupported)?
-        || state.transcript_item_sha256.iter().any(|s| !hex64(s))
+        || state
+            .transcript_item_sha256
+            .iter()
+            .any(|s| !is_lowercase_hex_64(s))
         || state.tool_output_previews.len() > MAX_TOOL_OUTPUT_PREVIEWS
         || state.tool_output_previews.values().any(|preview| {
-            !hex64(&preview.source_sha256)
+            !is_lowercase_hex_64(&preview.source_sha256)
                 || preview.rendered_text.is_empty()
                 || preview.rendered_text.len() > MAX_TOOL_OUTPUT_PREVIEW_BYTES
         })
@@ -227,7 +230,7 @@ fn validate_state(id: &str, state: &ModelContextState) -> Result<()> {
             .ok_or(Error::Unsupported)?;
         if event.epoch != state.prefix_epoch
             || event.sequence != u64::try_from(i).map_err(|_| Error::Unsupported)?
-            || !hex64(&event.content_sha256)
+            || !is_lowercase_hex_64(&event.content_sha256)
             || !ids.insert(&event.id)
             || event.id
                 != deterministic_model_context_event_id(
@@ -454,43 +457,28 @@ impl SessionStoreV2 {
         &self,
         request: ActorModelContextCheckpoint,
     ) -> Result<ActorModelContextOutcome> {
-        let lifecycle = self.lock_session_lifecycle_shared().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
-        let writer = self
-            .acquire_session_maintenance_lock(&request.fence.actor_id)
+        let CheckpointRead {
+            guards,
+            directory,
+            kind,
+            root,
+            source: original,
+            ancestors: ancestor_bytes,
+        } = self
+            .read_checkpoint::<Error>(
+                &request.fence.actor_id,
+                preflight,
+                |source| {
+                    request
+                        .expected
+                        .check_conversation_generation(&source.main)
+                        .map_err(|_| Error::SnapshotConflict)
+                },
+                |_| Ok(()),
+            )
             .await?;
-        let guards = DefaultWriterGuards::shared(lifecycle, task, writer);
-        let (rel, _) = self
-            .actor_authority_location(&request.fence.actor_id)
-            .await?;
-        let directory = self.abs_path_from_rel(&rel);
-        let (kind, root) = Self::copy_source_identity_from_rel(&request.fence.actor_id, &rel)?;
-        let id = request.fence.actor_id.clone();
-        let (read_dir, read_id, read_root) = (directory.clone(), id.clone(), root.clone());
         let home = self.sessions_dir.clone();
-        let read_home = home.clone();
-        let (original, ancestor_bytes) = Self::default_writer_job(&guards, move || {
-            Ok((|| -> Result<_> {
-                let source = source(&read_dir, &read_id, kind, &read_root)?;
-                let bytes = actor_checkpoint_lineage::capture(&read_home, &source.entry.actor)?;
-                Ok((source, bytes))
-            })())
-        })
-        .await??;
-        request
-            .expected
-            .check_conversation_generation(&original.main)
-            .map_err(|_| Error::SnapshotConflict)?;
-        let lineage = self.validate_actor_lineage(&original.entry.actor).await?;
-        actor_checkpoint_lineage::validate_recorded_observations(
-            &original.entry.actor.ancestor_observations,
-            &lineage,
-        )?;
-        if !self.session_lifetime_is_live(&original.main).await? {
-            return Err(ActorDirectoryError::InvalidIdentity.into());
-        }
-        self.validate_root_tool_authority_overlay(&id, &original.main, Some(&original.side))
-            .await?;
+        let id = request.fence.actor_id.clone();
         running(&original, &request.fence)?;
         let (current, encoded, already) = validate_request(&request, &original)?;
         let (original, output) = if already {
@@ -535,33 +523,18 @@ impl SessionStoreV2 {
             let Some(output) = output else {
                 return Ok(recheck().map(|s| ActorModelContextOutcome::Already(visible(&s))));
             };
-            let mut replaced = false;
-            let mut rejection = None;
             let path = directory.join(RUNTIME_SIDECAR_FILE);
-            let write = durable_atomic_write_blocking(&path, output.as_bytes(), |phase| {
-                if phase == DurableWritePhase::AfterReplace {
-                    replaced = true;
-                }
+            let (_, write) = publish_checkpoint(
+                &path,
+                output.as_bytes(),
+                recheck,
+                "Actor model-context final authority rejected",
+                Error::OutcomeUnconfirmed,
                 #[cfg(test)]
-                if let Some(hook) = &hook {
-                    hook.visit(phase)?;
-                }
-                if phase == DurableWritePhase::BeforeReplace {
-                    if let Err(error) = recheck() {
-                        rejection = Some(error);
-                        return Err(io::Error::other(
-                            "Actor model-context final authority rejected",
-                        ));
-                    }
-                }
-                Ok(())
-            });
+                hook.as_deref(),
+            );
             if let Err(error) = write {
-                return Ok(Err(if replaced {
-                    Error::OutcomeUnconfirmed(error)
-                } else {
-                    rejection.unwrap_or(Error::BeforePublication(error))
-                }));
+                return Ok(Err(error));
             }
             let readback = (|| -> Result<Session> {
                 #[cfg(test)]

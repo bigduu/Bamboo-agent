@@ -142,7 +142,7 @@ impl TaskLoopContext {
                 .all(|item| graph.state(&item.id).is_some_and(|s| s.completed))
     }
 
-    fn graph(&self) -> bamboo_domain::TaskGraph<'_> {
+    pub(super) fn graph(&self) -> bamboo_domain::TaskGraph<'_> {
         bamboo_domain::TaskGraph::from_nodes(self.items.iter().map(|item| {
             bamboo_domain::TaskNode {
                 id: &item.id,
@@ -171,12 +171,13 @@ impl TaskLoopContext {
         reason: Option<&str>,
         round: Option<u32>,
     ) -> bool {
-        let reason = reason.map(str::trim).filter(|value| !value.is_empty());
+        let reason = reason.and_then(bamboo_domain::trim_nonempty);
+        let resolved = status.resolve_tool_failures(&mut item.blockers);
         if item.status == status {
             if let Some(reason) = reason {
                 Self::append_item_notes(item, reason);
             }
-            return false;
+            return resolved;
         }
 
         let transition = TaskTransition {

@@ -70,6 +70,26 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
+    /// Reject a request outside the caller’s authority.
+    pub fn denied(reason: impl std::fmt::Display) -> Self {
+        Self::ScopeDenied(reason.to_string())
+    }
+
+    /// Report a missing or unhealthy authority.
+    pub fn unavailable(reason: impl std::fmt::Display) -> Self {
+        Self::AuthorityUnavailable(reason.to_string())
+    }
+
+    /// Reject a transition that the current state does not allow.
+    pub fn invalid(reason: impl std::fmt::Display) -> Self {
+        Self::InvalidTransition(reason.to_string())
+    }
+
+    /// Report a blocked resource without classifying it as a permission failure.
+    pub fn blocked(reason: impl std::fmt::Display) -> Self {
+        Self::ResourceBlocked(reason.to_string())
+    }
+
     pub fn status_code(&self) -> u16 {
         match self {
             Self::ScopeDenied(_) => 403,

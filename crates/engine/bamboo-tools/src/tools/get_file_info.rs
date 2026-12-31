@@ -54,11 +54,11 @@ impl Tool for GetFileInfoTool {
         let path = args
             .get("path")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| ToolError::InvalidArguments("Missing 'path' parameter".to_string()))?;
+            .ok_or_else(|| ToolError::invalid_arguments("Missing 'path' parameter"))?;
 
         if path.trim().is_empty() {
-            return Err(ToolError::InvalidArguments(
-                "path must be a non-empty string".to_string(),
+            return Err(ToolError::invalid_arguments(
+                "path must be a non-empty string",
             ));
         }
 
@@ -68,23 +68,25 @@ impl Tool for GetFileInfoTool {
                 // When the path simply does not exist, return a structured
                 // `exists: false` response so this tool subsumes FileExists.
                 if error.kind() == std::io::ErrorKind::NotFound {
-                    return Ok(ToolOutcome::Completed(ToolResult {
-                        success: true,
-                        result: json!({
-                            "path": path,
-                            "exists": false
-                        })
-                        .to_string(),
-                        display_preference: Some("json".to_string()),
-                        images: Vec::new(),
-                    }));
+                    return Ok(ToolOutcome::Completed(
+                        ToolResult::text(
+                            true,
+                            json!({
+                                "path": path,
+                                "exists": false
+                            })
+                            .to_string(),
+                        )
+                        .with_display_preference("json"),
+                    ));
                 }
-                return Ok(ToolOutcome::Completed(ToolResult {
-                    success: false,
-                    result: format!("Failed to read metadata for '{path}': {error}"),
-                    display_preference: Some("error".to_string()),
-                    images: Vec::new(),
-                }));
+                return Ok(ToolOutcome::Completed(
+                    ToolResult::text(
+                        false,
+                        format!("Failed to read metadata for '{path}': {error}"),
+                    )
+                    .with_display_preference("error"),
+                ));
             }
         };
 
@@ -94,20 +96,21 @@ impl Tool for GetFileInfoTool {
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|duration| duration.as_secs());
 
-        Ok(ToolOutcome::Completed(ToolResult {
-            success: true,
-            result: json!({
-                "path": path,
-                "exists": true,
-                "is_file": metadata.is_file(),
-                "is_dir": metadata.is_dir(),
-                "size_bytes": metadata.len(),
-                "modified_unix": modified_unix
-            })
-            .to_string(),
-            display_preference: Some("json".to_string()),
-            images: Vec::new(),
-        }))
+        Ok(ToolOutcome::Completed(
+            ToolResult::text(
+                true,
+                json!({
+                    "path": path,
+                    "exists": true,
+                    "is_file": metadata.is_file(),
+                    "is_dir": metadata.is_dir(),
+                    "size_bytes": metadata.len(),
+                    "modified_unix": modified_unix
+                })
+                .to_string(),
+            )
+            .with_display_preference("json"),
+        ))
     }
 }
 
