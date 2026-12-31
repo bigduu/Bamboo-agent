@@ -2,7 +2,7 @@ use crate::error::{json_error, or_respond, ResponseResult};
 use std::collections::HashSet;
 use std::fmt::Display;
 
-use actix_web::{http::StatusCode, web, Error, HttpMessage, HttpRequest, HttpResponse, Result};
+use actix_web::{http::StatusCode, web, Error, HttpRequest, HttpResponse, Result};
 use chrono::{DateTime, Utc};
 use serde_json::json;
 
@@ -87,23 +87,15 @@ pub async fn todos(
     query: web::Query<TodoQuery>,
     req: HttpRequest,
 ) -> Result<HttpResponse> {
-    use crate::handlers::settings::{bootstrap_access_snapshot, BootstrapRequestState};
-    let config = state.config.read().await;
-    if req
-        .extensions()
-        .get::<crate::codex_run_tokens::CodexRunAuthContext>()
-        .is_some()
-        || !matches!(
-            bootstrap_access_snapshot(&config, &req).request_state,
-            BootstrapRequestState::LocalBypass | BootstrapRequestState::Authenticated
-        )
+    if crate::handlers::owner_access::require_owner(&state, &req)
+        .await
+        .is_err()
     {
         return Ok(json_error(
             StatusCode::FORBIDDEN,
             "verified owner access required",
         ));
     }
-    drop(config);
     todos_core(&ledger_store(&state), query.summary).await
 }
 

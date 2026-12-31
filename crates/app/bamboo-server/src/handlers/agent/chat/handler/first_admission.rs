@@ -173,14 +173,14 @@ async fn execute_owned(
         Err(error) => return unconfirmed(error),
     };
 
-    if let Err(error) = crate::handlers::agent::tickets::require_supervisor_owner(
+    if let Err(error) = crate::handlers::owner_access::require_supervisor_owner(
         &state,
         &http,
         &operation.session_id,
     )
     .await
     {
-        return crate::handlers::agent::tickets::TicketHttpError::from(error).error_response();
+        return error.error_response();
     }
     if is_new && (action == Action::Admit || operation.status == StoredOperationStatus::Failed) {
         if let Err(error) = store.save(&operation).await {

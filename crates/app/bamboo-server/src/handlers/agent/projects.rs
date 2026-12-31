@@ -609,7 +609,9 @@ pub async fn list_projects(
         .session_store
         .project_session_summaries(projects.iter().map(|project| &project.id))
         .await;
-    let owner_read = super::tickets::user(&state, &request).await.is_ok();
+    let owner_read = crate::handlers::owner_access::require_owner(&state, &request)
+        .await
+        .is_ok();
     let projects: Vec<_> = projects
         .into_iter()
         .map(|project| {
@@ -669,7 +671,9 @@ pub async fn get_project(
     let id = or_respond!(parse_id(&path));
     match state.project_store.get(&id) {
         Ok(project) => {
-            let owner_read = super::tickets::user(&state, &request).await.is_ok();
+            let owner_read = crate::handlers::owner_access::require_owner(&state, &request)
+                .await
+                .is_ok();
             Ok(project_read_response()
                 .insert_header((header::ETAG, format!("\"{}\"", project.revision)))
                 .json(ProjectReadView::new(project, owner_read)))

@@ -167,8 +167,8 @@ pub(crate) async fn handler(
     request: HttpRequest,
     path: web::Path<(String, String, String)>,
 ) -> HttpResponse {
-    if let Err(reason) = super::tickets::user(&state, &request).await {
-        return super::tickets::TicketHttpError::from(reason).error_response();
+    if let Err(reason) = crate::handlers::owner_access::require_owner(&state, &request).await {
+        return reason.error_response();
     }
     let (id, run_id, command_id) = path.into_inner();
     let birth = request

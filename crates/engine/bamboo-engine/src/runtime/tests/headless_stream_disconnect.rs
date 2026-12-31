@@ -242,6 +242,9 @@ async fn rejects_visible_text_unsafe_frames_other_owners_and_spent_retries() {
     for (case, expected) in [
         ("text", 1),
         ("chat_text", 1),
+        ("answer_auth", 1),
+        ("answer_conflict", 1),
+        ("answer_unrelated", 1),
         ("timeout_after_text", 1),
         ("timeout_twice", 2),
         ("timeout_bad_peer", 1),
@@ -265,13 +268,22 @@ async fn rejects_visible_text_unsafe_frames_other_owners_and_spent_retries() {
     ] {
         let server = MockServer::start().await;
         let mut frames = vec![delta(json!({"reasoning_content":PRIVATE}))];
+        let visible = matches!(
+            case,
+            "text"
+                | "chat_text"
+                | "timeout_after_text"
+                | "answer_auth"
+                | "answer_conflict"
+                | "answer_unrelated"
+        );
         match case {
             "metadata" => frames.push(delta(json!({"reasoning_signature":"opaque"}))),
             "extra_choice" => frames.push(json!({"choices":[
                 {"index":0,"delta":{}},
                 {"index":1,"delta":{"content":"second"}}
             ]})),
-            "text" | "chat_text" | "timeout_after_text" => frames.push(delta(json!({"content":"visible partial"}))),
+            _ if visible => frames.push(delta(json!({"content":"visible partial"}))),
             "tool" => frames.push(delta(json!({"tool_calls":[{"index":0,"id":"partial","type":"function","function":{"name":"Read","arguments":"{"}}]}))),
             "legacy" => frames.push(delta(json!({"function_call":{"name":"Read","arguments":"{}"}}))),
             _ => {}
@@ -280,14 +292,14 @@ async fn rejects_visible_text_unsafe_frames_other_owners_and_spent_retries() {
             "timeout_after_text" | "timeout_twice" => json!({"error":{"message":READ_TIMEOUT}}),
             "timeout_bad_peer" => json!({"error":{"message":READ_TIMEOUT.replace("192.0.2.1:443","unknown")}}),
             "timeout_wrong_operation" => json!({"error":{"message":READ_TIMEOUT.replace("read tcp","write tcp")}}),
-            "typed_conflict" => json!({"error":{"message":LOST,"type":"upstream_error","code":"invalid_request_error"}}),
+            "typed_conflict" | "answer_conflict" => json!({"error":{"message":LOST,"type":"upstream_error","code":"invalid_request_error"}}),
             "typed_unrelated" => json!({"error":{"message":format!("Request included {LOST}"),"type":"upstream_error"}}),
             "unknown_type" => json!({"error":{"message":LOST,"type":"unknown_private_value"}}),
-            "unrelated" => {
+            "unrelated" | "answer_unrelated" => {
                 json!({"error":{"message":format!("invalid_request_error: input contains {LOST}")}})
             }
             "invalid_type" => json!({"error":{"message":LOST,"type":"invalid_request_error"}}),
-            "invalid_code" => json!({"error":{"message":LOST,"code":"authentication_error"}}),
+            "invalid_code" | "answer_auth" => json!({"error":{"message":LOST,"code":"authentication_error"}}),
             "invalid_prefix" => {
                 json!({"error":{"message":"auth: connection lost mid-reply (unexpected EOF)"}})
             }
@@ -326,7 +338,7 @@ async fn rejects_visible_text_unsafe_frames_other_owners_and_spent_retries() {
                 ..Default::default()
             });
         }
-        let logs = (case == "connector").then(capture_child_log);
+        let logs = (visible || case == "connector").then(capture_child_log);
         let execute = agent.execute_with_inputs_and_upstream_retry(
             &mut session,
             request,
@@ -340,9 +352,35 @@ async fn rejects_visible_text_unsafe_frames_other_owners_and_spent_retries() {
             scope.scope(execute).await
         };
         if let Some((log, capture)) = logs {
-            // A 503 retry reached 200 headers, then the body failed.
             drop(capture);
-            retry_summary(&std::fs::read_to_string(log.path()).unwrap(), 1, 0, 0);
+            let log = std::fs::read_to_string(log.path()).unwrap();
+            if case == "connector" {
+                // A 503 retry reached 200 headers, then the body failed.
+                retry_summary(&log, 1, 0, 0);
+            } else {
+                let mut denials = log.lines().filter_map(|line| {
+                    line.split_once("headless_stream_disconnect: denied ")
+                        .map(|(_, fields)| fields)
+                });
+                let denial = denials.next();
+                if matches!(case, "text" | "chat_text" | "timeout_after_text") {
+                    let budget = denial
+                        .and_then(|fields| {
+                            fields.strip_prefix(
+                                "reason=answer managed_requests=1 connector_remaining_ms=",
+                            )
+                        })
+                        .and_then(|ms| ms.parse::<u64>().ok());
+                    assert!(
+                        budget.is_some_and(|ms| Duration::from_millis(ms)
+                            <= bamboo_llm::retry::initial_request_limits().total_budget),
+                        "{case}: {denial:?}"
+                    );
+                } else {
+                    assert!(denial.is_none(), "{case}: {denial:?}");
+                }
+                assert!(denials.next().is_none(), "{case}");
+            }
         }
         assert!(result.is_err(), "{case}");
         assert_eq!(generation_requests(&server).await.len(), expected, "{case}");
@@ -360,6 +398,9 @@ async fn rejects_visible_text_unsafe_frames_other_owners_and_spent_retries() {
                 .collect::<Vec<_>>();
             assert_eq!(interrupted.len(), 1, "{case}");
             assert!(interrupted[0].tool_calls.is_none());
+            if visible {
+                assert_eq!(interrupted[0].content, "visible partial", "{case}");
+            }
         }
     }
 }

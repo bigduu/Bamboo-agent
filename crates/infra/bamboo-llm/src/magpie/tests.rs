@@ -85,7 +85,7 @@ async fn one_opaque_identity_across_protocols_and_repeated_turns_but_not_childre
     }
     let records = gateway.received_requests().await.unwrap();
     assert_eq!(records.len(), 20);
-    for calls in records.chunks_exact(5) {
+    for calls in records.as_chunks::<5>().0 {
         assert_eq!(calls[0].headers[SESSION], key);
         assert_eq!(calls[1].headers[SESSION], session_affinity(child));
         assert_ne!(calls[1].headers[SESSION], key);

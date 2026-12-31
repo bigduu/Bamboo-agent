@@ -224,7 +224,7 @@ pub async fn update_supervisor_approval_handoff(
     request: HttpRequest,
     payload: web::Json<UpdateSupervisorApprovalHandoff>,
 ) -> Result<HttpResponse, AppError> {
-    super::super::agent::tickets::user(&state, &request)
+    crate::handlers::owner_access::require_owner(&state, &request)
         .await
         .map_err(|error| AppError::Forbidden(error.to_string()))?;
     if !state.spawn_scheduler.supports_native_ticket_budget() {

@@ -17,11 +17,11 @@ pub(crate) async fn resume_goal(
     request: HttpRequest,
     path: web::Path<String>,
 ) -> HttpResponse {
-    use crate::handlers::agent::tickets::{require_supervisor_owner, TicketHttpError};
+    use crate::handlers::owner_access::require_supervisor_owner;
 
     let session_id = path.into_inner();
     if let Err(error) = require_supervisor_owner(&state, &request, &session_id).await {
-        return TicketHttpError::from(error).error_response();
+        return error.error_response();
     }
     let expected = match confirmed_revision(&request) {
         Ok(revision) => revision,
