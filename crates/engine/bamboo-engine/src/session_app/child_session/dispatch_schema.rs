@@ -20,7 +20,7 @@ pub fn parameters() -> Value {
                     "Unmatched labels lack profile limits. Profiles set model, prompt and tools. ",
                     "Named local roles are leaves by default. explorer reads only, implementer edits. Use reviewer for independent review. ",
                     "Roles can use shell tools when permitted by the runtime. ",
-                    "Check child capabilities.",
+                    "Use what the runtime exposes to the child.",
                 )
             },
             "model": {"type":"string", "maxLength":256, "description":"New built-in Worker only. Omit target, role, reply_to. Copy provider:model from inspect message=models. Unavailable or profile-managed routes fail before launch. Keep choice on rejection."},
