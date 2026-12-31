@@ -134,6 +134,7 @@ impl SupervisedRootCreator {
             message,
             notify_on_material_event: false,
             thinking_mode: None,
+            ready_from: None,
         };
         request.validate()?;
         let authority = CreationAuthority::ProjectManager {
@@ -707,6 +708,7 @@ impl CreationAuthority {
         creator: &SupervisedRootCreator,
         request: &SupervisedRootCreateRequest,
         candidate: &Session,
+        goal_tasks: Option<&bamboo_domain::GoalTaskSnapshot>,
     ) -> Result<SessionPeerDeliveryReceipt, SessionMessengerError> {
         match self {
             Self::Supervisor {
@@ -716,13 +718,14 @@ impl CreationAuthority {
                 Some(caller) => {
                     creator
                         .messenger
-                        .supervisor_root_first_input_observed(
+                        .supervisor_root_first_input_with_tasks(
                             caller,
                             reference,
                             request.operation_id,
                             candidate,
                             &request.message,
                             request.notify_on_material_event,
+                            goal_tasks,
                         )
                         .await
                 }

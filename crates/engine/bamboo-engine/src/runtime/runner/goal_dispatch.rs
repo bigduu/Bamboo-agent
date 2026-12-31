@@ -24,7 +24,7 @@ pub(crate) const ORIGIN: &str = "host_goal_dispatch";
 // Emitted only by Task validation, before any list or execution is committed.
 pub(super) const INVALID_PLAN: &str = "Ready dispatch requires a new managed read-only plan. Send Task alone, with 1-64 flat pending tasks with explicit IDs, exact dependsOn, and at most one rework per known ID. Otherwise use normal Task and SubAgent calls.";
 const MAX_WIDTH: usize = 8;
-const MAX_STEPS: usize = 64;
+const MAX_STEPS: usize = bamboo_domain::GoalTaskSource::MAX_TASKS;
 const MAX_TEXT: usize = 4096;
 const PREFIX: &str = "Read-only Task assignment. Do not use tools or delegate. ";
 
@@ -165,9 +165,94 @@ impl Dispatch {
     }
 }
 
+// The first-input ledger, not a prompt prefix or arbitrary peer metadata,
+// identifies the owner. This is also checked on every replay of a launch.
+fn assignment(session: &Session) -> Option<(&bamboo_domain::SupervisedRootOutcomeInput, &Message)> {
+    let ledger = session
+        .runtime_metadata
+        .as_ref()?
+        .supervised_root_outcomes
+        .as_ref()?;
+    let first = ledger.facts.first()?.inputs.first()?;
+    if ledger.material_inputs(ledger.facts.last()?).next()? != first {
+        return None;
+    }
+    let row = session
+        .messages
+        .iter()
+        .find(|row| row.id == first.receipt_id.as_str())?;
+    row.content
+        .starts_with(goal::READY_INSTRUCTION)
+        .then_some((first, row))
+}
+
+// A newly created Manager has no local TaskList until the first Host write.
+// Only a saved assignment can take this path before a list exists.
+pub(super) fn host_candidate(session: &Session) -> bool {
+    (session.task_list.is_some() || assignment(session).is_some()) && goal::active(session)
+}
+
+pub(super) fn awaiting_snapshot(session: &Session) -> bool {
+    session.task_list.is_none() && host_candidate(session)
+}
+
+fn snapshot_call(session: &Session) -> Option<ToolCall> {
+    use bamboo_domain::SupervisedRootOutcomeInputOrigin::LegacyOrCreatedRoot;
+    let (input, row) = assignment(session)?;
+    let origin = input.supervisor_origin.as_ref()?;
+    let LegacyOrCreatedRoot {
+        caller: Some(caller),
+        operation_id,
+        ..
+    } = origin
+    else {
+        return None;
+    };
+    let operation = uuid::Uuid::parse_str(operation_id.as_str()).ok()?;
+    let (id, _) = bamboo_domain::host_root_first_input_identity(caller, operation, session).ok()?;
+    let peer: SessionMessageEnvelope =
+        serde_json::from_value(row.metadata.as_ref()?.get("session_message")?.clone()).ok()?;
+    if id != input.receipt_id
+        || peer.target_session_id != session.id
+        || !origin.material_notifications_requested()
+        || !origin.matches_receipt(&session.id, session.created_at, &id)
+        || !origin.matches_input_envelope(&peer)
+        || !bamboo_domain::is_matching_session_message(row, &peer)
+    {
+        return None;
+    }
+    let SessionMessageBody::Content(content) = peer.body else {
+        return None;
+    };
+    let snapshot = content.goal_tasks?;
+    let key = Sha256::digest(serde_json::to_vec(&(&id, &snapshot)).ok()?);
+    Some(ToolCall {
+        id: format!("goal_plan_{}", hex::encode(&key[..10])),
+        tool_type: "function".into(),
+        function: FunctionCall {
+            name: "Task".into(),
+            arguments: snapshot.task_arguments().to_string(),
+        },
+    })
+}
+
+fn matches_assignment(session: &Session, request: &Message, call: &ToolCall) -> bool {
+    if assignment(session).is_none() {
+        return request
+            .metadata
+            .as_ref()
+            .is_none_or(|v| v["tool_origin"] != ORIGIN);
+    }
+    request
+        .metadata
+        .as_ref()
+        .is_some_and(|v| v["tool_origin"] == ORIGIN)
+        && snapshot_call(session).as_ref() == Some(call)
+}
+
 pub(super) fn validate(session: &Session, args: &Value, plan: &TaskList, call: &ToolCall) -> bool {
     if args.get("dispatch").is_none() {
-        return true;
+        return !awaiting_snapshot(session);
     }
     session.task_list.is_none()
         && goal::active(session)
@@ -175,7 +260,8 @@ pub(super) fn validate(session: &Session, args: &Value, plan: &TaskList, call: &
         && !call.id.is_empty()
         && matches!(plan_history(session), Some((_, [m]))
             if m.role == Role::Assistant
-            && matches!(m.tool_calls.as_deref(), Some([c]) if c.id == call.id))
+            && matches!(m.tool_calls.as_deref(), Some([c]) if c.id == call.id)
+            && matches_assignment(session, m, call))
 }
 
 // Bind the job to the exact Task write, not to reused human-readable item IDs.
@@ -437,8 +523,36 @@ pub(super) async fn next(
     executor: &dyn ToolExecutor,
     schemas: &[ToolSchema],
 ) -> Option<Vec<ToolCall>> {
-    if session.task_list.is_none() || !eligible(session, config, executor, schemas) {
+    if (session.task_list.is_none() && assignment(session).is_none())
+        || !eligible(session, config, executor, schemas)
+    {
         return None;
+    }
+    if session.task_list.is_none() {
+        // A failed or interrupted first write is never a fresh plan.
+        let (first, _) = assignment(session)?;
+        if session.messages.last()?.id != first.receipt_id.as_str()
+            || !matches!(plan_history(session), Some((_, [])))
+            || session.root_thinking_mode() != bamboo_domain::RootThinkingMode::Ultra
+            || !session.allows_model_tool_execution("Task")
+            || !schemas.iter().any(|s| {
+                s.function.name == "Task"
+                    && s.function.parameters["properties"]["dispatch"].is_object()
+            })
+            || !executor
+                .for_session(session)
+                .as_deref()
+                .unwrap_or(executor)
+                .exact_tool_owner("Task")?
+                .local_tool_is_native_builtin("Task")
+        {
+            return None;
+        }
+        let call = snapshot_call(session)?;
+        let args: Value = serde_json::from_str(&call.function.arguments).ok()?;
+        let plan = bamboo_tools::TaskTool::task_list_from_args(&args, &session.id).ok()?;
+        Dispatch::parse(&args, &plan)?;
+        return Some(vec![call]);
     }
     let wave = replay(session)?;
     let mut ready = wave.dispatch_ready()?;
@@ -507,6 +621,124 @@ mod tests {
                 updated_at: now,
             },
         )
+    }
+
+    fn assigned_manager() -> Session {
+        use bamboo_domain::*;
+        let mut source = Session::new(DEFAULT_SUPERVISOR_SESSION_ID, "model");
+        let incarnation_id = uuid::Uuid::new_v4();
+        source.authority_identity = SessionAuthorityIdentity::Supervisor { incarnation_id };
+        let mut list = plan().1;
+        list.session_id.clone_from(&source.id);
+        source.set_task_list(list);
+        source.set_task_list_version_meta("3");
+        let graph = GoalTaskSource {
+            task_version: 3,
+            targets: vec!["sum".into()],
+        }
+        .snapshot(&source)
+        .unwrap();
+        let caller = SessionCallerReference::from(&source);
+        let op = uuid::Uuid::new_v4();
+        let (_, id) = host_session_create_identity(&caller, op).unwrap();
+        let mut root = Session::new(&id, "model");
+        root.set_root_orchestration_only(true).unwrap();
+        let (receipt_id, _) = host_root_first_input_identity(&caller, op, &root).unwrap();
+        let mut envelope = SessionMessageEnvelope::user_input(
+            &id,
+            format!("{}review sum", goal::READY_INSTRUCTION),
+        );
+        envelope.id = receipt_id.clone();
+        envelope.kind = SessionMessageKind::PeerMessage;
+        envelope.source = SessionMessageSource::Session {
+            session_id: source.id.clone(),
+        };
+        envelope.correlation_id = Some(op.to_string());
+        let SessionMessageBody::Content(content) = &mut envelope.body else {
+            unreachable!()
+        };
+        content.goal_tasks = Some(Box::new(graph));
+        let origin = SupervisedRootOutcomeInputOrigin::LegacyOrCreatedRoot {
+            supervisor: SupervisorReference {
+                session_id: source.id,
+                incarnation_id,
+            },
+            supervisor_created_at: source.created_at,
+            caller: Some(caller),
+            requires_host_scope: Some(false),
+            notification_target: Some(SupervisorCurrentUserTarget::capture(&root).unwrap()),
+            structured_handoff: false,
+            handoff_format: None,
+            target_created_at: root.created_at,
+            operation_id: SessionMessageId::parse(op.to_string()).unwrap(),
+        };
+        let mut ledger = SupervisedRootOutcomes::new(&id, root.created_at).unwrap();
+        let fence = ActorActivationFence {
+            schema_version: ACTOR_DIRECTORY_SCHEMA_VERSION,
+            actor_id: id,
+            activation_id: "activation".into(),
+            attempt: 1,
+            run_id: "run".into(),
+            lease_owner: "owner".into(),
+            lease_epoch: 1,
+        };
+        ledger.reserve(&fence, None).unwrap();
+        ledger
+            .record_input(
+                &fence,
+                SupervisedRootOutcomeInput {
+                    receipt_id,
+                    generation: 1,
+                    supervisor_origin: Some(origin),
+                },
+            )
+            .unwrap();
+        root.runtime_metadata
+            .get_or_insert_with(Default::default)
+            .supervised_root_outcomes = Some(ledger);
+        root.messages.push(envelope.to_provider_message().unwrap());
+        root
+    }
+
+    #[test]
+    fn snapshot_requires_the_exact_first_input_host_call_and_committed_plan() {
+        let mut root = assigned_manager();
+        assert!(host_candidate(&root));
+        assert!(awaiting_snapshot(&root));
+        let mut unplanned = root.clone();
+        unplanned.messages[0].content = goal::INSTRUCTION.to_string();
+        assert!(!host_candidate(&unplanned));
+        let call = snapshot_call(&root).unwrap();
+        assert_eq!(snapshot_call(&root), Some(call.clone()));
+        let args: Value = serde_json::from_str(&call.function.arguments).unwrap();
+        let list = bamboo_tools::TaskTool::task_list_from_args(&args, &root.id).unwrap();
+        assert_eq!(list.items.len(), 3);
+        assert_eq!(list.items[2].depends_on, ["a", "b"]);
+        let mut changed = root.clone();
+        changed.messages[0].metadata.as_mut().unwrap()["session_message"]["body"]["goal_tasks"]
+            ["source"]["task_version"] = json!(4);
+        assert!(snapshot_call(&changed).is_none());
+        let mut foreign = root.clone();
+        foreign.id = uuid::Uuid::new_v4().to_string();
+        assert!(snapshot_call(&foreign).is_none());
+        let mut assistant = Message::assistant("", Some(vec![call.clone()]));
+        root.messages.push(assistant.clone());
+        assert!(!validate(&root, &args, &list, &call));
+        assistant.metadata = Some(json!({"tool_origin":ORIGIN}));
+        root.messages[1] = assistant;
+        assert!(validate(&root, &args, &list, &call));
+        let mut rewritten = call.clone();
+        rewritten.function.arguments = rewritten.function.arguments.replace("first", "edited");
+        assert!(!validate(&root, &args, &list, &rewritten));
+        let mut receipt = Message::tool_result(&call.id, stamp(&call, &list));
+        receipt.metadata = Some(json!({"tool_name":"Task"}));
+        root.messages.push(receipt);
+        root.set_task_list(list);
+        assert!(!awaiting_snapshot(&root));
+        let calls = replay(&root).unwrap().ready().unwrap();
+        assert_eq!(calls.iter().map(|c| c.0).collect::<Vec<_>>(), [0, 1]);
+        root.messages[1].metadata = None;
+        assert!(replay(&root).is_none());
     }
 
     fn result(actor: &str, text: &str, revised: bool) -> ResultRow {
