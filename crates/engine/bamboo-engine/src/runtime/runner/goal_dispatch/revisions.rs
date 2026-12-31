@@ -220,6 +220,14 @@ impl Wave<'_> {
     }
 
     pub(super) fn reopened(&self) -> Option<TaskList> {
+        if self
+            .plan
+            .items
+            .iter()
+            .all(|task| task.status == TaskItemStatus::Pending)
+        {
+            return None;
+        }
         let stale = self.stale()?;
         let mut plan = self.plan.clone();
         let mut changed = false;

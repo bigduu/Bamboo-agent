@@ -216,6 +216,17 @@ struct Wave<'a> {
 }
 
 impl Wave<'_> {
+    // Replaying old launches must use ready() even after a status
+    // change. New launches require the reopening write to have committed.
+    // A transient read failure during verification cannot be bypassed by
+    // a second, successful read of the child in this same turn.
+    fn dispatch_ready(&self) -> Option<Vec<(usize, ToolCall)>> {
+        if self.reopened().is_some() {
+            return None;
+        }
+        self.ready()
+    }
+
     // This projection is temporary. The Manager alone may attest criteria
     // and update the real Task statuses after reviewing the evidence.
     fn ready(&self) -> Option<Vec<(usize, ToolCall)>> {
@@ -430,7 +441,7 @@ pub(super) async fn next(
         return None;
     }
     let wave = replay(session)?;
-    let mut ready = wave.ready()?;
+    let mut ready = wave.dispatch_ready()?;
     if ready.is_empty() {
         return None;
     }
@@ -601,7 +612,13 @@ mod tests {
             w.stale().unwrap().into_iter().collect::<Vec<_>>(),
             [2, 3, 4]
         );
+        // A failed latest-result read leaves the durable plan unchanged.
+        // Even with complete results, only the published reopen permits work.
+        assert!(w.dispatch_ready().is_none());
         let opened = w.reopened().unwrap();
+        w.plan = &opened;
+        assert_eq!(w.dispatch_ready().unwrap().len(), 2);
+        w.plan = &plan;
         for (i, item) in opened.items.iter().enumerate() {
             assert_eq!(item.status == TaskItemStatus::Completed, i == 1);
         }
