@@ -10,9 +10,9 @@ use std::task::{Context, Poll};
 use actix_web::web;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, CancelRequestNotification, ContentBlock, ContentChunk, Implementation,
-    InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse, PromptRequest,
-    PromptResponse, RequestId, SessionConfigOption, SessionConfigOptionCategory,
+    CancelNotification, CancelRequestNotification, ContentBlock, ContentChunk, Error as V1Error,
+    Implementation, InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse,
+    PromptRequest, PromptResponse, RequestId, SessionConfigOption, SessionConfigOptionCategory,
     SessionConfigOptionValue, SessionConfigSelectOption, SessionId, SessionNotification,
     SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
     ToolCall, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, Usage,
@@ -462,7 +462,7 @@ impl Endpoint {
         request: SetSessionConfigOptionRequest,
     ) -> Result<SetSessionConfigOptionResponse, Error> {
         if !self.sessions.lock().items.contains_key(&request.session_id) {
-            return Err(invalid("unknown ACP session"));
+            return Err(V1Error::session_not_found(request.session_id).into());
         }
         let SessionConfigOptionValue::ValueId { value } = request.value else {
             return Err(invalid("ACP model selection requires a model ID"));
@@ -496,7 +496,7 @@ impl Endpoint {
         let session = sessions
             .items
             .get(&request.session_id)
-            .ok_or_else(|| invalid("unknown ACP session"))?;
+            .ok_or_else(|| V1Error::session_not_found(request.session_id.clone()))?;
         if sessions.active.is_some() {
             return Err(invalid("a Bamboo ACP prompt is already running"));
         }

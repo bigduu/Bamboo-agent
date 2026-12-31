@@ -51,6 +51,15 @@ impl Client {
         self.response(json!(id)).await.0
     }
 
+    async fn rejection(&mut self, id: i64, method: &str, params: Value) -> Value {
+        self.send(json!({"id":id, "method":method, "params":params}))
+            .await;
+        let (frame, updates) = self.response_frame(json!(id)).await;
+        assert!(updates.is_empty(), "{method}");
+        assert!(frame.get("result").is_none(), "{method}");
+        frame["error"].clone()
+    }
+
     async fn prompt(&mut self, id: Value, session: &Value, text: &str) {
         self.send(json!({"id":id,"method":"session/prompt","params":{
             "sessionId":session, "prompt":[{"type":"text","text":text}]
@@ -100,6 +109,113 @@ async fn connect(command: &mut Command) -> (tokio::process::Child, Client) {
         .await;
     assert_eq!(init["protocolVersion"], 1);
     (process, client)
+}
+
+#[tokio::test]
+async fn acp_v1_distinguishes_unavailable_sessions_from_invalid_params() {
+    tokio::time::timeout(Duration::from_secs(90), unavailable_sessions())
+        .await
+        .expect("ACP session errors over stdio");
+}
+
+async fn unavailable_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().canonicalize().unwrap();
+    let artifacts = workspace.join("artifacts");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":MODEL}]})))
+        .mount(&server)
+        .await;
+    let params = json!({"cwd":workspace, "mcpServers":[]});
+
+    // Even a real ID issued in the same workspace expires on disconnect.
+    let (mut first, mut original) = start_client(&workspace, &server, &artifacts).await;
+    let previous = original.request(2, "session/new", params.clone()).await;
+    let stale = previous["sessionId"].as_str().unwrap();
+    drop(original.input);
+    assert!(first.wait().await.unwrap().success());
+
+    let (mut process, mut client) = start_client(&workspace, &server, &artifacts).await;
+    let live = client.request(2, "session/new", params).await;
+    assert_ne!(live["sessionId"], stale);
+    // Startup can create its own records. Compare the same live connection
+    // immediately before and after the rejected requests.
+    let store = bamboo_storage::SessionStoreV2::for_test(workspace.join("bamboo")).await;
+    let snapshot = || async {
+        let mut sessions = std::collections::BTreeMap::new();
+        for entry in store.list_index_entries().await {
+            let saved = store.expect_session(&entry.id).await;
+            sessions.insert(entry.id, serde_json::to_value(saved).unwrap());
+        }
+        sessions
+    };
+    let before = snapshot().await;
+    let mut id = 3;
+    for handle in ["never-issued", stale] {
+        for (method, params) in [
+            (
+                "session/prompt",
+                json!({"sessionId":handle,"prompt":[{"type":"text","text":"Do not dispatch"}]}),
+            ),
+            (
+                "session/set_config_option",
+                json!({"sessionId":handle,"configId":"model","value":MODEL}),
+            ),
+        ] {
+            let error = client.rejection(id, method, params).await;
+            assert_eq!(error["code"], -32002, "{method}");
+            assert_eq!(error["data"], json!({"sessionId":handle}));
+            id += 1;
+        }
+    }
+    let current = &live["sessionId"];
+    for (method, params, code) in [
+        (
+            "session/prompt",
+            json!({"sessionId":current,"prompt":[]}),
+            -32602,
+        ),
+        (
+            "session/set_config_option",
+            json!({"sessionId":current,"configId":"model","value":"not-configured"}),
+            -32602,
+        ),
+        (
+            "session/prompt",
+            json!({"sessionId":current,"prompt":false}),
+            -32602,
+        ),
+        ("session/unsupported", json!({"sessionId":stale}), -32601),
+    ] {
+        let error = client.rejection(id, method, params).await;
+        assert_eq!(error["code"], code, "{method}");
+        id += 1;
+    }
+    assert!(
+        snapshot().await == before,
+        "a rejection changed session storage"
+    );
+    let selected = client
+        .request(
+            id,
+            "session/set_config_option",
+            json!({
+                "sessionId":current,"configId":"model","value":MODEL
+            }),
+        )
+        .await;
+    assert_eq!(selected["configOptions"], live["configOptions"]);
+    drop(client.input);
+    assert!(process.wait().await.unwrap().success());
+    assert!(client.output.next_line().await.unwrap().is_none());
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|request| request.method == "GET" && request.url.path() == "/v1/models"));
 }
 
 #[tokio::test]
