@@ -20,6 +20,8 @@ mod peer_exchange;
 const TERMINAL_SOURCE_KEY: &str = "runtime.child_completion_source_v1";
 const MAX_PENDING_TERMINAL_SOURCE_BYTES: usize = 8192;
 pub(crate) const CHILD_WAIT_WATCHDOG_SUBSYSTEM: &str = "child_wait_watchdog";
+pub(crate) const CHILD_DELIVERY_PROOF_TIMEOUT: &str =
+    "Host child delivery proof commitment timed out";
 pub(crate) const CHILD_PROGRESS_INSTRUCTION: &str = "child_progress_check";
 pub(crate) const CHILD_STOP_UNCONFIRMED_INSTRUCTION: &str = "child_stop_unconfirmed";
 pub(crate) const RECONCILED_CHILD_FAILURE_ERROR: &str =
@@ -353,7 +355,42 @@ impl ChildCompletionSource {
             .flatten()
     }
 
+    /// Only a running checkpoint for the same execution may still be waiting
+    /// on the original local write. This never certifies a completion.
+    pub(crate) fn matches_staged_execution(&self, session: &Session) -> bool {
+        session.last_run_status().as_deref() == Some("running")
+            && session.last_run_error().is_none()
+            && self.matches_execution(session)
+    }
+
+    /// A timeout replaces the intended status and error, leaving the pending
+    /// record intact. Match its execution only for a progress notice. Never
+    /// return the unpublished source or allow it to supply a result.
+    pub(crate) fn delivery_timed_out(session: &Session, parent: &Session) -> bool {
+        if session.last_run_status().as_deref() != Some("error")
+            || session.last_run_error().as_deref() != Some(CHILD_DELIVERY_PROOF_TIMEOUT)
+        {
+            return false;
+        }
+        session
+            .metadata
+            .get(TERMINAL_SOURCE_KEY)
+            .filter(|raw| raw.len() <= MAX_PENDING_TERMINAL_SOURCE_BYTES)
+            .and_then(|raw| serde_json::from_str::<PendingDeliverySource>(raw).ok())
+            .is_some_and(|pending| {
+                let source = pending.pending_confirmation;
+                source.matches_execution(session) && source.matches_parent(session, parent)
+            })
+    }
+
     fn matches_snapshot(&self, session: &Session) -> bool {
+        session.last_run_status().as_deref() == Some(self.status.as_str())
+            && session.last_run_error().map(digest).transpose_option()
+                == Some(self.error_sha256.clone())
+            && self.matches_execution(session)
+    }
+
+    fn matches_execution(&self, session: &Session) -> bool {
         let Some(binding) = ChildContextBinding::from_session(session).ok() else {
             return false;
         };
@@ -366,9 +403,6 @@ impl ChildCompletionSource {
             && session.id == self.child_session_id
             && session.created_at == self.child_created_at
             && session.parent_session_id.as_deref() == Some(self.parent_session_id.as_str())
-            && session.last_run_status().as_deref() == Some(self.status.as_str())
-            && session.last_run_error().map(digest).transpose_option()
-                == Some(self.error_sha256.clone())
             && binding.map(|b| b.assignment_sha256) == self.assignment_sha256
             && source_project(session) == Some(self.project_id.clone())
             && crate::runtime::runner::state_bridge::read_runtime_state(session).map(|s| s.run_id)

@@ -727,7 +727,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // Consolidate Ticket publication cfg branches in FileStore::publish_operation.
 // The default path still calls publish. The test-utils fault injection and
 // workspace_files cases keep their owners. Feature contexts are unchanged.
-const FEATURE_SOURCE_SHA256 = "cfbab96614b788fc4cba33c3c6b9e4aafc791fba37f4f68d01fd4f3fd716b5d8";
+const FEATURE_SOURCE_SHA256 = "d2950ed3163de7e8f3c5c27625a9a6fbfab4ea4a7487f2f190109dc689f2af30";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

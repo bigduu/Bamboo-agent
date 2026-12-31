@@ -7142,6 +7142,25 @@ impl ChildCompletionCoordinator {
                     if !waited_child_matches_parent(&child, parent)
                         || (child_requires_completion_source(&child) && completion.source.is_none())
                     {
+                        // The local finalizer retains ownership on an unconfirmed
+                        // proof. Report the failure without settling the wait or
+                        // publishing an outcome from the pending transcript.
+                        if child.last_run_error().as_deref()
+                            == Some(
+                                crate::execution::child_completion::CHILD_DELIVERY_PROOF_TIMEOUT,
+                            )
+                        {
+                            if let Err(error) = self
+                                .notify_wait_observation(
+                                    parent,
+                                    wait,
+                                    WaitNotice::DeliveryTimeout(&child),
+                                )
+                                .await
+                            {
+                                tracing::debug!(%parent_session_id, %child_id, %error, "Child delivery timeout notice remains pending");
+                            }
+                        }
                         let retry_at = tokio::time::Instant::now() + CHILD_REPLAY_RETRY_INTERVAL;
                         if let Some(retry) = retry {
                             retry.retry_at = retry_at;
@@ -7257,6 +7276,10 @@ impl ChildCompletionCoordinator {
         let (child_id, envelope) = match notice {
             WaitNotice::Stop(stop) => (&stop.child_id, stop.notice(&current, wait)?),
             WaitNotice::Progress(check) => (&check.child_id, check.notice(&current)?),
+            WaitNotice::DeliveryTimeout(child) => (
+                &child.id,
+                child_progress::delivery_timeout_notice(&current, child)?,
+            ),
         };
         // Only a transcript ACK ends retries. A crash between staging and
         // granting the wake leaves the same receipt available for preparation.
@@ -7265,13 +7288,25 @@ impl ChildCompletionCoordinator {
         }
         let child = self
             .storage
-            .load_child_wait_session(&current, child_id, false)
+            .load_child_wait_session(
+                &current,
+                child_id,
+                matches!(notice, WaitNotice::DeliveryTimeout(_)),
+            )
             .await?;
         let Some(child) = child else { return Ok(()) };
         match notice {
             WaitNotice::Stop(stop)
                 if UnconfirmedChildStop::observe(&current, &child).as_ref() == Some(stop)
                     && stop.permits_notice(&child, wait) => {}
+            WaitNotice::DeliveryTimeout(observed) => {
+                if !self
+                    .timeout_still_current(&current, wait, observed, &child)
+                    .await
+                {
+                    return Ok(());
+                }
+            }
             WaitNotice::Progress(check) => {
                 if !self
                     .progress_still_current(&current, wait, &child, check)
@@ -7297,8 +7332,10 @@ impl ChildCompletionCoordinator {
             return Ok(());
         }
         let runtime = read_runtime_state(&observed);
-        let may_wake = (matches!(notice, WaitNotice::Progress(_))
-            || matches!(wait.child_session_ids.as_slice(), [id] if id == child_id))
+        let may_wake = (matches!(
+            notice,
+            WaitNotice::Progress(_) | WaitNotice::DeliveryTimeout(_)
+        ) || matches!(wait.child_session_ids.as_slice(), [id] if id == child_id))
             && runtime.status == AgentStatusState::Suspended
             && runtime.suspension.as_ref().is_some_and(|suspension| {
                 suspension.resumable && suspension.reason == "waiting_for_children"
@@ -7663,6 +7700,7 @@ mod tests {
     use bamboo_infrastructure::test_support::{await_within, within_secs};
     use std::sync::Mutex as StdMutex;
     include!("child_completion_gold_origin_tests.rs");
+    include!("child_delivery_timeout_tests.rs");
     include!("child_read_adoption_tests.rs");
     include!("child_coordinator_reads_tests.rs");
     include!("child_completion_background_tests.rs");

@@ -256,29 +256,38 @@ fn publish_legacy_final_snapshot(
 
 const DELIVERY_PROOF_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Keep a single proof operation alive for one bounded confirmation interval
-/// if the backend has already published this exact source. Publication alone
-/// cannot certify the backend's receipt or a Ticket result.
-async fn commit_child_delivery(
+/// Keep the original operation alive for one bounded confirmation interval.
+/// The local operation owns the write itself, so it can still be pending.
+/// A broker must already have published the exact source. Neither observation
+/// substitutes for successful completion of the proof and canonical readback.
+pub(crate) async fn commit_child_delivery(
     runner: &dyn crate::runtime::execution::spawn::ExternalChildRunner,
     storage: &dyn bamboo_agent_core::storage::Storage,
     session: &bamboo_agent_core::Session,
     run_id: &str,
     deferred: bool,
+    local: bool,
 ) -> Result<(), String> {
     use crate::execution::ChildCompletionSource;
     let commit = runner.commit_durable_child_delivery(session, run_id);
     tokio::pin!(commit);
-    let timeout = || "Host child delivery proof commitment timed out".to_string();
+    let timeout = || crate::execution::child_completion::CHILD_DELIVERY_PROOF_TIMEOUT.to_string();
     let result = match tokio::time::timeout(DELIVERY_PROOF_TIMEOUT, &mut commit).await {
         Ok(result) => result,
         Err(_) if deferred => tokio::time::timeout(DELIVERY_PROOF_TIMEOUT, async {
             let expected = ChildCompletionSource::pending_for_delivery(session, run_id)?;
             let durable = storage.load_session(&session.id).await.ok().flatten()?;
-            if ChildCompletionSource::from_committed_session(&durable).as_ref() != Some(&expected) {
-                return None;
+            let pending_local_write = local
+                && same_pending_checkpoint(session, &durable)
+                && expected.matches_staged_execution(&durable);
+            if pending_local_write
+                || ChildCompletionSource::from_committed_session(&durable).as_ref()
+                    == Some(&expected)
+            {
+                Some(commit.await)
+            } else {
+                None
             }
-            Some(commit.await)
         })
         .await
         .ok()
@@ -303,12 +312,22 @@ async fn still_pending(
     }
     matches!(
         tokio::time::timeout(DELIVERY_PROOF_TIMEOUT, storage.load_session(&session.id)).await,
-        Ok(Ok(Some(current))) if current.created_at == session.created_at
-            && current.host_run_id() == session.host_run_id()
-            && current.child_launch_generation() == session.child_launch_generation()
-            && ChildCompletionSource::replay_record_fingerprint(&current)
-                == ChildCompletionSource::replay_record_fingerprint(session)
+        Ok(Ok(Some(current))) if same_pending_checkpoint(session, &current)
     )
+}
+
+fn same_pending_checkpoint(
+    session: &bamboo_agent_core::Session,
+    current: &bamboo_agent_core::Session,
+) -> bool {
+    use crate::execution::ChildCompletionSource;
+    current.id == session.id
+        && current.created_at == session.created_at
+        && current.host_run_id() == session.host_run_id()
+        && current.child_launch_generation() == session.child_launch_generation()
+        && ChildCompletionSource::replay_record_fingerprint(session).is_some_and(|expected| {
+            ChildCompletionSource::replay_record_fingerprint(current) == Some(expected)
+        })
 }
 
 fn local_finalization_gate(
@@ -896,6 +915,7 @@ async fn run_child_spawn_inner(
                 &session,
                 &activation_run_id,
                 source_deferred,
+                local_backend,
             )
             .await
             .err(),

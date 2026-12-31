@@ -8,6 +8,7 @@ use bamboo_orchestration::supervision::{intervention, Activity, Intervention};
 pub(super) enum WaitNotice<'a> {
     Stop(&'a UnconfirmedChildStop),
     Progress(&'a ProgressCheck),
+    DeliveryTimeout(&'a Session),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -111,24 +112,92 @@ impl ProgressCheck {
         let message = child_wait_watchdog_resume_message(format!(
             "Child {} remains outstanding. {} Advance independent tasks, then wait for any remaining results. Do not start a replacement on this observation.",
             self.child_id, self.action.guidance()));
-        let presentation = session_provider_message(&message);
-        Ok(SessionMessageEnvelope::runtime_instruction(
-            id,
-            CHILD_WAIT_WATCHDOG_SUBSYSTEM.into(),
-            parent.id.clone(),
-            SessionRuntimeInstruction {
-                instruction: CHILD_PROGRESS_INSTRUCTION.into(),
-                content: Some(presentation.content.clone()),
-                data: None,
-                provider_message: Some(presentation),
-            },
-            self.activity,
-            None,
-        ))
+        Ok(progress_notice(parent, id, message, self.activity))
     }
 }
 
+pub(super) fn delivery_timeout_notice(
+    parent: &Session,
+    child: &Session,
+) -> Result<SessionMessageEnvelope, bamboo_domain::ConversationGenerationError> {
+    let id = SessionMessageId::stable(
+        CHILD_PROGRESS_INSTRUCTION,
+        &serde_json::json!([
+            parent.id,
+            parent.created_at,
+            parent.conversation_reset_sha256()?,
+            child.id,
+            child.created_at,
+            child.child_launch_generation(),
+            child.host_run_id(),
+            "delivery_timeout"
+        ]),
+    );
+    let message = child_wait_watchdog_resume_message(format!(
+        "Delivery of the latest result from Child {} timed out. This revision is unconfirmed. Keep its target pending, inspect the child's current status and request reconciliation before retrying. Do not use earlier results or the raw transcript as proof.",
+        child.id
+    ));
+    Ok(progress_notice(parent, id, message, child.updated_at))
+}
+
+fn progress_notice(
+    parent: &Session,
+    id: SessionMessageId,
+    message: Message,
+    at: DateTime<Utc>,
+) -> SessionMessageEnvelope {
+    let presentation = session_provider_message(&message);
+    SessionMessageEnvelope::runtime_instruction(
+        id,
+        CHILD_WAIT_WATCHDOG_SUBSYSTEM.into(),
+        parent.id.clone(),
+        SessionRuntimeInstruction {
+            instruction: CHILD_PROGRESS_INSTRUCTION.into(),
+            content: Some(presentation.content.clone()),
+            data: None,
+            provider_message: Some(presentation),
+        },
+        at,
+        None,
+    )
+}
+
 impl ChildCompletionCoordinator {
+    pub(super) async fn timeout_still_current(
+        &self,
+        parent: &Session,
+        wait: &WaitingForChildrenState,
+        observed: &Session,
+        child: &Session,
+    ) -> bool {
+        if child.parent_created_at != Some(parent.created_at)
+            || !waited_child_matches_parent(child, parent)
+            || !wait.child_session_ids.contains(&child.id)
+            || wait.provisional_deliveries.contains_key(&child.id)
+            || !child_completion_recovery::ordinary_child_replay_candidate(child)
+            || child.raw_metadata("runtime.local_task.state") != Some("stopped")
+            || child.host_run_id().is_none_or(str::is_empty)
+            || child.raw_metadata("runtime.local_task.run_id") != child.host_run_id()
+            || child
+                .raw_metadata("runtime.local_task.child_birth")
+                .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+                .is_none_or(|birth| birth != child.created_at)
+            || child.raw_metadata("runtime.local_task.instance").is_none()
+            || ChildReplayObservation::read(child, "error")
+                != ChildReplayObservation::read(observed, "error")
+        {
+            return false;
+        }
+        // Parent source bindings need the transcript, not the sweep's index.
+        let Some(snapshot) = self.load_session(&parent.id).await else {
+            return false;
+        };
+        snapshot.created_at == parent.created_at
+            && snapshot.check_conversation_generation(parent).is_ok()
+            && read_runtime_state(&snapshot).waiting_for_children.as_ref() == Some(wait)
+            && ChildCompletionSource::delivery_timed_out(child, &snapshot)
+    }
+
     pub(super) async fn progress_still_current(
         &self,
         parent: &Session,
