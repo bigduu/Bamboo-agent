@@ -7,6 +7,19 @@ use bamboo_domain::{
 use serde::Deserialize;
 
 impl TicketApplication {
+    /// Routing only, never an authority grant. Ordinary chat skips both the
+    /// Work config and the ledger, even on a Host with an initialized scope.
+    /// Keep this boundary in sync with tickets.default_supervisor_ingress.v1.
+    pub(crate) async fn is_chat_ingress_target(&self, session_id: &str) -> bool {
+        session_id == DEFAULT_SUPERVISOR_SESSION_ID
+            && self.config.read().await.features.ticket_mutation
+            && self.service.get().is_some_and(|service| {
+                service
+                    .published_binding()
+                    .is_ok_and(|binding| binding.supervisor_session_id == session_id)
+            })
+    }
+
     async fn latest_admitted_human(&self, snapshot: &Snapshot) -> Result<Option<String>> {
         if !snapshot
             .resolutions

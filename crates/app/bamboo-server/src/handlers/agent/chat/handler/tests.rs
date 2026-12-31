@@ -3756,9 +3756,9 @@ mod optional_model_e2e {
                     "session_id":session_id, "message_id":id,
                     "message":"raw Human request", "model":"test-model"
                 });
-                if ticket {
-                    body["thread_id"] = serde_json::json!("hook-queued-work");
-                }
+                // A thread reference is valid Inbox context in either session.
+                // Only the bound default Supervisor can create Ticket ingress.
+                body["thread_id"] = serde_json::json!("hook-queued-work");
                 if image {
                     body["images"] = serde_json::json!([{
                         "base64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jF0cAAAAASUVORK5CYII=",
@@ -3795,14 +3795,17 @@ mod optional_model_e2e {
                         matches!(&content.parts[0], bamboo_domain::MessagePart::Text { text } if text == &message.content)
                     );
                 }
+                assert_eq!(
+                    claims[0].envelope.thread_id.as_deref(),
+                    Some("hook-queued-work")
+                );
+                let snapshot = state.tickets.service().unwrap().published().unwrap().1;
                 if ticket {
-                    let service = state.tickets.service().unwrap();
-                    let record = service.published().unwrap().1.resolutions[&id]
-                        .ingress
-                        .clone()
-                        .unwrap();
+                    let record = snapshot.resolutions[&id].ingress.as_ref().unwrap();
                     assert_eq!(record.text, "raw Human request");
                     assert!(!record.text.contains("Approve Invoice"));
+                } else {
+                    assert!(!snapshot.resolutions.contains_key(&id));
                 }
                 let mut session = state.storage.expect_session(session_id).await;
                 session.messages.push(message);

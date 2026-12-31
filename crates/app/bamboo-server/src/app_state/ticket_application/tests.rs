@@ -2295,6 +2295,63 @@ fn scope_owner() -> Principal {
 }
 
 #[tokio::test]
+async fn ticket_scope_chat_ingress_only_checks_work_for_the_default_supervisor() {
+    use futures::FutureExt;
+
+    let (_root, _storage, app, supervisor) = uninitialized_work_fixture().await;
+    assert!(!app.is_chat_ingress_target(&supervisor.id).await);
+    app.initialize_scope(scope_owner(), scope_payload(&supervisor))
+        .await
+        .unwrap();
+    assert!(
+        app.is_chat_ingress_target(DEFAULT_SUPERVISOR_SESSION_ID)
+            .await
+    );
+    {
+        // Ordinary turns must not wait on the Work configuration lock.
+        let mut config = app.config.write().await;
+        assert_eq!(
+            app.is_chat_ingress_target("ordinary-chat").now_or_never(),
+            Some(false)
+        );
+        config.features.ticket_mutation = false;
+    }
+    assert!(!app.is_chat_ingress_target(&supervisor.id).await);
+    assert!(app.service().unwrap().published_binding().is_ok());
+}
+
+#[tokio::test]
+async fn ticket_scope_foreign_supervisor_is_not_rebound_or_used_for_chat_on_restart() {
+    let (root, storage, app, supervisor) = uninitialized_work_fixture().await;
+    let payload = scope_payload(&supervisor);
+    let path = app.scope_root(payload.incarnation_id);
+    drop(app);
+    // A custom SDK store can share the namespace, but the HTTP Host must not
+    // attach it to a different session or overwrite its existing history.
+    let binding = ScopeBinding {
+        scope_id: format!("supervisor/{}", payload.incarnation_id),
+        supervisor_session_id: "custom-supervisor".into(),
+        binding_revision: payload.binding_revision,
+    };
+    let custom = TicketService::open(&path, binding.clone()).unwrap();
+    assert_eq!(custom.published_binding().unwrap(), binding);
+    drop(custom);
+    let head = std::fs::read(path.join("HEAD")).unwrap();
+    let app = TicketApplication::open(root.path(), storage, config(true)).await;
+    assert_eq!(
+        app.status().await["availability"]["reason_code"],
+        "scope_binding_mismatch"
+    );
+    assert!(
+        !app.is_chat_ingress_target(&binding.supervisor_session_id)
+            .await
+    );
+    assert!(!app.is_chat_ingress_target(&supervisor.id).await);
+    assert!(app.initialize_scope(scope_owner(), payload).await.is_err());
+    assert_eq!(std::fs::read(path.join("HEAD")).unwrap(), head);
+}
+
+#[tokio::test]
 async fn ticket_scope_initialization_is_explicit_empty_idempotent_and_survives_restart() {
     let (root, storage, app, supervisor) = uninitialized_work_fixture().await;
     let payload = scope_payload(&supervisor);
@@ -2359,6 +2416,7 @@ async fn ticket_scope_initialization_refuses_gates_stale_identity_and_non_owner_
         "zero-revision",
         "revision",
         "incarnation",
+        "foreign-session",
         "non-owner",
         "recreated",
     ] {
@@ -2380,6 +2438,10 @@ async fn ticket_scope_initialization_refuses_gates_stale_identity_and_non_owner_
             }
             "incarnation" => {
                 payload.incarnation_id = uuid::Uuid::new_v4();
+                (409, "scope_binding_mismatch")
+            }
+            "foreign-session" => {
+                payload.supervisor_session_id = "custom-supervisor".into();
                 (409, "scope_binding_mismatch")
             }
             "non-owner" => {

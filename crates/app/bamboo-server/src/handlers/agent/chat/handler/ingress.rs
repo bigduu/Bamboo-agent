@@ -260,11 +260,7 @@ pub(super) async fn queue(
     first_chat: Option<&mut SessionCreateOperationRecord>,
     queued_delegation: Option<bool>,
 ) -> ResponseResult<Option<SessionInboxReceipt>> {
-    let bound_work_scope = state.config.read().await.features.ticket_mutation
-        && state.tickets.service().ok().is_some_and(|s| {
-            s.published()
-                .is_ok_and(|(_, snapshot)| snapshot.binding.supervisor_session_id == session.id)
-        });
+    let bound_work_scope = state.tickets.is_chat_ingress_target(&session.id).await;
     // Work authority is narrower than the Supervisor's Session-management
     // role. An opened Work store must not make a plain Standard turn require
     // Ultra. Stable message_id is delivery identity, not a Work reference.
