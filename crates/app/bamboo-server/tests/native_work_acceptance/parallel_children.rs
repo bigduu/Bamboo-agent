@@ -1191,27 +1191,42 @@ async fn supervised_wait(count: usize) {
             "SubAgent create",
         );
     let first = next_turn(&mut requests).await;
-    let mut manager = discover_project_tool(&mut requests, first, "SubAgent").await;
-    let mut workers = Vec::new();
-    for i in 0..count {
-        let call = format!("delegate-{i}");
-        model_tool(
-            manager,
-            &call,
-            "SubAgent",
-            json!({"message":format!("Check fixture {i}.")}),
-        );
-        let (receipt, worker) = parent_and_child_turns(&mut requests, &call).await;
-        let id = model_tool_result(&receipt, &call)["actor_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        workers.push((id, worker));
-        manager = receipt;
-    }
-    model_tool(manager, "await", "SubAgent", json!({"intent":"wait"}));
+    let manager = discover_project_tool(&mut requests, first, "SubAgent").await;
+    // A successful batch parks the Manager automatically. A separate
+    // model turn issuing a wait here would defeat the behavior under test.
+    let calls = (0..count)
+        .map(|i| {
+            ToolCall::function(
+                format!("delegate-{i}"),
+                "SubAgent",
+                json!({"message":format!("Check fixture {i}.")}).to_string(),
+            )
+        })
+        .collect();
+    manager.reply.send(LLMChunk::ToolCalls(calls)).unwrap();
     wait_for_suspension(&state, id).await;
     let parked = state.storage.load_session(id).await.unwrap().unwrap();
+    let mut pending: Vec<_> = (0..count).collect();
+    let mut workers = Vec::new();
+    for _ in 0..count {
+        let worker = next_turn(&mut requests).await;
+        let slot = pending
+            .iter()
+            .position(|i| {
+                let prompt = format!("Check fixture {i}.");
+                worker.messages.iter().any(|m| m.content.contains(&prompt))
+            })
+            .expect("one request per dispatched Worker and no Manager polling");
+        let call = format!("delegate-{}", pending.swap_remove(slot));
+        let receipt = parked
+            .messages
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some(call.as_str()))
+            .expect("durable Worker receipt");
+        assert_eq!(receipt.tool_success, Some(true));
+        let result: Value = serde_json::from_str(&receipt.content).unwrap();
+        workers.push((result["actor_id"].as_str().unwrap().to_owned(), worker));
+    }
     let facts = &parked
         .runtime_metadata
         .as_ref()
