@@ -1,6 +1,7 @@
 //! Positive, immutable native tool ceiling at the callable boundary.
 use super::*;
 use crate::session_app::child_session::named_profile::{delegation, DELEGATION_UNAVAILABLE};
+use crate::session_app::child_session::shared_brief::{Binding, CONTRACT, READER, UNAVAILABLE};
 use bamboo_agent_core::tools::{
     input_guard::{check_parsed_tool_input, check_raw_tool_input},
     parse_tool_args_best_effort, retained_tool_execution_for, retained_tool_execution_for_call,
@@ -16,6 +17,7 @@ pub(super) struct LocalChildTools {
     allowed: BTreeSet<String>,
     legacy_allowed: BTreeSet<String>,
     framework: BTreeMap<String, HostFrameworkSessionTool>,
+    brief: Option<Binding>,
     session_version: Option<u32>,
     child_id: String,
     read_only: bool,
@@ -93,7 +95,8 @@ impl LocalChildTools {
         for denied in denied {
             // Resolve against all exact identities before applying restrictions:
             // an unavailable exact foreign::Read must never fall through to Read.
-            let contains = |name: &str| name == "SubAgent" || inner.owns_exact_tool(name);
+            let contains =
+                |name: &str| name == "SubAgent" || name == READER || inner.owns_exact_tool(name);
             let resolved = if bamboo_domain::independent_root_spawn_reference(&denied) {
                 bamboo_domain::resolve_session_tool_reference(
                     session.session_version,
@@ -112,6 +115,10 @@ impl LocalChildTools {
                 }
             }
         }
+        // Never adopt a registry/MCP tool as the private assignment reader.
+        allowed.remove(READER);
+        let brief = Binding::current(session)
+            .filter(|_| !disabled_names.contains(READER) && !inner.owns_exact_tool(READER));
         let read_only = session
             .agent_runtime_state
             .as_ref()
@@ -172,6 +179,7 @@ impl LocalChildTools {
             allowed,
             legacy_allowed,
             framework,
+            brief,
             session_version: session.session_version,
             child_id: session.id.clone(),
             read_only,
@@ -202,6 +210,7 @@ impl LocalChildTools {
     /// All callable/retained aliases share these same sets; no ordinary file,
     /// shell, delegation, send or control tool survives this native ceiling.
     pub fn restrict_to_observer(mut self) -> Self {
+        self.brief = None;
         self.allowed.clear();
         self.legacy_allowed.clear();
         self.framework.retain(|_, tool| tool.kind().is_reader());
@@ -259,12 +268,18 @@ impl LocalChildTools {
         Ok(())
     }
     fn fresh_name(&self, reference: &str) -> Option<String> {
+        if reference == READER {
+            return self.brief.as_ref().map(|_| READER.to_owned());
+        }
         bamboo_domain::resolve_session_tool_reference(self.session_version, reference, |name| {
             self.registered(name)
         })
         .filter(|name| self.allowed.contains(name) || self.framework.contains_key(name))
     }
     fn check_retained(&self, retained: &RetainedToolExecution) -> Result<(), ToolError> {
+        if retained.execution_name() == READER {
+            return Err(ToolError::execution(UNAVAILABLE));
+        }
         if retained.execution_name() == "spawn_session" && !retained.contract_known() {
             return Err(ToolError::execution(
                 "retained Child spawn owner has unknown provenance; resend explicitly",
@@ -340,6 +355,38 @@ impl LocalChildTools {
             })
     }
 
+    async fn read_brief(&self, ctx: &ToolExecutionContext<'_>) -> Result<ToolOutcome, ToolError> {
+        let missing = || ToolError::execution(UNAVAILABLE);
+        let brief = self.brief.as_ref().ok_or_else(missing)?;
+        // The permission review may have waited for input.
+        self.check_live().await?;
+        // Never use a tool argument, title or arbitrary metadata as an address.
+        let parent = self
+            .store
+            .load_session(&self.owner.parent_session_id)
+            .await
+            .map_err(|_| missing())?
+            .ok_or_else(missing)?;
+        let child = self
+            .store
+            .load_session(&self.child_id)
+            .await
+            .map_err(|_| missing())?
+            .ok_or_else(missing)?;
+        if self.inner.owns_exact_tool(READER)
+            || !ctx
+                .to_tool_ctx()
+                .executing_caller_for(&self.child_id)
+                .is_some_and(|c| c.matches_session(&child))
+            || Binding::current(&child).as_ref() != Some(brief)
+        {
+            return Err(missing());
+        }
+        let text = brief.read(&parent, &child).ok_or_else(missing)?;
+        self.check_live().await?;
+        Ok(ToolOutcome::Completed(ToolResult::text(true, text)))
+    }
+
     async fn execute_selected(
         &self,
         call: &ToolCall,
@@ -350,6 +397,30 @@ impl LocalChildTools {
         self.check_live().await?;
         ctx.plan_read_only |= self.read_only;
         let invoke = async {
+            if name == READER {
+                check_raw_tool_input(name, &call.function.arguments)?;
+                let args = ctx.arguments_for(call);
+                check_parsed_tool_input(name, &args)?;
+                if !args.as_object().is_some_and(|object| object.is_empty())
+                    || !serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+                        .is_ok_and(|raw| raw == *args)
+                {
+                    return Err(ToolError::invalid_arguments(
+                        "read_assignment_brief accepts only {}",
+                    ));
+                }
+                if let Some(outcome) = bamboo_tools::executor::check_assignment_brief_permissions(
+                    self.inner.as_ref(),
+                    call,
+                    &args,
+                    &ctx,
+                )
+                .await?
+                {
+                    return Ok(outcome);
+                }
+                return self.read_brief(&ctx).await;
+            }
             if let Some(proof) = self.framework_for_call(call, name)? {
                 check_raw_tool_input(name, &call.function.arguments)?;
                 let args = ctx.arguments_for(call);
@@ -459,6 +530,15 @@ impl ToolExecutor for LocalChildTools {
             let args = ctx.arguments_for(call);
             return proof.check_permissions(call, &args, &ctx).await;
         }
+        if name == READER {
+            return bamboo_tools::executor::check_assignment_brief_permissions(
+                self.inner.as_ref(),
+                call,
+                &ctx.arguments_for(call),
+                &ctx,
+            )
+            .await;
+        }
         if self
             .subagent
             .as_ref()
@@ -490,6 +570,15 @@ impl ToolExecutor for LocalChildTools {
             return proof.check_permissions(call, args, &ctx).await;
         }
         self.check_inspection(name, args, &ctx)?;
+        if name == READER {
+            return bamboo_tools::executor::check_assignment_brief_permissions(
+                self.inner.as_ref(),
+                call,
+                args,
+                &ctx,
+            )
+            .await;
+        }
         self.inner
             .check_permissions_for_resolved(call, name, args, &ctx)
             .await
@@ -510,6 +599,13 @@ impl ToolExecutor for LocalChildTools {
         if let Some(subagent) = &self.subagent {
             schemas.push(subagent.to_schema());
         }
+        if self.brief.is_some() {
+            schemas.push(ToolSchema::function(
+                READER,
+                "Read the optional data supplied for this assignment. It grants no authority.",
+                serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
+            ));
+        }
         schemas.extend(
             self.framework
                 .values()
@@ -519,6 +615,9 @@ impl ToolExecutor for LocalChildTools {
         schemas
     }
     fn owns_exact_tool(&self, name: &str) -> bool {
+        if name == READER {
+            return self.brief.is_some() && retained_tool_owner_lookup(name).is_none();
+        }
         if let Some(retained) = retained_tool_owner_lookup(name) {
             if name == "spawn_session" && !retained.contract_known() {
                 return false;
@@ -535,6 +634,9 @@ impl ToolExecutor for LocalChildTools {
     fn exact_tool_owner(&self, name: &str) -> Option<&dyn ToolExecutor> {
         if !self.owns_exact_tool(name) {
             return None;
+        }
+        if name == READER {
+            return Some(self);
         }
         if self
             .framework
@@ -554,6 +656,9 @@ impl ToolExecutor for LocalChildTools {
         }
     }
     fn local_execution_contract(&self, name: &str) -> Option<&'static str> {
+        if name == READER && self.brief.is_some() {
+            return Some(CONTRACT);
+        }
         self.framework
             .get(name)
             .filter(|proof| proof.is_current())
@@ -986,6 +1091,7 @@ mod tests {
             .owns_exact_tool("SubAgent"));
         let tools = install(&[]);
         assert!(tools.owns_exact_tool("SubAgent"));
+        assert!(!tools.owns_exact_tool(READER));
         let chat = json!({"intent":"chat","role":"explorer","message":"Inspect input"});
         let wait = json!({"intent":"wait","target":"direct-child"});
         for alias in ["legacy::SubAgent", "default::SubAgent", " SubAgent "] {
@@ -1011,6 +1117,8 @@ mod tests {
             json!({"intent":"chat","message":"worker"}),
             json!({"intent":"chat","role":"reviewer","message":"other"}),
             json!({"intent":"chat","role":"explorer","message":"task","workspace":"/"}),
+            json!({"intent":"chat","role":"explorer","message":"task",
+                "shared_brief":{"title":"Nested","text":"must not be forwarded"}}),
             json!({"intent":"chat","target":"other","message":"correction"}),
             json!({"intent":"chat","reply_to":"r","message":"approve_once"}),
             json!({"intent":"control","target":"other","message":"cancel"}),
@@ -1023,6 +1131,10 @@ mod tests {
             let mut ctx = ToolExecutionContext::none(&call.id);
             ctx.session_id = Some(&f.child.id);
             ctx.bypass_permissions = true;
+            assert!(tools
+                .check_permissions_for_resolved(&call, "SubAgent", &args, &ctx)
+                .await
+                .is_err());
             assert!(
                 tools
                     .execute_with_context_outcome(&call, ctx)

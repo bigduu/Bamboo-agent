@@ -22,6 +22,8 @@ use bamboo_tools::permission::{
 };
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod brief;
+
 const PERMISSION_REPLAY_APPROVALS_METADATA_KEY: &str = "permission.replay_approvals.v1";
 const MAX_REPLAY_APPROVALS: usize = 64;
 
@@ -88,6 +90,7 @@ impl PermissionReplayOrigin {
         }
         let mut metadata = serde_json::json!({"permission_request": request});
         if let Some(caller) = self.caller.as_ref() {
+            brief::bind(self, &mut metadata);
             metadata[PENDING_TOOL_OPERATION_METADATA_KEY] =
                 PendingToolOperation::capture_with_contract(
                     caller.clone(),
@@ -1226,6 +1229,9 @@ pub async fn refresh_retained_approval_replay_posture(
 pub(crate) mod framework_fixture;
 
 #[cfg(test)]
+mod brief_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
@@ -1297,7 +1303,7 @@ mod tests {
         session
     }
 
-    fn permission_request(
+    pub(super) fn permission_request(
         session_id: &str,
         generation: &str,
         resource: &str,

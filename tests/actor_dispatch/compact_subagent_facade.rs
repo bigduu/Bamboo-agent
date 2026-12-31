@@ -353,6 +353,16 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 "ordinary Child can delegate"
             );
         }
+        // This fixture deliberately omits an assignment brief. Even a
+        // delegating Worker cannot offer the Root-only field to its children.
+        assert!(!tool_names.contains("read_assignment_brief"));
+        for tool in body["tools"].as_array().unwrap() {
+            if tool["function"]["name"] == "SubAgent" {
+                assert!(tool["function"]["parameters"]["properties"]
+                    .get("shared_brief")
+                    .is_none());
+            }
+        }
         for physical in ["ask_agent", "deploy_agent", "cluster"] {
             assert!(!tool_names.contains(physical), "Child model saw {physical}");
         }
@@ -579,7 +589,32 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 let properties = schema["function"]["parameters"]["properties"]
                     .as_object()
                     .unwrap();
-                assert_eq!(properties.len(), 10);
+                let expected = [
+                    "intent",
+                    "max_total_secs",
+                    "message",
+                    "model",
+                    "reasoning_effort",
+                    "reply_to",
+                    "role",
+                    "shared_brief",
+                    "target",
+                    "until",
+                    "write_paths",
+                ];
+                assert_eq!(
+                    properties
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<std::collections::BTreeSet<_>>(),
+                    std::collections::BTreeSet::from(expected),
+                );
+                let brief = &properties["shared_brief"];
+                assert_eq!(brief["type"], "object");
+                assert_eq!(brief["additionalProperties"], false);
+                assert_eq!(brief["required"], json!(["title", "text"]));
+                assert_eq!(brief["properties"]["title"]["maxLength"], 80);
+                assert_eq!(brief["properties"]["text"]["maxLength"], 4096);
                 assert_eq!(properties["max_total_secs"]["type"], "integer");
                 assert_eq!(properties["until"]["type"], "object");
                 assert_eq!(properties["write_paths"]["type"], "array");

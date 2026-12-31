@@ -102,8 +102,8 @@ async fn partial_run(home: &Path) -> PartialRun {
     assert_eq!(facts["permission"], "auto");
     assert_eq!(facts["depth"], 0);
     assert_eq!(facts["SubAgent.create"], "callable");
-    // Compare the actual model catalogs, not the root's base executor. Only
-    // writable Roots can request condition waits, even with nested chat.
+    // The model-facing catalogs differ only by Root condition waits and
+    // optional owner context. A nested chat cannot forward a brief.
     let subagent = |turn: &native_work::ModelRequest| {
         let tool = turn
             .tools
@@ -114,12 +114,20 @@ async fn partial_run(home: &Path) -> PartialRun {
     };
     let root_tool = subagent(&parent);
     let mut child_tool = root_tool.clone();
-    let until = child_tool["function"]["parameters"]["properties"]
+    let child_properties = child_tool["function"]["parameters"]["properties"]
         .as_object_mut()
-        .unwrap()
+        .unwrap();
+    let until = child_properties
         .remove("until")
         .expect("Root advertises condition waits");
     assert!(until["properties"]["conditions"].is_object());
+    let brief = child_properties
+        .remove("shared_brief")
+        .expect("Root can attach a local assignment brief");
+    assert_eq!(brief["required"], json!(["title", "text"]));
+    assert_eq!(brief["additionalProperties"], false);
+    assert_eq!(brief["properties"]["title"]["maxLength"], 80);
+    assert_eq!(brief["properties"]["text"]["maxLength"], 4096);
     assert!(!parent
         .tools
         .iter()
@@ -136,6 +144,10 @@ async fn partial_run(home: &Path) -> PartialRun {
         let (receipt, child) = parent_and_child_turns(&mut requests, &launch).await;
         assert_eq!(subagent(&child), child_tool);
         assert_eq!(subagent(&receipt), root_tool);
+        assert!(!child
+            .tools
+            .iter()
+            .any(|s| s.function.name == "read_assignment_brief"));
         let child_facts = capabilities(&child);
         assert_eq!(child_facts["role"], "child");
         assert_eq!(child_facts["scope"], "parent_assignment");

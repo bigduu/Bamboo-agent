@@ -47,6 +47,11 @@ fn compact_read_wait(params: &mut Value) {
     {
         if let Some(fields) = params["properties"].as_object_mut() {
             fields.remove("until");
+            if fields.get("shared_brief").is_some_and(|field| {
+                *field == crate::session_app::child_session::dispatch_schema::shared_brief_schema()
+            }) {
+                fields.remove("shared_brief");
+            }
         }
     }
 }
@@ -648,6 +653,17 @@ pub(crate) fn guidance(
         })
     {
         content.push_str(" Boards use work_project_manager.");
+    }
+    use crate::session_app::child_session::shared_brief::{Binding, READER};
+    if let Some(binding) = Binding::current(session) {
+        match routes.exposure(READER, None) {
+            Callable => content.push_str(&format!(" {}", binding.preview())),
+            Discoverable => content.push_str(&format!(
+                " Discover {READER} first if needed. {}",
+                binding.preview()
+            )),
+            _ => {}
+        }
     }
     let worker_advice = routes.worker_advice(config);
     let board_position = content.len();

@@ -31,22 +31,22 @@ pub fn parameters() -> Value {
     })
 }
 
+pub fn shared_brief_schema() -> Value {
+    json!({"type":"object","additionalProperties":false,"required":["title","text"],
+        "description":"New local Root chat only. Optional data on demand. UTF-8 bytes: title 1-80, text 1-4096.",
+        "properties":{"title":{"type":"string","maxLength":80},"text":{"type":"string","maxLength":4096}}})
+}
+
 pub fn description() -> &'static str {
     concat!(
-        "Delegate bounded parallel or context-heavy work to durable children. ",
-        "Prefer matching reusable_targets for follow-ups. ",
-        "For new children use default workers (omit role) for subprojects needing a team or handoffs (fresh team_board key when authorized). Use role=explorer for independent read-only investigation. Pass assigned paths directly without directory probes or board setup. ",
-        "Ordinary Sessions handle simple work. Trusted Supervisors delegate all execution, keeping orchestration and necessary reads. ",
-        "Supervisors lacking authorized workers report blockers without self-execution or unchanged retries. ",
-        "Each child uses only tools and permissions exposed to it by the runtime. Explicitly authorize nested delegation within scope. ",
-        "Shared worktree. Missing or policy-redirected workspaces block creation. ",
-        "Other checkouts/Roots need separate Host authorization. Never pass host, physical worker or mailbox IDs. ",
-        "Check each assignment receipt and match follow-up actor_id to the intended Child. ",
-        "Work first. Wait only for unfinished work. Completion resumes parent. ",
-        "Untargeted waits may signal work_available/results_available once per ready Task/new result even without a plan. ",
-        "Inspect failed_targets. Use assignments for distinct matches and another eligible Worker for null targets. ",
-        "Finished targets return now. Never poll already_delivered. Verify delivery separately. ",
-        "For missing or clipped replies from a finished Child use intent=inspect with its target and message=result. Never guess.",
+        "Delegate parallel or context-heavy work. Prefer matching reusable_targets. ",
+        "For new children use default workers (omit role) for subprojects needing a team or handoffs (fresh team_board key when authorized), role=explorer for independent read-only investigation. Pass assigned paths directly. ",
+        "Handle simple work locally. Supervisors only coordinate, read and delegate, reporting blockers if unauthorized. ",
+        "Each Child uses only tools and permissions exposed to it by the runtime. Authorize nesting explicitly. ",
+        "Shared worktree. Other checkouts/Roots need Host approval. No physical IDs. Check receipts and follow-up actor_id. ",
+        "Wait only for unfinished work. Completion resumes parent. Untargeted waits may signal work_available/results_available once per ready Task/result. ",
+        "Check failed_targets and assignments. Reassign null targets. Never poll already_delivered. Verify delivery. ",
+        "Missing/clipped final reply? Use intent=inspect with target and message=result. Never guess.",
     )
 }
 

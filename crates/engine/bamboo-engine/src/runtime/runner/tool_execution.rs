@@ -300,7 +300,14 @@ async fn execute_and_apply_single_tool_call(
         // recovery guidance that respects the same read-only flag.
         let retired_shell = admitted_execution_name.is_none()
             && bamboo_domain::tool_names::retired_shell_tool_replacement(tool_name).is_some();
-        if !retired_shell && !bamboo_tools::orchestrator::plan_mode_allows_tool(tool_name) {
+        // No global Plan exemption for a same-named registry or MCP tool.
+        use crate::session_app::child_session::shared_brief::{Binding, CONTRACT, READER};
+        let brief = tool_call.function.name == READER
+            && admitted_execution_name.as_deref() == Some(READER)
+            && tools.execution_contract_for_exact(READER) == Some(CONTRACT)
+            && Binding::current(session).is_some();
+        if !retired_shell && !brief && !bamboo_tools::orchestrator::plan_mode_allows_tool(tool_name)
+        {
             tracing::warn!(
                 "[{}][round:{}] Plan mode blocked mutating tool: tool_call_id={}, tool_name={}",
                 session_id,

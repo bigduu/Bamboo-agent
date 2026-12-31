@@ -209,6 +209,30 @@ async fn finalized_tool_warnings(name: &str, arguments: &str) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn finalized_shared_brief_warnings_hide_private_values_before_argument_repair() {
+    let truncated = r#"{"shared_brief":{"title":"sensitive-title","text":"sensitive-body"#;
+    for name in [
+        "SubAgent",
+        "default::SubAgent",
+        "team_agent",
+        "host::sub_session_manager",
+        "read_assignment_brief",
+    ] {
+        let warnings = finalized_tool_warnings(name, truncated).await;
+        assert_eq!(warnings.len(), 1, "{name}");
+        assert!(warnings[0].contains("call_stream_preview"));
+        assert!(
+            warnings[0].contains("args_preview=\"[redacted]\""),
+            "{name}"
+        );
+        assert!(!warnings[0].contains("sensitive-"));
+    }
+    let ordinary = finalized_tool_warnings("mcp__fixture__SubAgent", truncated).await;
+    assert_eq!(ordinary.len(), 1);
+    assert!(ordinary[0].contains("sensitive-body"));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn finalized_peer_arguments_hide_private_invalid_json_in_logs() {
     for arguments in [
         r#"{"action":"send","target_session_id":"peer-route-sentinel","operation_id":"peer-op-sentinel","message":"peer-body-sentinel"#,

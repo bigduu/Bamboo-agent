@@ -352,9 +352,36 @@ pub(crate) fn authorized_catalog(
     }
     // A registry or MCP schema cannot supply these reserved Host identities.
     // Project the schema from the concrete local execution owner only.
+    use crate::session_app::child_session::{dispatch_schema, shared_brief};
     let peer_only = crate::session_app::peer_messages_only(session);
     tool_schemas.retain_mut(|schema| {
         let name = bamboo_domain::canonical_tool_name(&schema.function.name);
+        if name == shared_brief::READER && session.kind == SessionKind::Child {
+            return schema.function.name == shared_brief::READER
+                && tools.execution_contract_for_exact(shared_brief::READER)
+                    == Some(shared_brief::CONTRACT)
+                && shared_brief::Binding::current(session).is_some();
+        }
+        if name == "SubAgent"
+            && schema.function.description == dispatch_schema::description()
+            && (!shared_brief::ordinary_root(session)
+                || config.ticket_worker_plan.is_some()
+                || config.capability_observations.project_worker)
+        {
+            if let Some(fields) = schema
+                .function
+                .parameters
+                .get_mut("properties")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                if fields
+                    .get("shared_brief")
+                    .is_some_and(|field| *field == dispatch_schema::shared_brief_schema())
+                {
+                    fields.remove("shared_brief");
+                }
+            }
+        }
         if peer_only && name == "session_message" {
             let Some(proof) = framework.get("session_message") else {
                 return false;

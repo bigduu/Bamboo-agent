@@ -53,6 +53,18 @@ pub fn tool_start_arguments_for_display(
     args: &serde_json::Value,
 ) -> serde_json::Value {
     let name = tool_name.trim().rsplit("::").next().unwrap_or_default();
+    if name.trim().eq_ignore_ascii_case("read_assignment_brief") {
+        return serde_json::json!({});
+    }
+    if args.get("shared_brief").is_some()
+        && bamboo_domain::canonical_tool_name(tool_name) == "SubAgent"
+    {
+        // An observer can receive this before admission. Retain the task
+        // and the fact that a brief was requested, never its title or text.
+        let mut display = args.clone();
+        display["shared_brief"] = serde_json::json!("[redacted]");
+        return display;
+    }
     if name.eq_ignore_ascii_case("personal_followup") {
         let action = args
             .get("action")
@@ -865,6 +877,31 @@ mod tests {
         assert_eq!(format_log_preview("a", 0), "...");
         assert_eq!(format_log_preview("文🙂", 2), "文🙂");
         assert_eq!(format_log_preview("文🙂\n\rZ", 4), "文🙂\\n\\r...");
+    }
+
+    #[test]
+    fn shared_brief_is_hidden_only_in_start_event_copies() {
+        let input = serde_json::json!({
+            "message":"check only",
+            "shared_brief":{"title":"sensitive-title","text":"sensitive-body"}
+        });
+        for name in ["SubAgent", "default::sub_agent", "SubSession", "teamAgent"] {
+            assert_eq!(
+                tool_start_arguments_for_display(name, &input),
+                serde_json::json!({"message":"check only","shared_brief":"[redacted]"})
+            );
+            let plain = serde_json::json!({"message":"ordinary"});
+            assert_eq!(tool_start_arguments_for_display(name, &plain), plain);
+        }
+        assert_eq!(input["shared_brief"]["text"], "sensitive-body");
+        assert_eq!(
+            tool_start_arguments_for_display("mcp__fixture__SubAgent", &input),
+            input
+        );
+        assert_eq!(
+            tool_start_arguments_for_display("read_assignment_brief", &input),
+            serde_json::json!({})
+        );
     }
 
     #[test]

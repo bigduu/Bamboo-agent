@@ -574,15 +574,27 @@ async fn installed_root_subagent(
 
 #[tokio::test]
 async fn native_subagent_installed_root_surface_creates_inspects_and_cancels_real_child() {
-    assert_installed_root_child_lifecycle(false).await;
+    assert_installed_root_child_lifecycle(None).await;
 }
 
 #[tokio::test]
 async fn native_subagent_named_profile_preflight_creates_inspects_and_cancels_real_child() {
-    assert_installed_root_child_lifecycle(true).await;
+    assert_installed_root_child_lifecycle(Some("native-profile")).await;
 }
 
-async fn assert_installed_root_child_lifecycle(named_profile: bool) {
+#[tokio::test]
+async fn native_subagent_shared_brief_worker_and_read_only_explorer() {
+    for role in ["worker", "explorer"] {
+        assert_installed_root_child_lifecycle(Some(role)).await;
+    }
+}
+
+async fn assert_installed_root_child_lifecycle(role: Option<&str>) {
+    const BRIEF: &str = "release code = 测试-7249";
+    const PRIVATE: &str = "PRIVATE-PARENT-NOT-FOR-CHILD";
+    const READER: &str = "read_assignment_brief";
+    let named_profile = role == Some("native-profile");
+    let with_brief = matches!(role, Some("worker" | "explorer"));
     let home = tempfile::tempdir().unwrap();
     // The profile catalog deliberately rejects symlink ancestors. In particular,
     // macOS's default /var temp prefix is an alias, not a valid catalog root.
@@ -682,11 +694,31 @@ async fn assert_installed_root_child_lifecycle(named_profile: bool) {
     // Only the Root is a fixture. The installed facade, canonical adapter,
     // admission scheduler and native backend own the Child's entire lifecycle.
     let mut arguments = json!({"intent":"chat", "message":CHILD_INPUT});
-    if named_profile {
-        arguments["role"] = json!("native-profile");
+    if let Some(role) = role {
+        arguments["role"] = json!(role);
     }
-    let created =
-        installed_root_subagent(&state, &parent_id, "native-entry-create", arguments).await;
+    let created = if with_brief {
+        use bamboo_agent_core::tools::context::{
+            with_executing_session_caller, AssistantToolCallBatch,
+        };
+        arguments["shared_brief"] = json!({"title":"Release table","text":BRIEF});
+        let call = ToolCall::function("native-entry-create", "SubAgent", arguments.to_string());
+        parent.add_message(Message::assistant(PRIVATE, Some(vec![call.clone()])));
+        state.storage.save_session(&parent).await.unwrap();
+        let batch = AssistantToolCallBatch::capture(&parent, &[call], |name| Some(name.to_owned()))
+            .unwrap();
+        let caller = Arc::new(bamboo_domain::SessionCallerReference::from(&parent));
+        AssistantToolCallBatch::scope(
+            Some(batch),
+            with_executing_session_caller(
+                Some(caller),
+                installed_root_subagent(&state, &parent_id, "native-entry-create", arguments),
+            ),
+        )
+        .await
+    } else {
+        installed_root_subagent(&state, &parent_id, "native-entry-create", arguments).await
+    };
     let child_id = created["actor_id"].as_str().unwrap().to_owned();
     assert_eq!(created["observed_status"], "running_in_background");
     let child_call = next_request(&mut requests, &state, &parent_id, &child_id).await;
@@ -711,7 +743,7 @@ async fn assert_installed_root_child_lifecycle(named_profile: bool) {
     assert_eq!(running.metadata["assignment_prompt"], CHILD_INPUT);
     assert_eq!(
         running.metadata.contains_key("child.named_profile.v1"),
-        named_profile,
+        named_profile || role == Some("explorer"),
         "named-profile creation must retain its canonical profile binding"
     );
     if named_profile {
@@ -754,8 +786,59 @@ async fn assert_installed_root_child_lifecycle(named_profile: bool) {
     assert_eq!(inspected["observed_status"], "running");
     // Hold the first provider call across an actual direct-parent correction.
     // One read-only tool round gives the same owner a natural admission point.
+    assert_eq!(
+        child_call
+            .tools
+            .iter()
+            .any(|tool| tool.function.name == READER),
+        with_brief
+    );
+    let child_call = if with_brief {
+        for value in [&created, &inspected] {
+            assert!(!value.to_string().contains(BRIEF));
+        }
+        assert!(!serde_json::to_string(&running).unwrap().contains(BRIEF));
+        for data in [
+            serde_json::to_string(&child_call.messages).unwrap(),
+            serde_json::to_string(&child_call.tools).unwrap(),
+        ] {
+            assert!(!data.contains(BRIEF) && !data.contains(PRIVATE));
+        }
+        assert!(child_call
+            .messages
+            .iter()
+            .any(|m| m.content.contains("Release table")
+                && m.content.contains(&format!("{} bytes", BRIEF.len()))));
+        if role == Some("explorer") {
+            assert!(!child_call.tools.iter().any(|schema| matches!(
+                schema.function.name.as_str(),
+                "SubAgent" | "Write" | "session_history"
+            )));
+        }
+        child_call
+            .reply
+            .send(Reply::Tool(ToolCall::function("brief-read", READER, "{}")))
+            .unwrap();
+        let next = next_request(&mut requests, &state, &parent_id, &child_id).await;
+        assert!(
+            next.messages.iter().any(|m| m.role == Role::Tool
+                && m.tool_call_id.as_deref() == Some("brief-read")
+                && m.content.contains(BRIEF)),
+            "{:?}",
+            next.messages
+                .iter()
+                .filter(|m| m.role == Role::Tool)
+                .collect::<Vec<_>>()
+        );
+        assert!(!serde_json::to_string(&next.messages)
+            .unwrap()
+            .contains(PRIVATE));
+        next
+    } else {
+        child_call
+    };
     let child_call =
-        if named_profile {
+        if named_profile || role == Some("explorer") {
             child_call
         } else {
             let receipt = installed_root_subagent(
@@ -809,6 +892,31 @@ async fn assert_installed_root_child_lifecycle(named_profile: bool) {
             assert_eq!(owner.activation.unwrap().run_id, activation.run_id);
             next
         };
+    let child_call = if with_brief && role == Some("worker") {
+        // A live follow-up keeps the Worker and prior results. It must revoke
+        // even a stale model's attempt to issue one more read in the same run.
+        child_call
+            .reply
+            .send(Reply::Tool(ToolCall::function(
+                "brief-after-update",
+                READER,
+                "{}",
+            )))
+            .unwrap();
+        let next = next_request(&mut requests, &state, &parent_id, &child_id).await;
+        let denied = next
+            .messages
+            .iter()
+            .find(|m| {
+                m.role == Role::Tool && m.tool_call_id.as_deref() == Some("brief-after-update")
+            })
+            .expect("a stale reader must receive a tool response");
+        assert_ne!(denied.tool_success, Some(true));
+        assert!(!denied.content.contains(BRIEF));
+        next
+    } else {
+        child_call
+    };
     let cancelled = installed_root_subagent(
         &state,
         &parent_id,

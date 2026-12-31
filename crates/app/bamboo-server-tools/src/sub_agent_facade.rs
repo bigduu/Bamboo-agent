@@ -223,6 +223,10 @@ pub(super) fn parameters_schema() -> Value {
                     "deadline_ms":{"type":"integer","minimum":1000,"maximum":21600000},
                     "conditions":{"type":"array","description":"Use intent=wait alone, no polling. For ci_passed use target=PR number, repository=owner/repo, head=40 lowercase hex, base=branch.","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["kind","target"],
                         "properties":{"target":{"type":"string","maxLength":256},"kind":{"type":"string","enum":condition_kinds}}}}}}));
+    properties.insert(
+        "shared_brief".into(),
+        child_session::dispatch_schema::shared_brief_schema(),
+    );
     properties.extend(fields);
     schema
 }

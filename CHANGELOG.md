@@ -49,6 +49,9 @@ the SemVer sections below are retained for the historical `0.x` releases.
 - Scoped worker pools support per-machine permission modes, atomic slot
   selection across concurrent parents and bounded retries before reservation (#5253).
 
+- Attach optional reference text to a new local team assignment. The member
+  sees the title and size and can read just that brief on demand (#5495).
+
 ### Changed
 
 - Deliver a member’s first task and follow-ups through one `SubAgent` chat interface. The first message and the assignment are saved together (#5497).

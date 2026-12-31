@@ -69,13 +69,9 @@ fn timeout_error(
 }
 
 fn preview_for_log(tool_name: &str, value: &str, max_chars: usize) -> String {
-    let canonical = bamboo_domain::canonical_tool_name(tool_name);
-    if canonical.eq_ignore_ascii_case("browser")
-        || canonical.eq_ignore_ascii_case("browser_eval")
-        || canonical.eq_ignore_ascii_case("session_message")
-    {
-        // This stream finalizer runs before executor-level argument repair.
-        // Malformed browser and peer calls can contain private input or messages.
+    // Streaming may end before the executor can recognize or repair JSON.
+    // Decide from the tool identity even when the payload cannot be parsed.
+    if bamboo_tools::executor::private_tool_arguments(tool_name) {
         return "[redacted]".to_string();
     }
     format_log_preview(value, max_chars)

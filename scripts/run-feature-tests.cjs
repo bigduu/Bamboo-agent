@@ -721,7 +721,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // Storage's test-utils gates and all 22 additive cases are unchanged.
 // #5502 registers goal_dispatch in runner.rs. The dispatch and receipt tests
 // run in default Engine (packages-3). The test-utils gate and additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "2116b6b469f769bb557152806867bbc50919090784ddc9d46e638ed473a7c96f";
+// #5495 touches the existing SubAgent diagnostic call site. Brief tests
+// stay in default Engine (packages-3), Server (app-state and tools) and
+// tool suites (packages-2/4). Feature gates and additive cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "dc60e415f79ece88b0c0633bfc737dae937df8da7d5e22c7a7e1f74f4f4bcad2";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

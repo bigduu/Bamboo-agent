@@ -62,15 +62,9 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 fn error_preview(canonical: &str, value: &str) -> String {
-    if matches!(
-        canonical,
-        "browser"
-            | "browser_eval"
-            | "session_message"
-            | bamboo_domain::SESSION_COORDINATION_TOOL_NAME
-    ) {
-        // Browser and peer arguments, results and failure text can contain
-        // private content. Keep correlation metadata, not those payloads.
+    if bamboo_tools::executor::private_tool_arguments(canonical) {
+        // A failure can quote both a request and a result. Keep its signature
+        // and correlation fields while omitting both payloads.
         "[redacted]".to_string()
     } else {
         truncate(value, PREVIEW_MAX_CHARS)
@@ -396,6 +390,41 @@ mod tests {
             .chain(soft.iter().map(|(_, label)| *label))
             .collect();
         assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn shared_brief_errors_keep_correlation_but_omit_arguments_and_result_text() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("tool_errors.jsonl");
+        let input = r#"{"message":"test","shared_brief":{"title":"sensitive-title","text":"sensitive-body"}}"#;
+        let names = [
+            "SubAgent",
+            "default::sub_agent",
+            "teamAgent",
+            "default::read_assignment_brief",
+        ];
+        for name in names {
+            for record in [
+                hard_error_record("owner", 1, name, "request", input, "sensitive-failure"),
+                soft_failure_record("owner", 1, name, "request", input, "sensitive-result"),
+            ] {
+                append_tool_error_to_path(record, path.clone()).await;
+            }
+        }
+        let logged = tokio::fs::read_to_string(path).await.unwrap();
+        assert!(!logged.contains("sensitive-"));
+        assert_eq!(logged.lines().count(), 2 * names.len());
+        for (i, line) in logged.lines().enumerate() {
+            let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(entry["tool_name"], names[i / 2]);
+            assert_eq!(entry["session_id"], "owner");
+            assert_eq!(entry["tool_call_id"], "request");
+            assert_eq!(entry["args_preview"], "[redacted]");
+            assert_eq!(entry["error_message"], "[redacted]");
+            if i % 2 == 1 {
+                assert_eq!(entry["result_snippet"], "[redacted]");
+            }
+        }
     }
 
     #[tokio::test]
