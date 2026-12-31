@@ -329,21 +329,27 @@ impl SessionStoreV2 {
         let Some((side, transcript)) = self.read_root_authority(id, true).await? else {
             return Ok(None);
         };
-        let main_bytes = match transcript {
+        let parse = |bytes: &[u8]| -> io::Result<Session> {
+            serde_json::from_slice(bytes).map_err(|_| invalid("invalid canonical session.json"))
+        };
+        let main = match transcript {
             Some(bytes) => {
                 tracing::debug!(target: "bamboo.team_timing", phase = "activation_read",
                     elapsed_us = started.elapsed().as_micros() as u64,
                     "Reusing this admission's validated Main");
-                bytes
+                parse(&bytes)?
+            }
+            None if id == DEFAULT_SUPERVISOR_SESSION_ID => {
+                let path = directory.join("session.json");
+                require_regular(&path).await?;
+                self.supervisor_history.read(&path, parse).await?
             }
             None => {
                 let bytes = read_regular(&directory.join("session.json")).await?;
                 compact_main::validate_full_main(&bytes)?;
-                bytes
+                parse(&bytes)?
             }
         };
-        let main: Session = serde_json::from_slice(&main_bytes)
-            .map_err(|_| invalid("invalid canonical session.json"))?;
         main.check_conversation_generation(&side)
             .map_err(|error| invalid(&error.to_string()))?;
         let main_root = if main.root_session_id.is_empty() {

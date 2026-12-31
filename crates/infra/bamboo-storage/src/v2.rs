@@ -125,6 +125,7 @@ mod resident_idle_assignment;
 mod root_child_budget;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod search_revision;
+mod supervisor_history;
 pub use root_child_budget::RootChildBudget;
 mod provider_transcript_metrics;
 use provider_transcript_metrics::{
@@ -2262,6 +2263,7 @@ pub struct SessionStoreV2 {
     /// Empty unless a trusted Host explicitly installs a finite caller scope.
     host_scope_registry: crate::host_session_scope::HostSessionScopeRegistry,
     root_executions: root_actor_runtime::RootExecutions,
+    supervisor_history: supervisor_history::History,
     /// When true, ordinary control-plane access fails closed until the retained
     /// undo journal has restored both sides of an interrupted transaction.
     runtime_task_recovery_required: AtomicBool,
@@ -2656,6 +2658,7 @@ impl SessionStoreV2 {
             runtime_task_transaction_gate: std::sync::Arc::new(RwLock::new(())),
             host_scope_registry: crate::host_session_scope::HostSessionScopeRegistry::default(),
             root_executions: Default::default(),
+            supervisor_history: Default::default(),
             runtime_task_recovery_required: AtomicBool::new(false),
             #[cfg(test)]
             runtime_task_faults: std::sync::Mutex::new(Vec::new()),
@@ -9171,8 +9174,8 @@ impl SessionStoreV2 {
             self.ensure_no_unindexed_root(session_id).await?;
             return Ok(None);
         };
-        let session = match Self::load_session_main_at(&path).await {
-            Ok((session, _)) => session,
+        let session = match self.read_full_session_main(session_id, &path).await {
+            Ok(session) => session,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 self.ensure_no_unindexed_root(session_id).await?;
                 return Ok(None);
@@ -9180,6 +9183,18 @@ impl SessionStoreV2 {
             Err(error) => return Err(error),
         };
         self.finish_session_read(session_id, session).await
+    }
+
+    async fn read_full_session_main(&self, id: &str, path: &Path) -> io::Result<Session> {
+        if id == DEFAULT_SUPERVISOR_SESSION_ID {
+            self.supervisor_history
+                .read(path, supervisor_history::parse_session)
+                .await
+        } else {
+            Self::load_session_main_at(path)
+                .await
+                .map(|(session, _)| session)
+        }
     }
 
     async fn load_session_main_at(
