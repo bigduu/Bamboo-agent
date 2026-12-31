@@ -289,15 +289,20 @@ async fn saved_approval_blocks_new_prompts_before_any_mutation() {
 #[cfg(unix)]
 #[tokio::test]
 async fn cancelled_turn_preserves_current_partial_reply() {
-    interrupted("--stream-json", "cancelled").await;
+    interrupted("--stream-json", "cancelled", "--timeout").await;
 }
 
 #[tokio::test]
 async fn deadline_preserves_current_partial_reply() {
-    interrupted("--json", "timed_out").await;
+    interrupted("--json", "timed_out", "--timeout").await;
 }
 
-async fn interrupted(flag: &str, status: &str) {
+#[tokio::test]
+async fn command_deadline_preserves_current_partial_reply() {
+    interrupted("--stream-json", "timed_out", "--deadline").await;
+}
+
+async fn interrupted(flag: &str, status: &str, clock: &str) {
     use actix_web::{web, App, HttpResponse, HttpServer};
     use futures::StreamExt;
     #[cfg(unix)]
@@ -362,6 +367,7 @@ async fn interrupted(flag: &str, status: &str) {
             "--artifacts-dir",
         ])
         .arg(&report);
+    let seconds = if clock == "--deadline" { "12" } else { "5" };
     #[cfg(unix)]
     let output = if status == "cancelled" {
         let mut child = command
@@ -395,10 +401,10 @@ async fn interrupted(flag: &str, status: &str) {
         .await
         .unwrap()
     } else {
-        run_to_exit(command.args(["--timeout", "5"])).await
+        run_to_exit(command.args([clock, seconds])).await
     };
     #[cfg(not(unix))]
-    let output = run_to_exit(command.args(["--timeout", "5"])).await;
+    let output = run_to_exit(command.args([clock, seconds])).await;
     assert_eq!(output.status.code(), Some(1));
     let (reply, events) = machine_result(&output, flag);
     assert_eq!(reply["result"], "current partial", "{reply}");

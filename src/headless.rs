@@ -30,6 +30,8 @@ use tokio_util::sync::CancellationToken;
 
 pub mod acp;
 mod artifacts;
+mod deadline;
+pub use deadline::CommandDeadline;
 mod submission;
 pub use submission::run_with_request_id;
 mod originals;
@@ -485,7 +487,7 @@ impl StreamResult {
     }
 
     fn print(self, error: Option<&str>) -> std::io::Result<()> {
-        write_stdout(format_args!("{}\n", self.frame(error)))
+        deadline::report(|| write_stdout(format_args!("{}\n", self.frame(error))))
     }
 
     fn frame(&self, error: Option<&str>) -> serde_json::Value {
@@ -735,6 +737,7 @@ async fn run_session(
     terminal: &mut StreamResult,
     control: &RunControl,
 ) -> Result<(), String> {
+    deadline::check_startup(terminal)?;
     let setup_started = Instant::now();
     // Admit explicit CLI intent before creating/changing a session. A selected
     // provider without a default model is an error, not parent inheritance.
@@ -960,8 +963,12 @@ async fn run_session(
 
     // A protected prompt spends its run budget on inventory and capture too.
     // Reuse this clock for inbox delivery, execution and every resume.
+    let command_clock = deadline::current();
     let bind_clock = || {
-        let deadline = RunDeadline::new(Duration::from_secs(args.timeout_secs?));
+        let deadline = command_clock.or_else(|| {
+            args.timeout_secs
+                .map(|secs| RunDeadline::new(Duration::from_secs(secs)))
+        })?;
         let binding = state
             .child_completion_coordinator
             .bind_headless_run_deadline(session_id.clone(), deadline);
@@ -971,6 +978,7 @@ async fn run_session(
         .protect_workspace_originals
         .as_ref()
         .and_then(|_| bind_clock());
+    let admission_clock = admission_clock.or_else(|| command_clock.and_then(|_| bind_clock()));
     let admission_deadline = admission_clock.as_ref().map(|(clock, _)| *clock);
     if let Some(directory) = args.recovery_dir.clone() {
         let roots = args.recovery_roots.clone();
@@ -1163,6 +1171,7 @@ async fn run_session(
         OutputMode::Text => eprintln!("▶ session {session_id}"),
         OutputMode::Json | OutputMode::Protocol => {}
     }
+    deadline::check_startup(terminal)?;
     // Only an admitted, started session can initiate the default metadata check.
     if let Some(discovery) = discovery {
         let budget = admission_deadline.map_or(Duration::from_secs(10), |d| {
@@ -1172,6 +1181,7 @@ async fn run_session(
     }
 
     // Without input protection keep the ordinary execution-admission clock.
+    deadline::dispatch();
     let (run_deadline, _deadline_binding) = admission_clock.or_else(bind_clock).unzip();
     let invocation = state
         .session_activation_router
@@ -1617,10 +1627,12 @@ async fn run_session(
         }
     }
     if timed_out {
-        exit = Err(format!(
-            "timed out after {}s (cancelled)",
-            args.timeout_secs.unwrap_or_default()
-        ));
+        exit = Err(deadline::timeout_message().unwrap_or_else(|| {
+            format!(
+                "timed out after {}s (cancelled)",
+                args.timeout_secs.unwrap_or_default()
+            )
+        }));
     } else if cancelled && exit.is_ok() {
         exit = Err("run cancelled".into());
     }
