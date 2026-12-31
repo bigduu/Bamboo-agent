@@ -154,7 +154,8 @@ struct Cli {
     #[arg(long = "skill-mode")]
     skill_mode: Option<String>,
 
-    /// With -p, cancel the whole run after this many seconds
+    /// With -p, cancel the whole run after this many seconds. Starts after
+    /// startup and discovery, or before input capture when requested
     /// (wall clock; counts any permission-gate round trips). Cancels the same
     /// way Ctrl-C does, then exits non-zero. The runner sees the remaining time.
     /// Each HTTP attempt has a separate response headers deadline.
@@ -166,6 +167,14 @@ struct Cli {
     /// Both variables take milliseconds. Explicit llm_retry settings take precedence.
     #[arg(long = "timeout", value_name = "SECONDS")]
     timeout: Option<u64>,
+
+    /// With -p, start a single deadline immediately after argument parsing.
+    /// Includes runtime initialization, stdin, discovery, admission, execution
+    /// and all round trips. Allow up to 12 more seconds for cancellation and
+    /// cleanup. Per-attempt request limits are unchanged.
+    #[arg(long, value_name = "SECONDS", requires = "prompt", conflicts_with_all = ["timeout", "echo"],
+        value_parser = clap::value_parser!(u64).range(1..))]
+    deadline: Option<u64>,
 
     /// Default log level when `RUST_LOG` is unset: error | warn | info | debug | trace.
     /// `RUST_LOG` still takes precedence when set. Takes priority over `-v`/`--verbose`.
@@ -1419,6 +1428,17 @@ fn main() {
     // opens any application sockets/files). The adjustment is best-effort and
     // reports failures directly to stderr because logging is not initialized yet.
     nofile_limit::raise_nofile_limit_best_effort();
+    let cli = Cli::parse();
+    if cli.deadline.is_some() && cli.command.is_some() {
+        eprintln!("--deadline requires a headless -p run");
+        std::process::exit(2);
+    }
+    let deadline = cli.deadline.map(|seconds| {
+        bamboo_agent::headless::CommandDeadline::start(
+            seconds,
+            cli.headless_json || cli.stream_json,
+        )
+    });
     // Explicitly enabled export is independent of logging. Failure is fail-open
     // and diagnostics never include the endpoint or exporter error payload.
     let mut telemetry = bamboo_infrastructure::telemetry::init_from_env().unwrap_or_else(|error| {
@@ -1430,11 +1450,22 @@ fn main() {
         .enable_all()
         .build()
         .expect("build Bamboo Tokio runtime");
-    runtime.block_on(run(&mut telemetry));
+    let command = run(cli, &mut telemetry);
+    let bounded = deadline.is_some();
+    if let Some(deadline) = deadline {
+        runtime.block_on(deadline.scope(command));
+    } else {
+        runtime.block_on(command);
+    }
     // Flush before runtime teardown: unrelated blocking tasks can delay Tokio's
     // Drop. The exporter has its own worker and a fixed shutdown budget.
     let _ = telemetry.shutdown();
     diagnostics::drain();
+    if bounded {
+        // Finishing a successful command must not wait indefinitely for
+        // unrelated blocking tasks during Tokio teardown.
+        runtime.shutdown_background();
+    }
 }
 
 fn exit_after_telemetry(
@@ -1468,9 +1499,8 @@ fn report<E: std::fmt::Display>(telemetry: &mut TelemetryGuard, result: Result<(
     }
 }
 
-async fn run(telemetry: &mut TelemetryGuard) {
+async fn run(cli: Cli, telemetry: &mut TelemetryGuard) {
     use bamboo_agent::admin_cli;
-    let cli = Cli::parse();
     let headless_json_output = startup::configure(&cli, telemetry);
     let Some(command) = cli.command else {
         return startup::quick(cli, headless_json_output, telemetry).await;
@@ -1702,6 +1732,22 @@ fn serialize_config_for_cli(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn command_deadline_requires_one_positive_headless_budget() {
+        use clap::Parser;
+        for args in [
+            &["--deadline", "1"][..],
+            &["-p", "run", "--deadline", "0"],
+            &["-p", "run", "--deadline", "1", "--timeout", "2"],
+            &["-p", "run", "--deadline", "1", "--echo"],
+        ] {
+            assert!(super::Cli::try_parse_from(
+                std::iter::once("bamboo").chain(args.iter().copied())
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
     fn timeout_help_distinguishes_the_run_from_request_limits() {
         use clap::CommandFactory;
 
@@ -1711,6 +1757,8 @@ mod tests {
         for help in [&short, &long] {
             let text = help.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(text.contains("whole run"));
+            assert!(text.contains("Starts after startup and discovery"));
+            assert!(text.contains("immediately after argument parsing"));
             assert!(text.contains("response headers deadline"));
         }
         let defaults = bamboo_llm::retry::InitialRequestLimits::default();

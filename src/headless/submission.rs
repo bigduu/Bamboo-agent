@@ -249,7 +249,7 @@ pub async fn run_with_request_id(args: HeadlessArgs, id: &str, json: bool) -> Re
         }
     };
     if machine {
-        write_stdout(format_args!("{frame}\n")).map_err(|_| STDOUT_FAILURE)?;
+        deadline::report(|| write_stdout(format_args!("{frame}\n"))).map_err(|_| STDOUT_FAILURE)?;
     } else if let Some(reply) = frame["result"].as_str() {
         write_stdout(format_args!("{reply}\n")).map_err(|_| STDOUT_FAILURE)?;
     }

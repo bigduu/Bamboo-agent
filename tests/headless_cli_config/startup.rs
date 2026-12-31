@@ -139,3 +139,82 @@ async fn permission_help_matches_validation_and_explains_saved_pauses() {
     assert!(!help.contains("stalls at the first"));
     assert!(!help.contains("Use `bypass` to let"));
 }
+
+fn deadline_command(root: &Path, server: &MockServer, prompt: &str, flag: &str) -> Command {
+    let mut command = bamboo(root);
+    gateway_environment(&mut command, "anthropic", &format!("{}/v1", server.uri()));
+    command.args(["-p", prompt, "-m", "anthropic:fixture-model", flag]);
+    command
+}
+
+async fn assert_deadline_before_inference(command: &mut Command, server: &MockServer) {
+    let output = tokio::time::timeout(
+        Duration::from_secs(15),
+        command.args(["--deadline", "1"]).output(),
+    )
+    .await
+    .expect("the command must exit without the writer closing")
+    .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let result = single_json_result(&output);
+    assert_eq!(result["status"], "error");
+    assert_eq!(result["termination"], "timed_out");
+    assert!(result["error"].as_str().unwrap().contains("deadline"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn command_deadline_includes_stdin_without_eof() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    writeln!(writer, "a complete line").unwrap();
+    let mut command = deadline_command(dir.path(), &server, "-", "--json");
+    assert_deadline_before_inference(command.stdin(reader), &server).await;
+    drop(writer);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_deadline_includes_blocked_host_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    // Force a synchronous configuration read to wait indefinitely, even
+    // when every network dependency and local cache would otherwise be fast.
+    let data = dir.path().join("bamboo");
+    std::fs::create_dir(&data).unwrap();
+    let fifo = data.join("config.json");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .await
+        .unwrap()
+        .success());
+    let writer = File::options().read(true).write(true).open(fifo).unwrap();
+    let mut command = deadline_command(dir.path(), &server, "hello", "--stream-json");
+    assert_deadline_before_inference(&mut command, &server).await;
+    drop(writer);
+}
+
+#[tokio::test]
+async fn command_deadline_accepts_stdin_with_eof() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    mount_anthropic_catalog(&server, "/v1").await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(anthropic_stream())
+        .expect(1..)
+        .mount(&server)
+        .await;
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    writeln!(writer, "hello").unwrap();
+    drop(writer);
+    let mut command = deadline_command(dir.path(), &server, "-", "--json");
+    let output = run(command.stdin(reader).args(["--deadline", "25"])).await;
+    let result = single_json_result(&output);
+    assert_eq!(result["termination"], "finished");
+    assert_eq!(result["result"], ANSWER);
+}
