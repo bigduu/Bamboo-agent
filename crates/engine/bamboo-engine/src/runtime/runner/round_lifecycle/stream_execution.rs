@@ -1613,7 +1613,29 @@ fn build_request_envelope_with_context_hashes<'a>(
     {
         project_child_notices(&mut history, session, config, &prepared_context.messages);
     }
+    use bamboo_orchestration::managed_session::board::WorkerBoard;
+    if !standalone_discovery
+        && WorkerBoard::available(session)
+        && history_actions_callable(
+            session,
+            wire_tool_schemas,
+            &["read_slice", "search_current"],
+        )
+    {
+        let paged = history_actions_callable(session, wire_tool_schemas, &["worker_board"]);
+        history.board = WorkerBoard::read(session, session.messages.len()).projection(
+            session,
+            &prepared_context.messages,
+            paged,
+        );
+    }
     if let Some(hashes) = context_hashes.as_deref_mut() {
+        if let Some(board) = &history.board {
+            hash_projection_part(&mut hashes.live, board.text.as_bytes());
+            for id in &board.omit {
+                hash_projection_part(&mut hashes.live, id.as_bytes());
+            }
+        }
         for (id, (_, projected)) in &history.child_notices {
             hash_projection_part(&mut hashes.live, b"child-read-notice");
             hash_projection_part(&mut hashes.live, id.as_bytes());
@@ -2506,6 +2528,9 @@ fn build_request_envelope_with_context_hashes<'a>(
                     .insert(index, guide.render_runtime_context_message());
             }
         }
+        if let Some(board) = &history.board {
+            board.apply(&mut transcript.messages);
+        }
     }
 
     (
@@ -3330,6 +3355,9 @@ async fn execute_prepared_stream(
             tracing::debug!(target:"bamboo.request_preparation",phase="dispatch_fit",
                 refit_pass, "Budget checked against the outgoing request");
         }
+        // Stateful continuation would retain the old board and all prior
+        // receipts upstream. Send a complete replacement on projected turns.
+        let previous_response_id = previous_response_id.filter(|_| history.board.is_none());
         drop(history);
         let output_plan = super::token_budget::RoundOutputPlan::resolve(
             &budget,

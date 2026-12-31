@@ -297,10 +297,11 @@ impl Tool for SessionInspectorTool {
                     "search_current",
                     "read_current",
                     "read_around",
-                    "read_slice"
+                    "read_slice",
+                    "worker_board"
                 ]);
                 properties["action"]["description"] =
-                    json!("Use read_slice to page one oversized message.");
+                    json!("read_slice pages messages. worker_board takes offset, limit and optional message_id=goal_id.");
                 properties["ranking"] = json!({
                     "type":"string", "enum":["relevance"],
                     "description":"search_current ranks related terms, paths or task IDs by turn (8 hits, 1024 tokens max). Verify via read_around or read_slice. Omit for literal or lexical search."
@@ -309,7 +310,7 @@ impl Tool for SessionInspectorTool {
                     json!("Hit ID for read_around or read_slice. For kind=arguments use read_slice with returned ID (<assistant-id>.args.<zero-based call index>) and offset.");
                 properties["offset"] = json!({
                     "type": "integer", "minimum": 0,
-                    "description": "read_slice zero-based Unicode scalar index (default 0). Resume with next_offset."
+                    "description": "read_slice Unicode offset from zero. Resume with next_offset."
                 });
                 properties["max_chars"]["description"] = json!(
                     "Hard cap. Default 12000 for read_current/read_around, 2000 for read_slice (saved text and user multipart text joined by blank lines)."
@@ -494,6 +495,61 @@ impl Tool for SessionInspectorTool {
             })
         {
             return Err(ToolError::invalid_arguments("authorized list accepts only action/query/limit/cursor; inspect accepts only action/session_id/max_chars"));
+        }
+        if action == Some("worker_board") {
+            use bamboo_orchestration::managed_session::board::WorkerBoard;
+            if self.access != SessionHistoryAccess::SelfOnly
+                || self.tool_name != SESSION_HISTORY_CURRENT_TOOL_NAME
+            {
+                return Err(ToolError::InvalidArguments(
+                    "worker_board requires session_history_current".into(),
+                ));
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Page {
+                #[serde(rename = "action")]
+                _action: String,
+                #[serde(default)]
+                offset: usize,
+                limit: Option<usize>,
+                message_id: Option<String>,
+            }
+            let page: Page = serde_json::from_value(args).map_err(|e| {
+                ToolError::InvalidArguments(format!("invalid worker_board page: {e}"))
+            })?;
+            let limit = page.limit.unwrap_or(8);
+            if !(1..=20).contains(&limit)
+                || page
+                    .message_id
+                    .as_ref()
+                    .is_some_and(|id| id.trim().is_empty() || id.len() > 512)
+            {
+                return Err(ToolError::InvalidArguments(
+                    "Use limit 1..20 and an optional goal ID".into(),
+                ));
+            }
+            host_discovery::validate_original_caller(self.storage.as_ref(), &ctx).await?;
+            let caller = host_discovery::original_caller(&ctx)?;
+            let session = self.load_session(caller_session_id).await?;
+            if !caller.matches_session(&session) || !WorkerBoard::available(&session) {
+                return Err(ToolError::Execution(
+                    "worker_board needs the original executing Supervisor or Project Manager"
+                        .into(),
+                ));
+            }
+            let (before, _) = self_history::current_history_boundary(&session, &ctx.tool_call_id);
+            let output = WorkerBoard::read(&session, before).page(
+                page.message_id.as_deref(),
+                page.offset,
+                limit,
+            );
+            // Recheck the original conversation generation after reading, as
+            // for the other guarded history operations below.
+            host_discovery::validate_original_caller(self.storage.as_ref(), &ctx).await?;
+            return Ok(ToolOutcome::Completed(
+                bamboo_agent_core::tools::ToolResult::text(true, output.to_string()),
+            ));
         }
         if action == Some("read_slice") {
             if self.tool_name != SESSION_HISTORY_CURRENT_TOOL_NAME {
