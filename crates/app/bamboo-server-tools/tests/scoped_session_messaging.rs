@@ -4,6 +4,8 @@
 mod current_user;
 #[path = "scoped_session_messaging/host_scope.rs"]
 mod host_scope;
+#[path = "scoped_session_messaging/steer.rs"]
+mod steer;
 
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
